@@ -1,0 +1,227 @@
+# dsh · nuro-sama 式电脑自主控制 —— 方案与可行性评估
+
+> 状态：方案评估阶段（未写代码）
+> 目标形态：新建 dsh cordis 插件，实现「感知屏幕 → 本地 LLM 推理 → 执行鼠标/键盘」的**全自主闭环**，Neuro-sama 主题包装
+> 模型：本地端点（OpenAI 兼容），由环境变量 `LOCAL_API_KEY` 提供 token
+
+---
+
+## 1. 目标与范围
+
+为 dsh 新增一项「自动控制电脑」能力，对标 Neuro-sama 后来被赋予的桌面操控范式（Neuro SDK 的 perception → reasoning → action 管线）。核心诉求：
+
+- **全自主闭环**：dsh 自己看屏幕、规划、执行并校验结果，可无人值守。
+- **本地 token 驱动**：推理全部走本地端点，不外泄。
+- **dsh 原生集成**：做成 dsh 的 cordis 插件，复用其工具/LLM/会话体系，而非外挂独立进程。
+
+> 注：本阶段只出方案与可行性结论，代码结构仅给出落地路径，不实现。
+
+---
+
+## 2. 关键可行性发现（实测）
+
+我对本地端点 `http://openmac-studio.taila46635.ts.net:3000/v1` 做了实测，结论影响方案设计：
+
+| 项目 | 结果 | 含义 |
+|---|---|---|
+| `/v1/models` 可达 | ✅ 返回 4 个模型 | 端点存活；`qwen3.5-122b`、`gemma4:latest`、`muse-glimmer`、`nomic-embed-text` |
+| `qwen3.5-122b` 图像输入 | ⏱ 25s 超时（用户确认**支持视觉**，但模型大、响应慢） | **具备视觉能力，可作 VLM**，但单帧延迟高，不适合做高频感知 |
+| `gemma4:latest` 图像输入 | ❌ HTTP 400 `Failed to load image or audio file` | **明确不支持视觉**，纯文本 |
+| `muse-glimmer` 图像输入 | ⏱ 超时 | 未确认，倾向不支持 |
+
+**结论 1（已修正）**：本地端点**已有可用的视觉模型 `qwen3.5-122b`**（用户确认支持图片，探测时因 25s 超时未能返回，非不支持）。但它 122B 体量太大、单帧延迟高，不适合做每秒级的高频屏幕感知。
+
+**结论 2**：采用**双模型管线**——下一步再部署一个**专门读图的小 VLM**（如 Qwen3-VL-小尺寸 / Gemma 3n / SmolVLM2 / MiniCPM-V）做快速感知，`qwen3.5-122b` 专做高层规划/推理（必要时也可回退为慢速 VLM）。两者都走本地端点，符合「本地 token」要求。
+
+**结论 3**：端点实际运行在 tailnet 上的另一台 Mac（`openmac-studio`），本机（claw）通过 tailnet 调用。动作执行在本机，截图上传至远端 VLM——**跨机延迟是延迟预算需考量的点**。
+
+---
+
+## 3. 总体架构
+
+```
+┌─────────────────────────────────────────────────────────────┐
+│  dsh (cordis 插件: @deepseek-ai/dsh-nuro-control)            │
+│                                                               │
+│  ┌────────────┐   ┌──────────────┐   ┌──────────────────┐   │
+│  │ 感知层      │   │ 推理/规划层   │   │ 动作执行层        │   │
+│  │ Perception │──▶│ Reasoning    │──▶│ Execution        │   │
+│  │            │   │              │   │                  │   │
+│  │ - 截图      │   │ - VLM 描述   │   │ - 鼠标/键盘       │   │
+│  │ - UI 元素树 │   │ - 122B 规划   │   │ - 应用/窗口控制   │   │
+│  │ - OCR(可选) │   │ - 动作决策    │   │ - AppleScript/   │   │
+│  └────────────┘   └──────────────┘   │   Accessibility   │   │
+│        ▲                                 └──────────────────┘   │
+│        └──────────── 结果校验 / 回看 ──────────────────────────┘   │
+│                         控制闭环 (Control Loop)                    │
+└─────────────────────────────────────────────────────────────┘
+```
+
+闭环节拍：`截图+UI树` → `VLM 生成画面描述` → `122B 结合目标与历史决定下一步动作` → `执行动作` → `再次截图校验` → 循环，直到目标达成或触发中止。
+
+---
+
+## 4. 感知 / 视觉层方案（含模型缺口）
+
+### 4.1 感知模型方案（已修正）
+见 §2 结论 1/2。本地已有 `qwen3.5-122b`（视觉可用但慢），需再补一个**小 VLM** 做快速感知：
+
+- **路径 A（主路径，落实你的"下个小模型"）**：在 `openmac-studio` 的同一服务栈（rapid-mlx / ollama）上部署一个**轻量本地 VLM** 专做感知：
+  - `Qwen3-VL`（小尺寸 MLX 版，与现有 qwen 生态一致，优先）；
+  - 备选 `Gemma 3n` / `SmolVLM2` / `MiniCPM-V 2.6`——轻量、适合 MLX、单帧延迟低。
+  - 部署后用 §2 同款探测脚本复测：小 VLM 图像输入应在数秒内返回有效描述。
+- **路径 B（兜底，不依赖 VLM）**：OCR（tesseract，dsh 的 `node_modules` 已含 `tesseract.js`）+ **macOS Accessibility API**（`AXUIElement`）提取控件树，把"屏幕"转成结构化文本喂给 `qwen3.5-122b`。优点：零额外模型；缺点：对纯图像/视频内容盲区大。
+- **双模型管线（推荐架构）**：小 VLM 负责高频「看屏幕 → 画面描述」，结果交给 `qwen3.5-122b` 做规划与动作决策；当小 VLM 不可用或置信度低时，回退到 `qwen3.5-122b` 直接看图（慢但可用）。
+
+### 4.2 感知输出规范
+统一成一段结构化「场景描述」喂给规划模型：
+```
+{
+  "screenshot_path": "/tmp/nuro/frame_001.png",
+  "viewport": {"w":1920,"h":1080},
+  "ui_tree": [ {role,label,frame,actions} ... ],   // Accessibility 提取
+  "vision_caption": "..."                           // VLM 生成（路径A/C）
+}
+```
+
+---
+
+## 5. dsh 插件集成方案（具体落点）
+
+### 5.1 对标既有插件形态
+实测 `dsh-agent-instructions` 的 `package.json`：
+- 包名 `@deepseek-ai/dsh-<name>`，`"type":"module"`，`"main":"lib/index.js"`
+- `peerDependencies` 含 `@deepseek-ai/dsh-agent`、`@deepseek-ai/dsh-llm`、`@deepseek-ai/dsh-tools`、`@deepseek-ai/cordis`
+- 经 `@deepseek-ai/cordis-plugin-loader` 在 profile 的 `#include` 加载
+
+### 5.2 新插件：`@deepseek-ai/dsh-nuro-control`
+建议目录（软链到 dsh 的 `node_modules/@deepseek-ai/` 或走 workspace 包）：
+```
+dsh-nuro-control/
+  package.json            # name: @deepseek-ai/dsh-nuro-control
+  lib/index.js            # cordis 插件入口 (export const name, apply)
+  src/
+    perception.js         # 截图 + UI树 + OCR/VLM caption
+    reasoning.js          # 调用 dsh-llm (本地端点) 做规划/动作决策
+    execution.js          # 鼠标/键盘/窗口动作（macOS）
+    loop.js               # 自主控制闭环编排 + 中止/回滚
+    prompts.js            # Neuro-sama 主题 system prompt
+```
+
+### 5.3 注册与配置
+- 在 dsh profile 的 `#include` / 插件列表加入 `@deepseek-ai/dsh-nuro-control`。
+- 在 `~/.dsh/settings.yaml` 新增配置段：
+  ```yaml
+  nuro-control:
+    enabled: true
+    visionModel: <小 VLM id，如 qwen3-vl-*-mlx>   # 路径A：快速感知；留空则回退 qwen3.5-122b 看图
+    reasonModel: qwen3.5-122b
+    endpoint: http://openmac-studio.taila46635.ts.net:3000/v1
+    maxSteps: 50
+    stepIntervalMs: 800
+  ```
+- 工具经 `@deepseek-ai/dsh-tools` 注册，使 dsh 对话中也可直接调用（如 `/nuro screenshot`、`/nuro click x y`）。
+
+---
+
+## 6. 动作执行层（macOS）
+
+本机（claw 的 Mac）执行动作，需 **辅助功能（Accessibility）授权**：
+- 鼠标/键盘：`cliclick`（轻量 CLI）或 Python `pyautogui`/`quartz`；
+- 应用/窗口：`osascript`(AppleScript) / `System Events`；
+- UI 元素精确命中：优先 `AXUIElement` 树定位，其次坐标回退；
+- 截图：`screencapture -R` / `screencapture -x`。
+- **授权**：需在「系统设置 → 隐私与安全性 → 辅助功能」中允许 dsh 宿主进程（Node）。
+
+---
+
+## 7. 自主控制闭环与编排（`loop.js`）
+
+1. 初始化目标（来自用户指令或 task-board 定时任务）。
+2. 每步：感知 → 组装场景描述 → 送规划模型 → 解析出动作（JSON：`{action, params, rationale}`）→ 执行 → 截图校验。
+3. 终止条件：目标达成 / 步数上限 / 校验连续失败 N 次 / 用户中止。
+4. 全程写审计日志（每步截图归档到 `~/.dsh/nuro-control/runs/<runId>/`），支持回放与人工复盘。
+
+---
+
+## 8. 安全与护栏（全自主 + `danger-full-access`）
+
+`settings.yaml` 当前 `permission.defaultPreset: danger-full-access`，意味着 dsh 已具备系统级操作授权。**全自主操控极其危险**，必须加护栏：
+
+- **全局急停**：注册系统级全局快捷键（如 `⌃⌥⌘ .`）立即中断闭环。
+- **动作白/黑名单**：默认禁止 `rm -rf`、`sudo`、格式化、修改系统配置、发送消息/支付等；高危动作即使自主模式也强制确认。
+- **沙箱/可逆**：优先在可撤销范围内操作（如先在测试窗口验证）；文件操作走回收站而非删除。
+- **人工可中断**：闭环运行时 dsh UI 显示「运行中」与「停止」按钮；任意时刻可接管。
+- **最小权限**：动作执行进程仅申请必要授权，不长期持有 root。
+- **审计与回滚**：每步截图+动作记录；提供一键回放最近 N 步。
+
+---
+
+## 9. 需顺手修复的既有问题
+
+`~/.dsh/dsh.stdout.log` 记录了：
+```
+listen EADDRINUSE: address already in use 127.0.0.1:3080
+```
+说明有残留进程占用 3080 端口，二次启动 dsh 会失败（webserver 插件加载失败）。属于"功能完善"应一并处理：
+- 定位占用进程：`lsof -i :3080` → 杀掉残留 dsh/webserver；
+- 或在配置中为 webserver 设 `port` 可配置、启动时检测占用并提示。
+
+---
+
+## 10. 实施阶段与里程碑
+
+| 阶段 | 内容 | 产出 |
+|---|---|---|
+| P0 前置 | 部署**小 VLM**（路径A：Qwen3-VL 小尺寸/ Gemma 3n / SmolVLM2）并用探测脚本复测 | 小 VLM 在 `/v1/models` 可见，图像输入数秒内返回有效描述 |
+| P1 脚手架 | 建 `dsh-nuro-control` 包，注册 cordis 插件与空工具 | 插件被 dsh 加载、无报错 |
+| P2 感知 | 截图 + UI树 +（VLM caption / OCR） | `perception.js` 输出 §4.2 结构 |
+| P3 执行 | 鼠标/键盘/窗口动作 + 辅助功能授权 | 可被 dsh 调用的动作工具 |
+| P4 闭环 | `loop.js` 编排 + 双模型推理 + 校验 | 端到端跑通一个简单任务（如"打开备忘录写一句话"） |
+| P5 护栏 | 急停、白名单、审计、回放 | 全自主模式安全可控 |
+| P6 主题 | Neuro-sama 风格 system prompt 与交互包装 | 主题化交付 |
+
+---
+
+## 11. 风险与验证
+
+- **最大风险**：本地无 VLM（§2/§4）。验证：部署后复跑 §2 探测脚本，确认图像输入返回有效描述。
+- **延迟**：截图跨 tailnet 到 `openmac-studio` 的 VLM。验证：测单轮感知 RTT，若 >1.5s 考虑把 VLM 也跑在本机。
+- **授权**：辅助功能权限缺失导致动作失败。验证：执行一个 click 动作确认生效。
+- **自主安全**：误操作。验证：用白名单拦截故意构造的高危指令。
+- **端口冲突**：§9。验证：连续两次启动 dsh 均成功。
+
+---
+
+## 12. 待你确认 / 决策项
+
+1. **视觉模型来源**（§4）：是否同意我给出一份「在 openmac-studio 上部署本地 VLM」的具体命令/步骤（路径A），还是先用 OCR+UI树 兜底（路径B）？
+2. **动作执行在本机还是远端**：是否确认 dsh 与本机（claw 的 Mac）是同一台、由本机执行动作？（影响辅助功能授权与截图来源）
+3. **Neuro-sama 主题强度**：仅做能力，还是连交互语气/形象也 Neuro 化？
+4. **P0 是否现在就做**：是否授权我去 `openmac-studio` 端点部署/确认 VLM（需该机操作权限）？
+5. **GitHub 归档**：相关 API 在系统邮件中，但当前 **Agent 邮箱尚未开通**，我暂无法读取。需要你（a）在「更多 → 我的邮箱」开通 Agent 邮箱，或（b）直接把 GitHub 的 PAT / 目标仓库地址贴给我。开通/提供后，我按 §13 推送到 GitHub 存档。
+
+> 以上确认后，进入 P1 脚手架实现。本阶段止步于方案，未修改任何 dsh 文件。
+
+---
+
+## 13. GitHub 归档（存档同步）
+
+目标：把本方案及后续 `dsh-nuro-control` 插件代码同步到 GitHub 存档。
+
+### 13.1 前置依赖
+- **GitHub API / PAT**：位于系统邮件（Agent 邮箱当前未开通，需先开通或由你提供）。
+- 目标仓库：建议新建私有/公开仓库 `dsh-nuro-control`（或归入已有 monorepo）。
+
+### 13.2 本地已就绪的动作
+- 本工作区已放置方案文档：`dsh-nuro-computer-control-plan.md`。
+- 后续将 `dsh-nuro-control/` 插件目录纳入同一 git 仓库，便于整体存档。
+
+### 13.3 推送步骤（拿到 token 后执行）
+1. `git init` + 首次 commit（方案文档与 LICENSE）。
+2. 用 PAT 配置 remote：`git remote add origin https://<PAT>@github.com/<owner>/<repo>.git`（PAT 仅用于本次 remote，不写入任何文件/日志）。
+3. `git push -u origin main`。
+4. 此后每次重要变更：`git add` → `git commit` → `git push`。
+5. 可选：加 GitHub Actions 在 push 时做 lint/基本校验，保证存档健康。
+
+> 安全：PAT 属敏感凭证，仅在内存/remote URL 中使用，绝不落盘、不回显到对话或日志。
