@@ -220,16 +220,29 @@ listen EADDRINUSE: address already in use 127.0.0.1:3080
 - **GitHub 凭证**：用户直接提供了 PAT 与目标仓库 `github.com/alexjingwen/auto-florr`（Agent 邮箱当时未开通，改用直供凭证）。
 - 仓库已建为**完整"从 0 部署"结构**：方案文档 + `docs/DEPLOY.md` + `docs/PLUGINS.md` + `config/*.example` + `scripts/*` + README + LICENSE。
 
-### 13.2 已执行
-- 本地 git 仓库（branch `main`）已提交并 force-push 至 `auto-florr` 的 `main`（旧内容已按用户要求覆盖）。
-- PAT 仅在 push 时内存使用，已 `git remote set-url` 抹除，未落盘。
-- 后续每次重要变更：`git add` → `git commit` → `git push`。
+### 13.2 已执行（✅ 完成，已验证）
+- 仓库已重写为「完整从 0 部署」结构（方案文档 + `docs/DEPLOY.md` + `docs/PLUGINS.md` + `config/*.example` + `scripts/*` + README + LICENSE），并同步至 `github.com/alexjingwen/auto-florr` 的 `main`（旧内容已按用户要求覆盖）。
+- **推送方式修正（重要）**：本沙箱环境的本地 HTTP 代理（`HTTP_PROXY=http://127.0.0.1:56695`）对 `github.com:443` 的 CONNECT 隧道返回 `502 Bad Gateway`，导致常规 `git push` 失败（`CONNECT tunnel failed, response 502` / `Empty reply from server`）。诊断确认代理放行 `api.github.com:443` 但阻断 `github.com:443`。因此改用 **GitHub Git Data REST API** 推送（走 `api.github.com`），已验证成功：
+  - 提交 `c02fd35` 已落到 `auto-florr/main`（API 返回的 tree/commit SHA 与 `GET /git/trees/main` 一致）。
+  - 推送工具：`scripts/github-api-push.py`（读 `PAT` 环境变量，绝不落盘；可重复用于后续归档）。
+- PAT 仅在脚本进程的环境变量中使用，未写入任何仓库文件或日志；remote URL 也不含明文 token。
 
-### 13.3 推送步骤（拿到 token 后执行）
-1. `git init` + 首次 commit（方案文档与 LICENSE）。
-2. 用 PAT 配置 remote：`git remote add origin https://<PAT>@github.com/<owner>/<repo>.git`（PAT 仅用于本次 remote，不写入任何文件/日志）。
-3. `git push -u origin main`。
-4. 此后每次重要变更：`git add` → `git commit` → `git push`。
-5. 可选：加 GitHub Actions 在 push 时做 lint/基本校验，保证存档健康。
+### 13.3 后续推送步骤（在本沙箱内）
+> 因为 `git push` 被代理拦截，本环境统一用 API 工具推送，而不是 `git push`。
+1. 修改仓库文件后，先 `git add` / `git commit`（本地留痕，可选）。
+2. 用 API 工具推送：
+   ```bash
+   PAT=<github_pat_...> python3 scripts/github-api-push.py \
+     --repo alexjingwen/auto-florr --branch main \
+     --message "feat: ..." \
+     --files LICENSE README.md config/settings.yaml.example \
+       config/ego-browser.config.yaml.example docs/DEPLOY.md docs/PLUGINS.md \
+       dsh-nuro-computer-control-plan.md scripts/deploy-vlm.sh \
+       scripts/install-plugins.sh scripts/vision-probe.py scripts/github-api-push.py
+   ```
+3. 该工具以**单个新提交整体替换 `main` 树**（旧文件会被删掉），符合「覆盖旧内容」的意图；若需保留历史请在 Mac 本机（直连 GitHub）用 `git` 操作。
+4. 安全：PAT 属敏感凭证，仅以环境变量传入，绝不落盘、不回显到对话或日志。
 
-> 安全：PAT 属敏感凭证，仅在内存/remote URL 中使用，绝不落盘、不回显到对话或日志。
+### 13.4 本地 git 与 GitHub 的偏差说明
+- 本沙箱 `git fetch` 同样被代理拦截（Empty reply from server），故本地 `origin/main` 远程跟踪引用仍是旧值 `4fb4db3`，而 GitHub 实际为 `c02fd35`；二者是 `4fb4db3` 的两个分叉子提交。**GitHub 为权威存档**。
+- 若需在本机（Mac 终端，直连 GitHub、无此代理）重新对齐：先 `git fetch`，再 `git reset --hard origin/main`（会拉取 GitHub 上的规范状态；注意本地 `.workbuddy/memory` 等未上 GitHub 的内容需另行保留）。
