@@ -39,7 +39,11 @@ scripts/install-plugins.sh             插件安装一键脚本
 ## 关键事实（实测）
 - 本地端点 `http://openmac-studio.taila46635.ts.net:3000/v1`（OpenAI 兼容），token 来自 `LOCAL_API_KEY`。
 - 网关暴露 5 个模型：`qwen3.5-122b`、`qwen2.5vl:3b`、`gemma4:latest`、`muse-glimmer`、`nomic-embed-text`。
-- **图像能力**：直接对 `/v1/chat/completions` 传同一张截图实测，`qwen3.5-122b`、`qwen2.5vl:3b`、`gemma4:latest` **三者均支持图像输入**（均能正确读出 `Example Domain` / `Learn more`）。
+- **图像能力**：直接对 `/v1/chat/completions` 传同一张真实截图实测，`qwen3.5-122b`、`qwen2.5vl:3b`、`gemma4:latest`
+  **三者均接受图像输入**（不会报 `does not support image input`），且**给足 `max_tokens`** 时都能正确读出
+  `Example Domain` / `Learn more`。
+  - ⚠️ `max_tokens` 过小会导致**空回答**而非报错：实测 `max_tokens=20` 时 `gemma4:latest` 返回空字符串，
+    提到 200 后方正常作答。探测/排障时请给足 token。
   - 因此 `qwen3.5-122b` 可同时承担「规划 + 看图」；`qwen2.5vl:3b` 作为更轻量的专用读图备选项。
 - **⚠️ 看图的前提：必须声明图像模态**。`dsh-llm-pi-ai` 会做 capability gating，未声明时会抛
   `UNSUPPORTED_CONTENT: pi-ai model "..." does not support image input`，并在发送前把图像块剥掉。

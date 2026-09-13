@@ -179,7 +179,10 @@ python3 scripts/vision-probe.py
 3. **通过判据**：模型应回答能真实看到图像，并给出**只能由像素得出**的观察（颜色、对齐、留白）。
    若它回答 `does not support image input` 或只能复述 DOM 文本 → 说明图像被剥离，回头检查第 0 步。
 4. 视觉探针：`python3 scripts/vision-probe.py`，或直接对网关 `/v1/chat/completions` 传图
-   （实测 `qwen3.5-122b` / `qwen2.5vl:3b` / `gemma4:latest` **均支持图像输入**）。
+   （实测 `qwen3.5-122b` / `qwen2.5vl:3b` / `gemma4:latest` 均接受图像输入）。
+   > ⚠️ **排障陷阱**：`max_tokens` 过小表现为**空回答**而不是报错。实测 `max_tokens=20` 时
+   > `gemma4:latest` 返回空字符串，提到 200 才正常作答；另两个模型不受影响。
+   > 所以「返回空」不等于「不支持视觉」，先加 token 再下结论。
 
 ### 7.1 为什么必须配 `defaultInput`
 
