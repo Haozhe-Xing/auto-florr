@@ -1,0 +1,5 @@
+# Local agent memory — private to this machine, never archived to GitHub
+.workbuddy/
+
+# macOS noise
+.DS_Store
