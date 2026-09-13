@@ -23,7 +23,7 @@
 
 - macOS（本机执行动作需辅助功能授权）
 - **Node.js ≥ 22**（dsh 运行环境；本机实测 v26.5.0 可用）
-- **Chrome / Chromium / Brave / Edge** 任一已安装（ego lite 运行时依赖；可用 `EGO_LINUX_CHROME` 指定路径，Linux/Docker 下用自带 `--no-sandbox`）
+- **Chrome / Chromium / Brave / Edge** 任一已安装（ego lite 运行时依赖；用 `EGO_LINUX_CHROME` 指定二进制路径）。**macOS 特别注意**：ego-browser 自带的 `ego-chrome-wrapper.sh` 只搜索 Linux 常见路径，**不会**自动找到 macOS 的 `Chrome.app`。启动 dsh **前**必须 `export EGO_LINUX_CHROME="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"`，否则浏览器起不来。建议把这句写进 `~/.zshrc`。
 - 本地模型端点可达：`http://openmac-studio.taila46635.ts.net:3000/v1`，且 `LOCAL_API_KEY` 环境变量已设置
 - `ollama` CLI（用于部署 VLM；本机实测 v0.32.13）
 
@@ -105,13 +105,21 @@ python3 scripts/vision-probe.py
 dsh plugin --profile web add dsh-ego-browser
 ```
 
-- 安装后提供 13 个 `ego_*` 结构化工具：语义快照、语义定位点击、表单填充、截图、CDP 控制、任务空间隔离等。
+- 安装后提供 28 个 `ego_*` 工具（如 `ego_navigate`、`ego_screenshot`、`ego_snapshot`、`ego_click`、`ego_fill`、`ego_cdp`、`ego_scroll`、`ego_key` 等）：语义快照、语义定位点击、表单填充、截图、CDP 控制、任务空间隔离等。
 - 会把 `ego-browser` CLI + Skill 装入 `~/.agents/skills/`；dsh 会扫描该目录与项目内 `.agents/skills/`。
 - 安装后**完全退出并重启 dsh**，Web UI 才会加载 `/ego-browser` 斜杠命令。
 
 > ⚠️ **已知小坑（非致命）**：在 dsh 0.1.2-rc.1 上，`dsh-ego-browser@0.8.0` 的 postinstall 钩子 `scripts/fix-tool-conflicts.sh` 会因 `sed` 目标文件缺失而报错（`memory_write`→`living_memory_write` 重命名），导致 `pnpm` 退出码非 0。但**包文件已正确安装到 `~/.dsh/profiles/web/node_modules/dsh-ego-browser`**，插件主体可用。可忽略该告警；如需消除，可手动确认无 `memory_write` 工具名冲突即可。
 >
 > 备选来源（社区版，含 GitHub 源与可复现 commit 固定）：`dsh plugin --profile web add github:Fisfzy/ego-browser`（安装来自 GitHub 的源码，可能运行 prepare 构建脚本；如需可复现，固定 commit：`...#41f791af9dcf29f1b14102add921a545f9e6c0c8`）。
+
+> 🍎 **macOS 浏览器接线（关键）**：ego-browser 的 `bin/ego-chrome-wrapper.sh` 仅搜索 Linux 路径（`/usr/bin/google-chrome*` 等），在 macOS 上找不到 `Chrome.app`。必须在**启动 dsh 之前**设置 `EGO_LINUX_CHROME` 指向你的 Chrome 二进制，否则运行 ego 任务会报 `no Chrome/Chromium binary found`：
+> ```bash
+> export EGO_LINUX_CHROME="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+> ```
+> 已确认本机 Chrome 150.x 带 `--no-sandbox` 可正常启动。该变量建议写入 `~/.zshrc` 常驻。
+
+> 🔑 **Web UI 访问令牌**：dsh 启动时会把带 token 的地址打印到标准输出（通常在 `~/.dsh/dsh.stdout.log`），形如 `dsh web: http://127.0.0.1:3080/?token=b_xxxx`。浏览器打开该**完整 URL** 即可进入，无需另行登录；令牌仅本机有效。若更换端口（如 `dsh web --port 9090`），令牌会出现在对应启动日志里。
 
 ### 5.2 桌面级控制（鼠标/键盘/窗口）
 
@@ -130,7 +138,7 @@ ego-browser 主要覆盖**浏览器/网页**。若需操作系统级鼠标/键�
 
 ## 7. 端到端验证
 
-1. 启动 dsh：`dsh web`（或 `npx @deepseek-ai/dsh web`），打开 `http://127.0.0.1:3080`。
+1. 启动 dsh：`dsh web`（或 `npx @deepseek-ai/dsh web`），启动日志会打印带 token 的地址（见 §5.1 🔑 说明），形如 `http://127.0.0.1:3080/?token=b_xxxx`，浏览器打开该完整 URL 进入。
 2. 权限菜单选 **Full access**（对应 `danger-full-access`）。
 3. 在输入框输入 `/ego-browser`，确认 Skill 已加载、出现 `ego_*` 工具。
 4. 给一个浏览器任务（如"打开 example.com 并截图"），确认闭环跑通。
@@ -163,6 +171,8 @@ git clone <本仓库> dsh-nuro && cd dsh-nuro
 lsof -i :3080          # 找到 PID
 kill <PID>             # 清理残留 dsh/webserver 后再启动
 ```
+
+> 📌 换端口时注意：本机 `8080` 可能已被 **Ollama Token Gateway 管理界面**占用（实测返回 `<title>Ollama Token Gateway 管理</title>`），`dsh web --port 8080` 会直接 `EADDRINUSE` 退出。选其它空闲端口（如 `9090`）即可。
 
 ---
 

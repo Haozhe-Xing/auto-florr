@@ -175,12 +175,12 @@ listen EADDRINUSE: address already in use 127.0.0.1:3080
 | 阶段 | 内容 | 产出 |
 |---|---|---|
 | P0 前置 | 部署**小 VLM**（`qwen2.5vl:3b`）并用探测脚本复测 | ✅ 已完成：`qwen2.5vl:3b` 已部署，经 `:3000` 网关图像输入验证通过（见 §2） |
-| P1 脚手架 | 建 `dsh-nuro-control` 包，注册 cordis 插件与空工具 | 插件被 dsh 加载、无报错 |
-| P2 感知 | 截图 + UI树 +（VLM caption / OCR） | `perception.js` 输出 §4.2 结构 |
-| P3 执行 | 鼠标/键盘/窗口动作 + 辅助功能授权 | 可被 dsh 调用的动作工具 |
-| P4 闭环 | `loop.js` 编排 + 双模型推理 + 校验 | 端到端跑通一个简单任务（如"打开备忘录写一句话"） |
+| P1 脚手架/闭环环境 | 复用 `dsh-ego-browser`（28 工具）+ 本地模型，接好 macOS Chrome 与 Web UI 入口 | ✅ 环境就绪：ego-browser 已装、Chrome 经 `EGO_LINUX_CHROME` 接线、Web UI 令牌可获取、`LOCAL_API_KEY` 可用 |
+| P2 感知 | 截图 + UI树 +（VLM caption / OCR） | 由 ego-browser（`ego_screenshot`/`ego_snapshot`）+ `qwen2.5vl:3b` 提供 |
+| P3 执行 | 鼠标/键盘/窗口动作 + 辅助功能授权 | 由 ego-browser（`ego_click`/`ego_fill`/`ego_key` 等）提供 |
+| P4 闭环 | `loop.js` 编排 + 双模型推理 + 校验 | 端到端跑通一个简单任务（如"打开某网页并截图描述"） |
 | P5 护栏 | 急停、白名单、审计、回放 | 全自主模式安全可控 |
-| P6 主题 | Neuro-sama 风格 system prompt 与交互包装 | 主题化交付 |
+| P6 主题 | Neuro-sama 风格 system prompt 与交互包装 | 仅能力、不包装人设（见决策 3） |
 
 ---
 
@@ -203,10 +203,17 @@ listen EADDRINUSE: address already in use 127.0.0.1:3080
 5. **GitHub 归档**：✅ 已用用户提供的 PAT 推送至 `github.com/alexjingwen/auto-florr`（main）。
 
 ### 12.1 新增决议：优先复用现成插件（如 ego lite）
-- 用户要求：**优先下载插件，而非从零自研**。已采用 `dsh-ego-browser`（ego lite 浏览器）作为核心控制插件（13 个 `ego_*` 工具）。
+- 用户要求：**优先下载插件，而非从零自研**。已采用 `dsh-ego-browser`（ego lite 浏览器）作为核心控制插件（28 个 `ego_*` 工具）。
 - 安装：`dsh plugin --profile web add dsh-ego-browser`（实测 dsh 0.1.2-rc.1 上 postinstall 钩子非致命失败，包主体已安装可用）。
 - 含义：原 P1「从零写 @deepseek-ai/dsh-nuro-control 插件」降级为**可选编排层**；优先用 ego-browser + 现有能力拼接闭环。
 - 仓库已重构成「从 0 部署」完整结构（见 §13 / docs/DEPLOY.md），防止本机 dsh 崩溃后无法恢复。
+
+### 12.2 闭环环境就绪（P1 前置已满足）
+- **ego-browser 已安装**：`~/.dsh/profiles/web/node_modules/dsh-ego-browser`，提供 28 个 `ego_*` 工具（导航/截图/快照/点击/填充/滚动/按键/CDP 等）。
+- **本地模型可达**：`LOCAL_API_KEY` 在当前环境已设置（len=58），`openmac-studio:3000/v1` 的 `qwen3.5-122b` + `qwen2.5vl:3b` 可用。
+- **macOS 浏览器接线已解决**：ego-browser 的 `ego-chrome-wrapper.sh` 仅搜 Linux 路径，macOS 必须 `export EGO_LINUX_CHROME="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"`（已写入 `~/.zshrc` 并验证 Chrome 150.x 可启动）。**未设该变量时运行 ego 任务会报 `no Chrome/Chromium binary found`**。
+- **Web UI 入口已知**：dsh 启动时在 `~/.dsh/dsh.stdout.log` 打印 `http://127.0.0.1:3080/?token=b_xxxx`，带 token 的 URL 即可进入。
+- **GitHub 同步**：本沙箱代理原拦截 `github.com` 的 git 协议；改用 Mac 端 VPN 后 `git push` 已可直连，本地与 `auto-florr/main` 现完全一致（`.workbuddy/` 已用 `.gitignore` 排除，仅留本地）。
 
 > 下一步（P1→）：用 ego-browser + 本地 VLM/大模型 跑通一个最小闭环（如"打开某网页并截图描述"），再补桌面级控制与护栏。
 
