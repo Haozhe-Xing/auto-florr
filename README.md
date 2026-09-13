@@ -40,7 +40,7 @@ scripts/install-plugins.sh             插件安装一键脚本
 - `qwen3.5-122b`：支持图像，但模型大、响应慢，做规划/推理。
 - `qwen2.5vl:3b`：**已部署并验证的轻量 VLM**，经 `:3000` 网关看图正常，做快速屏幕感知。
 - `gemma4:latest`：纯文本，不支持图像。
-- `dsh-ego-browser`（ego lite）：提供 13 个 `ego_*` 浏览器自动化工具。
+- `dsh-ego-browser`（ego lite）：提供 28 个 `ego_*` 浏览器自动化工具。
 - ⚠️ 踩坑：1×1 等极小 PNG 会被图像加载器拒（与模型能力无关）；感知务必用正常尺寸截图。
 
 ## 归档
