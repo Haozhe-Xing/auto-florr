@@ -175,10 +175,10 @@ listen EADDRINUSE: address already in use 127.0.0.1:3080
 | 阶段 | 内容 | 产出 |
 |---|---|---|
 | P0 前置 | 部署**小 VLM**（`qwen2.5vl:3b`）并用探测脚本复测 | ✅ 已完成：`qwen2.5vl:3b` 已部署，经 `:3000` 网关图像输入验证通过（见 §2） |
-| P1 脚手架/闭环环境 | 复用 `dsh-ego-browser`（28 工具）+ 本地模型，接好 macOS Chrome 与 Web UI 入口 | ✅ 环境就绪：ego-browser 已装、Chrome 经 `EGO_LINUX_CHROME` 接线、Web UI 令牌可获取、`LOCAL_API_KEY` 可用 |
-| P2 感知 | 截图 + UI树 +（VLM caption / OCR） | 由 ego-browser（`ego_screenshot`/`ego_snapshot`）+ `qwen2.5vl:3b` 提供 |
-| P3 执行 | 鼠标/键盘/窗口动作 + 辅助功能授权 | 由 ego-browser（`ego_click`/`ego_fill`/`ego_key` 等）提供 |
-| P4 闭环 | `loop.js` 编排 + 双模型推理 + 校验 | 端到端跑通一个简单任务（如"打开某网页并截图描述"） |
+| P1 脚手架/闭环环境 | 选定并接入与 dsh `0.1.2-rc.1` 兼容的插件 + 本地模型，接好 macOS Chrome 与 headless 入口 | ✅ 已完成：`dsh-tool-computer@0.4.0`（自带 Playwright provider）装入 headless profile；`dsh-ego-browser` 实测**不兼容已弃用**（见 §12.1） |
+| P2 感知 | 截图 + UI 树 + VLM 看图 | ✅ 已跑通：`computer_screenshot` 直传图像；`qwen3.5-122b` 实测支持图像输入（须配 `defaultInput`，见 §12.3） |
+| P3 执行 | 鼠标/键盘/点击/输入/滚动等动作 | ✅ 浏览器内动作由 `computer_*` 工具提供（`computer_click`/`computer_type`/`computer_press`/`computer_scroll`）；**浏览器外桌面级控制仍未覆盖** |
+| P4 闭环 | 端到端自主闭环 | ✅ **已跑通**：headless 单条指令完成「打开网页 → 截图 → 看图描述」，模型确认真实看到图像（见 §12.3） |
 | P5 护栏 | 急停、白名单、审计、回放 | 全自主模式安全可控 |
 | P6 主题 | Neuro-sama 风格 system prompt 与交互包装 | 仅能力、不包装人设（见决策 3） |
 
@@ -202,20 +202,69 @@ listen EADDRINUSE: address already in use 127.0.0.1:3080
 4. **P0 部署 VLM**：✅ 已授权并完成（见 §2 结论 / README）。
 5. **GitHub 归档**：✅ 已用用户提供的 PAT 推送至 `github.com/alexjingwen/auto-florr`（main）。
 
-### 12.1 新增决议：优先复用现成插件（如 ego lite）
-- 用户要求：**优先下载插件，而非从零自研**。已采用 `dsh-ego-browser`（ego lite 浏览器）作为核心控制插件（28 个 `ego_*` 工具）。
-- 安装：`dsh plugin --profile web add dsh-ego-browser`（实测 dsh 0.1.2-rc.1 上 postinstall 钩子非致命失败，包主体已安装可用）。
-- 含义：原 P1「从零写 @deepseek-ai/dsh-nuro-control 插件」降级为**可选编排层**；优先用 ego-browser + 现有能力拼接闭环。
-- 仓库已重构成「从 0 部署」完整结构（见 §13 / docs/DEPLOY.md），防止本机 dsh 崩溃后无法恢复。
+### 12.1 纠正：ego lite（`dsh-ego-browser`）不可用，改用 `dsh-tool-computer`
+用户要求仍是「优先复用现成插件，而非从零自研」，但**实测发现 `dsh-ego-browser` 与当前 dsh 版本不兼容**，必须换插件：
 
-### 12.2 闭环环境就绪（P1 前置已满足）
-- **ego-browser 已安装**：`~/.dsh/profiles/web/node_modules/dsh-ego-browser`，提供 28 个 `ego_*` 工具（导航/截图/快照/点击/填充/滚动/按键/CDP 等）。
-- **本地模型可达**：`LOCAL_API_KEY` 在当前环境已设置（len=58），`openmac-studio:3000/v1` 的 `qwen3.5-122b` + `qwen2.5vl:3b` 可用。
-- **macOS 浏览器接线已解决**：ego-browser 的 `ego-chrome-wrapper.sh` 仅搜 Linux 路径，macOS 必须 `export EGO_LINUX_CHROME="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"`（已写入 `~/.zshrc` 并验证 Chrome 150.x 可启动）。**未设该变量时运行 ego 任务会报 `no Chrome/Chromium binary found`**。
+- **`dsh-ego-browser@0.8.0` 加载失败（阻断性）**：其 `lib/index.js:7` 执行 `import { settingsNamespace } from "@deepseek-ai/dsh-settings"`，但本机 dsh 为 `0.1.2-rc.1`，其内置 `@deepseek-ai/dsh-settings@0.1.2-rc.1` **并未导出 `settingsNamespace`**（该符号属更新版本 API）。npm 上 `dsh-ego-browser` 仅有 `0.8.0` 一个版本，**无从降级**。
+  - 现象：`Error: plugin tree failed to load ... SyntaxError: The requested module '@deepseek-ai/dsh-settings' does not provide an export named 'settingsNamespace'`。
+- **`dsh-ego-browser@0.8.0` 的 peerDependencies 也印证版本错位**：硬钉 `@deepseek-ai/dsh-settings`、`@deepseek-ai/dsh-tools` 等均为 `0.1.0-rc.8`，与本机 dsh 运行时不一致。
+- **替代方案 `@yeesy369/dsh-tool-browser@0.7.0` 同样不可用**：它 `inject: ['tools','browser','attachments']`，依赖名为 `browser` 的服务；而 `@yeesy369/dsh-browser` 只是 seam（接口定义，见其源码注释 "Service Definition ... (ctx.browser)"），本机**没有任何插件注册 `ctx.browser`**，故其状态恒为 `pending (waiting for service: browser)`。
+- **最终采用 `dsh-tool-computer@0.4.0`** ✅ —— 自包含：自身挂载 `ctx.computer` seam，并自带 Playwright provider 与 `computer_*` 工具，无缺失服务。工具包括：
+  - `computer_navigate` / `computer_snapshot` / `computer_screenshot`
+  - `computer_click` / `computer_type` / `computer_press` / `computer_scroll` / `computer_fill` 等
+- 含义不变：原 P1「从零写 `@deepseek-ai/dsh-nuro-control` 插件」仍降级为可选编排层。
+- 仓库已重构成「从 0 部署」完整结构（见 §13 / docs/DEPLOY.md）。
+
+### 12.2 闭环环境就绪（P1 前置已满足，已按新插件修正）
+- **控制插件已切换**：`dsh-tool-computer@0.4.0`（自包含 seam + Playwright provider + `computer_*` 工具），详见 §12.1。headless profile 的 `package.json` bundles 为 `@deepseek-ai/dsh-base`、`@deepseek-ai/dsh-headless`、`dsh-tool-computer`。
+  - ⚠️ **依赖树坑**：该 profile 的 `pnpm` 安装只有 4 个包（部分安装），先报 `Cannot find package 'schemastery'`。解法：`~/.dsh/profiles/headless/node_modules -> ../web/node_modules` 符号链接，复用 web profile 的完整依赖树。**插件声明写在 `package.json` 的 `dependencies` + `dsh.profile.bundles` 即可，无需手动改 `cordis.patch.yml`**（各插件自带 bundle patch）。
+- **本地模型可达**：`LOCAL_API_KEY` 已设置（len=58）；网关 `openmac-studio:3000/v1` 暴露 `qwen3.5-122b`、`qwen2.5vl:3b`、`gemma4:latest`、`muse-glimmer`、`nomic-embed-text`。
+- **macOS 浏览器接线（已大幅简化）**：provider 默认 `channel: "chrome"` + `headless: true`，Playwright 直接拉起**本机 Google Chrome**（`/Applications/Google Chrome.app/...`），因此**不需要** `npx playwright install chromium`，也**不需要** `EGO_LINUX_CHROME`。
+  - 本机未安装 Playwright Chromium（`~/.cache/ms-playwright` 不存在），但完全不受影响，因为走的是系统 Chrome。
+  - 仅当改用 CDP 附加模式（手工起 Chrome 加 `--remote-debugging-port`）时，才需配置 provider 的 `cdpEndpoint`。
+- **attachments 服务**：`computer_screenshot` 依赖 `ctx.attachments`；本机由 dsh 运行时挂载（headless 下实测未出现 `no attachment store is mounted`）。
 - **Web UI 入口已知**：dsh 启动时在 `~/.dsh/dsh.stdout.log` 打印 `http://127.0.0.1:3080/?token=b_xxxx`，带 token 的 URL 即可进入。
 - **GitHub 同步**：本沙箱代理原拦截 `github.com` 的 git 协议；改用 Mac 端 VPN 后 `git push` 已可直连，本地与 `auto-florr/main` 现完全一致（`.workbuddy/` 已用 `.gitignore` 排除，仅留本地）。
 
-> 下一步（P1→）：用 ego-browser + 本地 VLM/大模型 跑通一个最小闭环（如"打开某网页并截图描述"），再补桌面级控制与护栏。
+### 12.3 首个自主闭环已跑通（实测 ✅）
+命令（headless 一次执行即退出；**须 unset 代理**，否则与本机 VPN 场景不一致）：
+
+```bash
+env -u HTTP_PROXY -u HTTPS_PROXY -u http_proxy -u https_proxy \
+  dsh --profile headless "Open https://example.com in the browser. Then capture a screenshot of the page. IMPORTANT: Look at the screenshot image itself. State clearly whether you can actually SEE the image (yes/no), then describe what you visually observe: the colors, text placement, layout, and any heading or link text."
+```
+
+结果（约 1m42s，`exit 0`）：模型回答 **"YES, I can clearly SEE the image in the screenshot."**，并给出只能由像素得出的观察：
+- 背景浅灰/近白；标题与正文深色；链接为**蓝色带下划线**超链接。
+- 单列、左对齐、位于视口上方，正文下方留白。
+- 文本：标题 `Example Domain`、正文段落、`Learn more` 链接。
+- 同时产出真实截图 `example-screenshot.png`（1920×852 PNG，19KB）。
+
+> **对照**：修复前同一任务模型回复「current model doesn't support image input」，只能从 DOM 快照复述文字，**拿不到任何颜色/排版信息**。切换前后对比即可证明「看图」链路是否真的打通。
+
+**根因与修复（P2 关键）**：`dsh-llm-pi-ai` 对图像做 **capability gating**：
+
+```js
+if (containsImage && !model.input.includes("image"))
+  throw new LlmError(`pi-ai model "${model.id}" does not support image input`, "UNSUPPORTED_CONTENT");
+```
+
+即当 `~/.dsh/settings.yaml` 的 `llm-pi-ai.providers.local` **未声明图像模态**时，dsh 会在发送前把 image block 剥掉。修复为在 `local` provider 下加一行（已改，备份见 `~/.dsh/settings.yaml.bak.*`）：
+
+```yaml
+llm-pi-ai:
+  providers:
+    local:
+      defaultInput: ["text", "image"]   # 关键：让 pi-ai 转发图像
+```
+
+**网关侧实测**（直接 `POST /v1/chat/completions` 传同一张截图）：`qwen3.5-122b`、`qwen2.5vl:3b`、`gemma4:latest` **三者均支持图像输入**，且都正确答出 `Example Domain` / `Learn more`。
+→ 因此 `qwen3.5-122b` 可作「规划 + 看图」单一模型；若希望小块模型专门读图，可在 `models` 列表增补 `qwen2.5vl:3b` 条目（同时给它 `input: ["text","image"]`）。
+
+### 12.4 剩余工作
+- **P3 桌面级控制**：目前仅覆盖浏览器内动作；浏览器外（鼠标全局、窗口管理、原生 App）尚未纳入。
+- **P5 护栏**：真正意义上的全自主仍需急停、白名单、审计、回放——当前为 `danger-full-access`。
+- **P6 主题**：仍是仅能力、不包装 Neuro-sama 人设。
 
 ---
 

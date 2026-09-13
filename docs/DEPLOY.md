@@ -9,9 +9,9 @@
 
 | 层 | 组件 | 作用 |
 |---|---|---|
-| 规划/推理 | `qwen3.5-122b`（本地端点，慢但强） | 决定下一步动作 |
-| 快速感知 | `qwen2.5vl:3b`（本地 VLM，快） | 看屏幕、读 UI |
-| 控制执行 | `dsh-ego-browser` 插件（ego lite 浏览器） | 浏览器/网页自动化 + 截图观测 |
+| 规划/推理 | `qwen3.5-122b`（本地端点） | 决定下一步动作；**同时可直接看图** |
+| 快速感知 | `qwen2.5vl:3b`（本地 VLM，快） | 看屏幕、读 UI（可选备用） |
+| 控制执行 | `dsh-tool-computer@0.4.0` 插件 | 浏览器自动化（`computer_*`）+ 截图观测 |
 | 宿主 | dsh（DeepSeek Harness，cordis 插件体系） | 编排 + 工具调度 |
 | 模型网关 | `openmac-studio.taila46635.ts.net:3000`（OpenAI 兼容） | 统一暴露本地模型，token 走 `LOCAL_API_KEY` 环境变量 |
 
@@ -23,7 +23,9 @@
 
 - macOS（本机执行动作需辅助功能授权）
 - **Node.js ≥ 22**（dsh 运行环境；本机实测 v26.5.0 可用）
-- **Chrome / Chromium / Brave / Edge** 任一已安装（ego lite 运行时依赖；用 `EGO_LINUX_CHROME` 指定二进制路径）。**macOS 特别注意**：ego-browser 自带的 `ego-chrome-wrapper.sh` 只搜索 Linux 常见路径，**不会**自动找到 macOS 的 `Chrome.app`。启动 dsh **前**必须 `export EGO_LINUX_CHROME="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"`，否则浏览器起不来。建议把这句写进 `~/.zshrc`。
+- **Chrome / Chromium / Brave / Edge** 任一已安装即可（`dsh-tool-computer` 的 Playwright provider 默认 `channel: "chrome"`，会直接拉起本机 Google Chrome）。
+  - ✅ **无需额外配置**：不需要 `EGO_LINUX_CHROME`，也**不需要**下载 Playwright Chromium（`npx playwright install chromium` 可跳过；本机 `~/.cache/ms-playwright` 本就不存在，实测不影响）。
+  - ⚠️ 2026-09-13 修订：早期文档要求设 `EGO_LINUX_CHROME`，那是已弃用的 `dsh-ego-browser` 的 macOS workaround，现在不再需要。
 - 本地模型端点可达：`http://openmac-studio.taila46635.ts.net:3000/v1`，且 `LOCAL_API_KEY` 环境变量已设置
 - `ollama` CLI（用于部署 VLM；本机实测 v0.32.13）
 
@@ -99,31 +101,56 @@ python3 scripts/vision-probe.py
 
 本方案优先下载现成插件，而非从零自研。核心插件：
 
-### 5.1 ego-browser（ego lite 浏览器，提供 `ego_*` 工具）
+### 5.1 `dsh-tool-computer@0.4.0`（✅ 核心：浏览器自动化 + 截图）
 
-```bash
-dsh plugin --profile web add dsh-ego-browser
+> ⚠️ **不要安装 `dsh-ego-browser`（ego lite）**：它与 dsh `0.1.2-rc.1` **不兼容**——要求 `@deepseek-ai/dsh-settings`
+> 导出 `settingsNamespace`，而本机内置的 `@deepseek-ai/dsh-settings@0.1.2-rc.1` 没有该导出；
+> npm 上 `dsh-ego-browser` 仅 `0.8.0` 一个版本，无法降级。装了会让 profile 直接起不来
+> （`SyntaxError: The requested module '@deepseek-ai/dsh-settings' does not provide an export named 'settingsNamespace'`）。
+> 同理 `@yeesy369/dsh-tool-browser` 也不可用（需要没有任何插件注册的 `ctx.browser` 服务）。详见 `docs/PLUGINS.md`。
+
+把插件声明写入目标 profile 的 `package.json`（以 headless 为例，即 `~/.dsh/profiles/headless/package.json`）：
+
+```json
+{
+  "name": "dsh-profile-headless",
+  "private": true,
+  "dependencies": { "dsh-tool-computer": "^0.4.0" },
+  "dsh": {
+    "profile": {
+      "bundles": ["@deepseek-ai/dsh-base", "@deepseek-ai/dsh-headless", "dsh-tool-computer"],
+      "patchReload": "startup"
+    }
+  }
+}
 ```
 
-- 安装后提供 28 个 `ego_*` 工具（如 `ego_navigate`、`ego_screenshot`、`ego_snapshot`、`ego_click`、`ego_fill`、`ego_cdp`、`ego_scroll`、`ego_key` 等）：语义快照、语义定位点击、表单填充、截图、CDP 控制、任务空间隔离等。
-- 会把 `ego-browser` CLI + Skill 装入 `~/.agents/skills/`；dsh 会扫描该目录与项目内 `.agents/skills/`。
-- 安装后**完全退出并重启 dsh**，Web UI 才会加载 `/ego-browser` 斜杠命令。
+- 插件自带 bundle patch（`cordis.patch.yml`），**无需**手动编辑 `cordis.patch.yml`。
+- 工具：`computer_navigate` / `computer_snapshot` / `computer_screenshot` / `computer_click` / `computer_type` / `computer_press` / `computer_scroll` / `computer_fill` 等。
+- `computer_screenshot` 会把截图**以图像 Block 直传模型**（源码注释即 `"you can see it"`），这是「感知」层的入口。
 
-> ⚠️ **已知小坑（非致命）**：在 dsh 0.1.2-rc.1 上，`dsh-ego-browser@0.8.0` 的 postinstall 钩子 `scripts/fix-tool-conflicts.sh` 会因 `sed` 目标文件缺失而报错（`memory_write`→`living_memory_write` 重命名），导致 `pnpm` 退出码非 0。但**包文件已正确安装到 `~/.dsh/profiles/web/node_modules/dsh-ego-browser`**，插件主体可用。可忽略该告警；如需消除，可手动确认无 `memory_write` 工具名冲突即可。
->
-> 备选来源（社区版，含 GitHub 源与可复现 commit 固定）：`dsh plugin --profile web add github:Fisfzy/ego-browser`（安装来自 GitHub 的源码，可能运行 prepare 构建脚本；如需可复现，固定 commit：`...#41f791af9dcf29f1b14102add921a545f9e6c0c8`）。
-
-> 🍎 **macOS 浏览器接线（关键）**：ego-browser 的 `bin/ego-chrome-wrapper.sh` 仅搜索 Linux 路径（`/usr/bin/google-chrome*` 等），在 macOS 上找不到 `Chrome.app`。必须在**启动 dsh 之前**设置 `EGO_LINUX_CHROME` 指向你的 Chrome 二进制，否则运行 ego 任务会报 `no Chrome/Chromium binary found`：
+> ⚠️ **依赖树坑（实测）**：`dsh plugin add` 走 pnpm 时只落了 4 个包（部分安装），headless 下报
+> `Cannot find package 'schemastery'`（或同类缺包错误）。
+> 解法：把 headless 的 `node_modules` 软链到依赖完整的 web profile：
 > ```bash
-> export EGO_LINUX_CHROME="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+> cd ~/.dsh/profiles/headless
+> rm -rf node_modules && ln -s ../web/node_modules node_modules
 > ```
-> 已确认本机 Chrome 150.x 带 `--no-sandbox` 可正常启动。该变量建议写入 `~/.zshrc` 常驻。
+
+> 🍎 **macOS 浏览器接线（已简化，无需额外配置）**：provider 配置项默认即
+> `channel: "chrome"` + `headless: true`，Playwright 会直接拉起**本机 Google Chrome**
+> （`/Applications/Google Chrome.app/Contents/MacOS/Google Chrome`）。因此：
+> - **不需要** `npx playwright install chromium`（本机确实也没装 Playwright Chromium，`~/.cache/ms-playwright` 不存在，但不影响）；
+> - **不需要** `EGO_LINUX_CHROME`（那是 ego-browser 的 workaround，已弃用）。
+>
+> 仅当要附加到已运行的浏览器（CDP 模式，如手工 `chrome --remote-debugging-port=9222`）时，
+> 才需要配置 provider 的 `cdpEndpoint`。
 
 > 🔑 **Web UI 访问令牌**：dsh 启动时会把带 token 的地址打印到标准输出（通常在 `~/.dsh/dsh.stdout.log`），形如 `dsh web: http://127.0.0.1:3080/?token=b_xxxx`。浏览器打开该**完整 URL** 即可进入，无需另行登录；令牌仅本机有效。若更换端口（如 `dsh web --port 9090`），令牌会出现在对应启动日志里。
 
 ### 5.2 桌面级控制（鼠标/键盘/窗口）
 
-ego-browser 主要覆盖**浏览器/网页**。若需操作系统级鼠标/键盘/窗口，二选一：
+`dsh-tool-computer` 主要覆盖**浏览器/网页**（浏览器内的点击/输入/滚动/截图）。若需操作系统级鼠标/键盘/窗口，二选一：
 - 复用 dsh 既有能力或 macOS 原生工具（`osascript` / `cliclick` / `AXUIElement`）；
 - 或后续补充专用桌面控制插件（本仓库 `dsh-nuro-computer-control-plan.md` §5 已规划 `@deepseek-ai/dsh-nuro-control` 作为编排层）。
 
@@ -131,18 +158,50 @@ ego-browser 主要覆盖**浏览器/网页**。若需操作系统级鼠标/键�
 
 ## 6. 授予辅助功能权限（本机执行动作必需）
 
-- 系统设置 → 隐私与安全性 → **辅助功能**：允许 dsh 宿主进程（Node）及 ego lite 浏览器。
-- 系统设置 → 隐私与安全性 → **屏幕录制**：允许 dsh / ego，以便截图观测。
+- 系统设置 → 隐私与安全性 → **辅助功能**：允许 dsh 宿主进程（Node）及被拉起的浏览器。
+- 系统设置 → 隐私与安全性 → **屏幕录制**：允许 dsh / 浏览器，以便截图观测。
+- 注：这两项**仅在推进到浏览器外的桌面级控制（P3）时才真正必需**。当前的浏览器内闭环由 Playwright 驱动，**不依赖**系统辅助功能授权。
 
 ---
 
 ## 7. 端到端验证
 
-1. 启动 dsh：`dsh web`（或 `npx @deepseek-ai/dsh web`），启动日志会打印带 token 的地址（见 §5.1 🔑 说明），形如 `http://127.0.0.1:3080/?token=b_xxxx`，浏览器打开该完整 URL 进入。
-2. 权限菜单选 **Full access**（对应 `danger-full-access`）。
-3. 在输入框输入 `/ego-browser`，确认 Skill 已加载、出现 `ego_*` 工具。
-4. 给一个浏览器任务（如"打开 example.com 并截图"），确认闭环跑通。
-5. 视觉：用 `scripts/vision-probe.py` 确认 `qwen2.5vl:3b` 能看图。
+0. **（必需）先声明图像模态**，否则「看图层」是瞎的——dsh 会在发送前把图像块剥掉。见下方 §7.1。
+1. Headless 路线（推荐做回归，一次执行即退出）：
+   ```bash
+   env -u HTTP_PROXY -u HTTPS_PROXY -u http_proxy -u https_proxy \
+     dsh --profile headless "Open https://example.com in the browser. Then capture a screenshot of the page.
+   IMPORTANT: Look at the screenshot image itself. State clearly whether you can actually SEE the image (yes/no),
+   then describe what you visually observe: the colors, text placement, layout, and any heading or link text."
+   ```
+   > ⚠️ **必须 unset 代理**（本机走 VPN 直连场景），否则环境与真实使用场景不一致。
+2. Web UI 路线（可选）：`dsh web`，日志会打印带 token 的地址 `http://127.0.0.1:3080/?token=b_xxxx`（见 §5.1 🔑）；权限选 **Full access**（对应 `danger-full-access`）。
+3. **通过判据**：模型应回答能真实看到图像，并给出**只能由像素得出**的观察（颜色、对齐、留白）。
+   若它回答 `does not support image input` 或只能复述 DOM 文本 → 说明图像被剥离，回头检查第 0 步。
+4. 视觉探针：`python3 scripts/vision-probe.py`，或直接对网关 `/v1/chat/completions` 传图
+   （实测 `qwen3.5-122b` / `qwen2.5vl:3b` / `gemma4:latest` **均支持图像输入**）。
+
+### 7.1 为什么必须配 `defaultInput`
+
+`dsh-llm-pi-ai` 对图像做 **capability gating**：
+
+```js
+if (containsImage && !model.input.includes("image"))
+  throw new LlmError(`pi-ai model "${model.id}" does not support image input`, "UNSUPPORTED_CONTENT");
+```
+
+本机是「未被内置 catalog 描述的自定义网关」，其图像能力必须在 provider 上显式声明
+（`~/.dsh/settings.yaml`）：
+
+```yaml
+llm-pi-ai:
+  providers:
+    local:
+      defaultInput: ["text", "image"]
+```
+
+**实测对照**：未配此行时，同一任务模型只能从 DOM 快照复述文字（拿不到颜色/排版）；配上后模型回答
+"YES, I can clearly SEE the image"，并能描述背景色、链接蓝色带下划线、左对齐布局等像素级信息。
 
 ---
 
@@ -155,7 +214,7 @@ git clone <本仓库> dsh-nuro && cd dsh-nuro
 # 1) 装 dsh（§2）
 # 2) 写 ~/.dsh/settings.yaml（§3，token 走环境变量）
 # 3) 部署 VLM（§4）：ollama pull qwen2.5vl:3b
-# 4) 装插件（§5）：dsh plugin --profile web add dsh-ego-browser
+# 4) 装插件（§5）：把 dsh-tool-computer 写进 profile 的 package.json（见 §5.1）
 # 5) 授权（§6）→ 启动验证（§7）
 ```
 

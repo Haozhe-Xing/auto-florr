@@ -7,14 +7,15 @@ dsh（DeepSeek Harness）的「nuro-sama 式电脑自主控制」能力。**本�
 ## 策略决议（已确认）
 - **动作执行在本机**（claw 的 Mac）。
 - **仅能力**，不包装 Neuro-sama 人设/语气。
-- **优先复用现成插件**：核心控制用 `dsh-ego-browser`（ego lite 浏览器），而非从零自研。
+- **优先复用现成插件**：核心控制用 **`dsh-tool-computer@0.4.0`**（自带 Playwright provider + `computer_*` 工具），而非从零自研。
+  - ⚠️ 原候选 `dsh-ego-browser`（ego lite）经实测**与 dsh `0.1.2-rc.1` 不兼容**，已弃用（见方案 §12.1）。
 
 ## 架构
 | 层 | 组件 | 作用 |
 |---|---|---|
-| 规划/推理 | `qwen3.5-122b`（本地端点） | 决定下一步动作 |
-| 快速感知 | `qwen2.5vl:3b`（本地 VLM） | 看屏幕、读 UI |
-| 控制执行 | `dsh-ego-browser`（ego lite） | 浏览器/网页自动化 + 截图观测 |
+| 规划/推理 | `qwen3.5-122b`（本地端点） | 决定下一步动作；**同时可直接看图** |
+| 快速感知 | `qwen2.5vl:3b`（本地 VLM） | 看屏幕、读 UI（可选备用） |
+| 控制执行 | `dsh-tool-computer@0.4.0` | 浏览器自动化（`computer_*`）+ 截图观测 |
 | 宿主 | dsh（cordis 插件体系） | 编排 + 工具调度 |
 | 网关 | `openmac-studio.taila46635.ts.net:3000`（OpenAI 兼容） | 暴露本地模型，token 走 `LOCAL_API_KEY` |
 
@@ -25,11 +26,11 @@ dsh（DeepSeek Harness）的「nuro-sama 式电脑自主控制」能力。**本�
 ```
 README.md                              本文件
 LICENSE                                MIT
-dsh-nuro-computer-control-plan.md      完整方案/架构/可行性/风险
+dsh-nuro-computer-control-plan.md      完整方案/架构/可行性/风险（含 §12 实测修正）
 docs/DEPLOY.md                         从 0 部署指南（核心）
 docs/PLUGINS.md                        插件清单与说明
 config/settings.yaml.example           dsh 配置样例（token 走环境变量）
-config/ego-browser.config.yaml.example ego-browser 配置样例
+config/ego-browser.config.yaml.example 浏览器插件配置样例（legacy：ego-browser 已弃用）
 scripts/deploy-vlm.sh                  部署 VLM
 scripts/vision-probe.py                视觉能力验证
 scripts/install-plugins.sh             插件安装一键脚本
@@ -37,11 +38,38 @@ scripts/install-plugins.sh             插件安装一键脚本
 
 ## 关键事实（实测）
 - 本地端点 `http://openmac-studio.taila46635.ts.net:3000/v1`（OpenAI 兼容），token 来自 `LOCAL_API_KEY`。
-- `qwen3.5-122b`：支持图像，但模型大、响应慢，做规划/推理。
-- `qwen2.5vl:3b`：**已部署并验证的轻量 VLM**，经 `:3000` 网关看图正常，做快速屏幕感知。
-- `gemma4:latest`：纯文本，不支持图像。
-- `dsh-ego-browser`（ego lite）：提供 28 个 `ego_*` 浏览器自动化工具。
+- 网关暴露 5 个模型：`qwen3.5-122b`、`qwen2.5vl:3b`、`gemma4:latest`、`muse-glimmer`、`nomic-embed-text`。
+- **图像能力**：直接对 `/v1/chat/completions` 传同一张截图实测，`qwen3.5-122b`、`qwen2.5vl:3b`、`gemma4:latest` **三者均支持图像输入**（均能正确读出 `Example Domain` / `Learn more`）。
+  - 因此 `qwen3.5-122b` 可同时承担「规划 + 看图」；`qwen2.5vl:3b` 作为更轻量的专用读图备选项。
+- **⚠️ 看图的前提：必须声明图像模态**。`dsh-llm-pi-ai` 会做 capability gating，未声明时会抛
+  `UNSUPPORTED_CONTENT: pi-ai model "..." does not support image input`，并在发送前把图像块剥掉。
+  修复是在 `~/.dsh/settings.yaml` 的 `llm-pi-ai.providers.local` 下加一行：
+
+  ```yaml
+  llm-pi-ai:
+    providers:
+      local:
+        defaultInput: ["text", "image"]
+  ```
+
+- **⚠️ `dsh-ego-browser@0.8.0` 不可用**：它 `import { settingsNamespace } from "@deepseek-ai/dsh-settings"`，
+  而 dsh `0.1.2-rc.1` 内置的 `@deepseek-ai/dsh-settings@0.1.2-rc.1` 并未导出该符号；npm 上仅此一个版本，无从降级。
+- **`dsh-tool-computer@0.4.0`**：自身挂载 `ctx.computer` seam + Playwright provider，提供
+  `computer_navigate` / `computer_snapshot` / `computer_screenshot` / `computer_click` / `computer_type` / `computer_press` / `computer_scroll` 等；
+  `computer_screenshot` 把截图**以图像形式直传模型**。
+  - provider 默认 `channel: "chrome"` + `headless: true`，直接拉起**本机 Google Chrome**，
+    **无需**下载 Playwright Chromium，也**无需** `EGO_LINUX_CHROME`。
 - ⚠️ 踩坑：1×1 等极小 PNG 会被图像加载器拒（与模型能力无关）；感知务必用正常尺寸截图。
+
+## 首个闭环已跑通（实测）
+```bash
+env -u HTTP_PROXY -u HTTPS_PROXY -u http_proxy -u https_proxy \
+  dsh --profile headless "Open https://example.com in the browser. Then capture a screenshot of the page.
+  IMPORTANT: Look at the screenshot image itself. State clearly whether you can actually SEE the image (yes/no),
+  then describe what you visually observe: the colors, text placement, layout, and any heading or link text."
+```
+模型回答 **"YES, I can clearly SEE the image in the screenshot."**，并给出只能由像素得出的观察
+（背景浅灰、链接蓝色带下划线、左对齐单列、正文下方留白），同时产出真实 PNG 截图。详见方案 §12.3。
 
 ## 归档
 本仓库同步于 GitHub（`auto-florr`），作为 dsh 电脑控制能力的完整备份。
