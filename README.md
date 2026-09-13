@@ -13,7 +13,9 @@ dsh（基于 cordis 的本地 AI agent）的「nuro-sama 式电脑自主控制�
 - 本地推理端点：`http://openmac-studio.taila46635.ts.net:3000/v1`（OpenAI 兼容），token 来自环境变量 `LOCAL_API_KEY`。
 - `qwen3.5-122b`：支持图像输入，但模型大、响应慢，用作**高层规划/推理**，必要时回退为慢速 VLM。
 - `gemma4:latest`：纯文本，不支持图像（实测 400）。
-- 感知建议采用**双模型管线**：再部署一个轻量本地 VLM（Qwen3-VL 小尺寸 / Gemma 3n / SmolVLM2）做快速「看屏幕」，结果交 `qwen3.5-122b` 决策。
+- `qwen2.5vl:3b`：**已部署并验证的轻量 VLM**（3B），经 `:3000` 网关图像输入正常，用作**快速屏幕感知**（双模型管线中的"眼睛"）。通过 `ollama pull` 拉取到 openmac-studio 的 Ollama，自动出现在 `:3000` 网关。
+- 感知采用**双模型管线**：`qwen2.5vl:3b` 快速「看屏幕」，结果交 `qwen3.5-122b` 决策。
+- ⚠️ 踩坑：1×1 等极小 PNG 会被图像加载器拒（报 `Failed to load image or audio file`），与模型能力无关；感知务必用正常尺寸截图。
 
 ## 目录
 
