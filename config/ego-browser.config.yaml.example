@@ -1,0 +1,15 @@
+# ego-browser 配置样例 —— 写入 ~/.dsh/config.yaml 下该插件的条目
+# 字段说明（详见 dsh-ego-browser 仓库 README）：
+#   egoBin        : ego lite 可执行文件路径（自动探测失败时手动指定）
+#   defaultSpace  : 默认任务空间名（源码默认 dsh-agent）
+#   maxOutputBytes: 工具输出字节上限
+#   graceMs       : 观测面板/Skill 关闭的宽限时间
+# 观测面板（v0.8.0+）还可在设置页调：最大帧率 / JPEG 质量 / 帧宽 / 回退截图间隔
+
+ego-browser:
+  egoBin: ""            # 留空则自动探测 Chrome/Chromium/Brave/Edge
+  defaultSpace: dsh-agent
+  maxOutputBytes: 1048576
+  graceMs: 2000
+  # 可选：指定 Linux/Docker 下的浏览器路径
+  # EGO_LINUX_CHROME: /usr/bin/chromium

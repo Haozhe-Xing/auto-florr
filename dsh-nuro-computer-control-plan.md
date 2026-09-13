@@ -194,15 +194,21 @@ listen EADDRINUSE: address already in use 127.0.0.1:3080
 
 ---
 
-## 12. 待你确认 / 决策项
+## 12. 决策项（已确认 ✅）
 
-1. **视觉模型来源**（§4）：是否同意我给出一份「在 openmac-studio 上部署本地 VLM」的具体命令/步骤（路径A），还是先用 OCR+UI树 兜底（路径B）？
-2. **动作执行在本机还是远端**：是否确认 dsh 与本机（claw 的 Mac）是同一台、由本机执行动作？（影响辅助功能授权与截图来源）
-3. **Neuro-sama 主题强度**：仅做能力，还是连交互语气/形象也 Neuro 化？
-4. **P0 是否现在就做**：是否授权我去 `openmac-studio` 端点部署/确认 VLM（需该机操作权限）？
-5. **GitHub 归档**：相关 API 在系统邮件中，但当前 **Agent 邮箱尚未开通**，我暂无法读取。需要你（a）在「更多 → 我的邮箱」开通 Agent 邮箱，或（b）直接把 GitHub 的 PAT / 目标仓库地址贴给我。开通/提供后，我按 §13 推送到 GitHub 存档。
+1. **视觉模型来源**：✅ 已部署轻量 VLM `qwen2.5vl:3b`（路径A），经 `:3000` 网关验证可用；`qwen3.5-122b` 做规划。双模型管线成形。
+2. **动作执行在本机**：✅ 用户确认动作在本机（claw 的 Mac）执行。
+3. **Neuro-sama 主题强度**：✅ **仅能力**，不包装人设/语气。
+4. **P0 部署 VLM**：✅ 已授权并完成（见 §2 结论 / README）。
+5. **GitHub 归档**：✅ 已用用户提供的 PAT 推送至 `github.com/alexjingwen/auto-florr`（main）。
 
-> 以上确认后，进入 P1 脚手架实现。本阶段止步于方案，未修改任何 dsh 文件。
+### 12.1 新增决议：优先复用现成插件（如 ego lite）
+- 用户要求：**优先下载插件，而非从零自研**。已采用 `dsh-ego-browser`（ego lite 浏览器）作为核心控制插件（13 个 `ego_*` 工具）。
+- 安装：`dsh plugin --profile web add dsh-ego-browser`（实测 dsh 0.1.2-rc.1 上 postinstall 钩子非致命失败，包主体已安装可用）。
+- 含义：原 P1「从零写 @deepseek-ai/dsh-nuro-control 插件」降级为**可选编排层**；优先用 ego-browser + 现有能力拼接闭环。
+- 仓库已重构成「从 0 部署」完整结构（见 §13 / docs/DEPLOY.md），防止本机 dsh 崩溃后无法恢复。
+
+> 下一步（P1→）：用 ego-browser + 本地 VLM/大模型 跑通一个最小闭环（如"打开某网页并截图描述"），再补桌面级控制与护栏。
 
 ---
 
@@ -210,13 +216,14 @@ listen EADDRINUSE: address already in use 127.0.0.1:3080
 
 目标：把本方案及后续 `dsh-nuro-control` 插件代码同步到 GitHub 存档。
 
-### 13.1 前置依赖
-- **GitHub API / PAT**：位于系统邮件（Agent 邮箱当前未开通，需先开通或由你提供）。
-- 目标仓库：建议新建私有/公开仓库 `dsh-nuro-control`（或归入已有 monorepo）。
+### 13.1 前置依赖（已完成 ✅）
+- **GitHub 凭证**：用户直接提供了 PAT 与目标仓库 `github.com/alexjingwen/auto-florr`（Agent 邮箱当时未开通，改用直供凭证）。
+- 仓库已建为**完整"从 0 部署"结构**：方案文档 + `docs/DEPLOY.md` + `docs/PLUGINS.md` + `config/*.example` + `scripts/*` + README + LICENSE。
 
-### 13.2 本地已就绪的动作
-- 本工作区已放置方案文档：`dsh-nuro-computer-control-plan.md`。
-- 后续将 `dsh-nuro-control/` 插件目录纳入同一 git 仓库，便于整体存档。
+### 13.2 已执行
+- 本地 git 仓库（branch `main`）已提交并 force-push 至 `auto-florr` 的 `main`（旧内容已按用户要求覆盖）。
+- PAT 仅在 push 时内存使用，已 `git remote set-url` 抹除，未落盘。
+- 后续每次重要变更：`git add` → `git commit` → `git push`。
 
 ### 13.3 推送步骤（拿到 token 后执行）
 1. `git init` + 首次 commit（方案文档与 LICENSE）。
