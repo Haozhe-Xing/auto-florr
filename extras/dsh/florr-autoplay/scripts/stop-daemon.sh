@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# stop-daemon —— 转发到真正的实现（单一实现原则，不要在这里复制逻辑）。
+#
+# 真正的脚本在 WorkBuddy 的 skill 里：
+#   ~/.workbuddy/skills/ego-game-daemon/scripts/stop-daemon.sh
+# 这里只负责找到它并把参数原样传过去。
+set -u
+S="${HOME}/.workbuddy/skills/ego-game-daemon/scripts"
+if [ ! -f "$S/stop-daemon.sh" ]; then
+  echo "没找到 $S/stop-daemon.sh" >&2
+  echo "先安装 web-game-autoplay 专家（它带 ego-game-daemon skill），再重装本 skill："
+  echo "  bash <专家包>/extras/dsh/install.sh" >&2
+  exit 1
+fi
+exec bash "$S/stop-daemon.sh" "$@"

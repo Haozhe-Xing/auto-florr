@@ -1,0 +1,51 @@
+---
+name: florr-autoplay
+description: Use when the user asks about the florr.io browser-game autoplay — whether it is still running, what level it reached, how it died, cumulative stats, starting or stopping an unattended run, or opening the live real-time dashboard. Also use when the user wants to know why a round achieved nothing (talent points never spent, loadout never scanned).
+whenToUse: 用户问"挂机跑到哪了/还在跑吗/几级了/怎么死的/起一轮挂机/停掉/给我个界面一直盯着"时
+---
+
+# florr.io 挂机
+
+本 skill 自带 `scripts/`，直接用，不要去猜 WorkBuddy 的目录。
+
+## 先看这个分流表
+
+| 用户想要 | 跑哪个 | 给什么 |
+|---|---|---|
+| 只问一句"跑到哪了 / 几级了" | `scripts/progress.sh` | 终端一屏，**一次性** |
+| **要个界面 / 想一直盯着 / 实时** | `scripts/dashboard.sh` | **实时面板**（浏览器，1.5 秒自刷新） |
+| 这号一共打了多久、死于谁 | `scripts/stats.sh` | **累计**战绩（跨轮） |
+| 这一轮是不是白干了 | `scripts/diag.sh` | 单轮**体检**（专抓静默失败） |
+| 挂一整晚 | `scripts/autopilot.sh florr.io --total 480` | 无人值守循环（崩了卡死自动再起） |
+| 停掉挂机 | `scripts/stop-daemon.sh` | 放 STOP 标记，下一轮自行收尾 |
+| 关掉面板 | `scripts/dashboard-stop.sh` | — |
+
+**"实时/界面/一直看着" → `dashboard.sh`；只问一句 → `progress.sh`。** 别拿 `progress.sh`
+反复敲去冒充实时，也别为一句问话就起个服务。
+
+`dashboard.sh` 是幂等的：已在跑就只打印地址。它会带上实时的游戏画面、状态灯、
+本轮时长步数等级死亡、天赋换装、等级曲线、最近 30 条事件流、跨轮累计。**只读** ——
+没有开停按钮，要停用 `stop-daemon.sh`。
+
+## 起停
+
+```bash
+scripts/autopilot.sh florr.io --total 480   # 要"放着不管"就用 autopilot，不是 daemon
+scripts/dashboard.sh                        # → http://127.0.0.1:8787/
+scripts/stop-daemon.sh
+```
+
+⚠️ `daemon.sh` 一次只跑一轮，到点就停在那儿，中途崩了也没人管 —— 无人值守一律 `autopilot.sh`。
+
+## 读结果前先看这个
+
+坑很多，都记在 `references/pitfalls.md`。**读结果/诊断之前先读它**，否则会把设计如此的
+行为当成故障报给用户（例如"换装一次都没做"其实是正常的 —— 换装只在刚复活时做）。
+
+最关键的三条：
+
+1. **不要用 `ps` / `kill -0` 判断在不在跑**（沙箱 `ps` 被禁用，detached pid 不可靠）。
+   看日志 mtime —— `progress.sh` 已经替你判了。
+2. **不要改 `games.json` 的坐标去"修"定位**。定位是**模型驱动**的（模型说语义 →
+   相对二分定方位 → 像素定精确位置 → 结果进缓存自学），坐标只是提示，改了通常无效。
+3. **不要替玩家做合成决策**（要花材料、赌成功率，那是玩家的取舍）。

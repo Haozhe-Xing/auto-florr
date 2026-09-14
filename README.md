@@ -93,19 +93,27 @@ dashboard-stop.sh                 # 关掉
 2. 探活的 `curl` 要加 `--noproxy '*'`。环境里有 `HTTP_PROXY` 时请求根本到不了本机，
    代理回一个 502 而 `curl` 退出码仍是 0 —— 于是"假活"。
 
-## 在 dsh 里查看进度
+## 内嵌到 dsh
 
-包装了一个 dsh skill（`extras/dsh-skill/florr-autoplay/`），装到 `~/.dsh/skills/` 之后，
-在 dsh 里直接问「挂机跑到哪了 / 还在跑吗 / 几级了」就会调 `progress.sh`：
+随包带了一个**完整的 dsh skill**（不是薄壳指针）：`extras/dsh/florr-autoplay/`，
+自带 `scripts/`（7 个转发脚本）和 `references/pitfalls.md`（读结果的坑）。
 
 ```bash
-mkdir -p ~/.dsh/skills
-cp -r extras/dsh-skill/florr-autoplay ~/.dsh/skills/
+bash extras/dsh/install.sh             # 装（幂等，已装的先备份）
+bash extras/dsh/install.sh --check     # 体检：装没装、脚本可不可执行、真实现在不在
+bash extras/dsh/install.sh --uninstall # 卸
 ```
 
-skill 里写明了三件事，免得模型跑偏：**三个查询脚本的分工**、**不要用 `ps` / `kill -0` 判断
-进程**（部分沙箱 `ps` 被禁用，看日志 mtime 才准）、**不要改 `games.json` 坐标去"修"定位**
-（定位是模型驱动的，坐标只是提示）。
+装完 **dsh 不用重启** —— 它从 `~/.dsh/skills/<name>/SKILL.md` 发现 skill，热加载。
+之后在 dsh 里直接说「打开挂机面板」「挂机跑到哪了」就行。
+
+布局遵循 dsh 内置 skill 的约定（`SKILL.md` + `scripts/` + `references/`）。转发脚本
+只负责找到 `~/.workbuddy/skills/ego-game-daemon/scripts/` 里的真实现并透传参数 ——
+**单一实现**，不在 dsh 那边复制一份逻辑，免得两边漂移。
+
+skill 里写明了最容易跑偏的几件事：**"要界面"用 `dashboard.sh`、"只问一句"用
+`progress.sh` 的分流**、**不要用 `ps` / `kill -0` 判断进程**、**不要改 `games.json`
+坐标去"修"定位**（定位是模型驱动的，坐标只是提示）。
 
 核心设计：
 
