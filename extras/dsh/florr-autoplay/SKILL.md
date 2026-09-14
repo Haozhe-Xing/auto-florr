@@ -1,7 +1,7 @@
 ---
 name: florr-autoplay
 description: Use when the user asks about the florr.io browser-game autoplay — whether it is still running, what level it reached, how it died, cumulative stats, starting or stopping an unattended run, or opening the live real-time dashboard. Also use when the user wants to know why a round achieved nothing (talent points never spent, loadout never scanned).
-whenToUse: 用户问"挂机跑到哪了/还在跑吗/几级了/怎么死的/起一轮挂机/停掉/给我个界面一直盯着"时
+whenToUse: 用户问"挂机跑到哪了/还在跑吗/几级了/怎么死的/起一轮挂机/停掉/给我个界面一直盯着/打开挂机面板"时
 ---
 
 # florr.io 挂机
@@ -27,6 +27,16 @@ whenToUse: 用户问"挂机跑到哪了/还在跑吗/几级了/怎么死的/起�
 `dashboard.sh` 是幂等的：已在跑就只打印地址。它会带上实时的游戏画面、状态灯、
 本轮时长步数等级死亡、天赋换装、等级曲线、最近 30 条事件流、跨轮累计。**只读** ——
 没有开停按钮，要停用 `stop-daemon.sh`。
+
+## 从 dsh 里直接打开面板（推荐，无需重启）
+
+```bash
+scripts/open-dashboard.sh      # 起面板（已在跑就只拿地址）+ 用 ego lite 打开实时面板窗口
+```
+
+这是**最稳的入口**：在 dsh 对话里直接说「打开挂机面板 / 给我开个面板窗口」就会触发它，
+**不需要重启 dsh**，面板 1.5 秒自刷新（实时画面、状态灯、事件流、累计战绩都在）。
+侧边栏固定「挂机面板」标签虽然更原生，但要重启 dsh 才会加载，临时看面板用这个最方便。
 
 ## 放进 dsh 侧边栏
 
