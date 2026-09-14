@@ -43,6 +43,7 @@ Agent 型（单个 AI 专家） · 行业分类：`03-GameSpatial`（游戏空�
 | `daemon.sh <game> --minutes 60` | 后台自动游玩（**只跑一轮**，到点自己收尾） |
 | `autopilot.sh <game> --total 480` | **无人值守循环挂机**：一轮结束 / 崩了 / 卡死，都自动再起 |
 | `diag.sh [日志]` | 给刚跑完的一轮做"体检"，专抓**静默失败** |
+| `progress.sh [game]` | 一屏回答"**现在**跑到哪了"：在不在跑 / 第几步 / 几级 / 死没死 / 天赋换装各几次 / 模型最近在干嘛 / 最新截图多久前 |
 | `daemon.sh <game> --loadout on` | 同时允许自动换装（默认 off） |
 | `daemon.sh <game> --force` | 已有实例在跑时强行再起（一般不需要） |
 | `stop-daemon.sh` | 优雅停止（放 STOP 标记，下一轮自行收尾） |
@@ -54,6 +55,30 @@ Agent 型（单个 AI 专家） · 行业分类：`03-GameSpatial`（游戏空�
 
 **跑完用 `diag.sh` 体检**。它挑的是"不响的警报"：天赋点每轮都花不出去、换装其实一次都没扫
 成功 —— 这类问题不报错、不崩溃，daemon 照样跑到时间上限，只是每轮都白干，`tail` 日志看不出来。
+
+三个查询脚本回答**三件不同的事**，别张冠李戴：
+
+| 想知道 | 用 | 回答什么 |
+|---|---|---|
+| 现在还在跑吗、跑到第几步、几级了 | `progress.sh` | **此刻**状态（一屏） |
+| 这号一共打了多久、死过几次、死于谁 | `stats.sh` | **累计**战绩（跨轮） |
+| 这一轮是不是白干了 | `diag.sh` | 单轮**体检**（专抓静默失败） |
+
+不确定就先跑 `progress.sh`。
+
+## 在 dsh 里查看进度
+
+包装了一个 dsh skill（`extras/dsh-skill/florr-autoplay/`），装到 `~/.dsh/skills/` 之后，
+在 dsh 里直接问「挂机跑到哪了 / 还在跑吗 / 几级了」就会调 `progress.sh`：
+
+```bash
+mkdir -p ~/.dsh/skills
+cp -r extras/dsh-skill/florr-autoplay ~/.dsh/skills/
+```
+
+skill 里写明了三件事，免得模型跑偏：**三个查询脚本的分工**、**不要用 `ps` / `kill -0` 判断
+进程**（部分沙箱 `ps` 被禁用，看日志 mtime 才准）、**不要改 `games.json` 坐标去"修"定位**
+（定位是模型驱动的，坐标只是提示）。
 
 核心设计：
 
