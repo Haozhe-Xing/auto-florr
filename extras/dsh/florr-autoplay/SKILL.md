@@ -70,8 +70,13 @@ scripts/sidebar.sh            # 幂等：起面板 + 加白名单，然后打印
 结构写的**真·dsh 侧边栏插件**，用 `ctx.betterSidebar.registerTab` 注册一个「挂机面板」
 固定标签（里面是个指向 `http://127.0.0.1:8787/` 的 `<iframe>`，带 `allow-same-origin`，
 所以同源、无需 CORS，并自动切紧凑版）。装好后在右侧栏点 **+** → 选「挂机面板」即可。
-dsh 启动自动扫描 `node_modules` 里的 dsh 插件（和 `dsh-ego-browser` 同一发现机制），
-无需手写挂载项；卸载 `install.sh --uninstall`。
+卸载 `install.sh --uninstall`。
+
+⚠️ **发现机制存疑（实测没看到标签）**：dsh 实际加载的是 profile 的 `dsh.profile.bundles`
+（`~/.dsh/profiles/web/package.json`）**闭包**；`dsh-ego-browser` 能加载是因为它是
+`@linxin666/dsh-web-all` 的**传递依赖**，并不等于 dsh 会扫描任意 `node_modules` 里的
+`dsh-*` 包。本插件既不在 bundles、也不是任何 bundle 的依赖 → 很可能**重启后仍不出现**。
+所以最稳的入口是上面那节的 `scripts/open-dashboard.sh`（随时可用、无需重启）。
 
 ## 起停
 
