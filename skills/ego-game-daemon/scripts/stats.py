@@ -56,6 +56,8 @@ def report(name, g):
     respawns = t.get("respawns", 0) + (cur.get("respawns", 0) if cur else 0)
     restarts = t.get("restarts", 0)
     anti = t.get("antiIdle", 0) + (cur.get("antiIdle", 0) if cur else 0)
+    afk_seen = t.get("afkSeen", 0) + (cur.get("afkSeen", 0) if cur else 0)
+    afk_ok = t.get("afkSolved", 0) + (cur.get("afkSolved", 0) if cur else 0)
     best = (g.get("best") or {}).get("level")
 
     print("=" * 58)
@@ -73,6 +75,9 @@ def report(name, g):
         print(f"  平均每条命    存活 {human(play / deaths)}" + (f"，约 {deaths / (play / 3600000):.1f} 次/小时" if play else ""))
     if restarts:
         print(f"  整页重来      {restarts} 次（掉线/卡死才会用，越少越好）")
+    if afk_seen:
+        rate = f"（解开率 {afk_ok / afk_seen * 100:.0f}%）" if afk_seen else ""
+        print(f"  挂机检测      出现 {afk_seen} 次，解开 {afk_ok} 次{rate}")
 
     if cur:
         print()
@@ -81,8 +86,14 @@ def report(name, g):
         tot = cur.get("steps", 0)
         pct = (ing / tot * 100) if tot else 0
         print(f"  时长 {human(cur.get('playMs'))}   决策 {tot} 步   等级 {num(cur.get('lastLevel'))}")
+        if cur.get("xpPct") is not None:
+            xp = cur.get("xpPct") or 0
+            print(f"  等级进度      第 {num(cur.get('lastLevel'))} 级已打到 {bar(xp)} {xp * 100:.0f}%")
         print(f"  真正在玩的比例 {bar(pct)} {pct:.0f}%   （{ing}/{tot} 步在游戏内）")
         print(f"  本轮死亡 {cur.get('deaths', 0)} 次   复活 {cur.get('respawns', 0)} 次   防站桩干预 {cur.get('antiIdle', 0)} 次")
+        if cur.get("afkSeen", 0):
+            print(f"  本轮挂机检测 {cur.get('afkSeen', 0)} 次   解开 {cur.get('afkSolved', 0)} 次"
+                  f"   失败 {cur.get('afkFails', 0)} 次   点「继续」 {cur.get('afkReadyClicks', 0)} 次")
 
     # deathCauses 是累计值（含进行中那一轮），不要再叠加 cur，否则当轮死因翻倍
     causes = dict(g.get("deathCauses") or {})
@@ -98,7 +109,29 @@ def report(name, g):
         print()
         print("  ── 升级记录（最近 8 次）──")
         for u in ups[-8:]:
-            print(f"  {local_ts(u.get('at'), '%m-%d %H:%M:%S')}  等级 {u.get('from')} → {u.get('to')}")
+            extra = f"   升级时本級经验条 {u.get('xpPct') * 100:.0f}%" if u.get("xpPct") is not None else ""
+            print(f"  {local_ts(u.get('at'), '%m-%d %H:%M:%S')}  等级 {u.get('from')} → {u.get('to')}{extra}")
+
+    # ── 花瓣（卡组）──
+    # 上排=卡组大槽，下排=带 [1]..[5] 键的小槽；名字来自视觉模型，认不出的格子留空。
+    petals = g.get("petals") or {}
+    slots = petals.get("slots") or []
+    changes = g.get("petalChanges") or []
+    if slots or changes:
+        print()
+        print("  ── 花瓣（卡组）──")
+        if slots:
+            print(f"  最近一次读出（{local_ts(petals.get('at'))}）：")
+            for row, label in ((0, "上排"), (1, "下排")):
+                cells = [s for s in slots if s.get("row") == row]
+                cells.sort(key=lambda s: s.get("i", 0))
+                if cells:
+                    print(f"    {label}  " + "  ".join(f"{(s.get('name') or '?')}[{s.get('rarity') or '—'}]" for s in cells))
+        if changes:
+            print(f"  卡组变化 {len(changes)} 次（最近 5 次）：")
+            for c in changes[-5:]:
+                idx = ",".join(str(k) for k in (c.get("diff") or []))
+                print(f"    {local_ts(c.get('at'), '%m-%d %H:%M:%S')}  格子 {idx}   等级 {num(c.get('level'))}")
 
     past = g.get("runs") or []
     if past:

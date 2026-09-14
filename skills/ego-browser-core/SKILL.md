@@ -2,8 +2,8 @@
 name: ego-browser-core
 description: Low-level ego-browser plumbing - ensure the browser is running, resume or create persistent TaskSpaces, take screenshots, and map viewport-relative coordinates. Use for ANY browser automation task, not just games. Other ego-* plugins build on this.
 metadata:
-  version: "1.0.0"
-  date: "2026-09-13"
+  version: "1.1.0"
+  date: "2026-09-14"
   agent_created: true
 ---
 
@@ -43,6 +43,15 @@ ego-browser 的底座插件：**只管浏览器和任务空间，不关心你在
 | `pickTiles(blobs, {minW,maxW})` | 按尺寸+方形度筛"像 UI 格子/节点"的块 |
 | `crop(img, box, scale)` / `encodePng(img)` | 裁一块 + 放大 + 重新编码 |
 | `cropToBase64(img, box, scale)` | 裁放大直接喂 VLM 认字 |
+| `toMask` / `labelComponents` / `downscale` | 二值掩码 → 连通域（可带 `labels` 整幅标注）/ 降采样 |
+| `distanceTransform` / `geodesicFarthest` / `snapToMask` | 距离变换（chamfer 3-4）/ 掩码内测地最远点 / 找掩码上最近的点 |
+| `widestPath` / `rdp` / `drawPolyline` | **最大间隙路径**（沿中轴穿越一条带子，两遍 Dijkstra）/ 折线简化 / 画回去复核 |
+
+⚠️ **`distanceTransform(mask)` 的语义是"掩码内像素 → 掩码外最近像素的距离"**，不是"任意像素 →
+某物的距离"。要用它做后者（比如"每个连通域离某个小色块多远"）必须传**补集**进去；
+传错的话背景全是 0，结果看起来"哪里都贴着"（这个坑在 AFK 解题里踩了两次）。
+`widestPath` 里那个二叉堆**必须可增长**：图搜索一个节点会松弛多次，入堆次数上界 ≈ 边数（8N），
+按 N 固定容量会丢条目 → `prev` 链污染 → 解出来的路径变成来回抖的锯齿。
 
 **为什么需要它**：画布游戏（florr.io 这类）的 UI 全画在 canvas 上，抓不到 DOM。
 以前只能让 VLM 看整屏报坐标，实测常有几十像素误差、经常点空。

@@ -19,11 +19,38 @@ const pixels = await import(`${SKILLS_ROOT}/ego-browser-core/scripts/pixels.mjs`
 const { registry, resolveGame } = await import(`${SKILLS_ROOT}/ego-game-registry/scripts/registry.mjs`);
 const vlm = await import(`${SKILLS_ROOT}/ego-vlm-decide/scripts/decide.mjs`);
 const uiLoc = await import(`${SKILLS_ROOT}/ego-ui-locate/scripts/targets.mjs`);
+const afk = await import(`${SCRIPTS_DIR}/afk.mjs`);
+const mon = await import(`${SCRIPTS_DIR}/monitor.mjs`);
 
 const fs = await import("node:fs/promises");
 
 const isCentered = (def) =>
   (def?.controls?.move || "cursor") === "cursor" && def?.controls?.characterCentered !== false;
+
+/**
+ * 补齐一份**历史** stats.json 条目里缺的字段。
+ *
+ * 上面那个默认值只在"这个游戏第一次跑"时生效；已经跑过的游戏会直接命中历史条目，
+ * 里面没有后来才加的字段。不补的话 `gameStats.petalChanges.push(...)` 会在
+ * **第一次卡组变化**时抛 TypeError，把那条 petal_change 事件整个吞掉
+ * （真机第 34 步实测踩到，日志里只留一条 hud_error 和一次 deckChanges 计数）。
+ *
+ * 按"缺什么补什么"过一遍，并且**保留已有值** —— 别用一份干净默认值把历史覆盖掉。
+ */
+export function normalizeGameStats(g) {
+  g.totals = {
+    runs: 0, playMs: 0, steps: 0, deaths: 0, respawns: 0, restarts: 0,
+    antiIdle: 0, afkSeen: 0, afkSolved: 0, petalChanges: 0,
+    ...(g.totals || {}),
+  };
+  g.best = g.best || { level: null };
+  g.levelUps = Array.isArray(g.levelUps) ? g.levelUps : [];
+  g.petalChanges = Array.isArray(g.petalChanges) ? g.petalChanges : [];
+  g.deathCauses = g.deathCauses || {};
+  g.runs = Array.isArray(g.runs) ? g.runs : [];
+  if (g.petals === undefined) g.petals = null;
+  return g;
+}
 
 export async function runDaemon(cfg) {
   const reg = await registry();
@@ -147,17 +174,23 @@ export async function runDaemon(cfg) {
   const stats = await core.readJson(statsPath, {});
   const gameStats = (stats[key] = stats[key] || {
     createdAt: new Date().toISOString(),
-    totals: { runs: 0, playMs: 0, steps: 0, deaths: 0, respawns: 0, restarts: 0, antiIdle: 0 },
+    totals: { runs: 0, playMs: 0, steps: 0, deaths: 0, respawns: 0, restarts: 0, antiIdle: 0, afkSeen: 0, afkSolved: 0 },
     best: { level: null },
     deathCauses: {},
     levelUps: [],
+    petalChanges: [],          // 卡组变化史（像素发现的那一次，附模型认出的名字）
+    petals: null,              // 最近一次认出来的卡组内容
     runs: [],
   });
+  normalizeGameStats(gameStats);
   const run = {
     runId,
     startedAt: new Date().toISOString(),
     steps: 0, deaths: 0, respawns: 0, restarts: 0, antiIdle: 0, ingameSteps: 0,
+    afkSeen: 0, afkSolved: 0, afkFails: 0, afkReadyClicks: 0,
     startLevel: null, bestLevel: null, lastLevel: null,
+    xpPct: null, xpStartPct: null, xpSamples: 0, xpSeries: [],
+    deckChanges: 0, deck: null, deckSig: null,
     deathCauses: {},
     endedAt: null, playMs: 0, stopReason: null, model: cfg.provider.model,
   };
@@ -178,6 +211,9 @@ export async function runDaemon(cfg) {
       gameStats.totals.respawns += run.respawns;
       gameStats.totals.restarts += run.restarts;
       gameStats.totals.antiIdle += run.antiIdle;
+      gameStats.totals.afkSeen += run.afkSeen;
+      gameStats.totals.afkSolved += run.afkSolved;
+      gameStats.totals.petalChanges = (gameStats.totals.petalChanges || 0) + run.deckChanges;
       gameStats.runs.push(run);
       gameStats.runs = gameStats.runs.slice(-50); // 只留最近 50 轮
       delete gameStats.current;
@@ -212,6 +248,26 @@ export async function runDaemon(cfg) {
 
   let stepErrors = 0;      // 连续异常步数：无人值守时靠它区分"偶发一下"和"真的坏了"
   let stepErrorTotal = 0;  // 累计异常步数（收尾 summary 里要看，判断这轮到底稳不稳）
+  // 挂机检测的失败退避：连着解不开就冷却一段时间（不然每步都在面板上乱拖）
+  let afkFailStreak = 0;
+  let afkCooldownUntil = 0;
+
+  // ---- HUD 进度监控：等级（经验条）+ 花瓣（卡组）----
+  // 为什么要有这一层：等级原来只有 VLM 每步回报的**整数级**，看不出"这一级打到多少了"；
+  // 而经验条本身就是一条纯像素的进度条，读它几乎零成本，还能给出一条连续的进度曲线。
+  // 卡组同理：槽位底色编码稀有度、图标编码"是哪张卡"，像素判"变没变"、模型只在**真变了**时
+  // 认一次"变的是什么"。所以这一层既是读表，也是一个很省的"花瓣进度"哨兵。
+  //
+  // 用 deckTracker 而不是单帧比较：冷却暗罩/特效会让个别格子单帧读错（见 monitor.mjs），
+  // 单帧比较会在打架时疯狂误报"卡组变了"。投票 + 连续确认之后，实测真机 8 帧零误报。
+  const hudEveryMs = cfg.hudEveryMs ?? 4000;
+  const hudColorsPath = `${core.RUNS_DIR}/hud-colors.json`;
+  let hudAt = 0;
+  let hudTracker = mon.deckTracker();
+  let hudColors = await mon.loadColors(hudColorsPath, fs).catch(() => ({}));
+  let deckNamedAt = 0;
+  let xpLogAt = 0;
+  let hudErr = 0;
 
   // ---- 跨轮避坑记忆：预置"死按钮" ----
   // 以前学到的"点不动的界面位置"先塞进 inertClicks，省得每一轮都对着同一个死浮层从头再试。
@@ -275,6 +331,147 @@ export async function runDaemon(cfg) {
     };
 
     /**
+     * 挂机检测（AFK Check）：游戏会不定期弹一个"把圆球拖到终点"的浮层，不解除就等着被踢。
+     *
+     * 放在**模型决策之前**，两个原因：
+     *   ① 面板有时限，先花 1~3 秒问一次模型可能就来不及了；
+     *   ② 面板挡着画面时模型容易把它误判成 ingame，然后对着面板按住左键乱打（有代价）。
+     * 判定连拍两帧、要求两帧算出的通道/端点一致才认（见 afk.detectStable），误报压得很低；
+     * 万一还是误报，代价也只是"点一下/拖一下"，可接受。
+     *
+     * @returns true 表示这一步已经用来处理面板了，主循环应当 continue 去重新截图。
+     */
+    const handleAfk = async () => {
+      if (cfg.afk === false || Date.now() < afkCooldownUntil) return false;
+      const det = await afk.detectStable(page, core, pixels, { screenshot: s.screenshot });
+      if (!det.found) return false;
+      // 死亡结算页短路（dsh 视觉模型复核确认：AFK 走廊/圆点判据会把死亡页的
+      // 白色尸体+十字+花瓣光点误判成"拖球到终点"面板）。命中就别当 AFK 处理，
+      // 直接交回主循环 —— 下方死亡分支会用像素定位绿「继续」按钮复活。
+      { const dImg = (await shotPix()).img; if (mon.detectDeathRespawn(dImg).found) { await emit({ event: "afk_skipped_death", i, reason: "death_screen_masquerading_as_afk" }); return false; } }
+      run.afkSeen += 1;
+      const an = det.analysis || {};
+      // 留一份样本：真机上"面板长什么样"是稀缺素材，而回归测试要靠真图才敢改判据
+      // （这次就是缺一张全屏正样本）。只留最近 20 张，且**不影响主流程**。
+      let sample = null;
+      try {
+        const sdir = `${dir}/afk-samples`;
+        await fs.mkdir(sdir, { recursive: true });
+        sample = `${sdir}/afk-${runId}-${i}.png`;
+        await fs.copyFile(s.screenshot, sample);
+        const old = (await fs.readdir(sdir)).filter((f) => f.endsWith(".png")).sort();
+        for (const f of old.slice(0, Math.max(0, old.length - 20))) await fs.unlink(`${sdir}/${f}`);
+      } catch { sample = null; }
+      await emit({ event: "afk_detected", i, ok: det.ok, reason: an.reason, thickness: an.corridorThickness,
+        lenRatio: an.lenRatio, dot: an.dot, endFrom: an.endFrom, frames: det.frames, ms: det.ms, sample });
+      if (det.ok) {
+        const res = await afk.solve(page, core, pixels, {
+          analysis: det.analysis, screenshot: det.shot,
+          onEvent: async (e) => { const { event, ...rest } = e; await emit({ event: `afk_${event}`, i, ...rest }); },
+        });
+        if (res.solved) {
+          run.afkSolved += 1; afkFailStreak = 0;
+          await emit({ event: "afk_result", i, solved: true, tries: res.tries, dragMs: res.dragMs, ms: res.ms });
+        } else {
+          run.afkFails += 1; afkFailStreak += 1;
+          await emit({ event: "afk_result", i, solved: false, tries: res.tries, reason: res.reason, failStreak: afkFailStreak });
+          // 连着解不开就别硬拖了（每拖一次都是在面板上乱点）—— 冷却一段时间再试
+          if (afkFailStreak >= (cfg.afkFailCap ?? 3)) {
+            afkCooldownUntil = Date.now() + (cfg.afkCooldownMs ?? 90000);
+            await emit({ event: "afk_cooldown", i, ms: cfg.afkCooldownMs ?? 90000 });
+          }
+        }
+      } else {
+        // 像面板但解不出来：多半是上一次拖失败之后卡在"Ready/被踢"那种状态。
+        // 绿色「继续」按钮能点就点一下重新进服；点不到就交给正常流程处理。
+        const r = await afk.clickReady(page, core, pixels, (await shotPix()).img);
+        if (r.ok) run.afkReadyClicks += 1;
+        await emit({ event: "afk_ready", i, ok: r.ok, reason: r.reason, at: r.at });
+      }
+      return true;
+    };
+
+    /**
+     * 读一次 HUD：经验条（等级进度）+ 卡组（花瓣）。
+     *
+     * 节奏：每 hudEveryMs 读一次（默认 4s）。**不是每步都读**，因为读它要解一次
+     * 1910×842 的 PNG（几十毫秒），没必要跟着每一步跑；而等级/卡组的变化尺度是"秒~分钟"。
+     *
+     * 成本控制的核心在卡组这一侧：
+     *   ① 像素先判"变没变"（几乎零成本，且已用多帧投票把误报压到实测 0）；
+     *   ② **只有真变了**才调模型认一次"这几个格子是什么花瓣"，而且认完把
+     *      「底色 → 稀有度」的对应关系落盘（hud-colors.json），下次直接用。
+     */
+    const readHud = async () => {
+      const { img } = await shotPix();
+      // 认出"这几天卡分别是什么"。限频：卡组可能连着报几次变化，模型不必跟着连跑。
+      // 除了"变了"要认，**每轮首次读出**也要认一次 —— 否则一趟下来卡组没变过，
+      // 用户就永远看不到花瓣清单（面板上会是空的）。
+      const nameDeckNow = async (deck, rec) => {
+        if (cfg.hudVlm === false) return;
+        if (Date.now() - deckNamedAt < (cfg.hudVlmMinMs ?? 30000)) return;
+        deckNamedAt = Date.now();
+        try {
+          const named = await mon.nameDeck(vlm, cfg.provider, img);
+          if (!named.ok) { await emit({ event: "petal_names", ok: false, raw: named.raw }); return; }
+          const learnedN = mon.mergeColors(hudColors, mon.colorPairs(deck, named));
+          if (learnedN) { try { await core.writeJson(hudColorsPath, hudColors); } catch { /* 落盘失败不影响 */ } }
+          const slots = mon.slotNames(deck, named);
+          if (rec) rec.names = slots;
+          gameStats.petals = { at: new Date().toISOString(), runId, slots };
+          await emit({ event: "petal_names", slots, learned: learnedN });
+        } catch (e) {
+          await emit({ event: "petal_names", ok: false, error: String(e.message || e) });
+        }
+      };
+
+      const xp = mon.readXp(img);
+      if (xp.ok) {
+        run.xpPct = Number(xp.ratio.toFixed(3));
+        if (run.xpStartPct == null) run.xpStartPct = run.xpPct;
+        run.xpSamples += 1;
+        // 曲线按时间抽稀（每 20s 一条），长跑几百步也不会把 run 记爆
+        const last = run.xpSeries[run.xpSeries.length - 1];
+        if (!last || Date.now() - t0 - last.ms >= 20000) {
+          run.xpSeries.push({ ms: Date.now() - t0, level: run.lastLevel, pct: run.xpPct });
+          if (run.xpSeries.length > 400) run.xpSeries.splice(0, run.xpSeries.length - 400);
+        }
+        // 心跳事件：面板要能实时显示"这一级打到多少了"，不能只等 stats.json 落盘
+        if (Date.now() - xpLogAt >= (cfg.xpLogMs ?? 30000)) {
+          xpLogAt = Date.now();
+          await emit({ event: "xp", i, level: run.lastLevel, pct: run.xpPct, samples: run.xpSamples });
+        }
+      } else if (xp.why) {
+        hudErr += 1;
+      }
+
+      const deck = mon.readDeck(img, { learned: hudColors });
+      const st = hudTracker.push(deck);
+      if (st.first) {
+        run.deck = st.stable;
+        run.deckSig = st.vector;
+        await emit({ event: "hud_deck", i, first: true, vector: st.vector, rarityCounts: deck.rarityCounts });
+        await nameDeckNow(deck, null);
+      }
+      if (st.changed) {
+        const a = String(st.from).split("|"), b = String(st.to).split("|");
+        const diff = a.map((x, k) => (x === b[k] ? null : k)).filter((k) => k !== null);
+        run.deckChanges += 1;
+        run.deck = st.stable;
+        run.deckSig = st.vector;
+        // **先发事件、再记账**。反过来试过：记账那句抛异常会把事件一起吞掉，
+        // 于是"卡组确实变了"这件事在日志里彻底消失（真机第 34 步踩到）。事件是信号，
+        // 记账是衍生品 —— 信号永远不该因为衍生品出错而丢失。
+        await emit({ event: "petal_change", i, diff, level: run.lastLevel, rarityCounts: deck.rarityCounts, vector: st.to });
+        const rec = { at: new Date().toISOString(), runId, level: run.lastLevel, diff, from: st.from, to: st.to };
+        gameStats.petalChanges.push(rec);
+        gameStats.petalChanges = gameStats.petalChanges.slice(-100);
+        await nameDeckNow(deck, rec);
+      }
+      return { xp, deck, st };
+    };
+
+    /**
      * 拿一个界面元素的精确位置。三种来源**按可靠性排序**逐个试：
      *   ① 注册表里的实测坐标（有的话）—— 它只是"提示"，交给像素再校正一次；
      *   ② 模型在这一步给出的坐标 —— 用像素**免费**校正（snapPoint），不额外调模型；
@@ -300,9 +497,31 @@ export async function runDaemon(cfg) {
     };
 
     let action = null;
+    // 挂机检测优先于模型决策：面板有时限，而且挡着画面时模型会误判
+    try {
+      if (await handleAfk()) continue;
+    } catch (err) {
+      // 挂机解除失败绝不能拖垮主循环；冷一下再试，别每步都去戳面板
+      afkFailStreak += 1;
+      await emit({ event: "afk_error", i, error: String(err.message || err), failStreak: afkFailStreak });
+      afkCooldownUntil = Date.now() + 15000;
+    }
     try {
       action = await vlm.decide(cfg.provider, (await shotPix()).b64, def, { knowledge: knowledgeBlock, strategy: strategyBlock });
       consecutiveFail = 0;
+      // 死亡结算页兜底（dsh 视觉模型复核确认）：决策模型偶尔把死亡页误判成 ingame/loading，
+      // 于是对着结算页按住左键乱打或空等。用纯像素"绿「继续」+灰「关闭」"配对纠正，
+      // 避免误判；精度在近千张真机帧上验证为 100%（命中全部落在 (0.499,0.61)）。
+      if (action.screen !== "dead") {
+        const dr = mon.detectDeathRespawn(img);
+        if (dr.found) {
+          await emit({ event: "death_corrected", i, from: action.screen, at: dr.at, source: dr.source });
+          action = {
+            ...action, screen: "dead", clickAt: dr.at,
+            stats: { ...(action.stats || {}), deathCause: action.stats?.deathCause || null },
+          };
+        }
+      }
     } catch (err) {
       consecutiveFail += 1;
       await emit({ event: "vlm_fail", i, consecutive: consecutiveFail, error: String(err.message || err) });
@@ -327,12 +546,24 @@ export async function runDaemon(cfg) {
         const lifeMs = Date.now() - lifeStartAt;
         gameStats.levelUps.push({ at: new Date().toISOString(), from: prevLevel, to: st.level, runId, lifeMs });
         gameStats.levelUps = gameStats.levelUps.slice(-100);
-        await emit({ event: "level_up", from: prevLevel, to: st.level, lifeMs });
+        // 升级那一刻这一级打到了多少（经验条读数），一起记下来：
+        // "升到 5 级时经验条才走了 3%"这种异常说明读数或对局有问题，事后能查。
+        await emit({ event: "level_up", from: prevLevel, to: st.level, lifeMs, xpPct: run.xpPct });
         lastLevelUpAt = Date.now();   // 重置停滞计时，否则会误判成"一直没升级"
         // 升级速度是策略层的另一个核心信号：记下"从 X 级升到 Y 级花了多久"
         await know.recordLevelUp(key, { runId, from: prevLevel, to: st.level, lifeMs });
       }
       prevLevel = st.level;
+    }
+    // HUD 进度监控：等级（经验条）+ 花瓣（卡组）。坏了不能拖垮游玩，所以整段兜住。
+    if (cfg.monitor !== false && cfg.hud !== false && action.screen === "ingame" && Date.now() - hudAt >= hudEveryMs) {
+      hudAt = Date.now();
+      try {
+        await readHud();
+      } catch (err) {
+        hudErr += 1;
+        if (hudErr <= 3) await emit({ event: "hud_error", i, error: String(err.message || err) });
+      }
     }
     if (Date.now() - lastStatWrite > 20000) {
       lastStatWrite = Date.now();
@@ -425,8 +656,14 @@ export async function runDaemon(cfg) {
       let source = null;
       let respawnWhy = null;
       try {
-        const r = await locateButton("deadRespawn", action.clickAt, 110);
-        if (r.ok && r.at) { respawn = r.at; source = r.source; respawnWhy = r.why || null; }
+        // 像素优先：直接用检测到的绿「继续」按钮中心，避免模型 clickAt / correctPoint
+        // 把复活点打歪（真机曾点中尸体/十字，连点 4 次失败才整页刷新，丢掉这局进度）。
+        const dr = mon.detectDeathRespawn(img);
+        if (dr.found) { respawn = dr.at; source = "pixel-death"; }
+        else {
+          const r = await locateButton("deadRespawn", action.clickAt, 110);
+          if (r.ok && r.at) { respawn = r.at; source = r.source; respawnWhy = r.why || null; }
+        }
       } catch (err) {
         respawnWhy = String(err.message || err);
       }
@@ -647,8 +884,13 @@ export async function runDaemon(cfg) {
     elapsedMs: Date.now() - t0, logPath, summaryPath, latestScreenshot: `${dir}/latest.png`,
     // 本轮成果
     deaths: run.deaths, respawns: run.respawns, antiIdle: run.antiIdle,
+    // 挂机检测：seen=弹了几次面板，solved=真解开了几次，fails=试了没解开，readyClicks=点绿「继续」重进服几次
+    afkSeen: run.afkSeen, afkSolved: run.afkSolved, afkFails: run.afkFails, afkReadyClicks: run.afkReadyClicks,
     stepErrors: stepErrorTotal,   // 这轮一共踩了几次单步异常（0 = 全程顺畅）
     startLevel: run.startLevel, bestLevel: run.bestLevel, lastLevel: run.lastLevel,
+    // HUD 进度监控：等级这一级打到了多少（经验条比例）+ 卡组（花瓣）换过几次
+    xpStartPct: run.xpStartPct, xpLastPct: run.xpPct, xpSamples: run.xpSamples,
+    deckChanges: run.deckChanges, deck: run.deck, deckSig: run.deckSig, petals: gameStats.petals,
     ingameSteps: run.ingameSteps, deathCauses: run.deathCauses, statsPath,
     talentsAllocated: talentsTotal,
     loadoutApplied: loadoutTotal,

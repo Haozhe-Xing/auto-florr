@@ -27,6 +27,9 @@ TALENTS="on"
 TALENT_EVERY=""
 LOADOUT="off"
 LOADOUT_EVERY=""
+AFK="on"
+HUD="on"
+HUD_MS=""
 FORCE=false
 GUIDES=""
 
@@ -45,13 +48,24 @@ while [ $# -gt 0 ]; do
     --talent-every) TALENT_EVERY="$2"; shift 2 ;;
     --loadout) LOADOUT="$2"; shift 2 ;;
     --loadout-every) LOADOUT_EVERY="$2"; shift 2 ;;
+    --afk) AFK="$2"; shift 2 ;;
+    --hud) HUD="$2"; shift 2 ;;
+    --hud-ms) HUD_MS="$2"; shift 2 ;;
     --guides) GUIDES=on; shift ;;
     -h|--help)
       echo "usage: daemon.sh <game> [--minutes M] [--steps N] [--model M] [--provider P] [--api URL]"
       echo "                  [--interval MS] [--loading-wait MS] [--loading-restart-after N]"
       echo "                  [--talents on|off] [--talent-every MS]"
       echo "                  [--loadout on|off] [--loadout-every MS] [--force]"
+      echo "                  [--afk on|off] [--hud on|off] [--hud-ms MS]"
       echo ""
+      echo "  --afk on       自动解除游戏的挂机检测（AFK Check：把圆球沿灰色通道拖到圆环）。"
+      echo "                 默认 on —— 不解除就会被踢下线，挂着也是白挂。"
+      echo "                 关闭用 --afk off（调试用；关了以后弹面板就只能等它自己超时）。"
+      echo "  --hud on       HUD 进度监控：读左上角经验条（等级进度%）与底部卡组（花瓣），"
+      echo "                 变化时记事件。默认 on —— 纯像素读表，几乎零成本。"
+      echo "                 关闭用 --hud off。"
+      echo "  --hud-ms MS    读 HUD 的间隔（默认 4000ms）。调大更省，调小曲线更细。"
       echo "  --loadout on   允许自动换装（选哪几张花瓣上场）。默认 off："
       echo "                 换装会改掉你自己的搭配，而且拖错不可回滚，所以要显式开。"
       echo "                 **合成永远归你** —— 消耗材料赌成功率不是自动化该拍板的。"
@@ -128,6 +142,9 @@ console.log(JSON.stringify(await runDaemon({
   talentEveryMs: ${TALENT_EVERY:-300000},
   loadout: $([ "$LOADOUT" = "on" ] && echo true || echo false),
   loadoutEveryMs: ${LOADOUT_EVERY:-600000},
+  afk: $([ "$AFK" = "off" ] && echo false || echo true),
+  hud: $([ "$HUD" = "off" ] && echo false || echo true),
+  hudEveryMs: ${HUD_MS:-4000},
   stopFile: $(q "$RUNS/STOP"),
   logFile: $(q "$LOG"),
 }), null, 2));
@@ -169,6 +186,8 @@ echo "  model   = ${MODEL:-<providers.json 默认>}   上限 ${MINUTES} 分钟 /
 echo "  loading = 每次等待 ${LOADING_WAIT:-<registry timing>}ms，连续 ${LOADING_RESTART_AFTER:-12} 次才重来"
 echo "  talents = ${TALENTS}（每 ${TALENT_EVERY:-300000}ms 自动分配一次天赋点）"
 echo "  loadout = ${LOADOUT}（每 ${LOADOUT_EVERY:-600000}ms 检查一次是否换装；合成始终归你）"
+echo "  afk     = ${AFK}（挂机检测：弹面板时自动把圆球拖进圆环）"
+echo "  hud     = ${HUD}（进度监控：经验条等级进度% + 卡组花瓣，每 ${HUD_MS:-4000}ms 读一次）"
 echo "  pid     = $PID"
 echo "  log     = $LOG        (实时可 tail -f)"
 echo "  raw     = $RAW"

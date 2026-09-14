@@ -25,6 +25,8 @@ TOTAL=480          # 总时长（分钟）
 ROUND=60           # 单轮时长（分钟）
 LOADOUT="off"
 TALENTS="on"
+AFK="on"
+HUD="on"
 INTERVAL=""
 MODEL=""
 HANG=240           # 日志多久没新内容就判定卡死（秒）
@@ -38,6 +40,8 @@ usage() {
   --total    总时长（分钟，默认 480）。用完就收工。
   --round    单轮时长（分钟，默认 60）。每轮结束会写一份 summary。
   --loadout  是否允许自动换装（默认 off；合成永远归玩家）
+  --afk      是否自动解除挂机检测（默认 on；关掉就会被踢下线）
+  --hud      是否做 HUD 进度监控——经验条等级进度% + 卡组花瓣（默认 on）
   --hang     日志超过这么久没写入就判定卡死并重起（秒，默认 240）
 
 停止：stop-daemon.sh
@@ -50,6 +54,8 @@ while [ $# -gt 0 ]; do
     --round) ROUND="$2"; shift 2 ;;
     --loadout) LOADOUT="$2"; shift 2 ;;
     --talents) TALENTS="$2"; shift 2 ;;
+    --afk) AFK="$2"; shift 2 ;;
+    --hud) HUD="$2"; shift 2 ;;
     --interval) INTERVAL="$2"; shift 2 ;;
     --model) MODEL="$2"; shift 2 ;;
     --hang) HANG="$2"; shift 2 ;;
@@ -65,7 +71,7 @@ done
 # 组装 daemon 参数。
 # ⚠️ 用 `set --` + `"$@"` 而不是字符串拼接：本沙箱的 shell 是受限 shim，
 #    未加引号的变量**不做词分割**，拼成字符串会整个变成一个参数。
-set -- "$GAME" --minutes "$ROUND" --loadout "$LOADOUT" --talents "$TALENTS"
+set -- "$GAME" --minutes "$ROUND" --loadout "$LOADOUT" --talents "$TALENTS" --afk "$AFK" --hud "$HUD"
 [ -n "$INTERVAL" ] && set -- "$@" --interval "$INTERVAL"
 [ -n "$MODEL" ] && set -- "$@" --model "$MODEL"
 # 上一轮刚写完日志，daemon.sh 的"防重复启动"会拦（它看日志 90 秒内有没有在写），
@@ -78,7 +84,7 @@ round=0
 echo "无人值守循环挂机"
 echo "  game    = $GAME"
 echo "  总时长  = ${TOTAL} 分钟（每轮 ${ROUND} 分钟）"
-echo "  loadout = ${LOADOUT}   talents = ${TALENTS}"
+echo "  loadout = ${LOADOUT}   talents = ${TALENTS}   afk = ${AFK}   hud = ${HUD}"
 echo "  卡死判定= 日志 ${HANG}s 无新内容"
 echo "  停止    = $SELF_DIR/stop-daemon.sh"
 

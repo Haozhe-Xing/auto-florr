@@ -46,13 +46,27 @@ LABELS = {
     "vlm_fail": "模型失败",
     "step_error": "单步异常",
     "anti_idle": "防站桩",
+    "afk_detected": "挂机检测",
+    "afk_drag": "拖圆球",
+    "afk_solved": "解开挂机检测",
+    "afk_retry": "挂机重拖",
+    "afk_failed": "挂机失败",
+    "afk_ready": "点继续进服",
+    "afk_cooldown": "挂机冷却",
+    "afk_error": "挂机异常",
+    "hud_deck": "读出卡组",
+    "xp": "等级进度",
+    "petal_change": "花瓣变化",
+    "petal_names": "认出花瓣",
+    "hud_error": "HUD 读取异常",
     "click_ui": "点界面",
     "click_skipped": "跳过点击",
     "click_ineffective": "点了没用",
 }
 # 这些算"不好的事"，面板上标红
 BAD = {"death", "restart", "vlm_fail", "step_error", "talents_fail",
-       "loadout_fail", "loading_dismiss_cap", "click_ineffective"}
+       "loadout_fail", "loading_dismiss_cap", "click_ineffective",
+       "afk_failed", "afk_error"}
 
 
 def fmt_ms(ms):
@@ -101,7 +115,19 @@ def detail_of(e):
         if isinstance(v, str) and v.strip():
             return " ".join(v.split())[:120]
     if ev == "level_up":
-        return f"{e.get('from')} → {e.get('to')}"
+        return f"{e.get('from')} → {e.get('to')}" + (f"（本级打到 {e.get('xpPct') * 100:.0f}%）" if isinstance(e.get("xpPct"), (int, float)) else "")
+    if ev == "petal_change":
+        idx = ",".join(str(k) for k in (e.get("diff") or []))
+        return f"格子 {idx} 变了 · 等级 {e.get('level')}"
+    if ev == "petal_names":
+        if e.get("ok") is False:
+            return f"没认出来（{e.get('error') or '模型没给结果'}）"
+        cells = [s for s in (e.get("slots") or []) if s.get("name")]
+        return " / ".join(f"{s.get('name')}" for s in cells[:10])[:120]
+    if ev == "hud_deck":
+        return "首次读出卡组"
+    if ev == "xp":
+        return f"{e.get('level')} 级 {round((e.get('pct') or 0) * 100)}%"
     if ev == "talents":
         return f"分配 {e.get('allocated') or 0} 点" + (f"，撤销 {e.get('revoked')}" if e.get("revoked") else "")
     if ev == "loadout":
@@ -116,6 +142,29 @@ def detail_of(e):
         act = e.get("type") or e.get("action") or ""
         return f"{act}" if act else ""
     return ""
+
+
+def normalize_slots(slots):
+    """把「卡组 10 格」的清单补齐成完整的两排。
+
+    ⚠️ 不能"读不到名字就把这一格丢掉"：卡组是**按位置的 2×5 网格**，丢一格会让
+    后面的格子整体前移，面板上直接错位（真机上上排第 5 格没认出来，清单就只剩
+    9 格、看起来上排只有 4 格）。认名字的提示词本来就要求"看不清填 null"——
+    那是**故意**不猜；像素明明已经读到这一格存在（有底色和图标指纹），
+    所以这里保留位置、名字给个占位符，由前端把它画成"待认"。
+    """
+    out = []
+    for idx, s in enumerate(slots or []):
+        s = dict(s)
+        if s.get("row") is None:
+            s["row"] = idx // 5
+        if s.get("i") is None:
+            s["i"] = idx % 5
+        if not s.get("name"):
+            s["name"] = "？"
+            s["unknown"] = True
+        out.append(s)
+    return out
 
 
 def snapshot(game):
@@ -180,6 +229,16 @@ def snapshot(game):
     state["round"]["loadout"] = sum((e.get("applied") or 0) for e in ev if e.get("event") == "loadout")
     state["round"]["stepErrors"] = sum(1 for e in ev if e.get("event") == "step_error")
     state["round"]["vlmFails"] = sum(1 for e in ev if e.get("event") == "vlm_fail")
+    # HUD 进度：本级经验条打到多少（最近一次 xp 心跳）+ 卡组变化次数
+    xps = [e for e in ev if e.get("event") == "xp"]
+    if xps:
+        state["round"]["xpPct"] = xps[-1].get("pct")
+        if state["round"].get("level") is None:
+            state["round"]["level"] = xps[-1].get("level")
+    state["round"]["deckChanges"] = sum(1 for e in ev if e.get("event") == "petal_change")
+    names = [e for e in ev if e.get("event") == "petal_names" and e.get("ok") is not False]
+    if names:
+        state["deck"] = normalize_slots(names[-1].get("slots"))
 
     if decisions:
         state["lastNote"] = " ".join((decisions[-1].get("note") or "").split())[:200]
@@ -230,6 +289,17 @@ def snapshot(game):
                     "bestLevel": (stt.get("best") or {}).get("level"),
                     "causes": sorted((stt.get("deathCauses") or {}).items(), key=lambda x: -x[1]),
                 }
+                # 花瓣清单的兜底：这一轮的日志里还没出现 petal_names（比如刚起轮），
+                # 就用手上一轮落盘的 petal 清单顶上 —— 否则面板上的花瓣一开始永远是空的。
+                if not state.get("deck"):
+                    slots = ((stt.get("petals") or {}).get("slots") or [])
+                    if slots:
+                        state["deck"] = normalize_slots(slots)
+                        state["deckStale"] = True
+                if state["round"].get("xpPct") is None:
+                    cur = stt.get("current") or {}
+                    if cur.get("xpPct") is not None:
+                        state["round"]["xpPct"] = cur.get("xpPct")
         except Exception:
             pass
 
@@ -298,6 +368,22 @@ HTML = r"""<!DOCTYPE html>
   .foot { margin-top: 14px; font-size: 11px; color: var(--dim); }
   .spark { width: 100%; height: 44px; display: block; }
 
+  /* ── 花瓣卡组：照着游戏里那两排的位置画 ──
+     上排 5 格较大（当前卡组）、下排 5 格较小（带 [1]~[5] 键位），两排左右起点不同，
+     这里也刻意不按列对齐，免得看久了误以为两排是一一对应的。 */
+  .deckmeta { font-size: 10px; font-weight: 400; letter-spacing: 0; }
+  .drow { display: grid; grid-template-columns: repeat(5, 1fr); gap: 7px; }
+  .drow + .drow { margin-top: 7px; }
+  .slot { border: 1px solid var(--line); border-radius: 8px; padding: 7px 4px 5px; text-align: center;
+          background: var(--bg); min-width: 0; }
+  .slot .sw { height: 5px; border-radius: 3px; margin: 0 2px 6px; background: var(--line); }
+  .slot .nm { font-size: 12px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .slot .rr { font-size: 10px; color: var(--dim); }
+  .slot.unknown { border-style: dashed; }
+  .slot.unknown .nm { color: var(--dim); font-weight: 400; }
+  .drow.small .slot { padding: 5px 3px 4px; }
+  .drow.small .slot .nm { font-size: 11px; }
+
   /* ── 预览模式：被塞进侧边栏 iframe 时的紧凑版 ──
      侧边栏只有三成宽，两列布局挤成一团，所以这里强制单列、缩字号、
      压掉图表高度。桌面浏览器里打开仍然是原来的宽版。 */
@@ -310,6 +396,11 @@ HTML = r"""<!DOCTYPE html>
   .embedded .stat .v { font-size: 17px; }
   .embedded .spark { height: 28px; }
   .embedded .feed { max-height: 200px; }
+  .embedded .slot { padding: 5px 2px 4px; border-radius: 6px; }
+  .embedded .slot .nm { font-size: 10.5px; }
+  .embedded .slot .rr { font-size: 9px; }
+  .embedded .drow { gap: 4px; }
+  .embedded .drow + .drow { margin-top: 4px; }
   .embedded .note { font-size: 12px; }
   .tag-embed { font-size: 10px; color: var(--dim); border: 1px solid var(--line);
                border-radius: 4px; padding: 0 5px; font-weight: 400; }
@@ -339,6 +430,10 @@ HTML = r"""<!DOCTYPE html>
         <div class="stats" id="stats"></div>
         <svg class="spark" id="spark" viewBox="0 0 300 44" preserveAspectRatio="none" style="margin-top:12px"></svg>
         <div class="cap">等级曲线（最近 120 步）</div>
+      </div>
+      <div class="card" style="margin-bottom:14px">
+        <h2>花瓣（卡组）<span class="deckmeta" id="deckMeta"></span></h2>
+        <div id="deck"></div>
       </div>
       <div class="card" style="margin-bottom:14px">
         <h2>事件流</h2>
@@ -371,13 +466,15 @@ function fmtMs(ms) {
 }
 
 function statCards(r) {
+  const xp = (r.xpPct == null) ? "" : `<small> 本级 ${Math.round(r.xpPct * 100)}%</small>`;
+  const deck = r.deckChanges ? `<small> / 花瓣变 ${r.deckChanges}</small>` : "";
   const cells = [
     ["时长", fmtMs(r.elapsedMs)],
     ["步数", r.steps ?? "?"],
-    ["等级", (r.level ?? "?") + '<small> / 最高 ' + (r.bestLevel ?? "?") + '</small>'],
+    ["等级", (r.level ?? "?") + '<small> / 最高 ' + (r.bestLevel ?? "?") + '</small>' + xp],
     ["死亡", r.deaths + '<small> / 复活 ' + r.respawns + '</small>'],
     ["天赋", r.talents],
-    ["换装", r.loadout],
+    ["换装", r.loadout + deck],
   ];
   return cells.map(([k, v]) => `<div class="stat"><div class="k">${k}</div><div class="v">${v}</div></div>`).join("");
 }
@@ -403,6 +500,34 @@ function sparkline(levels) {
     `<text x="${w - pad}" y="${h - 2}" text-anchor="end" font-size="9" fill="currentColor" opacity=".55">${lo}</text>`;
 }
 
+function deckCard(deck, stale) {
+  const el = $("deck"), meta = $("deckMeta");
+  if (!deck || !deck.length) {
+    el.innerHTML = '<div class="empty" style="padding:12px 0">还没认出卡组（开局或刚换卡后会自动认一次）</div>';
+    meta.textContent = "";
+    return;
+  }
+  // 按 row 分行。⚠️ 不能"丢格子"：位置就是信息 —— 第 5 格认不出来时也要占着那一格，
+  // 否则整排往前挤一位，看起来就像换了卡。
+  const rows = [[], []];
+  deck.forEach((s) => { (rows[s.row] || rows[0]).push(s); });
+  el.innerHTML = rows.map((r, ri) => r.length
+    ? `<div class="drow${ri === 1 ? " small" : ""}">` + r.map((s) => {
+        const esc = (t) => String(t).replace(/&/g, "&amp;").replace(/</g, "&lt;");
+        const bg = /^#[0-9a-f]{6}$/i.test(s.bg || "") ? s.bg : "transparent";
+        return `<div class="slot${s.unknown ? " unknown" : ""}" title="第${s.row + 1}排 第${s.i + 1}格${s.icon ? " · 图标 " + s.icon : ""}">` +
+          `<div class="sw" style="background:${bg}"></div>` +
+          `<div class="nm">${esc(s.name || "？")}</div>` +
+          `<div class="rr">${esc(s.rarity || "")}</div></div>`;
+      }).join("") + `</div>`
+    : "").join("");
+  const unk = deck.filter((s) => s.unknown).length;
+  const bits = [];
+  if (stale) bits.push("上轮留档");
+  if (unk) bits.push(`待认 ${unk} 格`);
+  meta.textContent = bits.length ? "（" + bits.join(" · ") + "）" : "";
+}
+
 function render(s) {
   const st = s.status || {};
   $("dot").className = "dot " + (st.code || "");
@@ -422,6 +547,8 @@ function render(s) {
     sparkline(null);
     $("note").textContent = s.cmd ? "还没跑过。起一轮：" + s.cmd : "刚启动，还没有数据。";
   }
+
+  deckCard(s.deck, s.deckStale);
 
   if (s.shot) {
     if (s.shot.mtime !== lastShotMtime) {           // mtime 没变就不换图，省得闪
