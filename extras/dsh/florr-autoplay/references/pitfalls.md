@@ -37,6 +37,13 @@
   正是 `sidebar.sh` 的做法。
 - 要写自己的侧边栏 tab 才需要写插件（`ctx.betterSidebar.registerTab`）——
   只是"显示一个网页"用不着，白名单 + 内嵌浏览器就够了。
+- **地址栏能进 ≠ 数字能出来**：内嵌浏览器用**沙箱 iframe**（不给 `allow-same-origin`），
+  页面拿到 opaque origin，页内 `fetch('/api/state')` 变跨域 —— 没有
+  `Access-Control-Allow-Origin` 就被浏览器拦掉，页面出得来但数字全空。面板对所有响应
+  （含 `/shot`）都回了该头并答 `OPTIONS` 预检，**别删**。实测：把面板塞进
+  `sandbox="allow-scripts"`（无 `allow-same-origin`）的 iframe 里，数据照常填充才算过。
+- 侧边栏只有三成宽，面板检测到 `window.self !== window.top` 会自动切**紧凑单列版**；
+  桌面直接开 URL 仍是宽版，想手动看紧凑版加 `?preview=1`。
 
 ## 四、判断"在不在跑"
 

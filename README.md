@@ -130,6 +130,22 @@ bash ~/.dsh/skills/florr-autoplay/scripts/sidebar.sh
 自查有没有通：`POST /sidebar/api/browser.probe {"url":"http://127.0.0.1:8787/"}` →
 通过返回 `reachable`；没加白名单的其它本机端口会返回 `local addresses are not probed`。
 
+#### 侧边栏里的显示：沙箱 iframe + 紧凑版
+
+地址栏能进去 **≠** 数字能出来。内嵌浏览器把页面放进**沙箱 iframe**（不给
+`allow-same-origin`），页面因此拿到的是 opaque origin —— 页里那句 `fetch('/api/state')`
+就成了跨域请求，没有 `Access-Control-Allow-Origin` 会被浏览器直接拦掉：
+**页面出得来，数字全是空的**。面板服务对所有响应（含 `/shot`）都带了
+`Access-Control-Allow-Origin: *`，并答了 `OPTIONS` 预检，就是为了这一步。
+
+页面还会自己认场景：`window.self !== window.top`（被 iframe 嵌着）或带了 `?preview=1`
+就切**紧凑版** —— 单列、缩字号、压掉图表高度，标题旁挂一个「侧边栏预览」小标，
+页脚多一个「新窗口打开」。桌面浏览器直接开 `http://127.0.0.1:8787/` 仍是原来的宽版。
+
+> 验证办法（不用开 dsh）：造一个 `<iframe sandbox="allow-scripts" src="http://127.0.0.1:8787/">`
+> 的壳页面（sandbox 不给 `allow-same-origin`，逼出 opaque origin），用无头 Chrome 截图 ——
+> 能截到实时画面 + 填充好的时长/步数/等级/事件流，就说明这一步真通了。
+
 布局遵循 dsh 内置 skill 的约定（`SKILL.md` + `scripts/` + `references/`）。转发脚本
 只负责找到 `~/.workbuddy/skills/ego-game-daemon/scripts/` 里的真实现并透传参数 ——
 **单一实现**，不在 dsh 那边复制一份逻辑，免得两边漂移。

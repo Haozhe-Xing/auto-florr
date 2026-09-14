@@ -244,6 +244,8 @@ HTML = r"""<!DOCTYPE html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>挂机实时面板</title>
+<!-- 万一 iframe 的沙箱把脚本掐了（那就是 setIs 都跑不了），没有 JS 也别停在旧画面上 -->
+<noscript><meta http-equiv="refresh" content="5"></noscript>
 <style>
   :root {
     --bg: #f6f7f9; --card: #ffffff; --line: #e3e6ea; --text: #1b1f24;
@@ -295,6 +297,22 @@ HTML = r"""<!DOCTYPE html>
           font-size: 12.5px; margin-top: 12px; }
   .foot { margin-top: 14px; font-size: 11px; color: var(--dim); }
   .spark { width: 100%; height: 44px; display: block; }
+
+  /* ── 预览模式：被塞进侧边栏 iframe 时的紧凑版 ──
+     侧边栏只有三成宽，两列布局挤成一团，所以这里强制单列、缩字号、
+     压掉图表高度。桌面浏览器里打开仍然是原来的宽版。 */
+  .embedded body { padding: 10px; }
+  .embedded .wrap { max-width: none; }
+  .embedded h1 { font-size: 15px; }
+  .embedded .grid { grid-template-columns: 1fr; gap: 10px; }
+  .embedded .card { padding: 10px 12px; }
+  .embedded .stats { grid-template-columns: repeat(2, 1fr); gap: 8px; }
+  .embedded .stat .v { font-size: 17px; }
+  .embedded .spark { height: 28px; }
+  .embedded .feed { max-height: 200px; }
+  .embedded .note { font-size: 12px; }
+  .tag-embed { font-size: 10px; color: var(--dim); border: 1px solid var(--line);
+               border-radius: 4px; padding: 0 5px; font-weight: 400; }
 </style>
 </head>
 <body>
@@ -339,6 +357,13 @@ HTML = r"""<!DOCTYPE html>
 <script>
 const $ = (id) => document.getElementById(id);
 let lastShotMtime = 0;
+
+// 被 iframe 嵌着（侧边栏），或显式带了 ?preview=1 → 切紧凑版
+const q = new URLSearchParams(location.search);
+if (window.self !== window.top || q.has("preview")) {
+  document.documentElement.classList.add("embedded");
+  $("title").insertAdjacentHTML("afterend", '<span class="tag-embed">侧边栏预览</span>');
+}
 
 function fmtMs(ms) {
   const s = Math.round((ms || 0) / 1000);
@@ -423,9 +448,13 @@ function render(s) {
       (c.causes && c.causes.length ? "（" + c.causes.map(x => x[0] + " " + x[1]).join("、") + "）" : "")
     : "还没有累计数据";
 
-  $("foot").innerHTML = s.log
+  let foot = s.log
     ? `每 1.5 秒自动刷新 · 只读面板 · 日志 <code>${s.log}</code>`
     : "每 1.5 秒自动刷新 · 只读面板";
+  if (document.documentElement.classList.contains("embedded")) {
+    foot += ' · <a href="/" target="_blank" rel="noopener">新窗口打开</a>';
+  }
+  $("foot").innerHTML = foot;
 }
 
 async function tick() {
@@ -433,7 +462,9 @@ async function tick() {
     const r = await fetch("/api/state", { cache: "no-store" });
     render(await r.json());
   } catch (e) {
-    $("sub").textContent = "拿不到状态（面板服务还在吗？）";
+    // 在沙箱 iframe 里最常见的失败是跨域：ATS 头没带上时 r.json() 之前的 fetch 就抛了。
+    // 提示要能区分这两种情况，否则只会看到"面板服务还在吗"的误导。
+    $("sub").textContent = "拿不到状态 —— 跨域被拦（面板缺 CORS 头？）或面板服务没起来";
   }
 }
 tick();
@@ -452,8 +483,21 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        # 塞进 dsh 侧边栏时页面跑在**沙箱 iframe**里（opaque origin），里面那句
+        # fetch('/api/state') 就成了跨域请求 —— 没有这一头会被浏览器直接拦掉：
+        # 页面出得来、数字全是空的。加上它才能在侧边栏里正常预览。
+        self.send_header("Access-Control-Allow-Origin", "*")
         self.end_headers()
         self.wfile.write(body)
+
+    def do_OPTIONS(self):
+        # 简单 GET 不会预检，但保不齐以后加自定义头，顺手把预检答了
+        self.send_response(204)
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
 
     def do_GET(self):
         path = self.path.split("?")[0]
@@ -473,6 +517,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", "image/png")
             self.send_header("Content-Length", str(len(data)))
             self.send_header("Cache-Control", "no-store")
+            self.send_header("Access-Control-Allow-Origin", "*")   # 同 _send：给 iframe 用
             self.end_headers()
             self.wfile.write(data)
         else:

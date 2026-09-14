@@ -58,7 +58,10 @@ detached 进程的 pid 也不可靠），看日志 mtime 才准。
 
 要把它放进 **dsh 侧边栏**，用 dsh skill 里的 `scripts/sidebar.sh`（起面板 + 加白名单一条龙）。
 注意侧边栏的内嵌浏览器**默认拦掉一切本机地址**，必须加 `browserAllowedLoopback` 白名单，
-否则地址栏直接拒绝 `127.0.0.1`。
+否则地址栏直接拒绝 `127.0.0.1`。进了地址栏还有第二关：页面跑在**沙箱 iframe**里
+（opaque origin），页内 `fetch('/api/state')` 变跨域，靠面板回 `Access-Control-Allow-Origin`
+才拿得到数据 —— 所以 `/`、`/api/state`、`/shot` 都带了这个头，别删。页面检测到被 iframe
+嵌着（或带 `?preview=1`）会自动切**紧凑单列版**，桌面直接开 URL 仍是宽版。
 
 两个踩过的坑，写在脚本注释里：
 
