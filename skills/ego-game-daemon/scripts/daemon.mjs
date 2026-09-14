@@ -209,9 +209,15 @@ export async function runDaemon(cfg) {
     hygieneClosed: hygiene?.closedSpaces || [], hygieneKept: hygiene?.kept || [],
   });
 
+  let stepErrors = 0;      // 连续异常步数：无人值守时靠它区分"偶发一下"和"真的坏了"
+  let stepErrorTotal = 0;  // 累计异常步数（收尾 summary 里要看，判断这轮到底稳不稳）
   for (let i = 0; i < cfg.steps; i++) {
     if (Date.now() - t0 > cfg.maxMs) { stopReason = "time_cap"; break; }
     if (cfg.stopFile && (await core.exists(cfg.stopFile))) { stopReason = "stop_file"; break; }
+
+    // —— 每一步单独兜住：**无人值守长跑时，一次意外异常不该让整轮挂掉**。
+    //    记一条 step_error 继续跑；连续失败到上限才收手（否则就成了无限刷屏的假活）。
+    try {
 
     // 知识块按 knowledgeEveryMs 刷新一次（读经验库 + 聚合 + 攻略排序，不必每步重算）
     if (cfg.knowledge !== false && Date.now() - knowledgeAt >= knowledgeEveryMs) await refreshKnowledge();
@@ -588,7 +594,17 @@ export async function runDaemon(cfg) {
       await page.waitForTimeout(action.hold);
       await page.mouse.up();
     }
-    await page.waitForTimeout(cfg.intervalMs);
+      await page.waitForTimeout(cfg.intervalMs);
+      stepErrors = 0;   // 完整走完一步 → 连续失败计数清零
+    } catch (err) {
+      // 单步异常：绝不让它把整轮带走。可能是页面刚好在切场景、鼠标落在了不可点的地方、
+      // 或者浏览器短暂掉线 —— 这些歇一下就会自己好。
+      stepErrors += 1;
+      stepErrorTotal += 1;
+      await emit({ event: "step_error", i, consecutive: stepErrors, error: String(err?.message || err) });
+      if (stepErrors >= (cfg.stepErrorCap ?? 8)) { stopReason = "step_error_cap"; break; }
+      await page.waitForTimeout(cfg.stepErrorWaitMs ?? 3000).catch(() => {});
+    }
   }
 
   // 收尾：这一条命如果**没死**（时间到/用户叫停），也要记一笔 —— 否则只有"怎么死的"，
@@ -608,6 +624,7 @@ export async function runDaemon(cfg) {
     elapsedMs: Date.now() - t0, logPath, summaryPath, latestScreenshot: `${dir}/latest.png`,
     // 本轮成果
     deaths: run.deaths, respawns: run.respawns, antiIdle: run.antiIdle,
+    stepErrors: stepErrorTotal,   // 这轮一共踩了几次单步异常（0 = 全程顺畅）
     startLevel: run.startLevel, bestLevel: run.bestLevel, lastLevel: run.lastLevel,
     ingameSteps: run.ingameSteps, deathCauses: run.deathCauses, statsPath,
     talentsAllocated: talentsTotal,

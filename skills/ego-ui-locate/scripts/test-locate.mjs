@@ -490,7 +490,13 @@ const pick = (kw) => {
     return f ? path.join(RUNS, f.n) : null;
   } catch { return null; }
 };
-const bagShot = pick("-backpack.png");
+// ⚠️ 必须用**钉死的基准图**，不能"取最新一张截图"：
+//    对局里装备的花瓣不同，卡组横条能连出的块就是 3 / 4 / 5 个（实测三种都出现过），
+//    而下面的 SLOTS / BAG 是人工针对**某一张**图量的 ground truth。
+//    拿会变的截图去套固定答案 = 对局状态一变就误报 —— autopilot 连跑之后必现。
+const FIXTURE = new URL("../assets/fixture-backpack.png", import.meta.url);
+const hasFixture = fs.existsSync(FIXTURE);
+const bagShot = hasFixture ? FIXTURE : pick("-backpack.png");
 const gameShot = pick("-d25.png") || pick("-d24.png") || pick("-d23.png");
 
 if (!bagShot) {
@@ -502,11 +508,17 @@ if (!bagShot) {
   // 标准答案：人工实测的卡组槽位
   const SLOTS = [[795, 723], [875, 723], [955, 723], [1034, 723], [1114, 723]];
   const gLo = gridFromRegion(img, [700, 660, 1200, 790], 5);
-  check("卡组横条里找出 5 个槽位", gLo.ok && gLo.items.length === 5,
-    JSON.stringify({ ok: gLo.ok, n: gLo.items?.length, why: gLo.why }));
-  if (gLo.items?.length === 5) {
-    const errs = gLo.items.map((it, i) => Math.round(dist([it.cx, it.cy], SLOTS[i])));
-    check("5 个槽位的位置都对准（误差 ≤ 6px）", Math.max(...errs) <= 6, JSON.stringify(errs));
+  if (hasFixture) {
+    check("卡组横条里找出 5 个槽位", gLo.ok && gLo.items.length === 5,
+      JSON.stringify({ ok: gLo.ok, n: gLo.items?.length, why: gLo.why }));
+    if (gLo.items?.length === 5) {
+      const errs = gLo.items.map((it, i) => Math.round(dist([it.cx, it.cy], SLOTS[i])));
+      check("5 个槽位的位置都对准（误差 ≤ 6px）", Math.max(...errs) <= 6, JSON.stringify(errs));
+    }
+  } else {
+    console.log("  · 没有钉死的基准图 → 用最新截图做宽松校验（槽位数随装备变化）");
+    check("卡组横条里能找出槽位（宽松：≥3）", gLo.items.length >= 3,
+      JSON.stringify({ n: gLo.items?.length }));
   }
 
   // 标准答案：人工实测的背包装花瓣格子（第一行 5 个 + 第二行 2 个）
