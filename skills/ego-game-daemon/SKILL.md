@@ -56,6 +56,10 @@ detached 进程的 pid 也不可靠），看日志 mtime 才准。
 
 **只读**：不提供开停按钮 —— 手滑掐掉挂机的代价太大，要停用 `stop-daemon.sh`。
 
+要把它放进 **dsh 侧边栏**，用 dsh skill 里的 `scripts/sidebar.sh`（起面板 + 加白名单一条龙）。
+注意侧边栏的内嵌浏览器**默认拦掉一切本机地址**，必须加 `browserAllowedLoopback` 白名单，
+否则地址栏直接拒绝 `127.0.0.1`。
+
 两个踩过的坑，写在脚本注释里：
 
 1. 脱离进程组必须 `setsid`（`start_new_session=True`）。光 `nohup ... &` 会被外层

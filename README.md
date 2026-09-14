@@ -107,6 +107,21 @@ bash extras/dsh/install.sh --uninstall # 卸
 装完 **dsh 不用重启** —— 它从 `~/.dsh/skills/<name>/SKILL.md` 发现 skill，热加载。
 之后在 dsh 里直接说「打开挂机面板」「挂机跑到哪了」就行。
 
+### 放进 dsh 侧边栏
+
+```bash
+bash ~/.dsh/skills/florr-autoplay/scripts/sidebar.sh
+```
+
+一步做完两件事：起面板 + 把 `127.0.0.1:8787` 写进侧边栏的回环地址白名单，
+然后右侧栏 → 🌐 浏览器 tab → 地址栏输入 `http://127.0.0.1:8787/`。
+
+**白名单那步不能省**：`dsh-better-sidebar` 的内嵌浏览器默认拦掉**一切本机地址**，
+地址栏会直接拒绝 `localhost` / `127.0.0.1`。它的 `browserAllowedLoopback` 就是白名单
+（默认空）。`sidebar.sh` 按 `id` 把这个配置**合并**到已有的 `web-ui-better-sidebar`
+条目上 —— 不能复制一份挂载，那会让 `/sidebar/api` 注册两次、整个插件树启动失败。
+改动即时生效（profile 的 `patchReload` 是 live），改前自动留 `.bak-<时间戳>` 备份。
+
 布局遵循 dsh 内置 skill 的约定（`SKILL.md` + `scripts/` + `references/`）。转发脚本
 只负责找到 `~/.workbuddy/skills/ego-game-daemon/scripts/` 里的真实现并透传参数 ——
 **单一实现**，不在 dsh 那边复制一份逻辑，免得两边漂移。

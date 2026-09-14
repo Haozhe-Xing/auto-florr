@@ -77,7 +77,15 @@ chmod +x "$DST"/scripts/*.sh
 
 echo
 check || { echo; echo "安装没走干净，看上面的 ❌" >&2; exit 1; }
+
+# 侧边栏白名单：不加这条，面板在 dsh 侧边栏里打不开
 echo
-echo "装好了。dsh 不用重启（skill 是热加载的）。"
-echo "试试在 dsh 里说：打开挂机面板"
-echo "  或直接跑： bash $DST/scripts/dashboard.sh"
+python3 "${DST}/scripts/_allow_loopback.py" 8787 2>/dev/null \
+  || echo "⚠️  没能改侧边栏白名单（profile 不是 web？可手动设置：设置页 → 侧边卡片 → 浏览器 → 允许访问的本机地址）"
+
+echo
+echo "装好了。dsh 不用重启（skill 热加载；profile 的 patchReload 是 live，白名单也即时生效）。"
+echo
+echo "放进 dsh 侧边栏："
+echo "  bash $DST/scripts/sidebar.sh"
+echo "然后右侧栏 → 🌐 浏览器 tab → 地址栏输入 http://127.0.0.1:8787/"

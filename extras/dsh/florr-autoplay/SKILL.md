@@ -14,6 +14,7 @@ whenToUse: 用户问"挂机跑到哪了/还在跑吗/几级了/怎么死的/起�
 |---|---|---|
 | 只问一句"跑到哪了 / 几级了" | `scripts/progress.sh` | 终端一屏，**一次性** |
 | **要个界面 / 想一直盯着 / 实时** | `scripts/dashboard.sh` | **实时面板**（浏览器，1.5 秒自刷新） |
+| **放到 dsh 侧边栏里** | `scripts/sidebar.sh` | 起面板 + 加侧边栏白名单，一步到位 |
 | 这号一共打了多久、死于谁 | `scripts/stats.sh` | **累计**战绩（跨轮） |
 | 这一轮是不是白干了 | `scripts/diag.sh` | 单轮**体检**（专抓静默失败） |
 | 挂一整晚 | `scripts/autopilot.sh florr.io --total 480` | 无人值守循环（崩了卡死自动再起） |
@@ -26,6 +27,20 @@ whenToUse: 用户问"挂机跑到哪了/还在跑吗/几级了/怎么死的/起�
 `dashboard.sh` 是幂等的：已在跑就只打印地址。它会带上实时的游戏画面、状态灯、
 本轮时长步数等级死亡、天赋换装、等级曲线、最近 30 条事件流、跨轮累计。**只读** ——
 没有开停按钮，要停用 `stop-daemon.sh`。
+
+## 放进 dsh 侧边栏
+
+```bash
+scripts/sidebar.sh            # 幂等：起面板 + 加白名单，然后打印地址
+```
+
+它会往 `~/.dsh/profiles/web/cordis.patch.yml` 的 `web-ui-better-sidebar` 条目里
+写 `browserAllowedLoopback: "127.0.0.1:8787"` —— **这一步不能省**：侧边栏的内嵌浏览器
+默认拦掉一切本机地址，不加白名单地址栏会直接拒绝 localhost / 127.0.0.1。
+改完即时生效（profile 的 `patchReload` 是 live），不用重启 dsh。
+
+之后：右侧栏 → 🌐 浏览器 tab → 地址栏输入 `http://127.0.0.1:8787/`。
+`.bak-<时间戳>` 备份会自动留一份。
 
 ## 起停
 
