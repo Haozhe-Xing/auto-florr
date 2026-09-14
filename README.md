@@ -120,7 +120,15 @@ bash ~/.dsh/skills/florr-autoplay/scripts/sidebar.sh
 地址栏会直接拒绝 `localhost` / `127.0.0.1`。它的 `browserAllowedLoopback` 就是白名单
 （默认空）。`sidebar.sh` 按 `id` 把这个配置**合并**到已有的 `web-ui-better-sidebar`
 条目上 —— 不能复制一份挂载，那会让 `/sidebar/api` 注册两次、整个插件树启动失败。
-改动即时生效（profile 的 `patchReload` 是 live），改前自动留 `.bak-<时间戳>` 备份。
+改动前自动留 `.bak-<时间戳>` 备份。
+
+⚠️ **配置文件管下次重启，API 管当下。** 实测改完 `cordis.patch.yml`，正在跑的 dsh 里
+`settings.get` 读回来白名单还是空的（`patchReload: live` 不是这个意思）—— 所以
+`sidebar.sh` 还会打一次 `settings.update` API 让当前会话立刻生效。两边都写，才既
+立即能用、重启后也还在。
+
+自查有没有通：`POST /sidebar/api/browser.probe {"url":"http://127.0.0.1:8787/"}` →
+通过返回 `reachable`；没加白名单的其它本机端口会返回 `local addresses are not probed`。
 
 布局遵循 dsh 内置 skill 的约定（`SKILL.md` + `scripts/` + `references/`）。转发脚本
 只负责找到 `~/.workbuddy/skills/ego-game-daemon/scripts/` 里的真实现并透传参数 ——

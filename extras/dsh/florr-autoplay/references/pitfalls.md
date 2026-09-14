@@ -24,8 +24,14 @@
 ## 三、放进侧边栏时
 
 - **侧边栏浏览器默认拦掉所有本机地址**（`localhost` / `127.0.0.1`），地址栏会直接拒绝
-  —— 这不是面板的问题，是 `dsh-better-sidebar` 的安全策略。用 `scripts/sidebar.sh`
-  加白名单（`browserAllowedLoopback`）即可，沙箱隔离仍然生效。
+  —— 这不是面板的问题，是 `dsh-better-sidebar` 的安全策略，靠 `browserAllowedLoopback`
+  白名单放行。用 `scripts/sidebar.sh` 加白名单，沙箱隔离仍然生效。
+- **改了 `cordis.patch.yml` 并不会进到正在跑的 dsh 里。** 实测文件改完、跑
+  `settings.get` 读回来白名单仍是空的 —— `patchReload: live` 说的不是这回事。
+  要么打 `settings.update` API（`sidebar.sh` 已做），要么重启 dsh。
+- 想自查有没有通：`POST /sidebar/api/browser.probe {"url":"http://127.0.0.1:8787/"}`
+  → 通过返回 `reachable`，没加白名单的本机端口返回 `local addresses are not probed`。
+  token 从 `~/.dsh/dsh.stdout.log` 里那行 `dsh web: http://...?token=...` 取。**请求要绕过代理。**
 - **别手动复制插件去挂载侧边栏**：重复挂载会让 `/sidebar/api` 注册两次，整个插件树
   启动失败。要覆盖配置就按 `id` 合并（`- id: web-ui-better-sidebar` + `config:`），
   正是 `sidebar.sh` 的做法。

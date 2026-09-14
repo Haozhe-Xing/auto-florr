@@ -34,10 +34,15 @@ whenToUse: 用户问"挂机跑到哪了/还在跑吗/几级了/怎么死的/起�
 scripts/sidebar.sh            # 幂等：起面板 + 加白名单，然后打印地址
 ```
 
-它会往 `~/.dsh/profiles/web/cordis.patch.yml` 的 `web-ui-better-sidebar` 条目里
-写 `browserAllowedLoopback: "127.0.0.1:8787"` —— **这一步不能省**：侧边栏的内嵌浏览器
-默认拦掉一切本机地址，不加白名单地址栏会直接拒绝 localhost / 127.0.0.1。
-改完即时生效（profile 的 `patchReload` 是 live），不用重启 dsh。
+它会做两件事，**两件都要**：往 `~/.dsh/profiles/web/cordis.patch.yml` 的
+`web-ui-better-sidebar` 条目写 `browserAllowedLoopback: "127.0.0.1:8787"`
+（这是 `dsh-better-sidebar` 的回环白名单，默认拦掉一切本机地址），
+并且打一次 `settings.update` API 让**当前跑着的** dsh 立刻生效。
+
+⚠️ **只改配置文件是不够的**：实测文件改完，运行中的进程 `settings.get` 读回来
+仍是空的 —— `patchReload: live` 管的不是这个。所以必须打 API（脚本已经做了）。
+验证手段：`sidebar/api/browser.probe` 对 `http://127.0.0.1:8787/` 返回可达，
+而对没加白名单的其它本机端口返回 `local addresses are not probed`。
 
 之后：右侧栏 → 🌐 浏览器 tab → 地址栏输入 `http://127.0.0.1:8787/`。
 `.bak-<时间戳>` 备份会自动留一份。
