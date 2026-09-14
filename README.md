@@ -207,7 +207,7 @@ stats.sh florr.io --html r.html  # 另出一份 HTML 报表
 
 已实测：`florr.io` —— 单会话下**秒进游戏**，可移动、可攻击，Guest #6608 达到 2 级。
 
-## 知识体系：自己的实战经验 + 外部攻略
+## 知识体系：实战战果 + 避坑记忆 + 外部攻略
 
 挂机不只是"打"，还会**记住打的结果**，再把结论用回下一局。
 
@@ -217,9 +217,16 @@ stats.sh florr.io --html r.html  # 另出一份 HTML 报表
 所以每死一条命自动记一条（等级区间 / 存活时长 / 死因），每次升级记一条（升到几级花了多久），
 跑满时间没死的那条命也记一笔（否则经验库只剩负面样本，策略会越学越怂）。
 
+**还有一层"避坑记忆"（`mistakes.jsonl`）**：上面那套只记**战果**，记不住"我试过什么、没成"，
+于是每一轮都重新踩同样的坑。它单独记三类：**点不动的界面位置**（死按钮 / 挡不住的浮层）、
+**误判而重开**（尤其把 loading 当 menu，对着还没画出来的按钮连点）、**原地不动被强制改向**。
+这些聚合成"**别再做 X**"注进每步决策；开局的死点还会预置进 `inertClicks`，**下一轮不再重试**。
+死点做距离聚类（避免同一按钮刷出一长串），且只取最近 30 天（游戏改版后旧死点可能已能点）。
+
 ```bash
-kb.sh florr.io                 # 总览：战绩 + 提炼出的结论 + 攻略清单
-kb.sh florr.io lessons         # 只看结论
+kb.sh florr.io                 # 总览：战绩 + 结论 + 避坑记忆 + 攻略清单
+kb.sh florr.io lessons         # 只看战果结论
+kb.sh florr.io mistakes        # 只看"踩过哪些坑、提炼出哪些别再犯"
 kb.sh florr.io block           # 打印**实际注入提示词**的那段（排障必看）
 kb.sh florr.io add-guide "标题" 文件.md "来源URL"
 kb.sh florr.io note "人工纠正一句话"
@@ -236,7 +243,7 @@ kb.sh florr.io note "人工纠正一句话"
 **死亡时长原来算的是"距本轮运行起点"**，一局多死时第 2 条起全部虚高，已改为每条命独立计时。
 
 ```bash
-node skills/ego-game-daemon/scripts/test-knowledge.mjs   # 33 项，纯 Node，不需要浏览器
+node skills/ego-game-daemon/scripts/test-knowledge.mjs   # 49 项，纯 Node，不需要浏览器
 ```
 
 ## 策略状态机：知道基线 ≠ 会改打法

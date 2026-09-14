@@ -111,6 +111,51 @@ const removed = await kn.prune("t", 10);
 check("裁剪丢掉了多余记录", removed === 20, `got ${removed}`);
 check("裁剪后剩 10 条", (await kn.loadRecords("t")).length === 10);
 
+console.log("[9] 避坑记忆：死点聚类 / 提示 / 落盘回读");
+// 纯函数：同一个按钮被点两次（坐标差一两像素）必须聚成一簇，不能刷出两条提示
+const mkRows = [
+  { kind: "inert", fx: 0.40, fy: 0.20, tries: 2, ts: "2026-09-10T00:00:00Z" },
+  { kind: "inert", fx: 0.41, fy: 0.205, tries: 3, ts: "2026-09-11T00:00:00Z" },
+  { kind: "inert", fx: 0.80, fy: 0.90, tries: 2, ts: "2026-09-11T00:00:00Z" },
+  { kind: "stall", streak: 2, ts: "2026-09-11T00:00:00Z" },
+  { kind: "stall", streak: 2, ts: "2026-09-11T00:00:00Z" },
+  { kind: "stall", streak: 2, ts: "2026-09-11T00:00:00Z" },
+  { kind: "restart", reason: "menu", ts: "2026-09-11T00:00:00Z" },
+  { kind: "restart", reason: "menu", ts: "2026-09-11T00:00:00Z" },
+  { kind: "restart", reason: "loading_timeout", ts: "2026-09-11T00:00:00Z" },
+];
+const sm = kn.summarizeMistakes(mkRows);
+check("死点聚成 2 簇", sm.deadSpots.length === 2, JSON.stringify(sm.deadSpots));
+check("同一点两次 → n=2 排第一", sm.deadSpots[0]?.n === 2, JSON.stringify(sm.deadSpots[0]));
+check("该簇 tries 取最大值 3", sm.deadSpots[0]?.tries === 3, JSON.stringify(sm.deadSpots[0]));
+check("聚类中心被拉回重心（≈0.405）", Math.abs((sm.deadSpots[0]?.fx ?? 0) - 0.405) < 1e-6, `got ${sm.deadSpots[0]?.fx}`);
+check("stall 计 3", sm.stall === 3, `got ${sm.stall}`);
+check("restart 计 3 且 menu 2 次", sm.restarts === 3 && sm.restartByReason.menu === 2, JSON.stringify(sm.restartByReason));
+
+const hints = kn.deriveAvoidHints(sm);
+const htext = hints.map((h) => h.text).join("\n");
+check("有“死点别再点”提示", htext.includes("反复点过都没反应"), htext);
+check("死点提示带了坐标", htext.includes("约("), htext);
+check("有“误判重开”提示", htext.includes("菜单上连点") || htext.includes("重开"), htext);
+check("有“原地不动”提示", htext.includes("原地不动"), htext);
+
+const none = kn.deriveAvoidHints(kn.summarizeMistakes([{ kind: "restart", reason: "menu" }]));
+check("只重开 1 次时样本不足、不提示", none.length === 0, JSON.stringify(none));
+
+// 落盘 + 回读（复用 [8] 的临时目录）
+await kn.recordInert("m", { fx: 0.4, fy: 0.2, tries: 2 });
+await kn.recordInert("m", { fx: 0.42, fy: 0.2, tries: 2 });
+await kn.recordStall("m", { streak: 2 });
+await kn.recordRestart("m", { screen: "menu", reason: "menu" });
+const mrows = await kn.loadMistakes("m");
+check("写入 4 条坑记录", mrows.length === 4, `got ${mrows.length}`);
+const deadSpots = await kn.loadDeadSpots("m");
+check("loadDeadSpots 聚类后只回 1 个死点", deadSpots.length === 1, JSON.stringify(deadSpots));
+check("死点是相对坐标（0..1）", deadSpots[0][0] > 0 && deadSpots[0][0] < 1, JSON.stringify(deadSpots[0]));
+const abl = await kn.buildAvoidBlock("m");
+check("buildAvoidBlock 产出可注入的文本", abl.includes("避免重复试错"), abl);
+check("提示块里带上了死点结论", abl.includes("没反应"), abl);
+
 await fs.rm(tmp, { recursive: true, force: true });
 
 console.log(`\n${fail === 0 ? "全部通过" : "有失败"}：${pass} passed, ${fail} failed`);

@@ -30,6 +30,9 @@ const RUNS = process.env.EGO_RUNS_DIR || path.join(os.homedir(), ".workbuddy", "
 export const gameDir = (game) => path.join(RUNS, String(game));
 export const expPath = (game) => path.join(gameDir(game), "experience.jsonl");
 export const guideDir = (game) => path.join(gameDir(game), "guides");
+// "踩过的坑"单独存一个文件：experience.jsonl 是"战果"口径（summarize/prune 都按命来算），
+// 混进去会被 prune 的 2000 条上限挤掉，也会让 summarize 的统计口径变脏。
+export const mistakePath = (game) => path.join(gameDir(game), "mistakes.jsonl");
 
 async function ensureDir(p) {
   await fsp.mkdir(p, { recursive: true });
@@ -345,6 +348,209 @@ export function keywordsFor(game, def) {
   return [...bag].filter((k) => !stop.has(k)).slice(0, 40);
 }
 
+// ---------------------------------------------------------------- 避坑记忆（避免重复试错）
+//
+// 为什么单开一层
+// --------------
+// 上面那套只记"战果"（活多久、死于谁），**记不住"我试过什么、失败了"**。于是每一轮
+// 都从零开始踩同样的坑，最典型的三类：
+//   ① 某个浮层按钮明明点不动（实测 florr.io 教程『继续』39×19px，点正中心也没反应），
+//      daemon 里虽然记了 inertClicks，但**只活在内存里**，进程一退就忘，下一轮接着试；
+//   ② 把 loading 谎报成 menu，对着没画出来的「开始」按钮连点，白等一整轮再重开；
+//   ③ 反复把 aim 停在中心原地不动，被 anti_idle 强制改向了一遍又一遍。
+// 这些都不是"战果"能表达的，所以单独记成一个 append-only 的 mistakes.jsonl，
+// 再把它们提炼成**能直接照做的"别再做 X"**，注进每步决策。
+//
+// 三类记录：
+//   inert   { fx, fy, tries, screen }  —— 点过确认没反应的界面位置（死按钮/挡不住的浮层）
+//   stall   { streak, screen }         —— 因为原地不动被强制改向
+//   restart { screen, reason }         —— 因为判断错而整页重开
+
+async function appendMistake(game, rec) {
+  try {
+    await ensureDir(gameDir(game));
+    await fsp.appendFile(mistakePath(game), JSON.stringify(rec) + "\n");
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** 记一个"点不动的界面位置"。坐标是**相对坐标**（0..1），和 ui-cache 一样与分辨率无关。 */
+export function recordInert(game, { fx, fy, tries = 1, screen = null, runId = null } = {}) {
+  if (!Number.isFinite(fx) || !Number.isFinite(fy)) return Promise.resolve(false);
+  return appendMistake(game, {
+    kind: "inert", ts: new Date().toISOString(), runId,
+    fx: Number(Number(fx).toFixed(4)), fy: Number(Number(fy).toFixed(4)),
+    tries: Number(tries) || 1, screen: screen || null,
+  });
+}
+
+/** 记一次"原地不动被强制改向"。 */
+export function recordStall(game, { streak = 0, screen = null, runId = null } = {}) {
+  return appendMistake(game, {
+    kind: "stall", ts: new Date().toISOString(), runId,
+    streak: Number(streak) || 0, screen: screen || null,
+  });
+}
+
+/** 记一次"判断错 → 整页重开"。reason 用稳定短码（loading_timeout / menu / dead）。 */
+export function recordRestart(game, { screen = null, reason = null, runId = null } = {}) {
+  return appendMistake(game, {
+    kind: "restart", ts: new Date().toISOString(), runId,
+    screen: screen || null, reason: reason || null,
+  });
+}
+
+export async function loadMistakes(game, { max = 3000 } = {}) {
+  try {
+    const txt = await fsp.readFile(mistakePath(game), "utf8");
+    const out = [];
+    for (const line of txt.split("\n")) {
+      const s = line.trim();
+      if (!s) continue;
+      try { out.push(JSON.parse(s)); } catch { /* 坏行跳过，不能因一行坏掉丢掉全部 */ }
+    }
+    return out.slice(-max);
+  } catch {
+    return [];
+  }
+}
+
+/** 只保留最近 max 条，防止无限膨胀（同 prune）。 */
+export async function pruneMistakes(game, max = 3000) {
+  try {
+    const rows = await loadMistakes(game, { max: Infinity });
+    if (rows.length <= max) return 0;
+    const keep = rows.slice(-max);
+    await fsp.writeFile(mistakePath(game), keep.map((r) => JSON.stringify(r)).join("\n") + "\n");
+    return rows.length - keep.length;
+  } catch {
+    return 0;
+  }
+}
+
+/**
+ * 把"踩过的坑"聚合出来。**纯函数**（除了取 now），可单测。
+ *
+ * 死点要做**聚类**：同一个按钮被点爆几次会写出好几条 inert，坐标每次差一两像素；
+ * 不聚类就会在同一位置刷出一长串重复提示，既占提示词又没法读。
+ *
+ * @param opts.clusterEps 相对坐标下"算同一个点"的半径（默认 0.03 = 3% 屏宽）
+ * @param opts.maxAgeMs   只看最近这么久内的记录（默认不限，传了就忽略过期的 —— 游戏更新后
+ *                        旧死点可能已经能点了，不能让陈年记录永久封死一个坐标）
+ */
+export function summarizeMistakes(rows = [], opts = {}) {
+  const clusterEps = opts.clusterEps ?? 0.03;
+  const maxAgeMs = opts.maxAgeMs ?? null;
+  const nowMs = opts.nowMs ?? Date.now();
+  const fresh = (r) => {
+    if (maxAgeMs == null) return true;
+    const t = Date.parse(r?.ts || "");
+    return Number.isFinite(t) ? nowMs - t <= maxAgeMs : true;
+  };
+
+  const deadSpots = [];
+  let stall = 0;
+  let restarts = 0;
+  const restartByReason = {};
+
+  for (const r of rows) {
+    if (!r || !fresh(r)) continue;
+    if (r.kind === "inert") {
+      if (!Number.isFinite(r.fx) || !Number.isFinite(r.fy)) continue;
+      let s = deadSpots.find((p) => Math.hypot(p.fx - r.fx, p.fy - r.fy) <= clusterEps);
+      if (!s) { s = { fx: r.fx, fy: r.fy, n: 0, tries: 0, lastTs: r.ts || null }; deadSpots.push(s); }
+      s.n += 1;
+      s.tries = Math.max(s.tries, Number(r.tries) || 1);
+      // 用增量均值把聚类中心拉回重心，避免第一条样本把整簇拽偏
+      s.fx += (r.fx - s.fx) / s.n;
+      s.fy += (r.fy - s.fy) / s.n;
+      if ((r.ts || "") > (s.lastTs || "")) s.lastTs = r.ts;
+    } else if (r.kind === "stall") {
+      stall += 1;
+    } else if (r.kind === "restart") {
+      restarts += 1;
+      const k = r.reason || r.screen || "未知";
+      restartByReason[k] = (restartByReason[k] || 0) + 1;
+    }
+  }
+
+  deadSpots.sort((a, b) => b.n - a.n || b.tries - a.tries || String(b.lastTs).localeCompare(String(a.lastTs)));
+  return { deadSpots, stall, restarts, restartByReason, total: rows.length };
+}
+
+const REASON_LABEL = {
+  loading_timeout: "把还在连接/加载的画面当成能操作（对着没出现的按钮白点）",
+  // 注意别在内层再用「」：外层模板已经是「${label}」，套两层会读成病句
+  menu: "在菜单上连点『开始』却毫无进展（按钮其实还没画出来，本该报 loading）",
+  dead: "死亡页找不到能点的『继续』",
+};
+
+/**
+ * 把聚合结果翻成"别再做 X"。纯函数。
+ * 和 deriveLessons 同一条规矩：**样本不够就不说**，只说能指导行动的话。
+ */
+export function deriveAvoidHints(sm, opts = {}) {
+  const maxSpots = opts.maxSpots ?? 3;
+  const out = [];
+  if (!sm) return out;
+
+  const spots = (sm.deadSpots || []).slice(0, maxSpots);
+  if (spots.length) {
+    // 给出相对坐标只作"位置感"，真正要传的是"别再点它"这个决定
+    const list = spots.map((s) => `约(${s.fx.toFixed(2)},${s.fy.toFixed(2)})`).join("、");
+    out.push({
+      text: `这些界面位置你**反复点过都没反应**（死按钮或挡不住的浮层）：${list}。`
+        + `别再对着它们点、也别指望点掉它就能继续 —— 换别处点，或直接重开。`,
+      confidence: "high",
+    });
+  }
+
+  const rr = Object.entries(sm.restartByReason || {}).sort((a, b) => b[1] - a[1]);
+  if (rr.length && sm.restarts >= 2) {
+    const [reason, n] = rr[0];
+    const label = REASON_LABEL[reason] || reason;
+    out.push({
+      text: `你已经因为「${label}」重开了 ${n} 次（累计 ${sm.restarts} 次）—— 这是你最常重复的一个错：`
+        + `遇到看不清是 menu 还是 loading 时，**宁可先如实报 loading 等一等**，也不要对着不存在的按钮连点。`,
+      confidence: n >= 2 ? "high" : "medium",
+    });
+  }
+
+  if (sm.stall >= 3) {
+    out.push({
+      text: `你已经 ${sm.stall} 次因为**原地不动**被系统强制改向（aim 停在中心）。`
+        + `只要画面里还有能打的敌人或没走过的方向，就不要让 aim 落在中心。`,
+      confidence: "high",
+    });
+  }
+
+  return out;
+}
+
+/** 生成"避免重复试错"提示块；没有可说的就返回 ""（不要把空块塞进提示词）。 */
+export async function buildAvoidBlock(game, opts = {}) {
+  const rows = await loadMistakes(game);
+  const sm = summarizeMistakes(rows, opts);
+  const hints = deriveAvoidHints(sm, opts);
+  if (!hints.length) return "";
+  const L = ["【避免重复试错（你自己踩过的坑，别再犯）】"];
+  for (const h of hints) L.push(`- ${h.text}`);
+  return L.join("\n");
+}
+
+/**
+ * 给 daemon 用：上一轮/以前学到的"死按钮"位置，直接预置进 inertClicks。
+ * 默认只取最近 30 天的记录 —— 太老的可能是游戏改版前的位置，封死它反而会误伤。
+ */
+export async function loadDeadSpots(game, opts = {}) {
+  const maxAgeMs = opts.maxAgeMs ?? 30 * 24 * 3600 * 1000;
+  const rows = await loadMistakes(game);
+  const sm = summarizeMistakes(rows, { ...opts, maxAgeMs });
+  return sm.deadSpots.map((s) => [s.fx, s.fy]);
+}
+
 // ---------------------------------------------------------------- 组装提示词块
 
 /** 只取聚合结果（策略层要用它算"停滞基线"，但不需要拼提示词文本）。 */
@@ -370,8 +576,10 @@ export async function buildKnowledgeBlock(game, opts = {}) {
 
   // 策略成效：让"该用哪种打法"这件事也能从实战里纠正，而不是只靠写死的规则
   const effLine = describeEffectiveness(strategyEffectiveness(records));
+  // 避坑记忆：独立于"战果"，记的是"我试过什么、失败了"（死按钮 / 误判重开 / 原地不动）
+  const avoid = await buildAvoidBlock(game, opts);
 
-  if (!lessons.length && !guides.length && !notes.length && !effLine) return "";
+  if (!lessons.length && !guides.length && !notes.length && !effLine && !avoid) return "";
 
   const L = [];
   L.push("【你自己的实战经验（优先）】");
@@ -382,6 +590,12 @@ export async function buildKnowledgeBlock(game, opts = {}) {
   }
   if (effLine) L.push(`- ${effLine}`);
   for (const n of notes) L.push(`- （人工经验）${n.text}`);
+
+  // 避坑块自己带小标题，和"战果结论"并列 —— 它是最该被立刻执行的一类经验
+  if (avoid) {
+    L.push("");
+    L.push(avoid);
+  }
 
   if (guides.length) {
     L.push("");

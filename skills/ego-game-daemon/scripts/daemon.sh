@@ -10,6 +10,8 @@ SKILLS_ROOT="$(cd "$SELF_DIR/../.." && pwd)"
 CORE="$SKILLS_ROOT/ego-browser-core"
 CLI="${HOME}/.local/bin/ego-browser"
 RUNS="${HOME}/.workbuddy/ego-game-runs"
+NODE="$(command -v node || true)"
+[ -z "$NODE" ] && NODE=/Users/claw/.workbuddy/binaries/node/versions/22.22.2-3/bin/node
 
 GAME=""
 STEPS=100000
@@ -26,6 +28,7 @@ TALENT_EVERY=""
 LOADOUT="off"
 LOADOUT_EVERY=""
 FORCE=false
+GUIDES=""
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -42,6 +45,7 @@ while [ $# -gt 0 ]; do
     --talent-every) TALENT_EVERY="$2"; shift 2 ;;
     --loadout) LOADOUT="$2"; shift 2 ;;
     --loadout-every) LOADOUT_EVERY="$2"; shift 2 ;;
+    --guides) GUIDES=on; shift ;;
     -h|--help)
       echo "usage: daemon.sh <game> [--minutes M] [--steps N] [--model M] [--provider P] [--api URL]"
       echo "                  [--interval MS] [--loading-wait MS] [--loading-restart-after N]"
@@ -80,6 +84,12 @@ fi
 q() { printf '"%s"' "$(printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g')"; }
 
 "$CORE/scripts/ego-up.sh" || exit 1
+
+# 可选：开局前联网查攻略，刷新知识库 guides/
+if [ "$GUIDES" = on ]; then
+  echo "[daemon] 联网查攻略中…"
+  "$NODE" "$SELF_DIR/guides.mjs" "$GAME" || echo "[daemon] 攻略刷新失败（不影响主循环）"
+fi
 
 mkdir -p "$RUNS"
 TMP="$(mktemp "${TMPDIR:-/tmp}/ego-daemon.XXXXXX")"

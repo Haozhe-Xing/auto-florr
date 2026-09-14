@@ -369,11 +369,12 @@ node ~/.workbuddy/skills/ego-game-daemon/scripts/test-loadout.mjs   # 100 项，
 `games.json` 里的 `policy` 是**手写的静态策略**，对所有局面说同样的话。它不知道你现在几级、
 能撑多久、在哪个等级段最容易被谁打死 —— 而这些恰恰是"该换打法了"的信号。所以加了 `knowledge.mjs`。
 
-**两个数据源，优先级不同：只有打出来的数据最可信，攻略只是补充。**
+**三个数据源，优先级不同：自己打出来的最可信，攻略只是补充。**
 
 | 来源 | 存放 | 可信度 |
 |---|---|---|
-| 自己打的经验 | `~/.workbuddy/ego-game-runs/<game>/experience.jsonl` | 最高（是你自己的实测） |
+| 自己的实战"战果" | `~/.workbuddy/ego-game-runs/<game>/experience.jsonl` | 最高（你自己的实测） |
+| 自己的实战"坑" | `~/.workbuddy/ego-game-runs/<game>/mistakes.jsonl` | 最高（死按钮 / 误判重开 / 原地不动） |
 | 外部攻略 | `~/.workbuddy/ego-game-runs/<game>/guides/*.md` | 补充（给人类写的，没有你的上下文） |
 
 每死一条命自动写一条记录（等级区间 / 存活时长 / 死因），每次升级写一条（升到几级花多久）；
@@ -381,10 +382,29 @@ node ~/.workbuddy/skills/ego-game-daemon/scripts/test-loadout.mjs   # 100 项，
 
 聚合出三类结论注入每步决策：**存活基线**（死之前能撑多久）、**按等级段的死因**、**升级速度基线**。
 
+### 避坑记忆：把"我试过、失败了"也记下来（**避免重复试错**）
+
+`experience.jsonl` 只记**战果**（活多久、死于谁），**记不住"我试过什么、没成"**。于是每一轮
+都从零开始踩同样的坑，最典型三类：① 某个浮层按钮点不动（实测 florr.io 教程『继续』39×19px，
+点正中心也没反应），daemon 里虽有 `inertClicks`，但**只活在内存里**，进程一退就忘，下一轮重试；
+② 把 loading 谎报成 menu，对着还没画出来的「开始」按钮连点；③ 反复把 `aim` 停在中心原地不动。
+
+所以单开一个 append-only 的 `mistakes.jsonl`，记三类：`inert`（点不动的界面位置，**相对坐标**）/
+`stall`（原地不动被强制改向）/ `restart`（判断错而整页重开）。再聚合成 **"别再做 X"** 注入提示词：
+
+- 死点按**距离聚类**（相对坐标 3% 半径内算同一点），避免同一个按钮刷出一长串重复提示；
+- `restart` 按 reason 归因（`loading_timeout` / `menu` / `dead`）；
+- 默认只取**最近 30 天**的死点预置进 `inertClicks` —— 游戏改版后旧死点可能已经能点了，不能永久封死一个坐标；
+- 老规矩**样本不够就闭嘴**（重开 < 2 次、原地 < 3 次都不出结论）。
+
+跨轮生效：`daemon.mjs` 开局用 `loadDeadSpots()` 把历史死点预置进 `inertClicks`（发一条
+`inert_seeded` 事件），于是**下一轮不再对着同一个死浮层从头再试**。
+
 ```bash
 S=~/.workbuddy/skills/ego-game-daemon/scripts
-$S/kb.sh florr.io                 # 总览：战绩 + 提炼出的结论 + 攻略清单
-$S/kb.sh florr.io lessons         # 只看结论
+$S/kb.sh florr.io                 # 总览：战绩 + 结论 + 避坑记忆 + 攻略清单
+$S/kb.sh florr.io lessons         # 只看战果结论
+$S/kb.sh florr.io mistakes        # 只看"踩过哪些坑、提炼出哪些别再犯"
 $S/kb.sh florr.io block           # 打印**实际注入提示词**的那段（排障必看）
 $S/kb.sh florr.io add-guide "标题" 文件.md "来源URL"
 $S/kb.sh florr.io note "人工纠正一句话"
@@ -406,7 +426,7 @@ $S/kb.sh florr.io note "人工纠正一句话"
 模型的注意力更靠后，具体结论更容易盖过泛泛的规则。
 
 ```bash
-node ~/.workbuddy/skills/ego-game-daemon/scripts/test-knowledge.mjs   # 33 项，纯 Node
+node ~/.workbuddy/skills/ego-game-daemon/scripts/test-knowledge.mjs   # 49 项，纯 Node（含避坑记忆：死点聚类/提示/回读）
 ```
 
 ## 策略状态机：把"知道基线"变成"真的改打法"

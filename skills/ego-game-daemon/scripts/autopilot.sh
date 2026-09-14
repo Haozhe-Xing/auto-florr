@@ -28,6 +28,7 @@ TALENTS="on"
 INTERVAL=""
 MODEL=""
 HANG=240           # 日志多久没新内容就判定卡死（秒）
+GUIDES=""          # 每轮开局是否联网查攻略刷新知识库
 
 usage() {
   cat <<'EOF'
@@ -52,6 +53,7 @@ while [ $# -gt 0 ]; do
     --interval) INTERVAL="$2"; shift 2 ;;
     --model) MODEL="$2"; shift 2 ;;
     --hang) HANG="$2"; shift 2 ;;
+    --guides) GUIDES=on; shift ;;
     -h|--help) usage; exit 0 ;;
     *) GAME="$1"; shift ;;
   esac
@@ -69,6 +71,7 @@ set -- "$GAME" --minutes "$ROUND" --loadout "$LOADOUT" --talents "$TALENTS"
 # 上一轮刚写完日志，daemon.sh 的"防重复启动"会拦（它看日志 90 秒内有没有在写），
 # 而我们就是要连着起下一轮 —— 所以必须 force。
 set -- "$@" --force
+[ -n "$GUIDES" ] && set -- "$@" --guides
 
 DEADLINE=$(( $(date +%s) + TOTAL * 60 ))
 round=0

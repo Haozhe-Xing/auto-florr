@@ -1,14 +1,15 @@
 // ego-game-daemon / kb.mjs —— 知识体系命令行：看经验、看攻略、加攻略。
 //
-//   kb.sh florr.io              总览（战绩摘要 + 提炼出的结论 + 攻略清单）
+//   kb.sh florr.io              总览（战绩摘要 + 提炼出的结论 + 避坑记忆 + 攻略清单）
 //   kb.sh florr.io lessons      只看"提炼成了哪些可执行结论"
+//   kb.sh florr.io mistakes     只看"踩过哪些坑、提炼出哪些别再犯"
 //   kb.sh florr.io block        打印**实际会注入提示词**的那段文本（排障用）
 //   kb.sh florr.io guides       列出已收集的攻略
 //   kb.sh florr.io add-guide <标题> <文件路径|-> [来源]    从文件/stdin 加一份攻略
 //   kb.sh florr.io note <文本>  手动记一条经验（人工纠正模型的错误结论）
 
 import fs from "node:fs/promises";
-import { summarize, deriveLessons, loadRecords, listGuides, buildKnowledgeBlock, recordNote, addGuide, expPath, guideDir } from "./knowledge.mjs";
+import { summarize, deriveLessons, loadRecords, listGuides, buildKnowledgeBlock, recordNote, addGuide, expPath, guideDir, loadMistakes, summarizeMistakes, deriveAvoidHints, mistakePath } from "./knowledge.mjs";
 
 const argv = process.argv.slice(2);
 const game = argv[0];
@@ -24,7 +25,7 @@ const bar = (n, max, w = 16) => "█".repeat(Math.max(1, Math.round((n / Math.ma
 
 async function main() {
   if (!game) {
-    console.error("用法: kb.sh <game> [lessons|block|guides|add-guide <标题> <文件|-> [来源]|note <文本>]");
+    console.error("用法: kb.sh <game> [lessons|mistakes|block|guides|add-guide <标题> <文件|-> [来源]|note <文本>]");
     process.exit(2);
   }
 
@@ -69,6 +70,23 @@ async function main() {
 
   if (action === "lessons") {
     for (const l of lessons) console.log(`  [${l.confidence}] ${l.text}`);
+    return;
+  }
+
+  if (action === "mistakes") {
+    const rows = await loadMistakes(game);
+    if (!rows.length) {
+      console.log("  还没有避坑记录。跑一轮会自动积累：点不动的界面位置 / 误判重开 / 原地不动。");
+      return;
+    }
+    const sm = summarizeMistakes(rows);
+    console.log(`  坑记录 ${rows.length} 条 —— 死点 ${sm.deadSpots.length} 簇 / 误判重开 ${sm.restarts} 次 / 原地不动 ${sm.stall} 次`);
+    console.log(`  文件    ${mistakePath(game)}`);
+    const hints = deriveAvoidHints(sm);
+    console.log("");
+    console.log("  ── 提炼出的“别再犯”（会注入每步决策）──");
+    if (!hints.length) console.log("  （样本还不足以上结论）");
+    for (const h of hints) console.log(`  [${h.confidence}] ${h.text}`);
     return;
   }
 
@@ -119,6 +137,17 @@ async function main() {
   console.log("");
   console.log("  ── 提炼出的结论（这些会被注入每步决策）──");
   for (const l of lessons) console.log(`  [${l.confidence}] ${l.text}`);
+
+  const mrows = await loadMistakes(game);
+  if (mrows.length) {
+    const sm = summarizeMistakes(mrows);
+    console.log("");
+    console.log("  ── 避坑记忆（避免重复试错）──");
+    console.log(`  坑记录 ${mrows.length} 条 —— 死点 ${sm.deadSpots.length} 簇 / 误判重开 ${sm.restarts} 次 / 原地不动 ${sm.stall} 次`);
+    const hints = deriveAvoidHints(sm);
+    if (!hints.length) console.log("  （样本还不足以上结论）");
+    for (const h of hints) console.log(`  [${h.confidence}] ${h.text}`);
+  }
 
   const gs = await listGuides(game);
   console.log("");

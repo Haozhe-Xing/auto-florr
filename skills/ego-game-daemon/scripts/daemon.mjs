@@ -123,7 +123,8 @@ export async function runDaemon(cfg) {
   let loadingStreak = 0;
   let dismissStreak = 0;
   const dismissCap = cfg.dismissCap || 8; // 同一个浮层最多点 8 次，防死循环
-  const inertClicks = [];                 // 试过、确认点不动的浮层坐标
+  const inertClicks = [];                 // 试过、确认点不动的浮层坐标（跨轮持久化，见下方预置）
+  const inertCap = 32;                    // 上限：预置+新增都不能无限涨，否则误伤面越来越大
   let lastClickAt = null;
   let clickRepeat = 0;
   let centerStreak = 0;                   // 连续多少步 aim 贴在中心（站着不动）
@@ -211,6 +212,17 @@ export async function runDaemon(cfg) {
 
   let stepErrors = 0;      // 连续异常步数：无人值守时靠它区分"偶发一下"和"真的坏了"
   let stepErrorTotal = 0;  // 累计异常步数（收尾 summary 里要看，判断这轮到底稳不稳）
+
+  // ---- 跨轮避坑记忆：预置"死按钮" ----
+  // 以前学到的"点不动的界面位置"先塞进 inertClicks，省得每一轮都对着同一个死浮层从头再试。
+  // 放这里（而非声明处）是因为要用 emit 记一条事件，而 emit 在上面才定义。
+  try {
+    for (const [fx, fy] of await know.loadDeadSpots(key)) {
+      if (inertClicks.length >= inertCap) break;
+      inertClicks.push([fx, fy]);
+    }
+    if (inertClicks.length) await emit({ event: "inert_seeded", count: inertClicks.length });
+  } catch { /* 记忆层坏掉不能拖垮主循环 */ }
   for (let i = 0; i < cfg.steps; i++) {
     if (Date.now() - t0 > cfg.maxMs) { stopReason = "time_cap"; break; }
     if (cfg.stopFile && (await core.exists(cfg.stopFile))) { stopReason = "stop_file"; break; }
@@ -371,6 +383,7 @@ export async function runDaemon(cfg) {
         run.restarts += 1;
         loadingStreak = 0;
         dismissStreak = 0;
+        await know.recordRestart(key, { screen: "loading", reason: "loading_timeout", runId });
         await emit({ event: "restart", i, screen: "loading_timeout", restarts });
       } else {
         await page.waitForTimeout(loadingWaitMs);
@@ -427,6 +440,7 @@ export async function runDaemon(cfg) {
         lifeStartAt = Date.now();
         lifeStartLevel = null;
         lastLevelUpAt = lifeStartAt;
+        await know.recordRestart(key, { screen: "dead", reason: "dead", runId });
         await emit({ event: "restart", i, screen: "dead", restarts, respawn, source, why: respawnWhy });
       } else {
         const [dx, dy] = await core.at(page, respawn[0], respawn[1]);
@@ -465,6 +479,7 @@ export async function runDaemon(cfg) {
         restarts += 1;
         run.restarts += 1;
         menuStreak = 0;
+        await know.recordRestart(key, { screen: "menu", reason: "menu", runId });
         await emit({ event: "restart", i, screen: action.screen, restarts, startAt, source });
       } else {
         const [x, y] = await core.at(page, startAt[0], startAt[1]);
@@ -553,6 +568,9 @@ export async function runDaemon(cfg) {
         lastClickAt = at;
         if (clickRepeat > clickGiveUpAfter) {
           inertClicks.push([ax, ay]);
+          if (inertClicks.length > inertCap) inertClicks.splice(0, inertClicks.length - inertCap);
+          // 写进跨轮记忆：下一轮开局就把这个位置预置成"点不动"，不再重试
+          await know.recordInert(key, { fx: ax, fy: ay, tries: clickRepeat, screen: action.screen, runId });
           await emit({ event: "click_ineffective", i, at, tries: clickRepeat });
         } else {
           const [cx, cy] = await core.at(page, ax, ay);
@@ -577,6 +595,10 @@ export async function runDaemon(cfg) {
           const ang = Math.random() * Math.PI * 2;
           action.aim = [core.clamp01(0.5 + 0.32 * Math.cos(ang)), core.clamp01(0.5 + 0.32 * Math.sin(ang))];
           action.note = `${action.note} [连续 ${centerStreak} 步原地，已改向探索]`.trim();
+          // 只在一次"原地不动"事件刚触发时（streak===2）记一条，避免每个后续步都写一条刷爆记忆
+          if (centerStreak === 2) {
+            await know.recordStall(key, { streak: centerStreak, screen: action.screen, runId });
+          }
           await emit({ event: "anti_idle", i, to: action.aim, streak: centerStreak });
           run.antiIdle += 1;
         }
@@ -616,6 +638,7 @@ export async function runDaemon(cfg) {
     });
   }
   await know.prune(key, cfg.experienceMax ?? 2000);
+  await know.pruneMistakes(key, cfg.mistakeMax ?? 3000);
 
   await flushStats(true);
 
