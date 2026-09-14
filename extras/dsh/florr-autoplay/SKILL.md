@@ -54,6 +54,15 @@ scripts/sidebar.sh            # 幂等：起面板 + 加白名单，然后打印
 （标题旁挂「侧边栏预览」小标、页脚多一个「新窗口打开」）；桌面直接开那个 URL 仍是宽版，
 想手动看紧凑版就加 `?preview=1`。
 
+**固定侧边栏标签（不用手动输网址）**：`install.sh` 会顺手把
+`extras/dsh/florr-dashboard-plugin/` 装到
+`~/.dsh/profiles/web/node_modules/dsh-florr-dashboard/` —— 一个照 `dsh-ego-browser`
+结构写的**真·dsh 侧边栏插件**，用 `ctx.betterSidebar.registerTab` 注册一个「挂机面板」
+固定标签（里面是个指向 `http://127.0.0.1:8787/` 的 `<iframe>`，带 `allow-same-origin`，
+所以同源、无需 CORS，并自动切紧凑版）。装好后在右侧栏点 **+** → 选「挂机面板」即可。
+dsh 启动自动扫描 `node_modules` 里的 dsh 插件（和 `dsh-ego-browser` 同一发现机制），
+无需手写挂载项；卸载 `install.sh --uninstall`。
+
 ## 起停
 
 ```bash

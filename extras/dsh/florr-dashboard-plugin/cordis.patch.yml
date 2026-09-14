@@ -1,0 +1,8 @@
+# dsh-florr-dashboard: registers a pinned sidebar tab ("挂机面板") that renders the
+# florr.io autoplay live dashboard (http://127.0.0.1:8787/). The dashboard panel itself
+# is started by the dsh skill's sidebar.sh (which also opens the loopback whitelist).
+#
+# This plugin only contributes the tab UI; no extra config fields are required.
+- insert:
+    - id: florr-dashboard
+      name: dsh-florr-dashboard

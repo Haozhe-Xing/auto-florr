@@ -146,6 +146,18 @@ bash ~/.dsh/skills/florr-autoplay/scripts/sidebar.sh
 > 的壳页面（sandbox 不给 `allow-same-origin`，逼出 opaque origin），用无头 Chrome 截图 ——
 > 能截到实时画面 + 填充好的时长/步数/等级/事件流，就说明这一步真通了。
 
+#### 固定侧边栏标签（推荐，不用手动输网址）
+
+`install.sh` 现在除了装 skill，还会把 `extras/dsh/florr-dashboard-plugin/` 复制到
+`~/.dsh/profiles/web/node_modules/dsh-florr-dashboard/`。这是一个**真正的 dsh 侧边栏插件**
+（照 `dsh-ego-browser` 的结构写的）：它用 `ctx.betterSidebar.registerTab` 注册一个
+**「挂机面板」固定标签**，里面是一个指向 `http://127.0.0.1:8787/` 的 `<iframe>`
+（带 `allow-same-origin`，所以页面是同源、无需 CORS，并自动切紧凑版）。
+
+装完之后：右侧栏点 **+** → 选 **「挂机面板」**，就能看到实时预览，不用在浏览器 tab
+里手敲网址。dsh 启动时会自动扫描 `node_modules` 里的 dsh 插件并加载它（和 `dsh-ego-browser`
+同一套发现机制），无需手写挂载项。要卸就 `install.sh --uninstall`。
+
 布局遵循 dsh 内置 skill 的约定（`SKILL.md` + `scripts/` + `references/`）。转发脚本
 只负责找到 `~/.workbuddy/skills/ego-game-daemon/scripts/` 里的真实现并透传参数 ——
 **单一实现**，不在 dsh 那边复制一份逻辑，免得两边漂移。

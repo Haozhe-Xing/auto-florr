@@ -12,6 +12,10 @@ set -u
 SRC="$(cd "$(dirname "$0")" && pwd)/florr-autoplay"
 NAME="florr-autoplay"
 DST="${HOME}/.dsh/skills/${NAME}"
+# 侧边栏自定义 tab 插件：让挂机面板直接成为一个固定的侧边栏标签（无需手动输网址）
+PLUGIN_SRC="$(cd "$(dirname "$0")" && pwd)/florr-dashboard-plugin"
+PLUGIN_NAME="dsh-florr-dashboard"
+PLUGIN_DST="${HOME}/.dsh/profiles/web/node_modules/${PLUGIN_NAME}"
 MODE="install"
 [ "${1:-}" = "--check" ] && MODE="check"
 [ "${1:-}" = "--uninstall" ] && MODE="uninstall"
@@ -46,6 +50,12 @@ check() {
     echo "❌ 找不到 ~/.workbuddy/skills/ego-game-daemon/ —— 先装 web-game-autoplay 专家"
     bad=1
   fi
+  # 侧边栏自定义 tab 插件
+  if [ -d "$PLUGIN_DST" ]; then
+    echo "✅ 侧边栏插件在： $PLUGIN_DST"
+  else
+    echo "⚠️  侧边栏插件没装（profile 不是 web？）： $PLUGIN_DST"
+  fi
   return $bad
 }
 
@@ -58,6 +68,11 @@ case "$MODE" in
       echo "已卸载（备份留在 $BK）"
     else
       echo "本来就没装"
+    fi
+    if [ -d "$PLUGIN_DST" ]; then
+      P_BK="${PLUGIN_DST}.bak-$(date +%Y%m%d-%H%M%S)"
+      mv "$PLUGIN_DST" "$P_BK"
+      echo "已卸载侧边栏插件（备份留在 $P_BK）"
     fi
     exit 0
     ;;
@@ -78,6 +93,17 @@ chmod +x "$DST"/scripts/*.sh
 echo
 check || { echo; echo "安装没走干净，看上面的 ❌" >&2; exit 1; }
 
+# 侧边栏"挂机面板"自定义 tab 插件：直接成为右侧栏 + 菜单里的一个固定标签
+mkdir -p "${HOME}/.dsh/profiles/web/node_modules"
+if [ -d "$PLUGIN_DST" ]; then
+  P_BK="${PLUGIN_DST}.bak-$(date +%Y%m%d-%H%M%S)"
+  rm -rf "$P_BK"; cp -R "$PLUGIN_DST" "$P_BK"
+  echo "已备份旧插件 → $P_BK"
+fi
+rm -rf "$PLUGIN_DST"
+cp -R "$PLUGIN_SRC" "$PLUGIN_DST"
+echo "✅ 侧边栏插件已装：$PLUGIN_DST"
+
 # 侧边栏白名单：不加这条，面板在 dsh 侧边栏里打不开
 echo
 python3 "${DST}/scripts/_allow_loopback.py" 8787 2>/dev/null \
@@ -86,6 +112,8 @@ python3 "${DST}/scripts/_allow_loopback.py" 8787 2>/dev/null \
 echo
 echo "装好了。dsh 不用重启（skill 热加载；profile 的 patchReload 是 live，白名单也即时生效）。"
 echo
-echo "放进 dsh 侧边栏："
+echo "放进 dsh 侧边栏（起面板 + 加白名单）："
 echo "  bash $DST/scripts/sidebar.sh"
-echo "然后右侧栏 → 🌐 浏览器 tab → 地址栏输入 http://127.0.0.1:8787/"
+echo
+echo "之后右侧栏点 + → 选「挂机面板」即可看到实时预览（侧边栏插件已装，无需手动输网址）。"
+echo "（旧路径仍可用：🌐 浏览器 tab → 地址栏输入 http://127.0.0.1:8787/）"

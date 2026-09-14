@@ -1,0 +1,23 @@
+{
+  "name": "dsh-florr-dashboard",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "DSH web sidebar tab that shows the florr.io autoplay live dashboard (http://127.0.0.1:8787/) as a pinned sidebar tab. Mirrors the dsh-ego-browser plugin shape so the dsh client runtime discovers and loads it automatically.",
+  "main": "./lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./client": "./lib/client.js"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-runtime"
+      ]
+    }
+  }
+}
