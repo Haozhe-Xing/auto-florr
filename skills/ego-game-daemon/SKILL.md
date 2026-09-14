@@ -18,9 +18,26 @@ metadata:
 S=~/.workbuddy/skills/ego-game-daemon/scripts
 $S/daemon.sh florr.io --minutes 60        # 跑**一轮**（到点自己收尾）
 $S/autopilot.sh florr.io --total 480      # 无人值守循环挂机：一轮结束/崩了/卡死，自动再起
+$S/progress.sh                            # 一屏回答"**现在**跑到哪了"
 $S/diag.sh                                # 给刚跑完的一轮做"体检"，专抓静默失败
+$S/stats.sh                               # **累计**战绩（跨轮）
 $S/stop-daemon.sh
 ```
+
+### 三个查询脚本，各管一件事
+
+| 想知道 | 用 | 回答什么 |
+|---|---|---|
+| 现在还在跑吗、第几步、几级了 | `progress.sh` | **此刻**状态 |
+| 这号一共打了多久、死于谁 | `stats.sh` | **累计**战绩 |
+| 这一轮是不是白干了 | `diag.sh` | 单轮**体检** |
+
+用户问"跑到哪了 / 还在跑吗 / 几级了"，**默认先跑 `progress.sh`**，别拿 `stats.sh`
+的累计数字去回答"现在几级了"。
+
+判定"还在跑"的规则写死在 `progress.sh` 里：日志有 `end` 事件 = 已结束；否则日志
+90 秒内有更新 = 正在跑。**不要用 `ps` / `kill -0`**（`ps` 在部分沙箱被禁用，
+detached 进程的 pid 也不可靠），看日志 mtime 才准。
 
 ### autopilot.sh —— 真正"放着不管"的入口
 
