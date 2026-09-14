@@ -1,0 +1,166 @@
+#!/bin/bash
+# 启动常驻后台自动游玩（detached）。
+#   daemon.sh florr.io --minutes 60
+#   daemon.sh florr.io --minutes 30 --model qwen3.5-122b --loading-wait 30000
+# 停止：stop-daemon.sh
+set -uo pipefail
+
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SKILLS_ROOT="$(cd "$SELF_DIR/../.." && pwd)"
+CORE="$SKILLS_ROOT/ego-browser-core"
+CLI="${HOME}/.local/bin/ego-browser"
+RUNS="${HOME}/.workbuddy/ego-game-runs"
+
+GAME=""
+STEPS=100000
+MINUTES=60
+MODEL=""
+PROVIDER=""
+API="${LOCAL_API_BASE:-}"
+KEY="${LOCAL_API_KEY:-}"
+INTERVAL=1200
+LOADING_WAIT=""
+LOADING_RESTART_AFTER=""
+TALENTS="on"
+TALENT_EVERY=""
+LOADOUT="off"
+LOADOUT_EVERY=""
+FORCE=false
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --force) FORCE=true; shift ;;
+    --steps) STEPS="$2"; shift 2 ;;
+    --minutes) MINUTES="$2"; shift 2 ;;
+    --model) MODEL="$2"; shift 2 ;;
+    --provider) PROVIDER="$2"; shift 2 ;;
+    --api) API="$2"; shift 2 ;;
+    --interval) INTERVAL="$2"; shift 2 ;;
+    --loading-wait) LOADING_WAIT="$2"; shift 2 ;;
+    --loading-restart-after) LOADING_RESTART_AFTER="$2"; shift 2 ;;
+    --talents) TALENTS="$2"; shift 2 ;;
+    --talent-every) TALENT_EVERY="$2"; shift 2 ;;
+    --loadout) LOADOUT="$2"; shift 2 ;;
+    --loadout-every) LOADOUT_EVERY="$2"; shift 2 ;;
+    -h|--help)
+      echo "usage: daemon.sh <game> [--minutes M] [--steps N] [--model M] [--provider P] [--api URL]"
+      echo "                  [--interval MS] [--loading-wait MS] [--loading-restart-after N]"
+      echo "                  [--talents on|off] [--talent-every MS]"
+      echo "                  [--loadout on|off] [--loadout-every MS] [--force]"
+      echo ""
+      echo "  --loadout on   允许自动换装（选哪几张花瓣上场）。默认 off："
+      echo "                 换装会改掉你自己的搭配，而且拖错不可回滚，所以要显式开。"
+      echo "                 **合成永远归你** —— 消耗材料赌成功率不是自动化该拍板的。"
+      exit 0 ;;
+    *) GAME="$1"; shift ;;
+  esac
+done
+
+[ -z "$GAME" ] && { echo "usage: daemon.sh <game> [--minutes M] [--model M]" >&2; exit 2; }
+[ -z "$KEY" ] && { echo "LOCAL_API_KEY 未设置 —— 后台决策需要本地 VLM 网关的 key" >&2; exit 2; }
+
+# 防重复启动：同一时间只允许一个 daemon。
+# 两个 daemon 会抢同一个浏览器页面，动作互相打断，日志也混在一起 ——
+# 实测真的会撞上（前一个还没到点，后一个就起来了）。
+# 存活判定不看 pid（沙箱里 ps/kill -0 都不可靠），改看上一轮日志是否还在写。
+if [ "$FORCE" != true ] && [ -f "$RUNS/daemon.log.path" ]; then
+  PREV_LOG="$(cat "$RUNS/daemon.log.path" 2>/dev/null || echo "")"
+  if [ -n "$PREV_LOG" ] && [ -f "$PREV_LOG" ]; then
+    AGE=$(( $(date +%s) - $(stat -f %m "$PREV_LOG" 2>/dev/null || echo 0) ))
+    if [ "$AGE" -lt 90 ]; then
+      echo "⚠️  已有后台自动游玩在运行（${AGE}s 前还在写日志）：" >&2
+      echo "     $PREV_LOG" >&2
+      echo "    同时跑两个会互相抢页面。先停掉：$(dirname "$0")/stop-daemon.sh" >&2
+      echo "    确认要并存（一般没必要）再加 --force。" >&2
+      exit 2
+    fi
+  fi
+fi
+
+q() { printf '"%s"' "$(printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g')"; }
+
+"$CORE/scripts/ego-up.sh" || exit 1
+
+mkdir -p "$RUNS"
+TMP="$(mktemp "${TMPDIR:-/tmp}/ego-daemon.XXXXXX")"
+chmod 600 "$TMP"   # 里面含 API key，仅本人可读
+
+# 组装 provider：显式 --api 优先，否则交给 decide.mjs 的 providers.json 解析
+if [ -n "$API" ]; then
+  PROVIDER_JSON="{ api: $(q "$API"), key: $(q "$KEY"), model: $(q "${MODEL:-qwen3.5-122b}") }"
+else
+  PROVIDER_JSON="await (await import(\"${SKILLS_ROOT}/ego-vlm-decide/scripts/decide.mjs\")).resolveProvider($(q "${PROVIDER:-}") || undefined)"
+  [ -n "$MODEL" ] && PROVIDER_JSON="{ ...($PROVIDER_JSON), model: $(q "$MODEL") }"
+fi
+
+rm -f "$RUNS/STOP"
+
+# 注意：Node 的 stdout 重定向到文件时是**块缓冲**，进程结束前几乎不落盘，
+# 于是「日志一直是空的」——排障时看起来像卡死。所以两份分开：
+#   $LOG  人类可读轨迹，由 daemon.mjs 自己用 fs.appendFile 逐行写 → 实时可 tail
+#   $RAW  原始 stdout/stderr，兜住 ego-browser 自身的报错
+LOG="$RUNS/daemon-$(date +%s).log"
+RAW="$LOG.raw"
+
+cat > "$TMP" <<EOF
+const { runDaemon } = await import("${SELF_DIR}/daemon.mjs");
+const provider = $PROVIDER_JSON;
+provider.key = $(q "$KEY");   // key 只走内存，不落盘
+console.log(JSON.stringify(await runDaemon({
+  game: $(q "$GAME"),
+  provider,
+  steps: ${STEPS},
+  maxMs: ${MINUTES} * 60 * 1000,
+  intervalMs: ${INTERVAL},
+  loadingWaitMs: ${LOADING_WAIT:-0},
+  loadingRestartAfter: ${LOADING_RESTART_AFTER:-0},
+  talents: $([ "$TALENTS" = "off" ] && echo false || echo true),
+  talentEveryMs: ${TALENT_EVERY:-300000},
+  loadout: $([ "$LOADOUT" = "on" ] && echo true || echo false),
+  loadoutEveryMs: ${LOADOUT_EVERY:-600000},
+  stopFile: $(q "$RUNS/STOP"),
+  logFile: $(q "$LOG"),
+}), null, 2));
+EOF
+
+# 启动一个**脱离当前进程组**的后台任务。
+#
+# 为什么不能只用 `nohup ... &`：nohup 只挡 SIGHUP。在 agent 里跑的时候，
+# 发起这次命令的那一层（工具的一次命令执行）结束时是按**进程组**回收的，
+# nohup 起来的孙进程照样被杀。实测表现极具迷惑性：
+#   "挂机跑了 49 秒就没了，日志停在半截，而且没有收尾 summary" —— 看着像程序崩了，
+#   其实是外层的清理。换成独立会话（setsid）之后就活满全程。
+# macOS 没有 setsid 命令，所以借 python 的 start_new_session。
+spawn_detached() {
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - "$1" <<'PY'
+import subprocess, sys
+p = subprocess.Popen(["bash", "-c", sys.argv[1]], stdin=subprocess.DEVNULL,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     start_new_session=True)
+print(p.pid)
+PY
+  else
+    nohup bash -c "$1" >/dev/null 2>&1 &
+    echo $!
+  fi
+}
+
+# 进程结束后删除含 key 的临时脚本
+PID="$(spawn_detached "'$CLI' nodejs < '$TMP' > '$RAW' 2>&1; rm -f '$TMP'")"
+PID="$(printf '%s' "$PID" | tr -dc '0-9')"
+
+echo "$PID" > "$RUNS/daemon.pid"
+echo "$LOG" > "$RUNS/daemon.log.path"
+
+echo "已启动后台自动游玩"
+echo "  game    = $GAME"
+echo "  model   = ${MODEL:-<providers.json 默认>}   上限 ${MINUTES} 分钟 / ${STEPS} 步"
+echo "  loading = 每次等待 ${LOADING_WAIT:-<registry timing>}ms，连续 ${LOADING_RESTART_AFTER:-12} 次才重来"
+echo "  talents = ${TALENTS}（每 ${TALENT_EVERY:-300000}ms 自动分配一次天赋点）"
+echo "  loadout = ${LOADOUT}（每 ${LOADOUT_EVERY:-600000}ms 检查一次是否换装；合成始终归你）"
+echo "  pid     = $PID"
+echo "  log     = $LOG        (实时可 tail -f)"
+echo "  raw     = $RAW"
+echo "  优雅停止 = $(dirname "$0")/stop-daemon.sh"
+echo "  强制停止 = kill $PID"

@@ -1,0 +1,94 @@
+---
+name: ego-browser-core
+description: Low-level ego-browser plumbing - ensure the browser is running, resume or create persistent TaskSpaces, take screenshots, and map viewport-relative coordinates. Use for ANY browser automation task, not just games. Other ego-* plugins build on this.
+metadata:
+  version: "1.0.0"
+  date: "2026-09-13"
+  agent_created: true
+---
+
+# ego-browser-core
+
+ego-browser 的底座插件：**只管浏览器和任务空间，不关心你在做什么**。
+`ego-game-play` / `ego-game-daemon` 等都建立在它之上。单独引用于任何浏览器任务。
+
+**前置：先读 `ego-browser` Skill。** 本插件只封装它的能力，`ego-browser` 自身的 API 语义以那个 Skill 为准。
+
+## 模块
+
+`scripts/core.mjs`（运行在 `ego-browser nodejs` 内部）：
+
+| 导出 | 作用 |
+|---|---|
+| `ensureSpace(key, def, opts)` | 续用或新建任务空间，带健康检查 |
+| `saveSpace(key, task, page)` | 把 `spaceId` 持久化到 `~/.workbuddy/ego-game-state.json` |
+| `shot(page, key, tag)` | 截图（时间戳文件 + `latest.png` 副本） |
+| `viewport(page)` / `at(page, fx, fy)` | 相对坐标 → 绝对像素 |
+| `clickAt(page, fx, fy, label)` | 点一下（相对坐标） |
+| `holdAt(page, fx, fy, ms, label)` | **长按**：move → down → 等 → up。画布游戏里"长按"和"单击"常绑不同逻辑，不能拿 click 糊弄 |
+| `dragAt(page, from, to, opts)` | **拖拽**：分步移动（一步到位会让 canvas 收不到中间 pointermove，表现成"没拖动"） |
+| `runSteps(page, steps)` | 执行 `wait` / `click` / `key` / `waitCanvas` 步骤 |
+| `sibling(...parts)` | 取兄弟插件的绝对路径 |
+| `readJson` / `writeJson` / `exists` / `clamp01` / `pair` | 通用小工具 |
+
+`scripts/pixels.mjs`：**在浏览器运行时里读像素**，把"UI 在哪"从"让模型猜"变成"算出来"。
+
+| 导出 | 作用 |
+|---|---|
+| `decodePng(buf)` | 纯 `node:zlib` 解 8bit PNG（无需任何图像库） |
+| `rgbAt(img, x, y)` | 取某点颜色 |
+| `countColor(img, color, tol, box)` | 统计区域内接近某色的像素数 —— 常用作"面板开没开"的判据 |
+| `dominantColor(img, box)` | 区域内最多的量化颜色 —— 判"这屏到底是什么" |
+| `findBlobs(img, color, tol, box, minSize)` | 找颜色连通块（质心 / 包围盒 / 像素数） |
+| `pickTiles(blobs, {minW,maxW})` | 按尺寸+方形度筛"像 UI 格子/节点"的块 |
+| `crop(img, box, scale)` / `encodePng(img)` | 裁一块 + 放大 + 重新编码 |
+| `cropToBase64(img, box, scale)` | 裁放大直接喂 VLM 认字 |
+
+**为什么需要它**：画布游戏（florr.io 这类）的 UI 全画在 canvas 上，抓不到 DOM。
+以前只能让 VLM 看整屏报坐标，实测常有几十像素误差、经常点空。
+用像素找目标后坐标是精确的；VLM 只留着做它擅长的"认字"。
+
+**认小字要先裁再放大**：整屏丢给模型问"左上角写着几"实测返回 `null`；
+把那一小块裁出来放大 4 倍再问，稳定答对。见 `cropToBase64`。
+
+`scripts/ego-up.sh`：确保 ego lite 在跑并轮询到就绪。其它插件通过
+`$(dirname $0)/../../ego-browser-core/scripts/ego-up.sh` 调用。
+
+## 坐标一律相对值
+
+`at()` 接受 **0..1 相对值**（= 像素 ÷ 视口边长）。写死像素换分辨率就失效。
+
+## 会话卫生：同站点只留一个会话（**最容易踩、后果最严重**）
+
+`dedupeOriginSessions(task, page, origin)` 会关掉同一 origin 上多出来的 **agent 自己开的**空间，
+只保留当前这一个。`ensureSpace` 默认自动调用它。
+
+**为什么必须有**：像 florr.io 这类 io 游戏，服务端每个客户端**只允许一条活跃会话**。
+早期每次 `--fresh` 都留下一个还开着标签页的旧空间，攒到 5 个之后，新连接就**永远卡在「连接中……」**，
+等 4 分钟也不动 —— 看着像服务器挂了或网络问题，实际是自己在跟自己抢。
+实测：手工清掉多余标签后，同一套代码**立刻秒连**并进游戏。
+
+排查手法（怀疑"连不上"时先做这一步，别急着改代码）：
+
+```js
+// 数一数浏览器里到底有几个同站点的标签页
+const r = await task.cdp("Target.getTargets");
+console.log(r.targetInfos.filter(t => t.type === "page").map(t => t.url));
+```
+
+安全边界：只动 `ownership === "agent"` 的空间，**用户手开的标签页一律不碰**，
+只在返回值 `kept` 里以 `unmanaged:<targetId>` 上报。
+
+## 幂等陷阱（踩过）
+
+`taskSpace(name)` 是**按名字幂等**的 —— 同名会命中旧空间。
+所以"强制重开"必须换唯一名字，否则 state 文件看着刷新了、实际还是原来那个坏会话。
+`ensureSpace` 在 `opts.fresh` 时会自动给名字加时间戳后缀。
+
+## 运行期限制（实测）
+
+- **CLI 的 `console.log` 全走 stderr**，脚本里必须 `2>&1`，`2>/dev/null` 会丢掉全部结果。
+- **argv 和环境变量传不进 ego 运行时**（Node helper 继承的是 app 的 env）。
+  参数只能靠生成的 stdin 脚本或磁盘文件传递。
+- **`mouse.down()` / `up()` 不接受 `label`**，只有 click/hover/drag/wheel/move 支持。
+- **同一时间只开一个浏览器实例**。

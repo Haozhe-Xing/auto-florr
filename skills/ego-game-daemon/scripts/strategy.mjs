@@ -1,0 +1,244 @@
+// ego-game-daemon / strategy.mjs —— 把"经验"变成"现在该换打法了"。
+//
+// 为什么需要这一层
+// ----------------
+// knowledge.mjs 只是把结论**告诉**模型（"你在死之前只能撑 3 分 6 秒"）。
+// 但"知道基线"不等于"会改" —— 实测里模型会一直照着同一种打法打到底，
+// 哪怕已经明显停滞。所以这里做一个显式的、可观测的**策略状态机**：
+//   检测到停滞/频繁死亡 → 切到另一种打法 → 用具体到动作的指令覆盖默认行为。
+//
+// 四个模式，每个都必须落到**这一层能控制的动作**上（aim / hold / 撤退倾向）——
+// 写"要更谨慎"这种话没用，模型不知道该往哪走；写"看到工蚁就绕开、不要贴上去"才有用。
+//
+// 这个文件全是纯函数，不碰浏览器、不碰文件：策略判错会让整局跑偏，
+// 必须能脱离真实环境单测。
+
+export const MODES = ["farm", "explore", "cautious", "rebuild"];
+
+export const MODE_LABEL = {
+  farm: "正常刷怪",
+  explore: "换区域探索",
+  cautious: "保守求生",
+  rebuild: "刚复活重建",
+};
+
+/**
+ * 从经验库里取"升到 level 级通常要多久"当基线。
+ * 取**最接近的已知等级**而不是严格相等：经验库里可能只有"升到 3 级"和"升到 5 级"的样本，
+ * 现在 4 级时严格匹配会取不到，白丢基线。
+ */
+export function baselineLevelMs(summary, level) {
+  const speeds = summary?.levelSpeed || {};
+  const keys = Object.keys(speeds).map(Number).filter((n) => Number.isFinite(n));
+  if (!keys.length || !Number.isFinite(level)) return null;
+  let best = null;
+  let bestDist = Infinity;
+  for (const k of keys) {
+    const d = Math.abs(k - level);
+    if (d < bestDist) { bestDist = d; best = k; }
+  }
+  const v = speeds[best];
+  // 样本太少的基线不能拿来判断"停滞"，否则会一直误报
+  return v && v.n >= 2 && Number.isFinite(v.medianMs) ? { level: best, ms: v.medianMs, n: v.n } : null;
+}
+
+/**
+ * 决定当前该用哪种打法。
+ *
+ * @param state {
+ *   now, lifeMs,            // 本条命已经活了多久
+ *   level, levelStart,      // 当前等级 / 本条命起始等级
+ *   sinceLevelUpMs,         // 距上次升级过了多久（null = 本条命还没升过）
+ *   recentDeaths,           // 最近 windowMs 内的死亡次数
+ *   activeMode, modeSince,  // 当前模式及其生效时刻（用于滞回）
+ *   survivingMs             // 已连续存活时长（观察用）
+ * }
+ * @param summary knowledge.summarize() 的结果
+ * @param opts {
+ *   stallFactor,     // 超过基线的几倍算停滞（默认 1.6）
+ *   stallFloorMs,    // 没有基线时的绝对停滞阈值（默认 5 分钟）
+ *   deathWindowMs,   // "近期死亡"的观察窗（默认 10 分钟）
+ *   deathThreshold,  // 窗口内死几次算频繁（默认 2）
+ *   rebuildMs,       // 复活后多少毫秒内算"重建期"（默认 25 秒）
+ *   minDwellMs,      // 最短驻留时间，防止模式来回抖（默认 90 秒）
+ * }
+ */
+export function decideStrategy(state, summary, opts = {}) {
+  const {
+    stallFactor = 1.6,
+    stallFloorMs = 300000,
+    deathWindowMs = 600000,
+    deathThreshold = 2,
+    rebuildMs = 25000,
+    minDwellMs = 90000,
+  } = opts;
+
+  const now = Number(state?.now) || 0;
+  const lifeMs = Number(state?.lifeMs) || 0;
+  const recentDeaths = Number(state?.recentDeaths) || 0;
+  const activeMode = MODES.includes(state?.activeMode) ? state.activeMode : null;
+  const modeSince = Number(state?.modeSince) || 0;
+
+  const base = baselineLevelMs(summary, state?.level);
+  const stallLimit = base ? Math.round(base.ms * stallFactor) : stallFloorMs;
+  const stalled = Number.isFinite(state?.sinceLevelUpMs) && state.sinceLevelUpMs > stallLimit;
+
+  // 判定优先级：**安全 > 效率**。刚复活还硬冲只会连死，所以 rebuild/cautious 压过 explore。
+  let mode = "farm";
+  let reason = "正常刷怪，保持主动出击";
+
+  if (lifeMs > 0 && lifeMs < rebuildMs) {
+    mode = "rebuild";
+    reason = `刚复活 ${Math.round(lifeMs / 1000)} 秒，还很脆`;
+  } else if (recentDeaths >= deathThreshold) {
+    mode = "cautious";
+    reason = `最近 ${Math.round(deathWindowMs / 60000)} 分钟内死了 ${recentDeaths} 次`;
+  } else if (stalled) {
+    mode = "explore";
+    reason = base
+      ? `已经 ${Math.round(state.sinceLevelUpMs / 1000)} 秒没升级，超过"升到 ${base.level} 级通常 ${Math.round(base.ms / 1000)} 秒"的 ${stallFactor} 倍`
+      : `已经 ${Math.round(state.sinceLevelUpMs / 1000)} 秒没升级，明显停滞`;
+  }
+
+  // 滞回：除非新判定是"更紧急"的（rebuild/cautious），否则不打断刚生效的模式。
+  // 不加这个会出现"explore→farm→explore"每一步都在抖，指令互相打架。
+  const urgent = mode === "rebuild" || mode === "cautious";
+  const tooSoon = activeMode && now - modeSince < minDwellMs;
+  let switched = false;
+  if (activeMode && mode !== activeMode) {
+    if (tooSoon && !urgent) {
+      mode = activeMode;                       // 保持
+      reason = `保持「${MODE_LABEL[activeMode]}」（切换太频繁，等满 ${Math.round(minDwellMs / 1000)} 秒再评估）`;
+    } else {
+      switched = true;
+    }
+  } else if (activeMode === mode) {
+    reason = `继续「${MODE_LABEL[mode]}」`;
+  } else {
+    switched = true;   // 首次进入
+  }
+
+  return {
+    mode,
+    label: MODE_LABEL[mode],
+    reason,
+    switched,
+    stalled,
+    stallLimitMs: stallLimit,
+    baseline: base,
+    directives: directivesFor(mode, summary),
+  };
+}
+
+/**
+ * 把模式翻译成**能直接照做的动作指令**。
+ *
+ * 两条硬要求：
+ *  ① 每条都得落到 aim/hold 这类本层真的能执行的动作上，不能只写情绪（"谨慎一点"）；
+ *  ② 要带上**这个玩家自己的头号威胁**，否则跟通用攻略没区别 —— 那正是本层存在的意义。
+ */
+export function directivesFor(mode, summary) {
+  const top = summary?.topCause;
+  // 只放"敌人名 + 为什么"，不要自带连接词 —— 各条模板的句式不同，
+  // 在模板里硬拼"尤其是..."会拼出"如果前方是尤其是「工蚁」"这种病句。
+  const topPhrase = top ? `「${top}」（你的头号死因）` : "";
+
+  switch (mode) {
+    case "rebuild":
+      return [
+        "刚复活，装备和血量都是最弱的时候 —— 这一阶段的目标是**先站起来**，不是刷怪。",
+        "朝敌人最少的方向移动，优先捡地上掉落的花瓣；血条不满就绝不要贴脸。",
+        `遇到${topPhrase || "任何敌人"}先绕开走，等捡到装备、血回满再进攻。`,
+      ];
+    case "cautious":
+      return [
+        "最近死得太频繁了，**这一阶段以活下来为唯一目标**，等级可以慢一点。",
+        "只打落单、且等级不高于自己的敌人；同时看到两只以上就立刻后撤，边退边打。",
+        `看到${topPhrase || "强敌"}直接绕开，不要试探、不要"打一下看看"。`,
+        "血条降到一半以下立即朝空旷方向撤离，不要贪那最后一下。",
+      ];
+    case "explore":
+      return [
+        "当前这片区域的收益已经停滞了（很久没升级）—— **继续待在这里只会浪费时间**。",
+        "选一个方向**持续长距离移动**（aim 一直指向同一个方向，不要每步改来改去）去找新区域。",
+        "路上遇到能打的怪照样按住左键打，但**不要停下来磨同一片区域**。",
+        topPhrase
+          ? `前方如果是${topPhrase}的地盘，换一个方向绕过去。`
+          : "前方如果敌人明显太强，换一个方向绕过去。",
+      ];
+    default:
+      return [
+        "保持主动出击：看到能打的敌人就按住左键，不要原地待机。",
+        "没有近处敌人时，朝敌人密集或未探索的区域移动去找。",
+      ];
+  }
+}
+
+/**
+ * 把策略结果拼成注入提示词的文本块。
+ * 必须写明"冲突时听这个" —— 否则策略指令会和上面一大段通用策略并列，
+ * 模型很可能按通用策略走，状态机就白切了。
+ */
+export function buildStrategyBlock(result) {
+  if (!result?.mode) return "";
+  const L = [];
+  L.push(`【当前打法：${result.label}】`);
+  L.push(`（这样定的原因：${result.reason}）`);
+  L.push("这一阶段请按下面这几条来做：");
+  for (const d of result.directives) L.push(`- ${d}`);
+  L.push("**这几条优先于上面的通用策略**；两者冲突时按这里的来。");
+  return L.join("\n");
+}
+
+// ---------------------------------------------------------------- 策略成效评估
+
+/**
+ * 统计"每种打法各自的效果如何"——这让策略本身也能从经验里学，而不只是我拍脑袋定的。
+ * 样本不足的策略不给结论（同 deriveLessons 的原则）。
+ */
+export function strategyEffectiveness(records = [], opts = {}) {
+  const minSamples = opts.minSamples ?? 3;
+  const byMode = {};
+  for (const r of records) {
+    if (r?.kind !== "life" || !r.strategy) continue;
+    const m = r.strategy;
+    byMode[m] = byMode[m] || { n: 0, lived: [], gains: [], deaths: 0 };
+    byMode[m].n += 1;
+    if (Number.isFinite(r.livedMs)) byMode[m].lived.push(r.livedMs);
+    if (Number.isFinite(r.level) && Number.isFinite(r.levelStart)) byMode[m].gains.push(r.level - r.levelStart);
+    if (!r.survived) byMode[m].deaths += 1;
+  }
+  const med = (xs) => {
+    if (!xs.length) return null;
+    const a = [...xs].sort((x, y) => x - y);
+    const h = Math.floor(a.length / 2);
+    return a.length % 2 ? a[h] : Math.round((a[h - 1] + a[h]) / 2);
+  };
+  const out = {};
+  for (const [m, v] of Object.entries(byMode)) {
+    out[m] = {
+      n: v.n,
+      deaths: v.deaths,
+      medianLivedMs: med(v.lived),
+      avgLevelGain: v.gains.length ? Number((v.gains.reduce((s, x) => s + x, 0) / v.gains.length).toFixed(2)) : null,
+      enough: v.n >= minSamples,
+    };
+  }
+  return out;
+}
+
+/** 把策略成效变成一句可注入的话。只有样本够的才说。 */
+export function describeEffectiveness(eff) {
+  const usable = Object.entries(eff || {}).filter(([, v]) => v.enough);
+  if (usable.length < 2) return null;   // 只有一种打法有数据时，比较没有意义
+  const ranked = usable
+    .filter(([, v]) => Number.isFinite(v.medianLivedMs))
+    .sort((a, b) => b[1].medianLivedMs - a[1].medianLivedMs);
+  if (ranked.length < 2) return null;
+  const [bestMode, best] = ranked[0];
+  const [worstMode, worst] = ranked[ranked.length - 1];
+  if (best.medianLivedMs <= worst.medianLivedMs * 1.15) return null;  // 差距不显著就别误导
+  return `实测：「${MODE_LABEL[bestMode] || bestMode}」平均能撑 ${Math.round(best.medianLivedMs / 1000)} 秒，`
+    + `比「${MODE_LABEL[worstMode] || worstMode}」的 ${Math.round(worst.medianLivedMs / 1000)} 秒明显更好，`
+    + `倾向多用前者。`;
+}

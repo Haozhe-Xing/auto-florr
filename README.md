@@ -1,79 +1,286 @@
-# dsh-nuro-control
+# Web Game Autoplay（游戏自动驾驶）
 
-dsh（DeepSeek Harness）的「nuro-sama 式电脑自主控制」能力。**本仓库是完整、可重建的部署存档**——当本机 dsh 崩溃或换机时，可凭此从 0 恢复。
+把"说个游戏名"变成"已经进游戏在路上"—— 自动启动浏览器、续接会话、操作 canvas 游戏并进入视觉决策循环。
 
-对标 Neuro-sama 的桌面操控范式：感知屏幕 → 本地 LLM 推理 → 执行动作 → 校验，形成全自主闭环。
+## 类型
 
-## 策略决议（已确认）
-- **动作执行在本机**（claw 的 Mac）。
-- **仅能力**，不包装 Neuro-sama 人设/语气。
-- **优先复用现成插件**：核心控制用 **`dsh-tool-computer@0.4.0`**（自带 Playwright provider + `computer_*` 工具），而非从零自研。
-  - ⚠️ 原候选 `dsh-ego-browser`（ego lite）经实测**与 dsh `0.1.2-rc.1` 不兼容**，已弃用（见方案 §12.1）。
+Agent 型（单个 AI 专家） · 行业分类：`03-GameSpatial`（游戏空间）
 
-## 架构
-| 层 | 组件 | 作用 |
+## 功能
+
+**零坐标自适应定位**：界面元素不再靠人工量坐标，而是"模型说语义 + 相对二分定方位 + 像素定精确位置"，
+验证过的位置写进缓存、跨轮学习。换一款新游戏，描述一下元素长什么样就能直接找，不用先去量像素。
+
+## 插件构成（模块化）
+
+功能拆成 6 个独立插件，**分开后既好排障也好复用**：
+
+| 插件 | 职责 | 可复用性 |
 |---|---|---|
-| 规划/推理 | `qwen3.5-122b`（本地端点） | 决定下一步动作；**同时可直接看图** |
-| 快速感知 | `qwen2.5vl:3b`（本地 VLM） | 看屏幕、读 UI（可选备用） |
-| 控制执行 | `dsh-tool-computer@0.4.0` | 浏览器自动化（`computer_*`）+ 截图观测 |
-| 宿主 | dsh（cordis 插件体系） | 编排 + 工具调度 |
-| 网关 | `openmac-studio.taila46635.ts.net:3000`（OpenAI 兼容） | 暴露本地模型，token 走 `LOCAL_API_KEY` |
+| `ego-browser-core` | 浏览器启停、任务空间生命周期、截图、相对坐标 | **与游戏无关**，任何浏览器任务可用 |
+| `ego-game-registry` | 游戏定义与控制模型（纯数据） | 换游戏只改 `games.json` |
+| `ego-ui-locate` | **零坐标定位**：模型说语义、二分定方位、像素定精确位置，结果缓存自学 | 换游戏不用重测，直接复用 |
+| `ego-vlm-decide` | 提示词生成 + VLM 调用 + 动作解析 | 任何"看图决策"循环可用 |
+| `ego-game-play` | 交互式单步控制 | 手动驾驶 / 排障 |
+| `ego-game-daemon` | 常驻后台循环 | 组装上面几个 |
 
-## 从 0 部署
-详见 **[docs/DEPLOY.md](docs/DEPLOY.md)** —— 含前置、安装 dsh、配置模型端点、部署 VLM、安装插件、授权、端到端验证、崩溃重建流程。
+**排障顺序**：先用 `ego-game-play` 手动单步确认能进游戏，再交给 daemon。
 
-## 目录
-```
-README.md                              本文件
-LICENSE                                MIT
-dsh-nuro-computer-control-plan.md      完整方案/架构/可行性/风险（含 §12 实测修正）
-docs/DEPLOY.md                         从 0 部署指南（核心）
-docs/PLUGINS.md                        插件清单与说明
-config/settings.yaml.example           dsh 配置样例（token 走环境变量）
-config/ego-browser.config.yaml.example 浏览器插件配置样例（legacy：ego-browser 已弃用）
-scripts/deploy-vlm.sh                  部署 VLM
-scripts/vision-probe.py                视觉能力验证
-scripts/install-plugins.sh             插件安装一键脚本
-```
+## 命令
 
-## 关键事实（实测）
-- 本地端点 `http://openmac-studio.taila46635.ts.net:3000/v1`（OpenAI 兼容），token 来自 `LOCAL_API_KEY`。
-- 网关暴露 5 个模型：`qwen3.5-122b`、`qwen2.5vl:3b`、`gemma4:latest`、`muse-glimmer`、`nomic-embed-text`。
-- **图像能力**：直接对 `/v1/chat/completions` 传同一张真实截图实测，`qwen3.5-122b`、`qwen2.5vl:3b`、`gemma4:latest`
-  **三者均接受图像输入**（不会报 `does not support image input`），且**给足 `max_tokens`** 时都能正确读出
-  `Example Domain` / `Learn more`。
-  - ⚠️ `max_tokens` 过小会导致**空回答**而非报错：实测 `max_tokens=20` 时 `gemma4:latest` 返回空字符串，
-    提到 200 后方正常作答。探测/排障时请给足 token。
-  - 因此 `qwen3.5-122b` 可同时承担「规划 + 看图」；`qwen2.5vl:3b` 作为更轻量的专用读图备选项。
-- **⚠️ 看图的前提：必须声明图像模态**。`dsh-llm-pi-ai` 会做 capability gating，未声明时会抛
-  `UNSUPPORTED_CONTENT: pi-ai model "..." does not support image input`，并在发送前把图像块剥掉。
-  修复是在 `~/.dsh/settings.yaml` 的 `llm-pi-ai.providers.local` 下加一行：
+`ego-game-play` 提供三条命令：
 
-  ```yaml
-  llm-pi-ai:
-    providers:
-      local:
-        defaultInput: ["text", "image"]
-  ```
+| 命令 | 作用 |
+|---|---|
+| `play.sh <game>` | 打开或**续玩**（`spaceId` 持久化，换对话不掉进度），返回截图 |
+| `act.sh <game> '<json>'` | 执行动作并截图：移动 / 点击 / 长按 / **拖拽** / 按键；`{"steps":[...]}` 可一次跑一批 |
+| `status.sh` | 列出已注册游戏与当前空间，用于诊断 |
 
-- **⚠️ `dsh-ego-browser@0.8.0` 不可用**：它 `import { settingsNamespace } from "@deepseek-ai/dsh-settings"`，
-  而 dsh `0.1.2-rc.1` 内置的 `@deepseek-ai/dsh-settings@0.1.2-rc.1` 并未导出该符号；npm 上仅此一个版本，无从降级。
-- **`dsh-tool-computer@0.4.0`**：自身挂载 `ctx.computer` seam + Playwright provider，提供
-  `computer_navigate` / `computer_snapshot` / `computer_screenshot` / `computer_click` / `computer_type` / `computer_press` / `computer_scroll` 等；
-  `computer_screenshot` 把截图**以图像形式直传模型**。
-  - provider 默认 `channel: "chrome"` + `headless: true`，直接拉起**本机 Google Chrome**，
-    **无需**下载 Playwright Chromium，也**无需** `EGO_LINUX_CHROME`。
-- ⚠️ 踩坑：1×1 等极小 PNG 会被图像加载器拒（与模型能力无关）；感知务必用正常尺寸截图。
+`ego-game-daemon` 提供后台常驻：
 
-## 首个闭环已跑通（实测）
+| 命令 | 作用 |
+|---|---|
+| `daemon.sh <game> --minutes 60` | 后台自动游玩 |
+| `daemon.sh <game> --loadout on` | 同时允许自动换装（默认 off） |
+| `daemon.sh <game> --force` | 已有实例在跑时强行再起（一般不需要） |
+| `stop-daemon.sh` | 优雅停止（放 STOP 标记，下一轮自行收尾） |
+| `stats.sh [game] [--html 路径]` | 打印挂机战绩，可选输出 HTML 报表 |
+
+核心设计：
+
+- **坐标一律 0..1 相对值**，换分辨率不失效。
+- **视觉决策循环**：游戏状态不可读，每步判断都来自截图，不猜内部状态。
+- **单步决策**：节奏由外层控制，避免模型在脚本里自由循环导致挂起零产出。
+- **新游戏可注册**：在 `games.json` 里描述出/入口元素长什么样（不量坐标），下次按名字直接开局，位置由 `ego-ui-locate` 现找并自学。
+
+## 无人值守的自愈能力
+
+长时间挂机会遇到下面这些情况，都已内置处理（`games.json` 里量好坐标即可）：
+
+| 情况 | 处理 |
+|---|---|
+| **死亡** | 点 `deadRespawnAt`（绿色「继续」）**原地复活**，不刷新页面 —— 刷新会把这局的等级和花瓣清零。注意死亡页还有灰色「关闭」，它不复活，别点错 |
+| **模型原地待机** | 连续 2 步 `aim` 贴在屏幕中心就强制随机改向探索（`anti_idle` 事件），**同时保留攻击键**。模型有很强的站桩倾向，实测 21 步里 21 步都想站着不动 |
+| **点不动的浮层** | 同一个坐标连点 2 次无效就拉黑（`inertClicks`），后续只记 `click_skipped`。florr.io 的教程「继续」就是这种死按钮 |
+| **菜单 / 掉线** | 轻量点一下「开始」重进；连续 4 次无效才整页刷新 + 重走 `entry` |
+| **误开两个 daemon** | `daemon.sh` 启动前检查上一轮日志是否还在写，是则拒绝启动（提示先 `stop-daemon.sh`，或显式 `--force`） |
+
+**日志是实时的**：轨迹实时写 `daemon-<ts>.log`，可直接 `tail -f`；
+原始 stdout/stderr 另存 `daemon-<ts>.log.raw`。同目录 `florr.io/daemon-<ts>.jsonl` 是结构化版本。
+
+## 成果统计
+
+挂机会自动记账，不需要额外开关，数据落在 `~/.workbuddy/ego-game-runs/stats.json`（跨轮累计）。
+
 ```bash
-env -u HTTP_PROXY -u HTTPS_PROXY -u http_proxy -u https_proxy \
-  dsh --profile headless "Open https://example.com in the browser. Then capture a screenshot of the page.
-  IMPORTANT: Look at the screenshot image itself. State clearly whether you can actually SEE the image (yes/no),
-  then describe what you visually observe: the colors, text placement, layout, and any heading or link text."
+stats.sh                       # 打印战绩
+stats.sh florr.io --html r.html  # 另出一份 HTML 报表
 ```
-模型回答 **"YES, I can clearly SEE the image in the screenshot."**，并给出只能由像素得出的观察
-（背景浅灰、链接蓝色带下划线、左对齐单列、正文下方留白），同时产出真实 PNG 截图。详见方案 §12.3。
 
-## 归档
-本仓库同步于 GitHub（`auto-florr`），作为 dsh 电脑控制能力的完整备份。
+统计分两类，可信度不同，报告里分开呈现：
+
+- **硬指标**（引擎自数，准确）：挂机时长、决策步数、死亡、复活、整页重来、在游戏内的步数占比。
+- **画面指标**（视觉模型回报，可能缺）：等级、死因。只声明在 `games.json` 的 `stats.fields` 里，
+  模型看不清必须填 null —— **宁缺勿错**，编出来的数字会污染统计。
+
+要统计新游戏的战绩，只在 `games.json` 里加 `stats.fields` 即可，不用改代码。
+
+已实测：`florr.io` —— 单会话下**秒进游戏**，可移动、可攻击，Guest #6608 达到 2 级。
+
+## 知识体系：自己的实战经验 + 外部攻略
+
+挂机不只是"打"，还会**记住打的结果**，再把结论用回下一局。
+
+`games.json` 里的 `policy` 是手写的静态策略，对所有局面说同样的话 —— 它不知道你现在几级、
+能撑多久、在哪个等级段最容易被谁打死。而这些恰恰是"该换打法了"的信号。
+
+所以每死一条命自动记一条（等级区间 / 存活时长 / 死因），每次升级记一条（升到几级花了多久），
+跑满时间没死的那条命也记一笔（否则经验库只剩负面样本，策略会越学越怂）。
+
+```bash
+kb.sh florr.io                 # 总览：战绩 + 提炼出的结论 + 攻略清单
+kb.sh florr.io lessons         # 只看结论
+kb.sh florr.io block           # 打印**实际注入提示词**的那段（排障必看）
+kb.sh florr.io add-guide "标题" 文件.md "来源URL"
+kb.sh florr.io note "人工纠正一句话"
+```
+
+聚合出三类结论注入每步决策：**死之前能撑多久**（可突破的那条线）、**按等级段的死因**、
+**升级速度基线**（明显超过基线就说明当前打法效率低，该换区域或换目标）。
+
+外部攻略只作**补充**，注入时会明确告诉模型"冲突时以你自己的实测为准" ——
+攻略是给人类写的，写着"远离蚂蚁"，但没说**你**在几级、用什么花瓣时最危险。
+
+三个踩过的点：**存活时长有两种口径**（活到收尾的命是被超时截断的，混在一起算会把中位数拉高，
+实测 120s 被拉到 240s，所以优先用"只看死掉的命"那个口径）；**样本不足 3 条命就不下任何结论**；
+**死亡时长原来算的是"距本轮运行起点"**，一局多死时第 2 条起全部虚高，已改为每条命独立计时。
+
+```bash
+node skills/ego-game-daemon/scripts/test-knowledge.mjs   # 33 项，纯 Node，不需要浏览器
+```
+
+## 策略状态机：知道基线 ≠ 会改打法
+
+知识层只是把结论**告诉**模型，但实测里模型会照着同一种打法打到底，哪怕已经明显停滞。
+所以加了一层显式、可观测的**策略状态机**：检测到停滞或频繁死亡 → 切模式 → 用**具体到动作**的
+指令覆盖默认行为。四个模式：
+
+| 模式 | 触发 | 指令要点 |
+|---|---|---|
+| `rebuild` 刚复活重建 | 本条命 < 25 秒 | 先站起来，别刷怪；朝人少的方向走、捡掉落 |
+| `cautious` 保守求生 | 10 分钟内死 ≥ 2 次 | 只打落单且不高于自己的；两只以上立刻后撤；半血撤离 |
+| `explore` 换区域探索 | 超过"升级速度基线 × 1.6"没升级 | 朝同一个方向长距离移动，别停下磨同一片 |
+| `farm` 正常刷怪 | 以上都不满足 | 主动出击，别原地待机 |
+
+三条设计约束：判定优先级是**安全 > 效率**（刚复活硬冲只会连死）；
+**必须有滞回**（最短驻留 90 秒），否则会出现 `explore→farm→explore` 每步都在抖、指令互相打架；
+指令里要带上**这个玩家自己的头号死因**（"看到「工蚁」（你的头号死因）直接绕开"），
+否则跟通用攻略没区别。
+
+策略块注入在提示词**最末尾**（注意力最强），并写明"冲突时按这里的来"——
+不然它会跟上面一大段通用策略并列，模型还是按通用的走。
+
+策略本身也从经验里学：按打法分桶统计存活中位数与平均升级数，样本 < 3 条不给结论，
+差距不显著（< 15%）时故意不说话，避免误导。
+
+自测：`node skills/ego-game-daemon/scripts/test-strategy.mjs`（45 项）。
+真机验证：5 分钟一轮里第 0 步即发出 `strategy_change -> rebuild（刚复活 0 秒，还很脆）`，
+收尾 summary 记录 `strategyModes: ["rebuild","farm"]`。
+
+## 换装：**选哪 5 张上场**交给它，**合成**留给玩家
+
+职责边界是明确划开的：
+
+| 事情 | 谁决定 | 为什么 |
+|---|---|---|
+| **合成**（消耗 5 张同名卡赌成功率） | **玩家** | 要花材料、要赌概率，这是玩家的取舍；`craft` 只负责打开面板看看 |
+| **哪 5 张上场** | **自动驾驶** | 有明确规则可依（保命卡硬约束 + 稀有度），判断错了当场能改回来 |
+
+| 命令 | 作用 |
+|---|---|
+| `ui.sh <game> loadout` | **预演**：认卡 + 算方案，**一格都不动**（放权之前先看几轮） |
+| `ui.sh <game> loadout apply` | 真换：只换"确实更强"的那几张 |
+
+后台挂机默认 **off**（`daemon.sh <game> --loadout on` 才开），开了之后还有两个保护：
+**只在刚复活时做**（要开面板站着不动认卡，挑新一条命刚开始、附近怪最少的时候），
+**一轮最多动 3 个槽位**。
+
+决策规则：① 至少留 1 张治疗/防御（唯一硬约束，全输出会被高爆发怪秒杀）；
+② 其余按稀有度从高到低填；③ 功能卡最多 1 张（候选不够时允许突破，宁可多带也不空格子）；
+④ **只有严格更优才换**——同稀有度不换，除非是为了补硬约束。
+
+### 四个"不这么写就会翻车"的点
+
+1. **身上那张卡必须算进候选池**。第一版只看背包，结果背包里没有更好的回血卡时，
+   保命卡的位置没人填，"把 1 号槽的稀有回血换成传奇输出"被算成升级——等于**亲手拆掉保命卡**。
+2. **按「同名同稀有度」对齐，不是按下标对齐**。玩家摆的顺序和计划的顺序不同，
+   按下标比会把它误报成"卡变了"，于是每轮都白拖动一遍。
+3. **认不出就不动**。识别靠 VLM，一定会出错；拖错代价不对称（少换一张无所谓，
+   拿普通卡把好卡顶掉是反方向的）。所以原卡名字读不出、或稀有度读不出的，一律跳过。
+4. **模型说的"这格是空的"默认不信**。真机实测模型把 4 个「基本」全看成空格子
+   （于是计划变成"往空格里放玫瑰"）。修法两层：提示词里点明「基本」是最常见的花瓣、
+   并把实测的中文名→英文名对照表喂给它（改完槽位识别从 1/5 变成 5/5）；
+   同时默认把"空"当成"认不出"处理，只有显式开关才真的填空位。
+
+自测：`node skills/ego-game-daemon/scripts/test-loadout.mjs`（100 项）。
+其中最后两节是**端到端**的：自己按像素画一张真 PNG 当截图，把浏览器和 VLM 全换成假的，
+验证"拖的确实是该拖的那一格"以及"该不拖的时候一次都不拖"——上面第 1、4 点都是这两节先发现的。
+
+## 进阶 UI 操作：天赋树 / 卡组 / 合成
+
+打架之外还有几件"值钱但不属于打怪流程"的事，做成了独立命令，随时可单跑：
+
+| 命令 | 作用 |
+|---|---|
+| `ui.sh <game> talents` | 打开天赋树 → 把可用天赋点分配掉 → 关掉（daemon 默认每 5 分钟自动跑一次） |
+| `ui.sh <game> backpack` | 打开背包，列出识别到的花瓣格子（卡组编辑用） |
+| `ui.sh <game> loadout` | 换装预演：认卡 + 算方案，一格都不动 |
+| `ui.sh <game> loadout apply` | 换装：只换"确实更强"的那几张（合成永远归玩家） |
+| `ui.sh <game> equip '[[0,0],[1,1]]'` | 手工指定：背包第 0 格拖到卡组 1 号槽 |
+| `ui.sh <game> craft` | 打开合成面板（不替你花材料） |
+| `ui.sh <game> uimap` | 打印注册表里的画布 UI 坐标 |
+
+### 为什么这些功能要专门做像素分析
+
+画布游戏（florr.io 这类）的 UI 全画在 canvas 上，**抓不到 DOM**。
+之前唯一的办法是让 VLM 看整屏报坐标，实测误差常几十像素、经常点空。
+现在 `pixels.mjs` 用 Node 自带的 `zlib` 把截图解开、按颜色找连通块，
+坐标是算出来的；VLM 只留着做它擅长的**认字**（而且要把小字裁出来放大 4 倍再问，
+否则模型直接答 `null`）。
+
+### 一个必须知道的坑：天赋节点是"开关"
+
+实测：单击天赋节点完全没反应；**长按已分配的节点会把它取消掉**（点数 1→2→1 来回横跳）。
+所以"闭眼长按每个能点的节点"会把已经加好的天赋**撤销掉**——第一版就是这么写的，
+日志显示连着"分配 +1"了 11 次，实际净效果是 0。
+
+现在的做法是每按一次都重新读一次「N 天赋点」，用数字变化判断这次按了什么：
+下降=分配成功；**上升=按到了已分配的节点，立刻再长按一次装回去**；不变=换下一个。
+读不到点数就放弃（**绝不能当 0**，否则会开始撤销）；没有 VLM key 时整个功能跳过。
+
+"装回去"这一步是**按完再读一次点数确认**的，不是按一次就算数——万一那一次长按丢了，
+玩家的天赋就永久少一个。最多重试 3 次，还回不去就停手并如实上报，不做更多可能破坏的操作。
+
+这个判断逻辑单独抽成了纯函数 `judgeTalentPress(prev, next)`（在 `talents.mjs` 里），
+就是为了能脱离浏览器做单元测试——判错的后果是弄丢玩家已加的天赋，所以不能只靠现场试。
+
+自测：`node skills/ego-game-daemon/scripts/test-talents.mjs`（20 项，不需要浏览器）。
+
+## 关键约束：同站点只留一个会话
+
+io 类游戏（florr.io 等）服务端**每个客户端只允许一条活跃会话**。
+如果浏览器里同时开着多个同站点标签页，新连接会**永远卡在「连接中……」**，
+表现得像服务器挂了，实际是自己在跟自己抢。
+
+`ego-browser-core` 的 `dedupeOriginSessions()` 已自动清理 agent 遗留的多余会话，
+只保留当前一个，并且**不碰用户自己手开的标签页**（只上报）。
+
+如果你接手后仍然遇到一直连不上，先按这个排查，不要去改连接超时：
+
+```js
+// 数一数浏览器里到底有几个同站点的标签页
+const r = await task.cdp("Target.getTargets");
+console.log(r.targetInfos.filter(t => t.type === "page").map(t => t.url));
+```
+
+## 使用示例
+
+- 帮我玩 florr.io
+- 打开 https://florr.io 并自动玩，升到 5 级再停
+- 给一个新游戏加上自动游玩支持
+
+## 安全边界
+
+ego lite 使用的是**用户已登录的真实浏览器环境**。本专家默认只玩游客 / 免登录模式，
+不代替用户登录、充值、购买、发消息或改动账号设置；确需时会先征求用户同意。
+
+自动游玩必须设置硬性停止条件（用户叫停 / 达成目标 / 到达时间或轮次上限）。
+
+## 头像
+
+头像已自动生成在 `avatars/expert.png`（512×512，468KB）。如需替换：
+格式 PNG（推荐）或 JPG，尺寸 512×512 px，单张不超过 500KB。
+
+## 安装
+
+将专家包目录放到专家目录下：
+
+```
+/Users/claw/.workbuddy/plugins/marketplaces/my-experts/plugins/web-game-autoplay/
+```
+
+然后在 `expert-manager` skill 的 `scripts/` 目录下运行注册 / 打包脚本
+（脚本不在本仓库内，随 `expert-manager` 一起分发）：
+
+```bash
+python3 <expert-manager>/scripts/register_expert.py <expert-dir>
+```
+
+## 打包分享
+
+```bash
+python3 <expert-manager>/scripts/package_expert.py <expert-dir> [output-dir]
+```
+
+打包结果是 **42 个文件** / 约 656 KB 的 zip，解包后顶层目录为 `web-game-autoplay/`。
+其中 7 份提示词（6 个 `SKILL.md` + `agents/web-game-autoplay.md`）一并在包内，不依赖外部文件。

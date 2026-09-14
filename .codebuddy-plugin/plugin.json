@@ -1,0 +1,51 @@
+{
+  "name": "web-game-autoplay",
+  "version": "1.1.0",
+  "description": "Automate and play browser games through the ego-browser CLI. The model supplies semantics while relative judgement and pixel analysis supply exact positions, so a new game needs no hand-measured coordinates - verified positions are cached and learned.",
+  "author": {
+    "name": "alexjingwen",
+    "email": "229443901+alexjingwen@users.noreply.github.com"
+  },
+  "agents": ["./agents/web-game-autoplay.md"],
+  "skills": [
+    "./skills/ego-browser-core",
+    "./skills/ego-game-registry",
+    "./skills/ego-vlm-decide",
+    "./skills/ego-ui-locate",
+    "./skills/ego-game-play",
+    "./skills/ego-game-daemon"
+  ],
+
+  "expertType": "agent",
+  "agentName": "web-game-autoplay",
+
+  "displayName": {
+    "en": "Game Autopilot",
+    "zh": "游戏自动驾驶"
+  },
+  "profession": {
+    "en": "Browser Game Automation Expert",
+    "zh": "浏览器游戏自动化专家"
+  },
+  "displayDescription": {
+    "en": "Turn any browser game into an executable pipeline: auto-launch the browser, resume sessions, then find UI elements by description plus relative judgement and pixel analysis - no hand-measured coordinates, and learned positions persist.",
+    "zh": "把任意网页游戏变成可自动执行的流水线：自动启动、续接会话，界面元素靠描述现找、位置自学，免量坐标。"
+  },
+  "avatar": "avatars/expert.png",
+  "categoryId": "03-GameSpatial",
+  "defaultInitPrompt": {
+    "zh": "帮我玩 florr.io",
+    "en": "Play florr.io for me"
+  },
+  "plugin": "web-game-autoplay",
+  "tags": [
+    { "en": "Browser Game Automation", "zh": "网页游戏自动化" },
+    { "en": "Zero-Config Localization", "zh": "零坐标自适应定位" },
+    { "en": "Visual Decision Loop", "zh": "视觉决策循环" }
+  ],
+  "quickPrompts": [
+    { "en": "Play florr.io for me", "zh": "帮我玩 florr.io" },
+    { "en": "Open https://florr.io and start autoplaying", "zh": "打开 https://florr.io 并自动玩" },
+    { "en": "Add autoplay support for a new game", "zh": "给一个新游戏加上自动游玩支持" }
+  ]
+}

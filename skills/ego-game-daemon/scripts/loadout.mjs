@@ -1,0 +1,509 @@
+// ego-game-daemon / loadout.mjs —— 选卡组装配。
+//
+// 职责边界（用户明确划的）：
+//   · **合成交给玩家** —— 消耗材料、赌成功率，是玩家的决策，这里一行都不碰。
+//   · **选哪 5 张上场，由这里负责** —— 这是可以按规则+经验判断的事，而且判断错了当场就能改回来。
+//
+// 为什么"选卡"值得自动化：实测配卡对存活时长的影响比走位还大 ——
+// 全输出配置遇到高爆发怪/玩家会瞬间被秒（攻略共识：至少留 1~2 个治疗或高耐久防御）。
+// 但是"哪张更强"不能只看稀有度：5 张同阶输出卡打不过"4 输出 + 1 回血"。
+//
+// 这个文件分两层：
+//   纯函数（rarityRank / roleOf / chooseLoadout）—— 可以被单测钉死，不碰浏览器
+//   带 IO 的（identifyPetals / readLoadout / assignLoadout）—— 截图 + 拖拽
+//
+// 坐标从哪来？**不再要求注册表预先量好**：格子位置由 ego-ui-locate 现找
+// （模型说"底部那一排卡组槽位"，像素给出每一格的精确位置），注册表里的
+// 实测值只当提示。所以换一个新游戏也能直接换装，不必先量一遍。
+
+import { cropToBase64 } from "../../ego-browser-core/scripts/pixels.mjs";
+import { makeContext } from "../../ego-ui-locate/scripts/targets.mjs";
+
+// ---------------------------------------------------------------- 稀有度
+
+/** florr.io 的稀有度阶梯（从低到高）。Squares 是特殊卡，单独当作最高优先。 */
+export const RARITIES = ["common", "unusual", "rare", "epic", "legendary", "mythic", "ultra", "super", "eternal", "unique"];
+
+const RARITY_ALIAS = {
+  common: "common", 普通: "common", 绿: "common", 绿色: "common",
+  unusual: "unusual", 罕见: "unusual", 黄: "unusual", 黄色: "unusual",
+  rare: "rare", 稀有: "rare", 蓝: "rare", 蓝色: "rare",
+  epic: "epic", 史诗: "epic", 紫: "epic", 紫色: "epic",
+  legendary: "legendary", 传奇: "legendary", 红: "legendary", 红色: "legendary",
+  mythic: "mythic", 神话: "mythic", 青: "mythic", 青色: "mythic",
+  ultra: "ultra", 究极: "ultra", 粉: "ultra", 粉色: "ultra",
+  super: "super", 超级: "super", 超级的: "super",
+  eternal: "eternal", 永恒: "eternal",
+  unique: "unique", 唯一: "unique",
+};
+
+export function rarityRank(r) {
+  const k = RARITY_ALIAS[String(r || "").trim().toLowerCase()];
+  const i = RARITIES.indexOf(k);
+  return i < 0 ? -1 : i;   // -1 = 认不出来，排最后（不能默认成 common 之外的东西）
+}
+
+// ---------------------------------------------------------------- 角色分类
+
+/**
+ * 花瓣按作用分类。名称表来自**游戏内实测的中文名**（截图里认出来的）+ 中文攻略里的别名：
+ *   实测：基本 / 玫瑰 / 刺 / 米 / 轻 / 石头 / 豌豆 / 玉米
+ *   攻略：基本 Basic、轻 Light、尖刺 Stinger、豌豆 Peas、大米 Rice、沙子 Sand、爪子 Claw（输出）；
+ *        玫瑰 Rose、叶子 Leaf、仙人掌 Cactus、岩石 Rock、玉米 Corn、大丽花 Dahlia、丝兰 Yucca、
+ *        海星 Starfish、罗勒 Basil、棉花 Cotton、海绵 Sponge（生存/治疗）；
+ *        泡泡 Bubble、触角 Antennae、更快 Faster、重 Heavy、盐 Salt、磁铁 Magnet、幸运草 Clover、空气 Air（功能）。
+ * 分类只需要**够用**，不追求穷尽：认不出来的按 offense 处理（绝大多数花瓣确实是输出），
+ * 但"回血/防御"这两类必须认准 —— 因为"至少留一个保命卡"是唯一硬规则。
+ *
+ * `heal` 和 `defense` 在决策里是同一类（保命卡）：回血的目的是活着，高耐久/加血上限/护盾也是。
+ */
+const ROLE_WORDS = {
+  heal: [
+    "rose", "leaf", "yucca", "starfish", "dahlia", "basil", "coral", "cotton",
+    "玫瑰", "叶子", "叶", "丝兰", "海星", "大丽花", "罗勒", "珊瑚", "回血", "治疗",
+  ],
+  defense: [
+    "cactus", "rock", "heavy", "soil", "shell", "sponge", "corn", "plank",
+    "仙人掌", "石头", "岩石", "重", "土", "贝壳", "海绵", "玉米", "木板", "护盾", "防御", "血量",
+  ],
+  utility: [
+    "faster", "magnet", "web", "pincer", "clover", "air", "antennae", "yin", "jelly", "poo", "honey",
+    "dandelion", "compass", "bulb", "powder", "bubble", "salt",
+    "更快", "加速", "磁铁", "蛛网", "蜘蛛网", "螫针", "幸运草", "空气", "触角", "阴阳", "果冻", "便便",
+    "蜂蜜", "蒲公英", "指南针", "灯泡", "粉末", "泡泡", "盐", "转速", "拾取", "减速",
+  ],
+};
+
+export function roleOf(name) {
+  const n = String(name || "").toLowerCase();
+  if (!n) return "offense";
+  for (const [role, words] of Object.entries(ROLE_WORDS)) {
+    if (words.some((w) => n.includes(w))) return role;
+  }
+  return "offense";
+}
+
+// ---------------------------------------------------------------- 纯决策
+
+/**
+ * 从"背包里可用的花瓣 + 身上已经装着的花瓣"里选出该上场的 N 张。
+ *
+ * 规则（按优先级）：
+ *   ① **至少留 minHeal 个治疗/防御** —— 唯一的硬约束。全输出会被瞬间秒杀，这是攻略和实测的共识。
+ *   ② 其余空位按稀有度从高到低填（同阶时优先输出，输出才是升级速度来源）。
+ *   ③ utility 最多 maxUtility 个 —— 转速/磁铁有用，但堆多了就是白占格子。
+ *   ④ **只有严格更优才换**：避免每一步都在改玩家的搭配。同稀有度不换，除非是为了补硬约束。
+ *
+ * ⚠️ `current`（身上已装备的）**必须参与候选池**。踩过的坑：
+ *   只看背包时，如果背包里没有更好的回血卡，保命卡的坑就没人填，于是
+ *   "把 1 号槽的稀有回血换成传奇输出"会被算成一次升级 —— 等于亲手拆掉自己的保命卡。
+ *   实测就是这么发生的（端到端测试里红色的那条）。身上那张卡永远是一个合法选项。
+ *
+ * @param candidates [{ id, name, rarity, slot }]  背包里可用的花瓣（id 用背包槽位号即可）
+ * @param current    [{ name, rarity }]            当前已装备的（identifyPetals 的输出也行）
+ * @param opts { slots, minHeal, maxUtility }
+ */
+export function chooseLoadout(candidates = [], current = [], opts = {}) {
+  const slots = opts.slots ?? 5;
+  const minHeal = opts.minHeal ?? 1;
+  const maxUtility = opts.maxUtility ?? 1;
+
+  // 归一化"身上这张卡"的三种状态：看不见的空位 / 有卡但认不出 / 认出来了
+  const norm = (c) => {
+    if (!c) return null;
+    if (c.empty === true) return null;              // 明确是空槽位 → 当空位处理
+    if (!c.name) return { unreadable: true };       // 有卡但认不出 → 什么都不做
+    return { name: c.name, rarity: c.rarity ?? null };
+  };
+  const equipped = (current || [])
+    .map((c, i) => ({ i, c: norm(c) }))
+    .filter(({ c }) => c && !c.unreadable)
+    .map(({ i, c }) => ({ id: `slot:${i}`, slot: i, name: c.name, rarity: c.rarity, equipped: true }));
+
+  // 候选池 = 背包 + 身上。但**同名同阶只算一次**，否则"身上那张"和"背包里那张"
+  // 会各占一个名额、把别的卡挤出局（实测：light/sand 被挤掉，于是每轮都白改两个槽位）。
+  // 重复时保留**背包那份**：这样 diff 阶段仍然能把它认成"已经在位"，
+  // 同时玩家真的拥有两张同名卡时（背包里两个格子）仍然可以两张都上。
+  const k = (p) => `${String(p?.name || "").toLowerCase()}|${String(p?.rarity || "").toLowerCase()}`;
+  const bagKeys = new Set((candidates || []).filter((p) => p && p.name).map(k));
+  const equippedKept = equipped.filter((p) => !bagKeys.has(k(p)));
+  const raw = [...(candidates || []), ...equippedKept];
+  const roleOrder = { heal: 0, defense: 0, offense: 1, utility: 2 };
+  const pool = raw
+    .filter((p) => p && p.name)
+    .map((p) => ({ ...p, role: p.role || roleOf(p.name), rank: rarityRank(p.rarity) }))
+    .sort((a, b) => b.rank - a.rank || (roleOrder[a.role] ?? 1) - (roleOrder[b.role] ?? 1));
+
+  const bagUsable = (candidates || []).filter((p) => p && p.name).length;
+  if (!bagUsable) {
+    // 背包什么都认不出来 —— 唯一安全的结论是"保持现状"，绝不能返回空计划
+    return {
+      plan: equipped.sort((a, b) => a.slot - b.slot),
+      changes: [], blocked: [],
+      reason: pool.length ? "背包里没有可识别的花瓣，保持现有搭配" : "背包里没有可识别的花瓣",
+    };
+  }
+  if (!pool.length) return { plan: [], reason: "背包里没有可识别的花瓣", changes: [], blocked: [] };
+
+  const picked = [];
+  const used = new Set();
+
+  // ① 保命卡：先占坑。取"稀有度最高的治疗"，拿不到治疗就退而求其次用防御。
+  const guards = pool.filter((p) => p.role === "heal" || p.role === "defense");
+  const guardPick = guards.find((p) => p.role === "heal") || guards[0];
+  for (let i = 0; i < minHeal && guardPick && picked.length < slots; i++) {
+    if (!used.has(guardPick.id)) { picked.push(guardPick); used.add(guardPick.id); }
+  }
+
+  // ② 输出优先填满，utility 限流
+  let utilityCount = 0;
+  for (const p of pool) {
+    if (picked.length >= slots) break;
+    if (used.has(p.id)) continue;
+    if (p.role === "utility") {
+      if (utilityCount >= maxUtility) continue;
+      utilityCount += 1;
+    }
+    picked.push(p);
+    used.add(p.id);
+  }
+
+  // ②b 还是没填满（背包里可用的花瓣本来就不够 5 张）→ 用剩下的补空位。
+  //     宁可多带一张功能卡，也不要让格子空着 —— 空格子等于白少一份输出。
+  for (const p of pool) {
+    if (picked.length >= slots) break;
+    if (used.has(p.id)) continue;
+    picked.push(p);
+    used.add(p.id);
+  }
+
+  // ③ 与当前装备比较，只保留"确实变好"的改动。
+  //
+  // 关键点：**按「同名同稀有度」对齐**，不是按下标对齐。
+  // 玩家槽位上的顺序和我们的计划顺序不一定一样（治疗卡被我们提到第一位，但玩家可能摆在末尾），
+  // 按下标比会把"位置不同"误报成"卡变了"，于是每轮都拖动一遍，纯属打扰。
+  // 对齐之后每次只会改动真正需要换的那几个槽位，而且是幂等的：跑第二遍必然零改动。
+  const slotN = picked.length;
+  const keyOf = (p) => `${String(p?.name || "").toLowerCase()}|${String(p?.rarity || "").toLowerCase()}`;
+  const curSlots = (current || []).slice(0, slotN).map(norm);   // 只看我们计划用到的槽位数
+
+  const placed = new Array(slotN).fill(null);    // placed[i] = 该槽位最终应该是什么
+  const taken = new Set();                       // 已被用掉的 picked 下标
+  const spare = [];                              // 玩家槽位上"用不上"的位置，留给剩下的卡
+  for (let i = 0; i < slotN; i++) {
+    const have = curSlots[i];
+    if (!have || have.unreadable) { spare.push(i); continue; }
+    const j = picked.findIndex((p, k) => !taken.has(k) && keyOf(p) === keyOf(have));
+    if (j >= 0) { placed[i] = picked[j]; taken.add(j); } else { spare.push(i); }
+  }
+  const leftover = picked.map((_, k) => k).filter((k) => !taken.has(k));
+  spare.forEach((slot, k) => { if (leftover[k] !== undefined) placed[slot] = picked[leftover[k]]; });
+
+  const changes = [];
+  const blocked = [];   // 本来可以改、但因为"认不出/缺稀有度"而不敢动的槽位
+  for (let i = 0; i < slotN; i++) {
+    const want = placed[i];
+    if (!want) continue;
+    const have = curSlots[i] || null;
+    if (!have) { changes.push({ slot: i, from: null, to: want, reason: "空位" }); continue; }
+    if (have.unreadable) { blocked.push({ slot: i, reason: "槽位上的卡认不出来，不动" }); continue; }
+    if (keyOf(have) === keyOf(want)) continue;   // 就是同一张卡，别动
+    const roleFix = want.role !== "offense" && roleOf(have.name) === "offense";
+    // 稀有度读不出来就当成"任何卡都比它强"是**最危险的误换**，所以必须有稀有度才算升级
+    const better = have.rarity != null && have.rarity !== "" && rarityRank(have.rarity) < want.rank;
+    if (roleFix) {
+      // 保命卡优先于"稀有度提升"当理由 —— 对玩家（和日志）来说这才是真正的原因
+      changes.push({ slot: i, from: have, to: want, reason: "补保命卡" });
+    } else if (better) {
+      changes.push({ slot: i, from: have, to: want, reason: `稀有度提升 ${have.rarity} → ${want.rarity}` });
+    } else if (have.rarity == null || have.rarity === "") {
+      blocked.push({ slot: i, reason: `读不出「${have.name}」的稀有度，不敢换` });
+    }
+    // 既不是补保命卡、稀有度也没提升 → 不值得动玩家的搭配，跳过
+  }
+
+  const reason = changes.length
+    ? `计划上场 ${picked.length} 张（治疗/防御 ${picked.filter((p) => p.role === "heal" || p.role === "defense").length} 张），需改动 ${changes.length} 个槽位`
+    : blocked.length
+      ? `有 ${blocked.length} 个槽位认不出来（没动它们），其余无需改动`
+      : "当前搭配已经是最优，无需改动";
+
+  return { plan: picked, changes, blocked, reason };
+}
+
+// ---------------------------------------------------------------- 带 IO
+
+/**
+ * 用 VLM 识别若干格子里的花瓣。
+ *
+ * 为什么必须裁小放大再问：整屏丢过去，那个花瓣只有几十像素，模型会说"看不清"或瞎猜（实测）。
+ * 一格一张图，问回来结构化的 {name, rarity}，认不出来就返回 null —— **宁缺勿错**。
+ *
+ * 返回的每一项有三种可能，调用方**必须分别处理**，混在一起就会误判：
+ *   { empty: true }                  格子是空的（可以往里放东西）
+ *   { empty: false, name: null }     有花瓣但认不出来（**绝对不能动**，否则等于随机换卡）
+ *   { empty: false, name: "rose", rarity: "rare" }
+ * 整次调用失败（抛异常）才返回 null。
+ */
+export async function identifyPetals(vlm, provider, img, boxes, opts = {}) {
+  if (!vlm?.call || !provider || !boxes?.length) return boxes.map(() => null);
+  const scale = opts.scale ?? 4;
+  const out = [];
+  for (const box of boxes) {
+    try {
+      const b64 = cropToBase64(img, box, scale);
+      // 提示词里必须点明「基本」不是空格子。真机实测：不点明时模型把 4 个「基本」
+      // 全当成空格子（它不认识自己看到的这个形状，又看到「基本」二字以为是占位说明），
+      // 于是计划变成"往空格子里放玫瑰" —— 这是最坏方向：它以为自己看到的是空位。
+      // 顺带把实测认到的中文名 → 英文名对照表给它，避免它因为不认字而放弃。
+      const prompt =
+        '这是游戏《florr.io》里一个花瓣格子的放大截图（已放大）。花瓣格子的样子是：'
+        + '绿色圆角方块 + 中间一个图标 + 底下写着花瓣的中文名，右上角可能有「xN」数量角标。'
+        + '常见中文名对照：基本=basic、玫瑰=rose、刺/尖刺=stinger、轻=light、米/大米=rice、'
+        + '豌豆=peas、玉米=corn、石头/岩石=rock、沙子=sand、仙人掌=cactus、海星=starfish、'
+        + '丝兰=yucca、叶子=leaf、大丽花=dahlia、更快=faster、磁铁=magnet、蛛网=web。'
+        + '**注意：「基本」(basic) 是最常见的花瓣，它是一个真花瓣，绝对不是空格子。**'
+        + '只要看到方块和名字，就一定有花瓣。'
+        + '只输出 JSON，不要解释：'
+        + '{"empty": <true 仅当格子里完全没有方块/图标/名字>, '
+        + '"name": "<花瓣英文名小写；看不清就 null>", '
+        + '"rarity": "<common|unusual|rare|epic|legendary|mythic|ultra|super|eternal|unique 之一，看不出就 null>"}';
+      const text = await vlm.call(provider, b64, prompt);
+      const raw = vlm.extractJson(text);
+      const o = typeof raw === "string" ? JSON.parse(raw) : raw;
+      const s = (v) => (v && String(v).trim().toLowerCase() !== "null" ? String(v).trim().toLowerCase() : null);
+      const name = s(o?.name);
+      const rarity = s(o?.rarity);
+      // **只有模型明确说"空"才算空**。反过来（把"读不出名字"当成空位）会造成
+      // 最坏的结果：以为格子空着，就往里拖一张普通卡，把玩家原来的传说卡顶掉了。
+      // 认不出名字的一律按"有卡但看不清"处理 —— 看不懂就不动。
+      const empty = !name && o?.empty === true;
+      out.push({ empty, name, rarity, role: name ? roleOf(name) : null });
+    } catch {
+      out.push(null);
+    }
+  }
+  return out;
+}
+
+/** 把装备槽位坐标变成用于识别的像素框（吃 def.ui.loadoutSlots 的 0..1 坐标）。 */
+export function slotsToBoxes(slots, img, size = 64) {
+  return (slots || []).map(([fx, fy]) => {
+    const cx = fx * img.width;
+    const cy = fy * img.height;
+    return [
+      Math.max(0, Math.round(cx - size / 2)),
+      Math.max(0, Math.round(cy - size / 2)),
+      Math.round(cx + size / 2),
+      Math.round(cy + size / 2),
+    ];
+  });
+}
+
+const idKey = (p) => `${String(p?.name || "").toLowerCase()}|${String(p?.rarity || "").toLowerCase()}`;
+
+/**
+ * 把「决策」翻译成「拖哪一格到哪个槽」。
+ *
+ * 这是**最后一道安全闸**，所以它独立成纯函数、可以单测。原因：
+ * 识别结果是 VLM 给的，会出错；而"拖错"的代价是**永久顶掉玩家的一张好卡**（不可回滚）。
+ * 所以这里不信任 chooseLoadout 给的 changes，逐条重新审一遍：
+ *
+ *   ① 要换下去的那张卡读不出名字 → 跳过（看不懂就不动）；
+ *   ② 要换下去的那张卡读到名字但读不出稀有度，且理由不是"补保命卡" → 跳过
+ *      （稀有度未知会被 rarityRank 算成 -1，于是"任何卡都比它强"，这是最容易误换的一种）；
+ *   ③ 要换上来的那张卡在背包里找不到同一张（同名同阶）→ 跳过；
+ *   ④ 同一格背包 / 同一个槽位在一次里只用一次，防止两次拖动互相抵消。
+ *
+ * @param changes    chooseLoadout 的 changes
+ * @param candidates 背包候选 [{ index, name, rarity }]（index = 背包第几格）
+ * @param current    槽位上现役的识别结果（identifyPetals 的输出）
+ */
+export function planToPicks(changes = [], candidates = [], current = []) {
+  const picks = [];
+  const skipped = [];
+  const usedSrc = new Set();
+  const usedDst = new Set();
+
+  for (const ch of changes) {
+    const to = ch?.to;
+    const slot = ch?.slot;
+    if (!to || slot == null) continue;
+    const have = current[slot] || null;
+
+    // ① 看不懂原来那张 → 不动
+    if (have && !have.empty && !have.name) {
+      skipped.push({ slot, reason: "槽位上的卡认不出来，不动" });
+      continue;
+    }
+    // ② 稀有度读不出来就换 = 拿"未知"当"很差"，最危险
+    const isGuardFix = /保命卡/.test(String(ch.reason || ""));
+    if (have && have.name && !have.rarity && !isGuardFix) {
+      skipped.push({ slot, reason: `读不出「${have.name}」的稀有度，不动` });
+      continue;
+    }
+    // ③ 背包里找同一张（优先同名同阶；稀有度读不出来时允许只按名字匹配）
+    const exact = candidates.filter((c) => idKey(c) === idKey(to));
+    let pool = exact.length
+      ? exact
+      : candidates.filter(
+        (c) => c.name && c.name.toLowerCase() === String(to.name || "").toLowerCase()
+          && (!c.rarity || !to.rarity),
+      );
+    if (!pool.length) {
+      skipped.push({ slot, reason: `背包里没找到「${to.name || "?"}」（${to.rarity || "?"}）` });
+      continue;
+    }
+    // ④ 去重：同一格背包 / 同一个槽位在一轮里只用一次（两次拖动会互相抵消）
+    if (usedDst.has(slot)) {
+      skipped.push({ slot, reason: "这个槽位本轮已经改过了" });
+      continue;
+    }
+    const cand = pool.find((c) => !usedSrc.has(c.index));
+    if (!cand) {
+      skipped.push({ slot, reason: `「${to.name}」那一格背包本轮已经用掉了` });
+      continue;
+    }
+    usedSrc.add(cand.index);
+    usedDst.add(slot);
+    picks.push({ from: cand.index, to: slot, name: to.name, rarity: to.rarity, reason: ch.reason, replaced: have?.name || null });
+  }
+  return { picks, skipped };
+}
+
+// ---------------------------------------------------------------- 自动换装（带 IO）
+
+/**
+ * 打开背包 → 认卡 → 算方案 → 拖拽 → 关背包。
+ *
+ * **合成完全不在这里**（消耗材料 + 赌成功率是玩家的决策）。这里只做"把已经有的好卡换上"。
+ * 默认不会重排全部槽位：chooseLoadout 只会给出"确实更好"的改动，planToPicks 还会再筛一遍。
+ *
+ * @param opts.vlm/provider  VLM（用来认卡）
+ * @param opts.slots         槽位数（默认 def.loadout.slots 或 loadoutSlots.length）
+ */
+export async function autoEquip(page, def, core, opts = {}) {
+  const out = {
+    attempted: false, scanned: false, applied: 0,
+    plan: [], changes: [], picks: [], skipped: [], reason: "skipped", log: [],
+    openSource: null, slotSource: null,
+  };
+  const { vlm, provider } = opts;
+  if (!vlm?.call || !provider) { out.reason = "没有可用的 VLM，认不出卡就不动（避免随机换卡）"; return out; }
+
+  const L = def.loadout || {};
+  const measured = def?.ui?.loadoutSlots;
+  const slotN = Math.max(1, opts.slots ?? L.slots ?? measured?.length ?? 5);
+  const maxScan = opts.maxScan ?? L.maxScan ?? 12;
+  const boxSize = opts.boxSize ?? L.boxSize ?? 64;
+
+  const tales = await import("./talents.mjs");
+  const fsp = await import("node:fs/promises");
+  const ctx = opts.ctx || makeContext({ def, key: opts.key, vlm, provider, cachePath: opts.cachePath });
+
+  out.attempted = true;
+  let opened = false;
+  try {
+    const bp = await tales.readBackpack(page, def, core, { ...opts, ctx, maxScan });   // 会点开背包并截图
+    opened = bp.opened;
+    if (!bp.opened || !bp.slots.length) {
+      out.reason = bp.reason || "背包没打开或没识别到花瓣格子";
+      return out;
+    }
+    out.openSource = bp.openSource;
+    const buf = await fsp.readFile(bp.shot);
+    const img = tales.decodePng(buf);
+    out.scanned = true;
+
+    // 底部卡组槽位：注册表量过就直接用（最快），没量过就现找
+    // （模型圈区域 + 像素定每一格）。背包面板不覆盖底部那一排，所以开背包时量到的是同一排。
+    const lo = await tales.resolveLoadoutSlots(page, def, core, { key: opts.key, ctx, slots: slotN, vlm, provider, cachePath: opts.cachePath });
+    if (!lo.ok) { out.reason = `没找到底部卡组槽位（${lo.why}）`; return out; }
+    const loSlots = lo.slots.slice(0, slotN);
+    out.slotSource = lo.source;
+
+    const boxLoadout = slotsToBoxes(loSlots, img, boxSize);
+    const candTiles = bp.slots.slice(0, maxScan);
+    const boxBag = slotsToBoxes(candTiles.map((s) => s.rel), img, boxSize);
+
+    const current = await identifyPetals(vlm, provider, img, boxLoadout, { scale: 4 });
+    const bagRaw = await identifyPetals(vlm, provider, img, boxBag, { scale: 4 });
+
+    // 默认**不接受"这个格子是空的"这个判断**（allowFill=false）。
+    // 真机实测：模型把 4 个「基本」全看成空格子。而两种认错的代价极不对称 ——
+    //   少填一个空位 = 少放一张卡，下一轮还能补；
+    //   把有卡的格子当空的 = 拿一张随便什么卡把玩家的卡顶掉，方向完全相反。
+    // 所以默认只信两种状态："看到名字了"（照常参与决策）和"认不出"（一律不动）。
+    const allowFill = opts.allowFill ?? L.allowFill === true;
+    const claimedEmpty = [];
+    const decisionCurrent = current.map((c, i) => {
+      if (!c) return { empty: false, name: null, rarity: null };   // 识别直接失败 → 不动
+      if (c.empty === true && !allowFill) {
+        claimedEmpty.push(i);
+        return { empty: false, name: null, rarity: null };         // 当成"认不出" → 不动
+      }
+      return c;
+    });
+    if (claimedEmpty.length) {
+      out.log.push(`槽位 ${claimedEmpty.map((i) => i + 1).join("、")} 模型说是空的，没敢当真（实测它会把「基本」看成空位）`);
+    }
+
+    const candidates = [];
+    bagRaw.forEach((p, i) => {
+      if (p && p.name) candidates.push({ index: i, name: p.name, rarity: p.rarity, role: roleOf(p.name) });
+    });
+    out.log.push(`槽位识别 ${current.filter((c) => c && c.name).length}/${slotN}，背包可用花瓣 ${candidates.length}/${candTiles.length}`);
+
+    // 直接把 identifyPetals 的输出交给决策层：它自带"空位 / 有卡但认不出 / 认出来了"三种状态，
+    // 塌成一个 {name,rarity} 会把"认不出"错当成"空位"（= 敢往里拖卡，最危险的方向）。
+    const res = chooseLoadout(candidates, decisionCurrent, {
+      slots: slotN,
+      minHeal: opts.minHeal ?? L.minHeal ?? 1,
+      maxUtility: opts.maxUtility ?? L.maxUtility ?? 1,
+    });
+    out.plan = res.plan.map((p) => `${p.name}${p.rarity ? `(${p.rarity})` : ""}`);
+    out.changes = res.changes;
+    out.reason = res.reason;
+
+    const { picks, skipped } = planToPicks(res.changes, candidates, current);
+    out.picks = picks;
+    // 决策层挡下的（认不出/缺稀有度）和翻译层挡下的（找不到那张卡）都放在一起，
+    // 这样"为什么啥都没换"永远能在一处看到答案。
+    out.skipped = [...(res.blocked || []), ...skipped];
+
+    const cap = opts.maxChanges ?? L.maxChanges ?? 3;
+    const dry = opts.dryRun === true;
+    if (dry) {
+      // 预演：把方案算出来给人看，一格都不动。玩家想放权之前先看几轮，心里有底。
+      out.log.push("dryRun：只算不改");
+    } else {
+      for (const p of picks.slice(0, cap)) {
+        const src = bp.slots[p.from];
+        const dst = loSlots[p.to];
+        await core.dragAt(page, src.rel, dst, { steps: 14, holdMs: 140, settleMs: 300 });
+        await page.waitForTimeout(320);
+        out.applied += 1;
+        out.log.push(`拖动 背包#${p.from}「${p.name}」-> 槽位#${p.to + 1}（${p.reason}${p.replaced ? `，换下 ${p.replaced}` : ""}）`);
+      }
+      if (picks.length > cap) out.log.push(`本轮只做前 ${cap} 个改动，剩下的下一轮再说`);
+    }
+    out.dryRun = dry;
+  } finally {
+    if (opened) {
+      // 关闭按钮同样走"模型找 / 注册表当提示"这条路
+      await tales.closeBackpack(page, def, core, { ...opts, ctx }).catch(() => {});
+    }
+    await page.waitForTimeout(600);
+  }
+  if (out.applied === 0) {
+    if (out.dryRun && out.picks.length) {
+      out.reason = `${out.reason}（预演：算出 ${out.picks.length} 个改动，一格都没动）`;
+    } else if (out.skipped.length) {
+      out.reason = `${out.reason}；但安全闸挡下 ${out.skipped.length} 项（${out.skipped[0].reason}）`;
+    } else if (!out.picks.length) {
+      out.reason = "无需改动";
+    }
+  }
+  return out;
+}
+
