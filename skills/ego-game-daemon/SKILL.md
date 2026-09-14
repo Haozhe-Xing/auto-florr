@@ -63,6 +63,13 @@ detached 进程的 pid 也不可靠），看日志 mtime 才准。
 才拿得到数据 —— 所以 `/`、`/api/state`、`/shot` 都带了这个头，别删。页面检测到被 iframe
 嵌着（或带 `?preview=1`）会自动切**紧凑单列版**，桌面直接开 URL 仍是宽版。
 
+要从 dsh 对话里随时开面板窗口，用 dsh skill 的 `scripts/open-dashboard.sh`。
+要做成**固定的侧边栏标签**「挂机面板」，还差关键一步：该插件包必须是 dsh 的 **Loader 条目**
+（**只拷进 `node_modules` 不生效** —— dsh 的 client-modules 只服务"已启用的 Loader 条目"）。
+专家包里的 `extras/dsh/_tab_entry.py` 负责注册/摘除这个条目，`install.sh` 会自动调用；
+profile 是 `patchReload: live`，注册后**热生效、不用重启 dsh**。机制细节见
+`extras/dsh/florr-autoplay/references/pitfalls.md` 第七节。
+
 两个踩过的坑，写在脚本注释里：
 
 1. 脱离进程组必须 `setsid`（`start_new_session=True`）。光 `nohup ... &` 会被外层

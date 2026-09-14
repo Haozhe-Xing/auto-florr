@@ -75,3 +75,36 @@
   日志里是 `click_skipped`，不用管。
 - 模型有很强的**站桩倾向**（实测 21 步里 21 步都想站着不动），
   连续 2 步贴屏幕中心就触发 `anti_idle` 强制改向。看到 `anti_idle` 是在正常工作。
+
+## 七、dsh 侧边栏标签 & profile 配置（2026-09-14 实测补充）
+
+- **只把包拷进 `node_modules` 不会让侧边栏出现插件标签。**
+  dsh-web 的 `@deepseek-ai/dsh-client-modules` **只扫描「已启用的 Loader 条目」**，
+  把条目的包按 `dsh.client` 声明 served 到 `/plugins`。Loader 条目 =
+  `dsh.profile.bundles` 层栈 **＋ 用户补丁层 `cordis.patch.yml` 里 insert 的条目**。
+  → 包必须是个 Loader 条目（`_tab_entry.py add` 干的就是这件事）。
+- **不需要重启 dsh**：profile 里 `patchReload: live` ⇒ `cordis.patch.yml` 被 watch，
+  保存即热生效。实测 insert 一个**新**条目后几秒内 host 模块被 import、`apply()` 执行。
+  （但**包的元数据按 specifier 缓存到下次重启**：改了 `package.json` 后同一个 specifier
+  不会重新解析；要立刻验证就换个新 specifier 或重启。）
+- **禁用条目用 `disabled: true`，不是 `enable: false`。**
+  Loader 只认 `disabled`；`enable: false` 是**无效键**（被忽略）——配置文件里这么写
+  等于没禁用，坏插件照旧加载。
+- **Loader 条目的 `id` 常常 ≠ 包名**，必须翻那个包自己的 `cordis.patch.yml` 才知道。
+  踩过：`dsh-memory-vault` 的条目 id 是 `dsh-memory`；`dsh-loom` 是 `meta-validate`；
+  `dsh-obsidian` 是 `obsidian`；`dsh-memory` 反而不是（它是 `memory`）。
+  对着包名写 `disabled` 会**打空**，还会误伤同名的别的条目。
+- **一个条目 pending 就能让整个 dsh 起不来。** 启动会断言"所有条目必须激活"，
+  于是 `@yeesy369/dsh-tool-browser`（inject 里要 `browser` 服务，而当前**没有任何包提供它**）
+  永远 pending → `dsh: 1 entry did not activate` → launchd `KeepAlive` 无限重试（崩溃循环）。
+  这属于"预置的配置腐烂"：老进程一直没重启，所以从没暴露。
+- **dsh 是 launchd 托管的**（`~/Library/LaunchAgents/com.deepseek.dsh-web.plist`，
+  `KeepAlive`）。干净重启 = `launchctl kickstart -k gui/$(id -u)/com.deepseek.dsh-web`；
+  stdout/stderr 就是 plist 里写的 `~/.dsh/dsh.stdout.log` / `dsh.stderr.log`。
+  日志里那行 `dsh web: http://127.0.0.1:3080/?token=…` 的 token 只在**该次启动**有效。
+- **读 boot 图定位"插件到底加载没有"**：拿启动日志里的 token 开首页（`GET /?token=…`，
+  会 303 + Set-Cookie，要带 cookie jar），HTML 里搜 `__DSH_BOOT__`。
+  能看到 `{"id":…,"url":"/plugins/??…/client.js&rev=…","inject":[]}` 才算真被服务了。
+  只查 `/plugins/<pkg>/client.js` 会 404（combo URL 必须带 `??`）。
+- **别把 `@zhujunpeng12/dsh-memory-system` 留在 bundles 里**：它自己的 patch 用
+  **未加 scope 的** `name: dsh-memory-system`，解析不到 → boot 直接失败。

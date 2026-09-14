@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "DSH web sidebar tab that shows the florr.io autoplay live dashboard (http://127.0.0.1:8787/) as a pinned sidebar tab. Mirrors the dsh-ego-browser plugin shape so the dsh client runtime discovers and loads it automatically.",
+  "description": "DSH web sidebar tab: renders the florr.io autoplay live dashboard (http://127.0.0.1:8787/) as a fixed sidebar tab ('挂机面板'). IMPORTANT: copying this package into node_modules is NOT enough - dsh's client-modules only scans ENABLED LOADER ENTRIES, so the package must also be registered as a bundle / inserted through a patch layer (see _tab_entry.py).",
   "main": "./lib/index.js",
   "exports": {
     ".": "./lib/index.js",
@@ -15,9 +15,7 @@
     },
     "client": {
       "platform": "web",
-      "inject": [
-        "@deepseek-ai/dsh-client-runtime"
-      ]
+      "inject": []
     }
   }
 }

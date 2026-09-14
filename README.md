@@ -148,15 +148,25 @@ bash ~/.dsh/skills/florr-autoplay/scripts/sidebar.sh
 
 #### 固定侧边栏标签（推荐，不用手动输网址）
 
-`install.sh` 现在除了装 skill，还会把 `extras/dsh/florr-dashboard-plugin/` 复制到
-`~/.dsh/profiles/web/node_modules/dsh-florr-dashboard/`。这是一个**真正的 dsh 侧边栏插件**
-（照 `dsh-ego-browser` 的结构写的）：它用 `ctx.betterSidebar.registerTab` 注册一个
-**「挂机面板」固定标签**，里面是一个指向 `http://127.0.0.1:8787/` 的 `<iframe>`
-（带 `allow-same-origin`，所以页面是同源、无需 CORS，并自动切紧凑版）。
+`install.sh` 除了装 skill，还会做**两件事**：
+
+1. 把 `extras/dsh/florr-dashboard-plugin/` 复制到
+   `~/.dsh/profiles/web/node_modules/dsh-florr-dashboard/` —— 一个**dsh 客户端插件**，
+   它用 `ctx.betterSidebar.registerTab` 注册一个**「挂机面板」固定标签**，里面是指向
+   `http://127.0.0.1:8787/` 的 `<iframe>`（带 `allow-same-origin`，所以同源、无需 CORS，
+   并自动切紧凑版）。
+2. 跑 `extras/dsh/_tab_entry.py add`，**把该包注册成一个 dsh Loader 条目**
+   （往 profile 的 `cordis.patch.yml` insert 一行）。
 
 装完之后：右侧栏点 **+** → 选 **「挂机面板」**，就能看到实时预览，不用在浏览器 tab
-里手敲网址。dsh 启动时会自动扫描 `node_modules` 里的 dsh 插件并加载它（和 `dsh-ego-browser`
-同一套发现机制），无需手写挂载项。要卸就 `install.sh --uninstall`。
+里手敲网址。要卸就 `install.sh --uninstall`（会一并摘掉该条目）。
+
+> ⚠️ **第 2 步是关键，别省。** dsh-web 的 `@deepseek-ai/dsh-client-modules` **只扫描
+> 「已启用的 Loader 条目」**并把它们的客户端包 served 到 `/plugins`；**只把包拷进
+> `node_modules` 不构成条目，因此不会被加载**（旧版 install.sh 只有第 1 步，所以标签一直
+> 不出现）。Loader 条目 = `dsh.profile.bundles` 层栈 ＋ 用户补丁层 `cordis.patch.yml` 里
+> `insert` 的条目。好在 profile 设了 `patchReload: live`，补丁文件被 watch，
+> **注册后热生效、不用重启 dsh**。
 
 布局遵循 dsh 内置 skill 的约定（`SKILL.md` + `scripts/` + `references/`）。转发脚本
 只负责找到 `~/.workbuddy/skills/ego-game-daemon/scripts/` 里的真实现并透传参数 ——

@@ -16,6 +16,8 @@ DST="${HOME}/.dsh/skills/${NAME}"
 PLUGIN_SRC="$(cd "$(dirname "$0")" && pwd)/florr-dashboard-plugin"
 PLUGIN_NAME="dsh-florr-dashboard"
 PLUGIN_DST="${HOME}/.dsh/profiles/web/node_modules/${PLUGIN_NAME}"
+# 把插件注册成 dsh 的 Loader 条目（真正让它出现在侧边栏的那一步）
+ENTRY_SCRIPT="$(cd "$(dirname "$0")" && pwd)/_tab_entry.py"
 MODE="install"
 [ "${1:-}" = "--check" ] && MODE="check"
 [ "${1:-}" = "--uninstall" ] && MODE="uninstall"
@@ -56,6 +58,14 @@ check() {
   else
     echo "⚠️  侧边栏插件没装（profile 不是 web？）： $PLUGIN_DST"
   fi
+  # 关键：插件必须是 Loader 条目，否则侧边栏永远不出这个标签
+  if python3 "$ENTRY_SCRIPT" check >/dev/null 2>&1; then
+    echo "✅ 已注册为 Loader 条目（侧边栏会出现「挂机面板」标签）"
+  else
+    echo "❌ 还没注册成 Loader 条目 —— 只把包装进 node_modules 是**不生效**的"
+    echo "   （dsh 只加载【已启用的 Loader 条目】；跑 python3 $ENTRY_SCRIPT add 修）"
+    bad=1
+  fi
   return $bad
 }
 
@@ -74,6 +84,8 @@ case "$MODE" in
       mv "$PLUGIN_DST" "$P_BK"
       echo "已卸载侧边栏插件（备份留在 $P_BK）"
     fi
+    # 摘掉 Loader 条目（不做这步，dsh 会继续尝试加载已删掉的包并报错）
+    python3 "$ENTRY_SCRIPT" remove 2>/dev/null || true
     exit 0
     ;;
 esac
@@ -104,16 +116,24 @@ rm -rf "$PLUGIN_DST"
 cp -R "$PLUGIN_SRC" "$PLUGIN_DST"
 echo "✅ 侧边栏插件已装：$PLUGIN_DST"
 
+# 【关键的一步】把插件注册成 dsh 的 Loader 条目。
+# 只 cp 到 node_modules 是**不够的** —— dsh 的 client-modules 只服务"已启用的
+# Loader 条目"，非条目包根本不会被加载（旧版就栽在这里，侧边栏一直没标签）。
+python3 "$ENTRY_SCRIPT" add 2>/dev/null \
+  || echo "⚠️  没能注册 Loader 条目（手动跑：python3 $ENTRY_SCRIPT add）"
+
 # 侧边栏白名单：不加这条，面板在 dsh 侧边栏里打不开
 echo
 python3 "${DST}/scripts/_allow_loopback.py" 8787 2>/dev/null \
   || echo "⚠️  没能改侧边栏白名单（profile 不是 web？可手动设置：设置页 → 侧边卡片 → 浏览器 → 允许访问的本机地址）"
 
 echo
-echo "装好了。dsh 不用重启（skill 热加载；profile 的 patchReload 是 live，白名单也即时生效）。"
+echo "装好了。dsh 不用重启（skill 热加载；profile 的 patchReload 是 live，Loader 条目与白名单都会即时生效）。"
 echo
 echo "放进 dsh 侧边栏（起面板 + 加白名单）："
 echo "  bash $DST/scripts/sidebar.sh"
 echo
-echo "之后右侧栏点 + → 选「挂机面板」即可看到实时预览（侧边栏插件已装，无需手动输网址）。"
+echo "之后右侧栏点 + → 选「挂机面板」即可看到实时预览（Loader 条目已注册，无需手动输网址）。"
 echo "（旧路径仍可用：🌐 浏览器 tab → 地址栏输入 http://127.0.0.1:8787/）"
+echo
+echo "排查：bash install.sh --check 会逐项体检（含 Loader 条目是否已注册）。"

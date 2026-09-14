@@ -58,7 +58,8 @@ scripts/open-dashboard.sh      # 起面板（已在跑就只拿地址）+ 用 eg
 
 这是**最稳的入口**：在 dsh 对话里直接说「打开挂机面板 / 给我开个面板窗口」就会触发它，
 **不需要重启 dsh**，面板 1.5 秒自刷新（实时画面、状态灯、事件流、累计战绩都在）。
-侧边栏固定「挂机面板」标签虽然更原生，但要重启 dsh 才会加载，临时看面板用这个最方便。
+侧边栏固定「挂机面板」标签更原生，而且**现在也不用重启 dsh**（补丁层是 live 热加载，见下节）；
+临时看面板用这个最方便。
 
 ## 放进 dsh 侧边栏
 
@@ -86,19 +87,36 @@ scripts/sidebar.sh            # 幂等：起面板 + 加白名单，然后打印
 （标题旁挂「侧边栏预览」小标、页脚多一个「新窗口打开」）；桌面直接开那个 URL 仍是宽版，
 想手动看紧凑版就加 `?preview=1`。
 
-**固定侧边栏标签（不用手动输网址）**：`install.sh` 会顺手把
-`extras/dsh/florr-dashboard-plugin/` 装到
-`~/.dsh/profiles/web/node_modules/dsh-florr-dashboard/` —— 一个照 `dsh-ego-browser`
-结构写的**真·dsh 侧边栏插件**，用 `ctx.betterSidebar.registerTab` 注册一个「挂机面板」
-固定标签（里面是个指向 `http://127.0.0.1:8787/` 的 `<iframe>`，带 `allow-same-origin`，
-所以同源、无需 CORS，并自动切紧凑版）。装好后在右侧栏点 **+** → 选「挂机面板」即可。
-卸载 `install.sh --uninstall`。
+**固定侧边栏标签（不用手动输网址，也不用重启）**：`install.sh` 装两样东西 ——
 
-⚠️ **发现机制存疑（实测没看到标签）**：dsh 实际加载的是 profile 的 `dsh.profile.bundles`
-（`~/.dsh/profiles/web/package.json`）**闭包**；`dsh-ego-browser` 能加载是因为它是
-`@linxin666/dsh-web-all` 的**传递依赖**，并不等于 dsh 会扫描任意 `node_modules` 里的
-`dsh-*` 包。本插件既不在 bundles、也不是任何 bundle 的依赖 → 很可能**重启后仍不出现**。
-所以最稳的入口是上面那节的 `scripts/open-dashboard.sh`（随时可用、无需重启）。
+1. 把 `extras/dsh/florr-dashboard-plugin/` 拷到
+   `~/.dsh/profiles/web/node_modules/dsh-florr-dashboard/` —— 一个用
+   `ctx.betterSidebar.registerTab` 注册「挂机面板」标签的 dsh 客户端插件；
+   标签里是指向 `http://127.0.0.1:8787/` 的 `<iframe>`，带 `allow-same-origin`，
+   所以同源、无需 CORS，并自动切紧凑版；
+2. **跑 `extras/dsh/_tab_entry.py add`，把该包注册成一个 Loader 条目**
+   （往 profile 的 `cordis.patch.yml` insert 一行）。
+
+装好后在右侧栏点 **+** → 选「挂机面板」。卸载 `install.sh --uninstall`（会一并摘掉条目）。
+
+⚠️ **机制（读 dsh 源码 + 实测得出，别再猜）**：dsh-web 的 `@deepseek-ai/dsh-client-modules`
+**只扫描「已启用的 Loader 条目」**，把每个条目的包按其 `dsh.client` 声明 served 到 `/plugins`，
+浏览器再懒加载执行 `lib/client.js` 里的 `apply()`。Loader 条目 =
+`dsh.profile.bundles` 层栈 **＋ 用户补丁层 `cordis.patch.yml` 里 insert 的条目**。所以：
+
+- **「把包放进 `node_modules` 就会被自动发现」是错的** —— 包必须是一个 Loader 条目（第 2 步）。
+  旧版 install.sh 只做了第 1 步，所以标签一直不出现。
+- 早先"`dsh-ego-browser` 能加载 ⇒ dsh 扫的是 bundles 闭包/依赖"的推断也不对：实测
+  `dsh-ego-browser` **不是**任何 bundle 的依赖，它压根没被加载（只是躺在 node_modules 里）。
+- **无需重启**：profile 设了 `patchReload: live`，`cordis.patch.yml` 被 watch，保存即热生效
+  （实测：insert 一个新条目后几秒内 host 模块被 import、`apply()` 执行）。
+- `dsh.client.inject` 刻意留空 `[]`：`lib/client.js` 只 require 基线模块 `react`；
+  声明一个解析不到的模块请求会让 composition **拒绝整个 bundle**（曾经就是这么写的）。
+
+自查（权威、可复现）：用 dsh 启动日志里的 token 打开首页，搜 `__DSH_BOOT__`，应出现
+`{"id":"dsh-florr-dashboard","url":"/plugins/??dsh-florr-dashboard/client.js&rev=…","inject":[]}`；
+再取该 URL 应能拿到含 `registerTab` 的 JS。
+另外 `install.sh --check` 会逐项体检（含 Loader 条目是否已注册）。
 
 ## 起停
 
