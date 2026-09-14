@@ -107,10 +107,17 @@ export async function readTalentPoints(vlm, provider, img, box, opts = {}) {
  *
  * @return { items:[{cx,cy,x0,y0,x1,y1}], how:"color"|"model", why? }
  */
-async function nodesOf(img, def, state, askRegion) {
+async function nodesOf(img, def, state, askRegion, opts = {}) {
   const T = def?.talents || {};
   const N = T.node;
-  if (N?.color) {
+  // opts.preferModel：颜色判据抓到的节点都用完（或压根没抓到）时，改用
+  // "模型圈区域 + 像素找"。这条路吃的是 talentNodes 词表里"可点亮、未锁定"的语义，
+  // 能补上颜色判据漏掉的那些节点。
+  //
+  // 为什么必须有这条路：实测 florr.io 的颜色判据只抓到 **1 个**节点、而且还是**已分配**的
+  // —— 长按后被判 revoked（撤销）、装回，然后"没有未试过的可点节点"就收工了，
+  // 手里那 1 点天赋**永远花不出去**。
+  if (N?.color && !opts.preferModel) {
     const items = pickTiles(findBlobs(img, N.color, N.tol, N.box, N.minSize),
       { minW: N.minW, maxW: N.maxW, squareTol: 0.5 });
     return { items, how: "color" };
@@ -208,10 +215,26 @@ export async function allocateTalents(page, def, core, opts = {}) {
     out.log.push(`识别到可点节点 ${out.nodesSeen} 个（判据：${first.how}），待分配 ${budget} 点`);
     if (first.why) out.log.push(`节点区域说明：${first.why}`);
 
+    let modelFallback = false;
+    const pickFresh = (res) => res.items.filter((n) => !tried.has(nodeKey(n)))
+      .sort((a, b) => a.y0 - b.y0 || a.x0 - b.x0);
+
     for (let i = 0; i < cap && out.allocated < budget; i++) {
-      const again = await nodesOf(img, def, state, askRegion);
-      const fresh = again.items.filter((n) => !tried.has(nodeKey(n)))
-        .sort((a, b) => a.y0 - b.y0 || a.x0 - b.x0);
+      let again = await nodesOf(img, def, state, askRegion, { preferModel: modelFallback });
+      let fresh = pickFresh(again);
+
+      // 颜色判据的节点都试过了（或压根没抓到）→ 换成"模型圈区域"再找一遍。
+      // **只切一次**，避免每轮循环都多问一次模型。
+      if (!fresh.length && !modelFallback && first.how === "color") {
+        modelFallback = true;
+        state.region = null;          // 换了判据就得重新问一次区域
+        out.log.push("颜色判据的节点都试过了 → 改用模型圈区域再找一遍可点节点");
+        again = await nodesOf(img, def, state, askRegion, { preferModel: true });
+        fresh = pickFresh(again);
+        out.nodesHow = again.how;
+        out.nodesSeen = again.items.length;
+        out.log.push(`模型判据下重新识别到 ${out.nodesSeen} 个可点节点`);
+      }
       if (!fresh.length) { out.reason = "没有未试过的可点节点"; break; }
 
       const t = fresh[0];

@@ -547,5 +547,32 @@ if (!gameShot) {
   console.log(`    （说明：${snapped}/6 —— 剩下的靠缓存学习和动作复核兜底，这也是把 source 标出来的原因）`);
 }
 
+// ------------------------------------------------- 空区域诊断 + 外扩重试
+console.log("\n[8] 区域里没东西时：found 必须是 0，且要外扩救一次");
+
+// (a) 真实踩过：区域里一块都没有时 early-return 漏了 `found`，
+//     上层把 undefined 拼进原因 → 日志变成"只找到 undefined"，看不出到底是 0 个还是没跑。
+const emptyImg = makeImg(300, 200);
+const gEmpty = gridFromRegion(emptyImg, [0, 0, 120, 80], 5);
+check("gridFromRegion 空区域 found===0（不是 undefined）", gEmpty.found === 0, JSON.stringify(gEmpty.found));
+const dEmpty = detectItems(emptyImg, [0, 0, 120, 80]);
+check("detectItems 空区域 found===0（不是 undefined）", dEmpty.found === 0, JSON.stringify(dEmpty.found));
+
+const emptyVlm = { call: async () => '{"found": true, "region": [0, 0, 120, 80]}', extractJson: (t) => t };
+const rEmpty = await locate(emptyVlm, { model: "x" }, emptyImg, { ask: "一排格子", count: 5 }, { b64: "x" });
+check("失败原因里不再出现 undefined", !String(rEmpty.why).includes("undefined"), rEmpty.why);
+
+// (b) 模型框偏小（只盖到 y=80，格子主体在 y=90~150）→ 外扩重试应当救回来
+const rowImg2 = makeImg(400, 200);
+for (let i = 0; i < 5; i++) fillBox(rowImg2, [20 + i * 70, 90, 70 + i * 70, 150], [200, 60, 60]);
+const smallVlm = { call: async () => '{"found": true, "region": [10, 10, 380, 80]}', extractJson: (t) => t };
+const rGrow = await locate(smallVlm, { model: "x" }, rowImg2, { ask: "一排格子", count: 5 }, { b64: "x" });
+check("模型框偏小时，外扩重试能救回来", rGrow.ok === true, JSON.stringify({ ok: rGrow.ok, why: rGrow.why, n: rGrow.items?.length }));
+check("救回来之后 region 用的是放大后的框", rGrow.ok && rGrow.region[3] > 80, JSON.stringify(rGrow.region));
+
+// (c) 关掉重试就应当还是失败 —— 证明上面的成功**确实来自重试**，不是碰巧
+const rNoGrow = await locate(smallVlm, { model: "x" }, rowImg2, { ask: "一排格子", count: 5 }, { b64: "x", retryGrow: false });
+check("retryGrow:false 时不重试（仍然失败）", rNoGrow.ok === false, JSON.stringify(rNoGrow.why));
+
 console.log(`\n${fail === 0 ? "全部通过" : "有失败"}：${pass} passed, ${fail} failed`);
 process.exit(fail === 0 ? 0 : 1);

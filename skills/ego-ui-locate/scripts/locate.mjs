@@ -507,7 +507,9 @@ export function gridFromRegion(img, region, count, opts = {}) {
     const score = scoreGridItems(items, count, region, opts);
     if (!best || score > best.score) best = { score, items, hyp: h };
   }
-  if (!best) return { ok: false, why: "区域里没找到像元素格子的小块", items: [], tried: hyps.length };
+  // ⚠️ 这里必须带 `found: 0`：外层的失败原因会直接拼 `${g.found}`，
+  //    少了它日志就变成"只找到 undefined"（实测踩过，看不出到底是 0 个还是没跑）。
+  if (!best) return { ok: false, why: "区域里没找到像元素格子的小块", items: [], found: 0, wanted: count, rows: 0, tried: hyps.length };
 
   const rows = groupRows(best.items);
   const ordered = rows.flatMap((r) => r.items);
@@ -548,7 +550,7 @@ export function detectItems(img, region, opts = {}) {
     const score = scoreGridItems(items, items.length, region, { ...opts, w: { ...(opts.w || {}), n: 0 } });
     if (!best || score > best.score) best = { score, items, hyp: h };
   }
-  if (!best) return { ok: false, why: "区域里没找到像同类元素的小块", items: [], tried: hyps.length };
+  if (!best) return { ok: false, why: "区域里没找到像同类元素的小块", items: [], found: 0, rows: 0, tried: hyps.length };
 
   const rows = groupRows(best.items);
   const ordered = rows.flatMap((r) => r.items);
@@ -866,9 +868,22 @@ async function regionItems(vlm, provider, img, target, opts, out) {
   const prop = await proposeTarget(vlm, provider, opts.b64, target.ask, img, { regionAsk: true, count: target.count });
   if (!prop.found) return { ...out, see: prop.see || null, why: out.why || prop.why || "模型找不到区域" };
 
-  const g = target.variable ? detectItems(img, prop.box, opts) : gridFromRegion(img, prop.box, target.count, opts);
+  const detect = (box) => (target.variable ? detectItems(img, box, opts) : gridFromRegion(img, box, target.count, opts));
+  let g = detect(prop.box);
+  let usedBox = prop.box;
+
+  // 区域里一块都没找到 → **先把框外扩再试一次**。
+  // 模型框得偏小/偏一点非常常见；这一步不额外调模型，代价极低。
+  // 不做的话"框歪了一点"就整个判失败，等于白花那次模型调用（实测 loadout 就这么挂过一次）。
+  if (!g.ok && (g.found || 0) === 0 && opts.retryGrow !== false) {
+    const pad = Math.round(Math.max(boxW(prop.box), boxH(prop.box)) * (opts.retryGrowFrac ?? 0.4));
+    const grown = expandBox(prop.box, pad, img);
+    const g2 = detect(grown);
+    if ((g2.found || 0) > 0) { g = g2; usedBox = grown; }
+  }
+
   if (!g.ok) {
-    return { ...out, see: prop.see || null, region: prop.box, why: `区域里没凑出目标元素（只找到 ${g.found}${target.count ? `，要 ${target.count}` : ""}）` };
+    return { ...out, see: prop.see || null, region: usedBox, why: `区域里没凑出目标元素（只找到 ${g.found}${target.count ? `，要 ${target.count}` : ""}）` };
   }
   return {
     ...out,
@@ -878,7 +893,7 @@ async function regionItems(vlm, provider, img, target, opts, out) {
     items: g.items.map((it) => ({ at: rel(it.cx, it.cy), box: [it.x0, it.y0, it.x1, it.y1], n: it.n })),
     itemsPixel: g.items,
     source: "pixel",
-    region: prop.box,
+    region: usedBox,
     see: prop.see || null,
     how: target.variable
       ? `区域里找到 ${g.found} 个（数量不固定），${g.rows} 行`
