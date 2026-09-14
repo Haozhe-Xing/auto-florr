@@ -1,0 +1,509 @@
+#!/usr/bin/env python3
+"""dashboard.py —— 挂机实时面板（只读的本地 Web UI）。
+
+progress.sh 回答一屏的"现在跑到哪了"，但它是**一次性的**：想盯住就得反复敲。
+这个脚本补上"实时"二字 —— 起一个只监听 127.0.0.1 的本地服务：
+
+  /           面板页面（每 1.5 秒自己拉一次状态，不用手点刷新）
+  /api/state  当前状态 JSON
+  /shot       最新一张游戏截图（mtime 变了才换图）
+
+面板上有什么：状态灯、本轮时长/步数/等级/死亡、天赋换装计数、**实时的游戏画面**、
+最近 30 条事件流、跨轮累计战绩。只读 —— 不提供开停按钮，避免手滑。
+
+用法：
+  dashboard.py [--game florr.io] [--port 8787] [--host 127.0.0.1]
+
+只监听回环地址，不对外；用标准库，无依赖。
+"""
+import argparse
+import json
+import os
+import sys
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+RUNS = os.path.expanduser("~/.workbuddy/ego-game-runs")
+
+# 事件 → 面板上的中文标签。没列到的走 event 原名。
+LABELS = {
+    "start": "开局",
+    "decision": "决策",
+    "end": "收尾",
+    "death": "死亡",
+    "respawn": "复活",
+    "dead_respawn": "原地复活",
+    "level_up": "升级",
+    "restart": "重来",
+    "loading": "加载中",
+    "loading_dismiss_cap": "加载超时",
+    "menu_click": "点开始",
+    "talents": "天赋",
+    "talents_fail": "天赋失败",
+    "loadout": "换装",
+    "loadout_wait": "换装等待",
+    "loadout_fail": "换装失败",
+    "vlm_fail": "模型失败",
+    "step_error": "单步异常",
+    "anti_idle": "防站桩",
+    "click_ui": "点界面",
+    "click_skipped": "跳过点击",
+    "click_ineffective": "点了没用",
+}
+# 这些算"不好的事"，面板上标红
+BAD = {"death", "restart", "vlm_fail", "step_error", "talents_fail",
+       "loadout_fail", "loading_dismiss_cap", "click_ineffective"}
+
+
+def fmt_ms(ms):
+    s = int((ms or 0) / 1000)
+    if s < 60:
+        return f"{s} 秒"
+    return f"{s // 60} 分 {s % 60} 秒"
+
+
+def ago(sec):
+    if sec < 60:
+        return f"{sec} 秒前"
+    if sec < 3600:
+        return f"{sec // 60} 分 {sec % 60} 秒前"
+    return f"{sec // 3600} 小时 {(sec % 3600) // 60} 分前"
+
+
+def clock(ms):
+    """把「相对本轮起点的毫秒」写成 +1分10秒。"""
+    s = int((ms or 0) / 1000)
+    return f"+{s // 60}分{s % 60}秒" if s >= 60 else f"+{s}秒"
+
+
+def load_events(path):
+    out = []
+    try:
+        with open(path) as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    out.append(json.loads(line))
+                except Exception:
+                    continue      # 正在写入时末尾半行是正常的
+    except OSError:
+        pass
+    return out
+
+
+def detail_of(e):
+    """把一条事件压缩成一行人话。"""
+    ev = e.get("event")
+    for k in ("note", "reason", "why", "error"):
+        v = e.get(k)
+        if isinstance(v, str) and v.strip():
+            return " ".join(v.split())[:120]
+    if ev == "level_up":
+        return f"{e.get('from')} → {e.get('to')}"
+    if ev == "talents":
+        return f"分配 {e.get('allocated') or 0} 点" + (f"，撤销 {e.get('revoked')}" if e.get("revoked") else "")
+    if ev == "loadout":
+        return f"换上 {e.get('applied') or 0} 张"
+    if ev == "anti_idle":
+        return "模型想站着不动，强制改向探索"
+    if ev == "restart":
+        return f"画面是 {e.get('screen')}，整套重来"
+    if ev == "end":
+        return f"{e.get('stopReason')} · {e.get('steps')} 步 · 最高 {e.get('bestLevel')} 级"
+    if ev == "decision":
+        act = e.get("type") or e.get("action") or ""
+        return f"{act}" if act else ""
+    return ""
+
+
+def snapshot(game):
+    """读一次磁盘，算出面板要显示的全部内容。"""
+    now = time.time()
+    state = {"game": game, "ok": False, "updatedAt": now}
+
+    lp = os.path.join(RUNS, "daemon.log.path")
+    log = None
+    if os.path.exists(lp):
+        with open(lp) as f:
+            log = f.read().strip() or None
+    if not log or not os.path.exists(log):
+        state["status"] = {"code": "none", "label": "还没跑过", "detail": ""}
+        state["feed"] = []
+        state["cmd"] = f"autopilot.sh {game} --total 480"
+        return state
+
+    ev = load_events(log)
+    if not ev:
+        state["status"] = {"code": "booting", "label": "刚启动", "detail": "日志还没有事件"}
+        state["feed"] = []
+        state["log"] = log
+        return state
+
+    age = int(now - os.path.getmtime(log))
+    ended = next((e for e in reversed(ev) if e.get("event") == "end"), None)
+
+    if ended:
+        status = {"code": "ended", "label": "已结束", "detail": str(ended.get("stopReason") or "")}
+    elif age < 90:
+        status = {"code": "running", "label": "正在跑", "detail": f"日志 {age} 秒前更新"}
+    else:
+        status = {"code": "idle", "label": "没在跑", "detail": f"日志 {ago(age)} 最后更新"}
+    state["status"] = status
+    state["log"] = log
+
+    decisions = [e for e in ev if e.get("event") == "decision"]
+    levels = [(e.get("stats") or {}).get("level") for e in decisions]
+    levels = [l for l in levels if isinstance(l, int)]
+    elapsed = ev[-1].get("ms") or 0
+
+    if ended:
+        state["round"] = {
+            "elapsedMs": ended.get("elapsedMs"),
+            "steps": ended.get("steps"),
+            "level": ended.get("lastLevel"),
+            "bestLevel": ended.get("bestLevel"),
+            "deaths": ended.get("deaths") or 0,
+            "respawns": ended.get("respawns") or 0,
+        }
+    else:
+        state["round"] = {
+            "elapsedMs": elapsed,
+            "steps": len(decisions),
+            "level": levels[-1] if levels else None,
+            "bestLevel": max(levels) if levels else None,
+            "deaths": sum(1 for e in ev if e.get("event") == "death"),
+            "respawns": sum(1 for e in ev if e.get("event") == "respawn"),
+        }
+    state["round"]["talents"] = sum((e.get("allocated") or 0) for e in ev if e.get("event") == "talents")
+    state["round"]["loadout"] = sum((e.get("applied") or 0) for e in ev if e.get("event") == "loadout")
+    state["round"]["stepErrors"] = sum(1 for e in ev if e.get("event") == "step_error")
+    state["round"]["vlmFails"] = sum(1 for e in ev if e.get("event") == "vlm_fail")
+
+    if decisions:
+        state["lastNote"] = " ".join((decisions[-1].get("note") or "").split())[:200]
+
+    # 等级曲线：给面板画 sparkline 用
+    state["levels"] = levels[-120:]
+
+    # 事件流：只要"看得懂"的，最多 30 条，新的在上
+    feed = []
+    for e in reversed(ev):
+        ev_name = e.get("event")
+        if ev_name == "decision" and not (e.get("note") or "").strip():
+            continue
+        feed.append({
+            "event": ev_name,
+            "label": LABELS.get(ev_name, ev_name),
+            "bad": ev_name in BAD,
+            "t": clock(e.get("ms")),
+            "detail": detail_of(e),
+        })
+        if len(feed) >= 30:
+            break
+    state["feed"] = feed
+
+    # 最新截图：能一眼确认"画面还活着"
+    shot = os.path.join(RUNS, game, "latest.png")
+    if os.path.exists(shot):
+        st = os.stat(shot)
+        state["shot"] = {
+            "mtime": int(st.st_mtime),
+            "ageSec": int(now - st.st_mtime),
+            "url": f"/shot?t={int(st.st_mtime)}",
+        }
+
+    # 累计
+    sp = os.path.join(RUNS, "stats.json")
+    if os.path.exists(sp):
+        try:
+            with open(sp) as f:
+                stt = json.load(f).get(game)
+            if stt:
+                t = stt.get("totals") or {}
+                state["cumulative"] = {
+                    "runs": t.get("runs", 0),
+                    "playMs": t.get("playMs", 0),
+                    "steps": t.get("steps", 0),
+                    "deaths": t.get("deaths", 0),
+                    "bestLevel": (stt.get("best") or {}).get("level"),
+                    "causes": sorted((stt.get("deathCauses") or {}).items(), key=lambda x: -x[1]),
+                }
+        except Exception:
+            pass
+
+    state["ok"] = True
+    return state
+
+
+# ---------------------------------------------------------------- 页面
+HTML = r"""<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>挂机实时面板</title>
+<style>
+  :root {
+    --bg: #f6f7f9; --card: #ffffff; --line: #e3e6ea; --text: #1b1f24;
+    --dim: #6b7280; --accent: #2563eb; --ok: #16a34a; --warn: #d97706; --bad: #dc2626;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #14171c; --card: #1c2027; --line: #2b313a; --text: #e6e9ef;
+      --dim: #9aa3b2; --accent: #60a5fa; --ok: #4ade80; --warn: #fbbf24; --bad: #f87171;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 20px; background: var(--bg); color: var(--text);
+    font: 14px/1.6 -apple-system, "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+  }
+  .wrap { max-width: 1180px; margin: 0 auto; }
+  h1 { font-size: 18px; margin: 0 0 4px; display: flex; align-items: center; gap: 10px; }
+  .sub { color: var(--dim); font-size: 12px; margin-bottom: 16px; }
+  .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--dim); flex: none; }
+  .dot.running { background: var(--ok); box-shadow: 0 0 0 4px color-mix(in srgb, var(--ok) 22%, transparent); animation: pulse 1.6s infinite; }
+  .dot.ended   { background: var(--dim); }
+  .dot.idle    { background: var(--warn); }
+  .dot.booting { background: var(--accent); }
+  @keyframes pulse { 50% { opacity: .35; } }
+  .grid { display: grid; grid-template-columns: 1.15fr 1fr; gap: 14px; align-items: start; }
+  @media (max-width: 900px) { .grid { grid-template-columns: 1fr; } }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; }
+  .card h2 { font-size: 12px; color: var(--dim); font-weight: 600; margin: 0 0 12px; letter-spacing: .04em; }
+  .stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
+  .stat { background: var(--bg); border: 1px solid var(--line); border-radius: 9px; padding: 9px 11px; }
+  .stat .k { font-size: 11px; color: var(--dim); }
+  .stat .v { font-size: 20px; font-weight: 650; font-variant-numeric: tabular-nums; }
+  .stat .v small { font-size: 12px; font-weight: 400; color: var(--dim); }
+  .shot { width: 100%; border-radius: 8px; border: 1px solid var(--line); display: block; background: #000; }
+  .cap { font-size: 11px; color: var(--dim); margin-top: 7px; }
+  .feed { max-height: 420px; overflow-y: auto; }
+  .row { display: flex; gap: 9px; padding: 6px 0; border-bottom: 1px solid var(--line); }
+  .row:last-child { border-bottom: 0; }
+  .tag { flex: none; font-size: 11px; padding: 1px 7px; border-radius: 5px; background: var(--bg);
+         border: 1px solid var(--line); color: var(--dim); height: fit-content; }
+  .tag.bad { color: var(--bad); border-color: color-mix(in srgb, var(--bad) 40%, var(--line)); }
+  .row .t { flex: none; color: var(--dim); font-size: 11px; font-variant-numeric: tabular-nums; width: 58px; }
+  .row .d { color: var(--text); }
+  .row .d:empty::after { content: "—"; color: var(--dim); }
+  .empty { color: var(--dim); padding: 30px 0; text-align: center; }
+  code { background: var(--bg); border: 1px solid var(--line); padding: 1px 6px; border-radius: 5px; font-size: 12px; }
+  .note { background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 9px 11px;
+          font-size: 12.5px; margin-top: 12px; }
+  .foot { margin-top: 14px; font-size: 11px; color: var(--dim); }
+  .spark { width: 100%; height: 44px; display: block; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1><span class="dot" id="dot"></span><span id="title">挂机实时面板</span></h1>
+  <div class="sub" id="sub">加载中…</div>
+
+  <div class="grid">
+    <div>
+      <div class="card" style="margin-bottom:14px">
+        <h2>当前画面</h2>
+        <img class="shot" id="shot" alt="最新截图">
+        <div class="cap" id="shotCap"></div>
+      </div>
+      <div class="card">
+        <h2>最近在干什么</h2>
+        <div class="note" id="note"></div>
+      </div>
+    </div>
+
+    <div>
+      <div class="card" style="margin-bottom:14px">
+        <h2>本轮</h2>
+        <div class="stats" id="stats"></div>
+        <svg class="spark" id="spark" viewBox="0 0 300 44" preserveAspectRatio="none" style="margin-top:12px"></svg>
+        <div class="cap">等级曲线（最近 120 步）</div>
+      </div>
+      <div class="card" style="margin-bottom:14px">
+        <h2>事件流</h2>
+        <div class="feed" id="feed"></div>
+      </div>
+      <div class="card">
+        <h2>累计（跨轮）</h2>
+        <div id="cum" class="sub" style="margin:0"></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="foot" id="foot"></div>
+</div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+let lastShotMtime = 0;
+
+function fmtMs(ms) {
+  const s = Math.round((ms || 0) / 1000);
+  return s < 60 ? s + " 秒" : Math.floor(s / 60) + " 分 " + (s % 60) + " 秒";
+}
+
+function statCards(r) {
+  const cells = [
+    ["时长", fmtMs(r.elapsedMs)],
+    ["步数", r.steps ?? "?"],
+    ["等级", (r.level ?? "?") + '<small> / 最高 ' + (r.bestLevel ?? "?") + '</small>'],
+    ["死亡", r.deaths + '<small> / 复活 ' + r.respawns + '</small>'],
+    ["天赋", r.talents],
+    ["换装", r.loadout],
+  ];
+  return cells.map(([k, v]) => `<div class="stat"><div class="k">${k}</div><div class="v">${v}</div></div>`).join("");
+}
+
+function sparkline(levels) {
+  const svg = $("spark");
+  if (!levels || levels.length < 2) { svg.innerHTML = ""; return; }
+  const w = 300, h = 44, pad = 4;
+  const lo = Math.min(...levels), hi = Math.max(...levels);
+  const span = Math.max(hi - lo, 1);
+  const pts = levels.map((v, i) => {
+    const x = pad + (w - 2 * pad) * (i / (levels.length - 1));
+    const y = h - pad - (h - 2 * pad) * ((v - lo) / span);
+    return [x, y];
+  });
+  const line = pts.map(p => p[0].toFixed(1) + "," + p[1].toFixed(1)).join(" ");
+  const area = line + ` ${(w - pad).toFixed(1)},${h - pad} ${pad},${h - pad}`;
+  const stroke = getComputedStyle(document.documentElement).getPropertyValue("--accent").trim() || "#2563eb";
+  svg.innerHTML =
+    `<polygon points="${area}" fill="${stroke}" opacity=".12"/>` +
+    `<polyline points="${line}" fill="none" stroke="${stroke}" stroke-width="1.6" stroke-linejoin="round"/>` +
+    `<text x="${w - pad}" y="12" text-anchor="end" font-size="9" fill="currentColor" opacity=".55">${hi}</text>` +
+    `<text x="${w - pad}" y="${h - 2}" text-anchor="end" font-size="9" fill="currentColor" opacity=".55">${lo}</text>`;
+}
+
+function render(s) {
+  const st = s.status || {};
+  $("dot").className = "dot " + (st.code || "");
+  $("title").textContent = s.game + " · " + (st.label || "");
+  $("sub").textContent = st.detail ? st.detail : "";
+
+  if (s.ok && s.round) {
+    $("stats").innerHTML = statCards(s.round);
+    sparkline(s.levels);
+    $("note").textContent = s.lastNote || "（模型还没回报）";
+    const warns = [];
+    if (s.round.stepErrors) warns.push("单步异常 " + s.round.stepErrors + " 次（已兜住）");
+    if (s.round.vlmFails) warns.push("模型失败 " + s.round.vlmFails + " 次");
+    if (warns.length) { $("note").textContent += "　⚠ " + warns.join("，"); }
+  } else {
+    $("stats").innerHTML = "";
+    sparkline(null);
+    $("note").textContent = s.cmd ? "还没跑过。起一轮：" + s.cmd : "刚启动，还没有数据。";
+  }
+
+  if (s.shot) {
+    if (s.shot.mtime !== lastShotMtime) {           // mtime 没变就不换图，省得闪
+      lastShotMtime = s.shot.mtime;
+      $("shot").src = s.shot.url;
+    }
+    const stale = s.shot.ageSec > 120 ? "　⚠ 画面可能已经停了" : "";
+    $("shotCap").textContent = "最新截图 " + s.shot.ageSec + " 秒前" + stale;
+  } else {
+    $("shot").removeAttribute("src");
+    $("shotCap").textContent = "还没有截图";
+  }
+
+  const feed = s.feed || [];
+  $("feed").innerHTML = feed.length
+    ? feed.map(r => `<div class="row"><span class="t">${r.t}</span>` +
+        `<span class="tag${r.bad ? " bad" : ""}">${r.label}</span>` +
+        `<span class="d">${(r.detail || "").replace(/</g, "&lt;")}</span></div>`).join("")
+    : '<div class="empty">还没有事件</div>';
+
+  const c = s.cumulative;
+  $("cum").textContent = c
+    ? `跨 ${c.runs} 轮 · ${fmtMs(c.playMs)} · ${c.steps} 步 · 最高 ${c.bestLevel ?? "?"} 级 · 死亡 ${c.deaths} 次` +
+      (c.causes && c.causes.length ? "（" + c.causes.map(x => x[0] + " " + x[1]).join("、") + "）" : "")
+    : "还没有累计数据";
+
+  $("foot").innerHTML = s.log
+    ? `每 1.5 秒自动刷新 · 只读面板 · 日志 <code>${s.log}</code>`
+    : "每 1.5 秒自动刷新 · 只读面板";
+}
+
+async function tick() {
+  try {
+    const r = await fetch("/api/state", { cache: "no-store" });
+    render(await r.json());
+  } catch (e) {
+    $("sub").textContent = "拿不到状态（面板服务还在吗？）";
+  }
+}
+tick();
+setInterval(tick, 1500);
+</script>
+</body>
+</html>
+"""
+
+
+class Handler(BaseHTTPRequestHandler):
+    game = "florr.io"
+
+    def _send(self, code, body, ctype):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        path = self.path.split("?")[0]
+        if path in ("/", "/index.html"):
+            self._send(200, HTML.encode("utf-8"), "text/html; charset=utf-8")
+        elif path == "/api/state":
+            body = json.dumps(snapshot(self.game), ensure_ascii=False).encode("utf-8")
+            self._send(200, body, "application/json; charset=utf-8")
+        elif path == "/shot":
+            p = os.path.join(RUNS, self.game, "latest.png")
+            if not os.path.exists(p):
+                self._send(404, b"no screenshot yet", "text/plain; charset=utf-8")
+                return
+            with open(p, "rb") as f:
+                data = f.read()
+            self.send_response(200)
+            self.send_header("Content-Type", "image/png")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(data)
+        else:
+            self._send(404, b"not found", "text/plain; charset=utf-8")
+
+    def log_message(self, *a):
+        pass          # 别把每次轮询都打到终端
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--game", default="florr.io")
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--port", type=int, default=8787)
+    args = ap.parse_args()
+
+    Handler.game = args.game
+    srv = ThreadingHTTPServer((args.host, args.port), Handler)
+    url = f"http://{args.host}:{args.port}/"
+    print(url, flush=True)
+    meta = os.path.join(RUNS, "dashboard.json")
+    try:
+        with open(meta, "w") as f:
+            json.dump({"url": url, "port": args.port, "pid": os.getpid(), "game": args.game}, f)
+    except OSError:
+        pass
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()
