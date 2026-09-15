@@ -496,5 +496,37 @@ const sameSet = chooseLoadout([
 ], shuffledCur, { slots: 5 });
 check("同一套卡只是位置不同 → 零改动", sameSet.changes.length === 0, JSON.stringify(sameSet.changes.map((c) => c.reason)));
 
+console.log("[14] 回归：背包候选没带 id 也要能全部上场（选卡去重 bug）");
+// 踩过的坑：autoEquip 推入背包候选时只给了 index、**没给 id**，
+// chooseLoadout 按 id 去重 → 所有 id 都是 undefined → 第一张 heal 选中后 used={undefined}，
+// 后面每一张都命中 used.has(undefined) 被当成"已用过"跳过 → 5 个槽只填了 1 张，
+// 背包里的 mythic/legendary 一张都上不了，日志却报"计划上场 1 张"、毫无异常。
+// 修复：池里 id 回退成 `bag:${index}`。这条用例刻意不传 id，专门钉住回退逻辑 ——
+// 一旦把回退删掉，plan.length 会塌回 1，测试立刻红。
+const bagNoId = [
+  { index: 0, name: "rose", rarity: "rare" },       // 回血（保命卡）
+  { index: 1, name: "stinger", rarity: "mythic" },   // 输出 / 神话
+  { index: 2, name: "dandelion", rarity: "legendary" }, // 功能 / 传奇
+  { index: 3, name: "peas", rarity: "epic" },        // 输出 / 史诗
+  { index: 4, name: "rock", rarity: "rare" },        // 防御 / 稀有
+];
+const allBasic = [
+  { name: "basic", rarity: "common" },
+  { name: "basic", rarity: "common" },
+  { name: "basic", rarity: "common" },
+  { name: "basic", rarity: "common" },
+  { name: "basic", rarity: "common" },
+];
+const allIn = chooseLoadout(bagNoId, allBasic, { slots: 5 });
+const inNames = allIn.plan.map((p) => p.name);
+check("没带 id 的背包卡也要填满 5 格（bug 会塌成 1 格）", allIn.plan.length === 5, `plan.length=${allIn.plan.length} ${JSON.stringify(inNames)}`);
+check("5 张卡全在计划里", ["rose", "stinger", "dandelion", "peas", "rock"].every((n) => inNames.includes(n)), JSON.stringify(inNames));
+check("保命卡 rose 没有因为去重 bug 被吃掉", allIn.plan.some((p) => p.name === "rose"), JSON.stringify(inNames));
+check("神话 stinger 上场", allIn.plan.some((p) => p.name === "stinger"), JSON.stringify(inNames));
+check("传奇 dandelion 上场", allIn.plan.some((p) => p.name === "dandelion"), JSON.stringify(inNames));
+check("改动数=5（把身上 5 张基本卡全换掉）", allIn.changes.length === 5, `changes=${allIn.changes.length} ${JSON.stringify(allIn.changes.map((c) => c.reason))}`);
+// 反向钉死：每一张的 id 都回退成了 bag:<index>，而不是 undefined
+check("每张候选都拿到了唯一 id（无 undefined）", allIn.plan.every((p) => typeof p.id === "string" && p.id.startsWith("bag:")), JSON.stringify(allIn.plan.map((p) => p.id)));
+
 console.log(`\n${fail === 0 ? "全部通过" : "有失败"}：${pass} passed, ${fail} failed`);
 process.exit(fail === 0 ? 0 : 1);

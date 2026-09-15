@@ -129,9 +129,16 @@ export function chooseLoadout(candidates = [], current = [], opts = {}) {
   const equippedKept = equipped.filter((p) => !bagKeys.has(k(p)));
   const raw = [...(candidates || []), ...equippedKept];
   const roleOrder = { heal: 0, defense: 0, offense: 1, utility: 2 };
+  // ⚠️ 必须给**每张**候选卡一个唯一 id。踩过的坑（而且很致命）：
+  //   `used` 是按 `p.id` 去重的，但调用方（autoEquip）构造背包候选时只给了 `index`、**没有 id**；
+  //   于是 id 全是 undefined。一旦"保命卡"是从背包里挑的，第一轮就把 `undefined` 塞进 used，
+  //   后面**每一张卡都会命中 used.has(undefined)** 被当成"已用过"跳过 ——
+  //   5 个槽位只填了 1 张，背包里的 mythic/legendary 一张都上不了，
+  //   而日志还一本正经地报"计划上场 1 张"，没有任何异常。
+  //   老数据之所以没炸，是因为那时保命卡来自身上（id="slot:i"），used 里装的是真字符串。
   const pool = raw
     .filter((p) => p && p.name)
-    .map((p) => ({ ...p, role: p.role || roleOf(p.name), rank: rarityRank(p.rarity) }))
+    .map((p, n) => ({ ...p, id: p.id ?? `bag:${p.index ?? n}`, role: p.role || roleOf(p.name), rank: rarityRank(p.rarity) }))
     .sort((a, b) => b.rank - a.rank || (roleOrder[a.role] ?? 1) - (roleOrder[b.role] ?? 1));
 
   const bagUsable = (candidates || []).filter((p) => p && p.name).length;
@@ -208,7 +215,10 @@ export function chooseLoadout(candidates = [], current = [], opts = {}) {
     if (!have) { changes.push({ slot: i, from: null, to: want, reason: "空位" }); continue; }
     if (have.unreadable) { blocked.push({ slot: i, reason: "槽位上的卡认不出来，不动" }); continue; }
     if (keyOf(have) === keyOf(want)) continue;   // 就是同一张卡，别动
-    const roleFix = want.role !== "offense" && roleOf(have.name) === "offense";
+    // 只把 heal/defense 算"补保命卡"。原来写成 `want.role !== "offense"`，
+    // 于是功能卡（utility，比如蒲公英）也会被打上"补保命卡"的标签 —— 误导玩家也误导日志；
+    // 而它本来就是稀有度提升，走下面那条理由更准确。
+    const roleFix = (want.role === "heal" || want.role === "defense") && roleOf(have.name) === "offense";
     // 稀有度读不出来就当成"任何卡都比它强"是**最危险的误换**，所以必须有稀有度才算升级
     const better = have.rarity != null && have.rarity !== "" && rarityRank(have.rarity) < want.rank;
     if (roleFix) {
@@ -450,7 +460,8 @@ export async function autoEquip(page, def, core, opts = {}) {
 
     const candidates = [];
     bagRaw.forEach((p, i) => {
-      if (p && p.name) candidates.push({ index: i, name: p.name, rarity: p.rarity, role: roleOf(p.name) });
+      // id 必须给：决策层按 id 去重，缺 id 会让"保命卡来自背包"时整轮只剩 1 张（见 chooseLoadout 的注释）
+      if (p && p.name) candidates.push({ id: `bag:${i}`, index: i, name: p.name, rarity: p.rarity, role: roleOf(p.name) });
     });
     out.log.push(`槽位识别 ${current.filter((c) => c && c.name).length}/${slotN}，背包可用花瓣 ${candidates.length}/${candTiles.length}`);
 
