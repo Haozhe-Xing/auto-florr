@@ -848,6 +848,7 @@ export async function runDaemon(cfg) {
     const panelSafe = lastDanger < panelDanger && dangerStreak === 0;
     // talentSafe：在 panelSafe 之上再要求"这条命已经活过一阵"。
     const talentSafe = panelSafe && lifeAliveMs >= (cfg.panelAfterRespawnMs ?? 30000);
+    const talentDue = cfg.talents !== false && Date.now() - lastTalentAt >= talentEveryMs;
     if (talentDue && !talentSafe) {
       lastTalentAt = Date.now() - talentEveryMs + talentRetryMs;
       await emit({
