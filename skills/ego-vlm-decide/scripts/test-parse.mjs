@@ -63,5 +63,39 @@ try {
   ok("脏指标被过滤", a.stats.level === undefined && a.stats.hp === undefined && a.stats.kills === 7, JSON.stringify(a.stats));
 } catch (e) { ok("脏指标被过滤", false, String(e.message)); }
 
+// 8) 危险预判字段：正常解析
+try {
+  const a = parseAction('{"screen":"ingame","aim":[0.2,0.8],"hold":1500,"clickAt":null,"danger":0.85,"threat":"蜈蚣","stats":{"level":5},"note":"跑"}');
+  ok("danger/threat 正常解析", a.danger === 0.85 && a.threat === "蜈蚣", JSON.stringify({ d: a.danger, t: a.threat }));
+} catch (e) { ok("danger/threat 正常解析", false, String(e.message)); }
+
+// 9) 向后兼容：老模型不返回 danger —— 必须当"安全"，绝不能反过来误判成危险
+//    （否则避险逻辑会一直触发，角色站着不打了）
+try {
+  const a = parseAction('{"screen":"ingame","aim":[0.5,0.5],"hold":1500,"clickAt":null,"stats":{"level":2},"note":"打"}');
+  ok("缺 danger 时不算危险（向后兼容）", a.danger === 0 && a.threat === "", JSON.stringify({ d: a.danger, t: a.threat }));
+} catch (e) { ok("缺 danger 时不算危险（向后兼容）", false, String(e.message)); }
+
+// 10) danger 越界 / 非数字：收敛到 0..1，非数字归 0
+try {
+  const a1 = parseAction('{"screen":"ingame","hold":0,"danger":5,"note":""}');
+  const a2 = parseAction('{"screen":"ingame","hold":0,"danger":-2,"note":""}');
+  const a3 = parseAction('{"screen":"ingame","hold":0,"danger":"high","note":""}');
+  ok("danger 越界/非数字被收敛", a1.danger === 1 && a2.danger === 0 && a3.danger === 0,
+     `5->${a1.danger} -2->${a2.danger} "high"->${a3.danger}`);
+} catch (e) { ok("danger 越界/非数字被收敛", false, String(e.message)); }
+
+// 11) threat 是对象/数组时不许变成 "[object Object]"
+try {
+  const a = parseAction('{"screen":"ingame","hold":0,"danger":0.9,"threat":{"a":1},"note":""}');
+  ok("threat 非字符串被丢弃", a.threat === "" && a.danger === 0.9, JSON.stringify(a.threat));
+} catch (e) { ok("threat 非字符串被丢弃", false, String(e.message)); }
+
+// 12) 危险时 hold 仍受 0..3000 约束（避险靠 daemon 置 0，解析层只保证不越界）
+try {
+  const a = parseAction('{"screen":"ingame","hold":99999,"danger":0.9,"threat":"瓢虫群","note":""}');
+  ok("危险时 hold 仍被夹到 3000", a.hold === 3000, String(a.hold));
+} catch (e) { ok("危险时 hold 仍被夹到 3000", false, String(e.message)); }
+
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

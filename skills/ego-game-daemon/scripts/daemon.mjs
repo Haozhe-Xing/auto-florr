@@ -88,7 +88,10 @@ export async function runDaemon(cfg) {
   // 所以默认开着，每 talentEveryMs 检查一次（打开面板 -> 像素找可点节点 -> 点掉 -> 关掉）。
   // 没点数时它会自己快速收手，成本很低，所以不需要更聪明的触发条件。
   const talents = await import("./talents.mjs");
-  const talentEveryMs = cfg.talentEveryMs ?? 300000;
+  // 天赋检查间隔：300000(5 分钟) → 120000(2 分钟)。
+  // 升级就会拿到天赋点，点数攥在手里不点 = 白亏战力，所以查得勤一点。
+  // 另外升级那一刻会立刻触发一次（见下方 level_up 分支），不必干等轮询。
+  const talentEveryMs = cfg.talentEveryMs ?? 120000;
   // 面板**没打开**时的重试间隔。实测第一轮很容易撞在"刚进对局、画面还没稳定"的时候
   // （上一次挂在 ms=10s 时 [X] 点下去面板没起来），这属于瞬时问题。要是照样把计时器
   // 推满一整轮，就得白等 5 分钟才重试 —— 所以失败时用这个短间隔。
@@ -135,7 +138,9 @@ export async function runDaemon(cfg) {
   // 所以必须显式 --loadout on 才做。开了之后也只做 chooseLoadout 判定为"确实更好"的改动，
   // 并且有 maxChanges 上限 —— 一轮最多动几张，避免一次把整套搭配洗掉。
   const loadoutMod = await import("./loadout.mjs");
-  const loadoutEveryMs = cfg.loadoutEveryMs ?? 600000;
+  // 换装（卡组）检查间隔：600000(10 分钟) → 240000(4 分钟)。
+  // 注意下面还有"只在刚复活时换"的门槛，所以查得勤不等于换得勤 —— 不会站着挨打。
+  const loadoutEveryMs = cfg.loadoutEveryMs ?? 240000;
   // 和天赋一样的"短重试"思路：失败时别把计时器推满一整轮，30s 后再来
   const loadoutRetryMs = cfg.loadoutRetryMs ?? 30000;
   let lastLoadoutAt = 0;
@@ -156,6 +161,11 @@ export async function runDaemon(cfg) {
   let clickRepeat = 0;
   let centerStreak = 0;                   // 连续多少步 aim 贴在中心（站着不动）
   let prevLevel = null;                   // 上一个观测到的等级，用来判定升级
+  // 鼠标当前位置（0..1）—— 给模型一个"看得见"的已知参照点，它才能发现自己坐标的系统性偏移
+  // （实测：缓存的开始按钮 [0.4613,0.3646] 与模型自述的 [0.53,0.51] 差了约 15%）。
+  let cursorAt = [0.5, 0.5];
+  let dangerStreak = 0;                   // 连续多少步被模型判定为"几秒内会死"
+  const hazardDanger = cfg.hazardDanger ?? 0.7;   // danger 到多少算"紧急、必须停手"
   // ---- 每条命（life）的口径 ----
   // 踩过的坑：死亡事件原来用 `Date.now() - t0`，也就是**距本轮运行起点**的时间。
   // 一局死两次时，第二条命的"存活时长"会把第一条命的时间也算进去，越死越长。
@@ -303,6 +313,9 @@ export async function runDaemon(cfg) {
         recentDeaths: deathAt.filter((t) => now - t <= strategyDeathWindowMs).length,
         activeMode,
         modeSince,
+        // 上一~几步被模型判定为"几秒内会死" → 让慢层立刻转保守求生、绕过 90 秒滞回。
+        // 用的是**上一步**的值：策略在每步开头算，而 danger 要等模型回话后才有。
+        imminentDanger: dangerStreak >= 2,
       }, knowledgeSummary, { minDwellMs: cfg.strategyMinDwellMs ?? 90000 });
 
       if (res.mode !== activeMode) {
@@ -328,6 +341,33 @@ export async function runDaemon(cfg) {
       if (!b64) b64 = (await fs.readFile(s.screenshot)).toString("base64");
       if (!img) img = pixels.decodePng(await fs.readFile(s.screenshot));
       return { img, b64 };
+    };
+
+    /**
+     * 把"鼠标现在在哪"画成青色十字，再连同位置一起喂给模型。
+     *
+     * 为什么：截图**拍不到系统光标**，模型只能盲猜自己上一枪打在哪，于是会反复提交
+     * 同一个偏掉的坐标（实测缓存点 [0.4613,0.3646] 和模型自述的 [0.53,0.51] 差约 15%）。
+     * 给一个画面上看得见的已知参照点，模型才有机会自己发现并修正这个偏移。
+     *
+     * ⚠️ 必须画在**副本**上：img 是 shotPix 缓存的，直接改会污染后面
+     *    detectDeathRespawn / 卡组识别那些纯像素判定。
+     * ⚠️ 画失败就原样返回原图 —— 加标注只是锦上添花，绝不能因此把整步搞挂。
+     */
+    const withCursor = (im, origB64, at) => {
+      try {
+        if (!im || !at || !im.data) return origB64;
+        const copy = { ...im, data: Buffer.from(im.data) };
+        const cx = Math.round(at[0] * im.width);
+        const cy = Math.round(at[1] * im.height);
+        const arm = Math.max(6, Math.round(im.width * 0.012));
+        const CYAN = [0, 255, 255];
+        pixels.drawPolyline(copy, [[cx - arm, cy], [cx + arm, cy]], CYAN, 2);
+        pixels.drawPolyline(copy, [[cx, cy - arm], [cx, cy + arm]], CYAN, 2);
+        return pixels.encodePng(copy).toString("base64");
+      } catch {
+        return origB64;
+      }
     };
 
     /**
@@ -507,7 +547,11 @@ export async function runDaemon(cfg) {
       afkCooldownUntil = Date.now() + 15000;
     }
     try {
-      action = await vlm.decide(cfg.provider, (await shotPix()).b64, def, { knowledge: knowledgeBlock, strategy: strategyBlock });
+      // 把准星画在截图上再问模型 —— 它才看得见"自己现在指在哪"，从而校准坐标
+      const sp = await shotPix();
+      action = await vlm.decide(cfg.provider, withCursor(sp.img, sp.b64, cursorAt), def, {
+        knowledge: knowledgeBlock, strategy: strategyBlock, cursorAt,
+      });
       consecutiveFail = 0;
       // 死亡结算页兜底（dsh 视觉模型复核确认）：决策模型偶尔把死亡页误判成 ingame/loading，
       // 于是对着结算页按住左键乱打或空等。用纯像素"绿「继续」+灰「关闭」"配对纠正，
@@ -521,6 +565,25 @@ export async function runDaemon(cfg) {
             stats: { ...(action.stats || {}), deathCause: action.stats?.deathCause || null },
           };
         }
+      }
+
+      // ---- 模型危险预判 → 秒级避险 ----
+      // 每步都会问模型"接下来几秒会不会死"（danger 0..1 + 威胁名），这里兜两件事：
+      //  ① 立刻停手：提示词已要求 danger 超阈值时 hold=0，但模型常有"再打一下"的惯性，
+      //     这里强制归零 —— 贪刀是主要死因之一，而游戏加载慢，死一次的代价不低。
+      //  ② 连续高危累加 dangerStreak，交给策略层绕过 90 秒滞回立刻转"保守求生"。
+      const dangerNow = Number(action.danger) || 0;
+      if (action.screen === "ingame" && dangerNow >= hazardDanger) {
+        dangerStreak += 1;
+        if (action.hold > 0) {
+          await emit({
+            event: "hazard_avoid", i, danger: dangerNow, threat: action.threat,
+            wasHold: action.hold, streak: dangerStreak, note: "高危：强制停手撤离",
+          });
+          action = { ...action, hold: 0 };
+        }
+      } else {
+        dangerStreak = 0;
       }
     } catch (err) {
       consecutiveFail += 1;
@@ -549,7 +612,10 @@ export async function runDaemon(cfg) {
         // 升级那一刻这一级打到了多少（经验条读数），一起记下来：
         // "升到 5 级时经验条才走了 3%"这种异常说明读数或对局有问题，事后能查。
         await emit({ event: "level_up", from: prevLevel, to: st.level, lifeMs, xpPct: run.xpPct });
-        lastLevelUpAt = Date.now();   // 重置停滞计时，否则会误判成"一直没升级"
+        lastLevelUpAt = Date.now();
+        // 升级 = 刚拿到天赋点 —— 下一步立刻去点掉，比干等 2 分钟轮询更准、也更及时。
+        // （置 0 让下面的 interval 判定立即成立；真正执行完会由 talentRetryMs 重新排期）
+        lastTalentAt = 0;   // 重置停滞计时，否则会误判成"一直没升级"
         // 升级速度是策略层的另一个核心信号：记下"从 X 级升到 Y 级花了多久"
         await know.recordLevelUp(key, { runId, from: prevLevel, to: st.level, lifeMs });
       }
@@ -682,6 +748,7 @@ export async function runDaemon(cfg) {
       } else {
         const [dx, dy] = await core.at(page, respawn[0], respawn[1]);
         await page.mouse.click(dx, dy, { label: "复活" });
+        cursorAt = [respawn[0], respawn[1]];
         await page.waitForTimeout(afterStartMs);
         await emit({ event: "dead_respawn", i, at: respawn, source, streak: deadStreak, why: respawnWhy });
         run.respawns += 1;
@@ -702,7 +769,11 @@ export async function runDaemon(cfg) {
       let startAt = null;
       let source = null;
       try {
-        const r = await locateButton("menuStart", action.startAt, 110, learnedAt);
+        // 缓存点降级阶梯（实测踩的坑）：缓存里存着上轮学到的开始按钮位置，一旦偏了就连点不中，
+        // 而"连点 3 次不中"会触发整页 reload —— 这游戏加载很慢，一次 reload 就白等好几分钟。
+        // 所以点过 1 次还没进游戏，就不再信缓存，改用模型这一步亲眼看到的坐标。
+        const trustCache = menuStreak < 2;
+        const r = await locateButton("menuStart", action.startAt, 110, trustCache ? learnedAt : null);
         if (r.ok && r.at) { startAt = r.at; source = r.source; }
       } catch (err) {
         startAt = action.startAt || learnedAt || def.menuStartAt || null;
@@ -721,6 +792,7 @@ export async function runDaemon(cfg) {
       } else {
         const [x, y] = await core.at(page, startAt[0], startAt[1]);
         await page.mouse.click(x, y, { label: "点击开始" });
+        cursorAt = [startAt[0], startAt[1]];
         await page.waitForTimeout(afterStartMs);
         await emit({ event: "menu_click", i, at: startAt, source, streak: menuStreak });
       }
@@ -847,6 +919,7 @@ export async function runDaemon(cfg) {
     if (action.aim) {
       const [x, y] = await core.at(page, action.aim[0], action.aim[1]);
       await page.mouse.move(x, y, { label: (action.note || "aim").slice(0, 40) });
+      cursorAt = [action.aim[0], action.aim[1]];   // 记下准星位置，下一步给模型当参照
     }
     if (action.hold > 0) {
       await page.mouse.down(); // down/up 不接受 label

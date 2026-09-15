@@ -136,5 +136,38 @@ check("明确声明优先于通用策略", blk.includes("优先于上面的通�
 check("每条指令都在正文里", ca.directives.every((d) => blk.includes(d)));
 check("空结果返回空串", buildStrategyBlock(null) === "" && buildStrategyBlock({}) === "");
 
+console.log("[10] 紧急避险：模型报“几秒内会死”必须秒级生效");
+const dz = decideStrategy({ ...base, imminentDanger: true }, summary);
+check("报危险 → 立即 cautious", dz.mode === "cautious", dz.mode);
+check("带上了紧急撤离指令", dz.directives[0].includes("紧急") && dz.directives.join(" ").includes("撤离"), dz.directives[0]);
+
+// 关键：慢层的滞回是 90 秒，紧急避险必须能绕过它，否则等满 90 秒早就死了
+const justSwitched = { ...base, activeMode: "farm", modeSince: base.now, imminentDanger: true };
+const dz2 = decideStrategy(justSwitched, summary);
+check("刚切过模式也照样切（紧急绕过滞回）", dz2.mode === "cautious" && dz2.switched === true, `${dz2.mode}/${dz2.switched}`);
+
+// 对照：非紧急的 explore 在同一条件**不该**绕过滞回（证明上面的绕过不是碰巧）
+const stalledNotUrgent = { ...base, activeMode: "farm", modeSince: base.now, sinceLevelUpMs: 999999 };
+const dz3 = decideStrategy(stalledNotUrgent, summary);
+check("非紧急的切换仍受滞回约束（对照）", dz3.mode === "farm" && dz3.switched === false, `${dz3.mode}/${dz3.switched}`);
+
+// 危险优先级必须高于"刚复活重建"
+const dr = decideStrategy({ ...base, lifeMs: 8000, imminentDanger: true }, summary);
+check("危险优先于刚复活", dr.mode === "cautious", dr.mode);
+
+// 不报危险时一切照旧（不能因为加了新分支就改变原有判定）
+check("不报危险时仍是 farm", decideStrategy(base, summary).mode === "farm");
+check("刚复活仍走 rebuild", decideStrategy({ ...base, lifeMs: 8000 }, summary).mode === "rebuild");
+
+// directivesFor 每次返回新数组 —— unshift 不许累积（连调两次长度必须一样）
+// 注意：不同模式的指令条数本来就不同（cautious 4 条、farm 2 条），
+// 所以只能"同模式比同模式"，不能拿跨模式的差值当判据。
+const dLen1 = decideStrategy({ ...base, imminentDanger: true }, summary).directives.length;
+const dLen2 = decideStrategy({ ...base, imminentDanger: true }, summary).directives.length;
+check("紧急指令不累积（unshift 没污染共享数组）", dLen1 === dLen2, `${dLen1}/${dLen2}`);
+// 同为 cautious：紧急版只应比普通版多出那一条紧急指令
+const usualCautious = decideStrategy({ ...base, recentDeaths: 3 }, summary).directives.length;
+check("紧急 cautious 比普通 cautious 恰好多一条", dLen1 === usualCautious + 1, `${dLen1}/${usualCautious}`);
+
 console.log(`\n${fail === 0 ? "全部通过" : "有失败"}：${pass} passed, ${fail} failed`);
 process.exit(fail === 0 ? 0 : 1);

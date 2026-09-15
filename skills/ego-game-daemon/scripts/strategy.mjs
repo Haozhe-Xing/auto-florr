@@ -87,7 +87,12 @@ export function decideStrategy(state, summary, opts = {}) {
   let mode = "farm";
   let reason = "正常刷怪，保持主动出击";
 
-  if (lifeMs > 0 && lifeMs < rebuildMs) {
+  if (state?.imminentDanger) {
+    // 秒级危险：模型刚报"接下来几秒内很可能死" —— 比"刚复活"还急，直接压到最高优先级。
+    // 选 cautious 而不是新增模式：cautious 已在下面的 urgent 里，能自动绕过滞回。
+    mode = "cautious";
+    reason = "模型报告即将死亡（危险度超阈值），立即转保守求生";
+  } else if (lifeMs > 0 && lifeMs < rebuildMs) {
     mode = "rebuild";
     reason = `刚复活 ${Math.round(lifeMs / 1000)} 秒，还很脆`;
   } else if (recentDeaths >= deathThreshold) {
@@ -118,6 +123,14 @@ export function decideStrategy(state, summary, opts = {}) {
     switched = true;   // 首次进入
   }
 
+  // directivesFor 每次返回新数组，unshift 不会污染共享状态
+  const directives = directivesFor(mode, summary);
+  if (state?.imminentDanger) {
+    directives.unshift(
+      "**紧急：模型判断你接下来几秒内很可能死亡 —— 立刻朝远离威胁的方向撤离、停止攻击（hold=0），先活下来再说。**"
+    );
+  }
+
   return {
     mode,
     label: MODE_LABEL[mode],
@@ -126,7 +139,7 @@ export function decideStrategy(state, summary, opts = {}) {
     stalled,
     stallLimitMs: stallLimit,
     baseline: base,
-    directives: directivesFor(mode, summary),
+    directives,
   };
 }
 

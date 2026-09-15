@@ -59,6 +59,7 @@ export function buildPrompt(def, opts = {}) {
 
   const tpl = ['"screen":"ingame|menu|loading|dead"', '"aim":[0.5,0.5]', '"hold":1500', '"startAt":null', '"clickAt":null'];
   if (statKeys.length) tpl.push(`"stats":{${statKeys.map((k) => `"${k}":null`).join(",")}}`);
+  tpl.push('"danger":0', '"threat":""');
   tpl.push('"note":"简短中文说明"');
 
   L.push("这是浏览器游戏的实时画面。只输出一个 JSON 对象，不要任何其它文字、不要代码块：");
@@ -70,11 +71,20 @@ export function buildPrompt(def, opts = {}) {
   L.push("- loading=还在连接或加载（出现『连接中』『加载中』『Connecting』『Loading』、进度条，或者被提到的按钮**还没出现**）。");
   L.push("  此时对着游戏画面点击是无效的 —— 请如实报告 loading，不要谎报成 menu；");
   L.push("  **但 loading 不等于「什么都不做」**：如果画面上叠着一个可以关掉的浮层（教程/新手引导的『继续』『下一步』『知道了』、cookie 或公告弹窗的『关闭』『×』、版本更新框），");
+  L.push("  **掉线重连也归这一类**：本游戏会频繁掉线，弹出『重新连接』『重新连接中』『Reconnect』『重试』『Retry』之类的按钮 —— ");
+  L.push("  看到就照报 screen=loading 并给出 clickAt=那个按钮的坐标，把它点掉；**不要干等，更不要整页刷新**");
+  L.push("  （本作加载很慢，整页刷新一次要好几分钟，代价远高于点一下重连）。");
   L.push("  请照样报 screen=loading，并给出 clickAt=那个按钮的坐标，把它点掉；只有画面上确实没有任何可点的浮层时，clickAt 才填 null。");
   L.push("- dead=明确死亡或断开连接。");
   L.push("  死亡结算页通常有两个按钮：**绿色的『继续』= 复活**，灰色的『关闭』只是关掉弹窗。");
   L.push("  此时报 screen=dead，并给出 clickAt=绿色『继续』的坐标；**绝对不要点『关闭』**，点了会卡在死亡页。");
   L.push("");
+  L.push("危险预判（**避免突发死亡的关键，务必如实评估**）：");
+  L.push("- danger = 你估计**接下来约 3 秒内**自己死掉的概率：0=绝对安全，1=必死。");
+  L.push("- threat = 最可能杀死你的东西（如「蜈蚣」「三只瓢虫包夹」「残血贴脸」）；当前没威胁就填空字符串。");
+  L.push("- 判断依据：血量是否见底、是否被多只敌人包夹、身边是否有明显强于自己的敌人、是否已被逼到角落。");
+  L.push("- **danger>=0.7 视为紧急：此时 aim 必须是撤离方向，hold 必须填 0（停手跑路）**；");
+  L.push("  不要贪刀、不要想着「再打一下」—— 活着才有输出。");
   L.push("操作原理（必须理解后再回答）：");
 
   if (move === "cursor" && isCentered(def)) {
@@ -104,6 +114,15 @@ export function buildPrompt(def, opts = {}) {
   L.push("- 判断方向和敌我态势时要**扫视整张画面，包括四角与边缘** —— 目标经常不在正中心，");
   L.push("  只看中心会得出『什么都没有』的错误结论，进而原地站着不动。");
   L.push("- 若画面是 menu 且能看到「开始/Play」按钮，额外给出 startAt=该按钮的 0..1 坐标。");
+  // 鼠标当前位置：给模型一个"已知参照点"，它才能发现自己坐标的系统性偏移。
+  // 实测踩过：缓存的开始按钮 [0.4613,0.3646] 与模型自述的 [0.53,0.51] 差了约 15%，
+  // 而截图**拍不到系统光标**，模型无从察觉 —— 所以要同时给数值 + 在画面上画青色十字。
+  if (opts.cursorAt && Array.isArray(opts.cursorAt)) {
+    const [cu, cv] = opts.cursorAt;
+    L.push(`- 当前鼠标（准星）位于 [${Number(cu).toFixed(3)}, ${Number(cv).toFixed(3)}]，画面上已用**青色十字**标出。`);
+    L.push("  请拿它当参照来校准坐标：若你这次给的位置和这个十字几乎重合、而上一步并**没生效**，");
+    L.push("  说明存在系统性偏移 —— 按偏移量修正，不要反复提交同一个坐标。");
+  }
   if (c.notes) L.push(`- 补充：${c.notes}`);
   if (def?.policy) L.push("", `策略：${def.policy}`);
   if (opts.knowledge) L.push("", opts.knowledge);
@@ -186,6 +205,12 @@ function normalize(o) {
     }
   }
 
+  // danger：模型估计的"接下来几秒的死亡概率"，0..1。
+  // 老模型/老回复不带这个字段 —— 缺就当 0（安全），让避险逻辑安静地不生效。
+  // 绝不能因为缺字段就反过来把整步误判成危险（那会让它一直站着手不打）。
+  const dRaw = Number(o.danger);
+  const danger = Number.isFinite(dRaw) ? Math.max(0, Math.min(1, dRaw)) : 0;
+
   return {
     screen: ["ingame", "menu", "loading", "dead"].includes(screen) ? screen : "ingame",
     aim: pair(o.aim),
@@ -193,6 +218,10 @@ function normalize(o) {
     clickAt: pair(o.clickAt),
     hold: Math.max(0, Math.min(3000, Number(o.hold) || 0)),
     stats,
+    danger,
+    // 只接受字符串：模型偶尔会把 threat 填成对象/数组，String() 会变成 "[object Object]"，
+    // 那种垃圾宁可丢掉（同 stats 的"宁缺勿错"原则）。
+    threat: typeof o.threat === "string" ? o.threat.trim().slice(0, 60) : "",
     note: String(o.note || "").slice(0, 200),
   };
 }
