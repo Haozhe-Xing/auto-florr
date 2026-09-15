@@ -276,38 +276,36 @@ check("没有 VLM → 全部 null", (await identifyPetals(null, { model: "x" }, 
 console.log("[12] 端到端：真截图 + 假鼠标，验证拖的确实是该拖的那一格");
 
 const { encodePng, decodePng } = await import("../../ego-browser-core/scripts/pixels.mjs");
-const { autoEquip } = await import("./loadout.mjs");
+const { autoEquip, RARITY_COLORS } = await import("./loadout.mjs");
 const fs = await import("node:fs/promises");
 const os = await import("node:os");
 const path = await import("node:path");
 
-// 1000x800 白底，在背包区域内画 3 个绿色花瓣格（60x60，落在 slotBox 里）
+// 1000x800 白底。**关键改动**：背包格、卡组格不再统一画绿，而是按"该格应当被识别出的稀有度"上色 ——
+// 这一节要验收的就是"稀有度走像素底色"（loadout.mjs 的 RARITY_COLORS）：画什么颜色，识别就该报什么稀有度。
+// 颜色顺序必须和下面 answers 的顺序对齐（deck 先 5 格、bag 后 3 格），否则识别出的稀有度会和 VLM 给的名字对不上。
 const IMG_W = 1000, IMG_H = 800;
 const shot = { width: IMG_W, height: IMG_H, bpp: 3, colorType: 2, data: Buffer.alloc(IMG_W * IMG_H * 3, 255) };
-const green = [130, 205, 85];
-const bagTiles = [[150, 660], [240, 660], [330, 660]];
-for (const [tx, ty] of bagTiles) {
-  for (let y = ty; y < ty + 60; y++) {
-    for (let x = tx; x < tx + 60; x++) {
+const TILE = 60;
+function fillTile(tx, ty, rgb) {
+  for (let y = ty; y < ty + TILE; y++)
+    for (let x = tx; x < tx + TILE; x++) {
       const o = (y * IMG_W + x) * 3;
-      shot.data[o] = green[0]; shot.data[o + 1] = green[1]; shot.data[o + 2] = green[2];
+      shot.data[o] = rgb[0]; shot.data[o + 1] = rgb[1]; shot.data[o + 2] = rgb[2];
     }
-  }
 }
+// deck（卡组槽位，5 格）稀有度：rose=rare、sand=common×4 —— 与 answers[0..4] 一一对应
+const deckRar = ["rare", "common", "common", "common", "common"];
+// bag（背包，3 格）稀有度：stinger=mythic、claw=legendary、light=epic —— 与 answers[5..7] 一一对应
+const bagRar = ["mythic", "legendary", "epic"];
+
+const bagTiles = [[150, 660], [240, 660], [330, 660]];
+const DECK = [[400, 730], [480, 730], [560, 730], [640, 730], [720, 730]];
+DECK.forEach(([tx, ty], i) => fillTile(tx, ty, RARITY_COLORS[deckRar[i]]));
+bagTiles.forEach(([tx, ty], i) => fillTile(tx, ty, RARITY_COLORS[bagRar[i]]));
+
 const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "loadout-test-"));
 const shotPath = path.join(tmpDir, "shot.png");
-await fs.writeFile(shotPath, encodePng(shot));
-
-// 底部再画一排 5 个"卡组槽位"（60x60，等距 80）—— 用来验证"注册表没量过坐标时也能现找"
-const DECK = [[400, 730], [480, 730], [560, 730], [640, 730], [720, 730]];
-for (const [tx, ty] of DECK) {
-  for (let y = ty; y < ty + 60; y++) {
-    for (let x = tx; x < tx + 60; x++) {
-      const o = (y * IMG_W + x) * 3;
-      shot.data[o] = green[0]; shot.data[o + 1] = green[1]; shot.data[o + 2] = green[2];
-    }
-  }
-}
 await fs.writeFile(shotPath, encodePng(shot));
 
 const LOADOUT = [[0.42, 0.86], [0.46, 0.86], [0.50, 0.86], [0.54, 0.86], [0.58, 0.86]];
@@ -527,6 +525,56 @@ check("传奇 dandelion 上场", allIn.plan.some((p) => p.name === "dandelion"),
 check("改动数=5（把身上 5 张基本卡全换掉）", allIn.changes.length === 5, `changes=${allIn.changes.length} ${JSON.stringify(allIn.changes.map((c) => c.reason))}`);
 // 反向钉死：每一张的 id 都回退成了 bag:<index>，而不是 undefined
 check("每张候选都拿到了唯一 id（无 undefined）", allIn.plan.every((p) => typeof p.id === "string" && p.id.startsWith("bag:")), JSON.stringify(allIn.plan.map((p) => p.id)));
+
+// ---------------------------------------------------------------- [15] 稀有度：靠格子底色读（这次改造的核心）
+console.log("[15] 回归：稀有度走像素底色，不再信模型回的 common");
+{
+  const { tileFillColor, rarityFromColor, identifyPetals } = await import("./loadout.mjs");
+
+  // 造一张 64x64 的纯色图当"花瓣格子"，box 取整张。colorType/bpp 与 decodePng 输出一致。
+  const mkTile = (rgb) => {
+    const W = 64, H = 64;
+    const img = { width: W, height: H, bpp: 3, colorType: 2, data: Buffer.alloc(W * H * 3, 255) };
+    for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+      const o = (y * W + x) * 3;
+      img.data[o] = rgb[0]; img.data[o + 1] = rgb[1]; img.data[o + 2] = rgb[2];
+    }
+    return img;
+  };
+  const box = [0, 0, 64, 64];
+
+  // ① 每个官方稀有度锚点都能被底色读出来 —— 这正是"换得上最高阶"的前提
+  for (const [name, rgb] of Object.entries(RARITY_COLORS)) {
+    const got = rarityFromColor(tileFillColor(mkTile(rgb), box)?.rgb);
+    check(`底色 ${name} → 识别为 ${name}`, got === name, `got=${got}`);
+  }
+
+  // ② 面板底色（#6090d0）/ 空屏必须被排除：否则空槽位会被误判成稀有
+  const panel = rarityFromColor(tileFillColor(mkTile([0x60, 0x90, 0xd0]), box)?.rgb);
+  check("面板蓝 #6090d0 → 不认稀有度（null）", panel === null, `got=${panel}`);
+  const white = rarityFromColor(tileFillColor(mkTile([255, 255, 255]), box)?.rgb);
+  check("纯白背景 → 不认稀有度（null）", white === null, `got=${white}`);
+
+  // ③ identifyPetals：模型回的稀有度与底色冲突时，**底色优先**（这正是修 bug 的关键）
+  const blueTile = mkTile(RARITY_COLORS.rare);           // 靛蓝底 = rare
+  const clashVlm = {
+    call: async () => JSON.stringify({ name: "stinger", rarity: "mythic" }),
+    extractJson: (t) => t,
+  };
+  const pet = await identifyPetals(clashVlm, { model: "m" }, blueTile, [box]);
+  check("底色=rare、模型说=mythic → 取底色 rare", pet[0]?.rarity === "rare", JSON.stringify(pet[0]));
+  check("raritySrc 标记为 color", pet[0]?.raritySrc === "color", JSON.stringify(pet[0]));
+  check("名字仍来自模型（stinger）", pet[0]?.name === "stinger", JSON.stringify(pet[0]));
+
+  // ④ 反过来：模型说 common、底色是 mythic → 取 mythic（修的就是"每格都读成 common"）
+  const cyanTile = mkTile(RARITY_COLORS.mythic);
+  const commonVlm = {
+    call: async () => JSON.stringify({ name: "stinger", rarity: "common" }),
+    extractJson: (t) => t,
+  };
+  const pet2 = await identifyPetals(commonVlm, { model: "m" }, cyanTile, [box]);
+  check("底色=mythic、模型说=common → 取底色 mythic", pet2[0]?.rarity === "mythic", JSON.stringify(pet2[0]));
+}
 
 console.log(`\n${fail === 0 ? "全部通过" : "有失败"}：${pass} passed, ${fail} failed`);
 process.exit(fail === 0 ? 0 : 1);

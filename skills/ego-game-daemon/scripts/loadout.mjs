@@ -43,6 +43,93 @@ export function rarityRank(r) {
   return i < 0 ? -1 : i;   // -1 = 认不出来，排最后（不能默认成 common 之外的东西）
 }
 
+// ---------------------------------------------------------------- 稀有度：靠「格子底色」读
+//
+// 为什么不能只信模型：真机实测 —— 把每个花瓣格子裁出来问模型，它**名字认得很准**，
+// 但**稀有度每一格都回 "common"**（包括明明摆在「稀有」分组里的刺）。稀有度全一样，
+// rarityRank 就排不了序，chooseLoadout 只能把同阶的卡来回换 —— 表现为
+// 「明明背包里有更高阶的卡，配装却一直不换上」。这就是玩家报的那个 bug 的根因。
+//
+// 确定性信号在哪：florr.io 用**格子底色**编码稀有度（格子中间的**图标**是花瓣自己的颜色，
+// 玫瑰图标永远是粉的、刺永远是黑三角 —— 所以**绝不能采样格子中心**，那是图标不是稀有度）。
+// 底色来自官方配色，并已在真机截图上用颜色连通块验证过（罕见=黄、稀有=靛蓝 都能整块命中）。
+//
+// 永恒/唯一 的底色没有可靠来源，**故意不填**：宁可读不出（→ 不动），也不瞎猜（→ 误换）。
+export const RARITY_COLORS = {
+  common: [0x7e, 0xef, 0x6d],     // 绿
+  unusual: [0xff, 0xe6, 0x5d],    // 黄
+  rare: [0x4d, 0x52, 0xe3],       // 靛蓝
+  epic: [0x86, 0x1f, 0xde],       // 紫
+  legendary: [0xde, 0x1f, 0x1f],  // 红
+  mythic: [0x1f, 0xdb, 0xde],     // 青
+  ultra: [0xff, 0x2b, 0x75],      // 粉
+  super: [0x2b, 0xff, 0xa3],      // 薄荷
+};
+
+// 面板/背景自身的底色。采到它们说明这一格没采到花瓣砖，必须排除 ——
+// 否则**空槽位**会被当成「稀有」：面板蓝 (#6090d0) 离 rare 锚点最近（实测）。
+const UI_SURFACE = [
+  [0x60, 0x90, 0xd0],   // 背包面板底色
+  [0x40, 0x70, 0xa0],   // 面板边框/更深一档
+  [0x80, 0x80, 0x80],   // 面板灰
+];
+const _d2 = (a, b) => (a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2 + (a[2] - b[2]) ** 2;
+
+/**
+ * 采样一个格子的**底色**（稀有度信号），返回 `{ rgb, share }` 或 null。
+ *
+ * 关键取舍：
+ *   · 只取格子**正中**那一小块（默认 46px，见 opts.inner）—— 真机格子约 50x50，
+ *     boxSize 却是 64，取整块会把四角的面板蓝卷进来；取正中就全是格子砖。
+ *   · 跳过 近白(文字高光) / 近黑(图标) / 近中性灰(灰底)，剩下的取**出现最多**的颜色。
+ *     格子砖面积(~1800px²) > 图标面积(~700px²)，所以取众数天然选到砖色而不是图标色
+ *     —— 这一点很重要：叶子/玉米/仙人掌的图标本身就是绿/黄，靠"众数"才能不被带偏。
+ */
+export function tileFillColor(img, box, opts = {}) {
+  if (!img?.data || !box || !img.width) return null;
+  const inner = opts.inner ?? 46;
+  const [x0, y0, x1, y1] = box;
+  const cx = (x0 + x1) / 2, cy = (y0 + y1) / 2;
+  const h = inner / 2;
+  const bx0 = Math.max(0, Math.round(cx - h)), bx1 = Math.min(img.width, Math.round(cx + h));
+  const by0 = Math.max(0, Math.round(cy - h)), by1 = Math.min(img.height, Math.round(cy + h));
+  const cnt = new Map();
+  let tot = 0;
+  for (let y = by0; y < by1; y++) {
+    for (let x = bx0; x < bx1; x++) {
+      const o = (y * img.width + x) * img.bpp;
+      const r = img.data[o], g = img.data[o + 1], b = img.data[o + 2];
+      const mx = Math.max(r, g, b), mn = Math.min(r, g, b);
+      if (mx > 225 && mn > 195) continue;   // 近白：文字/高光
+      if (mx < 70) continue;                // 近黑：花瓣图标
+      if (mx - mn < 45) continue;           // 近中性灰：面板灰底
+      const k = `${r >> 3 << 3},${g >> 3 << 3},${b >> 3 << 3}`;
+      cnt.set(k, (cnt.get(k) || 0) + 1); tot++;
+    }
+  }
+  if (!tot) return null;
+  const [k, n] = [...cnt.entries()].sort((a, b) => b[1] - a[1])[0];
+  return { rgb: k.split(",").map(Number), share: n / tot };
+}
+
+/**
+ * 底色 → 稀有度。离所有锚点都太远、或本身就是面板底色 → null（**宁缺勿错**）。
+ *
+ * maxDist 默认 60：格子砖的量化误差 ≤ 每通道 7（`>>3<<3`）→ 到锚点距离 ≤ ~12，
+ * 所以 60 对真砖绰绰有余；而面板蓝到最近的 rare 锚点是 67 > 60，正好被挡在外面。
+ */
+export function rarityFromColor(rgb, opts = {}) {
+  if (!rgb) return null;
+  const maxDist = opts.maxDist ?? 60;
+  for (const ui of UI_SURFACE) if (_d2(rgb, ui) <= 40 * 40) return null;
+  let best = null, bestD = Infinity;
+  for (const [name, col] of Object.entries(RARITY_COLORS)) {
+    const d = _d2(rgb, col);
+    if (d < bestD) { bestD = d; best = name; }
+  }
+  return bestD <= maxDist * maxDist ? best : null;
+}
+
 // ---------------------------------------------------------------- 角色分类
 
 /**
@@ -244,15 +331,18 @@ export function chooseLoadout(candidates = [], current = [], opts = {}) {
 // ---------------------------------------------------------------- 带 IO
 
 /**
- * 用 VLM 识别若干格子里的花瓣。
+ * 识别若干格子里的花瓣。
+ *
+ * 分工：**模型认「名字」和「是不是空」，底色认「稀有度」**。
+ * 实测模型稀有度每格都回 common（没法排序，正是"换不上最高阶"的根因），所以稀有度一律走像素底色。
  *
  * 为什么必须裁小放大再问：整屏丢过去，那个花瓣只有几十像素，模型会说"看不清"或瞎猜（实测）。
- * 一格一张图，问回来结构化的 {name, rarity}，认不出来就返回 null —— **宁缺勿错**。
+ * 一格一张图，问回来结构化结果，认不出来就返回 null —— **宁缺勿错**。
  *
  * 返回的每一项有三种可能，调用方**必须分别处理**，混在一起就会误判：
  *   { empty: true }                  格子是空的（可以往里放东西）
  *   { empty: false, name: null }     有花瓣但认不出来（**绝对不能动**，否则等于随机换卡）
- *   { empty: false, name: "rose", rarity: "rare" }
+ *   { empty: false, name: "rose", rarity: "rare", raritySrc: "color" }
  * 整次调用失败（抛异常）才返回 null。
  */
 export async function identifyPetals(vlm, provider, img, boxes, opts = {}) {
@@ -260,6 +350,8 @@ export async function identifyPetals(vlm, provider, img, boxes, opts = {}) {
   const scale = opts.scale ?? 4;
   const out = [];
   for (const box of boxes) {
+    // 底色先算：它不依赖模型，是**确定性**信号（见上面 RARITY_COLORS 的说明）。
+    const colorRarity = rarityFromColor(tileFillColor(img, box, { inner: opts.fillInner })?.rgb, opts.color);
     try {
       const b64 = cropToBase64(img, box, scale);
       // 提示词里必须点明「基本」不是空格子。真机实测：不点明时模型把 4 个「基本」
@@ -283,12 +375,17 @@ export async function identifyPetals(vlm, provider, img, boxes, opts = {}) {
       const o = typeof raw === "string" ? JSON.parse(raw) : raw;
       const s = (v) => (v && String(v).trim().toLowerCase() !== "null" ? String(v).trim().toLowerCase() : null);
       const name = s(o?.name);
-      const rarity = s(o?.rarity);
-      // **只有模型明确说"空"才算空**。反过来（把"读不出名字"当成空位）会造成
-      // 最坏的结果：以为格子空着，就往里拖一张普通卡，把玩家原来的传说卡顶掉了。
-      // 认不出名字的一律按"有卡但看不清"处理 —— 看不懂就不动。
-      const empty = !name && o?.empty === true;
-      out.push({ empty, name, rarity, role: name ? roleOf(name) : null });
+      const vlmRarity = s(o?.rarity);
+      // 稀有度**以底色为准**：真机实测模型对每一格都回 "common"，完全没法用来排序。
+      // 底色认得出就用底色；认不出（格子太花/是空位/新配色）才退回模型的说法。
+      // 记下来源，排障时一眼能看出这一格的稀有度到底是哪儿来的。
+      const rarity = name ? (colorRarity || vlmRarity) : null;
+      const raritySrc = colorRarity ? "color" : (rarity ? "vlm" : null);
+      // **只有模型明确说"空"、且底色也认为没砖，才算空**。
+      // 反过来（把"读不出名字"当成空位）会造成最坏的结果：以为格子空着，就往里拖一张
+      // 普通卡，把玩家原来的传说卡顶掉了。底色能否决模型的"空"误判（真机实测它会说 basic 是空）。
+      const empty = !name && o?.empty === true && !colorRarity;
+      out.push({ empty, name, rarity, raritySrc, role: name ? roleOf(name) : null });
     } catch {
       out.push(null);
     }

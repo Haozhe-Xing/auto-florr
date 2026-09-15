@@ -331,18 +331,38 @@ export async function readBackpack(page, def, core, opts = {}) {
   const ctx = opts.ctx || makeContext({ def, key, vlm: opts.vlm, provider: opts.provider, cachePath: opts.cachePath });
   const maxScan = opts.maxScan ?? def?.loadout?.maxScan ?? 12;
 
-  // 按钮、面板文案都不再依赖 def.backpack —— 新游戏给一句描述就够了
-  const opener = await clickTarget(page, core, ctx, "backpackButton", { label: "打开背包" });
-  await page.waitForTimeout(B.openWaitMs ?? 1200);
+  // 「点开 → 验开 → 没开就补一次」。
+  // 为什么要验：实测点击会**静默失效** —— 页面刚回来、画布还没拿到焦点时，click 落在按钮上、
+  // 游戏却没反应。失败形态很隐蔽：opened=true + 0 格，上层会当成"背包里没卡"，配装白跑一轮且不报错。
+  // 判据优先用注册表像素（def.backpack.panel），便宜且稳；没配判据的游戏保持原样（不额外问模型）。
+  const hasPred = !!(def?.backpack?.panel?.color && def?.backpack?.panel?.box);
+  let opener = null, g = null, r = null, panelSeen = false;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    // 按钮、面板文案都不再依赖 def.backpack —— 新游戏给一句描述就够了
+    opener = await clickTarget(page, core, ctx, "backpackButton", { label: "打开背包" });
+    await page.waitForTimeout(B.openWaitMs ?? 1200);
 
-  const g = await grab(page, core, key, "backpack");
-  const shotCtx = { ...ctx, img: g.img, b64: g.b64 };
-  const r = await findOn(page, core, shotCtx, "bagSlots", { count: maxScan });
+    g = await grab(page, core, key, attempt ? "backpack-retry" : "backpack");
+    const shotCtx = { ...ctx, img: g.img, b64: g.b64 };
+    r = await findOn(page, core, shotCtx, "bagSlots", { count: maxScan });
+    if (hasPred) {
+      const po = await panelOpen(opts.vlm, opts.provider, g.img, def, "bagSlots", { pixelOnly: true });
+      panelSeen = po.open;
+    } else {
+      panelSeen = r.ok;   // 没判据时只能以"有没有格子"为准
+    }
+    if (panelSeen || !opener.ok) break;
+    // 面板没开 → 多半是点击没落到画布上。先截一帧把焦点拿回来，再补一次。
+    await core.shot(page, key, "backpack-focus").catch(() => {});
+    await page.waitForTimeout(350);
+  }
 
-  if (!r.ok) {
+  if (!r?.ok) {
     return {
-      opened: opener.ok, shot: g.path, slots: [], how: null,
-      reason: opener.ok ? `没识别到花瓣格子（${r.why}）` : `没找到打开背包的按钮（${opener.why}）`,
+      opened: !!panelSeen, shot: g.path, slots: [], how: null,
+      reason: !opener.ok ? `没找到打开背包的按钮（${opener.why}）`
+        : panelSeen ? `没识别到花瓣格子（${r.why}）`
+          : "背包没打开（点击没生效，重试一次仍未开）",
       openSource: opener.source,
     };
   }
