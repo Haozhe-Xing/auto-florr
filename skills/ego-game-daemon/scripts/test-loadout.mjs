@@ -576,5 +576,37 @@ console.log("[15] 回归：稀有度走像素底色，不再信模型回的 comm
   check("底色=mythic、模型说=common → 取底色 mythic", pet2[0]?.rarity === "mythic", JSON.stringify(pet2[0]));
 }
 
+// ---------------------------------------------------------------- [16] 背包候选排序
+console.log("[16] 回归：背包候选按底色稀有度排序（限量认名字时不能把高阶卡截在门外）");
+{
+  const { tileFillColor, rarityFromColor, rankBagTiles } = await import("./loadout.mjs");
+  const W = 1000, H = 800;
+  const img = { width: W, height: H, bpp: 3, colorType: 2, data: Buffer.alloc(W * H * 3, 255) };
+  // 故意把"检测顺序"排成 common → unusual → legendary（高阶卡在最后），
+  // 这正是真机会出现的顺序（检测顺序来自连通块尺寸/密度，与稀有度无关），
+  // 不排序就会按这个顺序截断，legendary 直接进不了候选。
+  const places = [[100, 100, RARITY_COLORS.common], [300, 100, RARITY_COLORS.unusual], [500, 100, RARITY_COLORS.legendary]];
+  const tiles = [];
+  for (const [tx, ty, rgb] of places) {
+    for (let y = ty; y < ty + 60; y++) {
+      for (let x = tx; x < tx + 60; x++) {
+        const o = (y * W + x) * 3;
+        img.data[o] = rgb[0]; img.data[o + 1] = rgb[1]; img.data[o + 2] = rgb[2];
+      }
+    }
+    tiles.push({ rel: [(tx + 30) / W, (ty + 30) / H] });
+  }
+  tiles.push({ rel: [0.9, 0.9] });   // 该处是纯白底 → 读不出稀有度，必须排到最后
+
+  const rarOf = (arr) => arr.map((t) => rarityFromColor(tileFillColor(img, slotsToBoxes([t.rel], img, 64)[0])?.rgb));
+  const ranked = rankBagTiles(img, tiles, { boxSize: 64 });
+  const rar = rarOf(ranked);
+
+  check("排序后第一格是 legendary（原本排第三）", rar[0] === "legendary", JSON.stringify(rar));
+  check("顺序 = legendary, unusual, common, 认不出的垫底", JSON.stringify(rar) === JSON.stringify(["legendary", "unusual", "common", null]), JSON.stringify(rar));
+  check("排序不丢格子", ranked.length === tiles.length, `${ranked.length} vs ${tiles.length}`);
+  check("只取前 2 格拿到的是最高阶那两张", rarOf(ranked.slice(0, 2)).join(",") === "legendary,unusual", JSON.stringify(rarOf(ranked.slice(0, 2))));
+}
+
 console.log(`\n${fail === 0 ? "全部通过" : "有失败"}：${pass} passed, ${fail} failed`);
 process.exit(fail === 0 ? 0 : 1);

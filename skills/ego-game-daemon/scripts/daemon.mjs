@@ -177,6 +177,15 @@ export async function runDaemon(cfg) {
   let lifeStartAt = t0;
   lastLevelUpAt = t0;   // 本条命还没升过级时，"距上次升级"从本条命起点算起
   let lifeStartLevel = null;              // 本条命开始时的等级（升级速度的分母）
+  // "这一条命"有没有真正开始计时（角色已经站进对局里）。
+  // 踩过的坑（真机 50 分钟一轮、配装一次都没跑起来）：lifeStartAt 原来只在
+  //   ① 本轮运行起点 ② 死亡页面点复活 ③ 死亡页取消后的整页重开
+  // 三处赋值，**唯独漏了"启动 → 加载 → 登录 → 主菜单点开始"这条路**。
+  // 而这一串走完轻松超过 loadoutFreshMs(90s)：真机日志里第一条命的配装判定是
+  //   loadout_wait {lifeMs: 276561}  ← 把守护进程启动后的 276 秒全算成了"这条命"
+  // 于是配装永远只走"等新的一条命"分支，**一次都没真正换过装**。
+  // 现在改为由**对局入口**统一计时：只要从非对局切回对局，就是新的一条命。
+  let inLife = false;
   const clickGiveUpAfter = cfg.clickGiveUpAfter || 2;
   let consecutiveFail = 0;
   let stopReason = "step_cap";
@@ -627,6 +636,25 @@ export async function runDaemon(cfg) {
       screenshot: s.screenshot,
     });
 
+    // ---- 命的口径：**对局入口**统一计时（务必在下面读等级之前执行）----
+    // 一条命从"角色真的站在对局里"那一刻开始算：首次进游戏、每次复活后回到对局，都在这里起算。
+    // 放在这个位置（而不是"点开始/点复活"那两处）的原因，真机上都踩过：
+    //   ① 点开始之后要等 afterStartMs(20s)，加载慢时更久 —— 在那里起算，等真的进游戏时，
+    //      配装"刚复活 90 秒内"的窗口已经过期；
+    //   ② 点复活之后画面还会停在结算页/主菜单好几步（实测 4 步 ≈ 2 分钟）——
+    //      在那里起算，窗口同样被等待吃光。
+    // 而且必须排在下面"记账"之前：lifeStartLevel 要在这里清空，紧接着由这一步的读数重新种下，
+    // 否则死的会是**上一条命**的起始等级。
+    // 附带好处：死亡事件里的 livedMs（这条命活了多久）从此只算"真的在对局里"的时间，
+    // 不再把加载/菜单的等待算进去 —— 策略层赖以决策的存活时长才准。
+    if (action.screen === "ingame" && !inLife) {
+      lifeStartAt = Date.now();
+      lifeStartLevel = null;
+      lastLevelUpAt = lifeStartAt;
+      inLife = true;
+      await emit({ event: "life_start", i, reason: "回到对局，这条命开始计时" });
+    }
+
     // ---- 记账：VLM 回报的成果指标 ----
     const st = action.stats || {};
     run.steps += 1;
@@ -671,6 +699,7 @@ export async function runDaemon(cfg) {
     // 例外：画面上有可关闭的浮层（教程『继续』、公告『关闭』）时必须点掉它，
     // 否则浮层会一直挡着「开始」按钮，等到天荒地老也进不去。
     if (action.screen === "loading") {
+      inLife = false;   // 加载页不在对局里；真正回到对局时再重新起算这条命
       // 已知点不掉的浮层还挡着 → 多半是把"常驻浮层"误判成了 loading。
       // 真加载时点不点都一样，但按加载路径每次要等 loadingWaitMs（45s 级），代价太大；
       // 所以命中黑名单就只做短等，也不计入 loadingStreak（避免误触发整页重来）。
@@ -724,6 +753,7 @@ export async function runDaemon(cfg) {
     // ---- dead：点绿色「继续」复活。**千万别整页刷新** —— 刷新会丢掉这局攒的花瓣/等级 ----
     if (action.screen === "dead") {
       deadStreak += 1;
+      inLife = false;   // 死亡结算页不在对局里；复活后由"判出 ingame"那一步重新起算
       // 只在**首次**发现死亡时记一次账，否则死亡页停留几步就会把一次死亡数成好几次
       if (deadStreak === 1) {
         const cause = st.deathCause || "未知";
@@ -771,9 +801,8 @@ export async function runDaemon(cfg) {
         restarts += 1;
         run.restarts += 1;
         deadStreak = 0;
-        lifeStartAt = Date.now();
-        lifeStartLevel = null;
-        lastLevelUpAt = lifeStartAt;
+        // 这里**不**给 lifeStartAt 赋值：整页重开后还要走 loading/menu，
+        // 真要过好几分钟才回到对局。统一由"判出 ingame"那一步起算。
         await know.recordRestart(key, { screen: "dead", reason: "dead", runId });
         await emit({ event: "restart", i, screen: "dead", restarts, respawn, source, why: respawnWhy });
       } else {
@@ -783,9 +812,10 @@ export async function runDaemon(cfg) {
         await page.waitForTimeout(afterStartMs);
         await emit({ event: "dead_respawn", i, at: respawn, source, streak: deadStreak, why: respawnWhy });
         run.respawns += 1;
-        lifeStartAt = Date.now();
-        lifeStartLevel = null;   // 复活后等级会重算，下一个观测值即本条命的起点
-        lastLevelUpAt = lifeStartAt;
+        // 这里**不**给 lifeStartAt 赋值（原来在这里赋值，是配装跑不起来的元凶之一）：
+        // 真机实测点了绿色「继续」之后，画面连着 4 步都被判成 menu，要再等 2 分多钟
+        // 才真的回到对局。若在这里起算，配装"刚复活 90 秒内"的窗口会被这段等待吃光，
+        // 等真正回到对局时早就超时了。统一由下面"判出 ingame"那一步起算。
       }
       continue;
     }
@@ -794,6 +824,7 @@ export async function runDaemon(cfg) {
     // ---- menu：优先只点一下「开始」，别动不动整页重来 ----
     if (action.screen === "menu") {
       menuStreak += 1;
+      inLife = false;   // 主菜单上还没开始这条命
       // 「开始」按钮的位置同样交给定位层：注册表实测值 / 上一轮学到的值 / 模型这一步给的坐标
       // 都只是**提示**，最终由像素校正（并且验过就写进 ui-cache.json）。
       const learnedAt = learned[key]?.menuStartAt || null;

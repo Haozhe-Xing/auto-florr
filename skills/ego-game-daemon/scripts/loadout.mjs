@@ -16,7 +16,7 @@
 // （模型说"底部那一排卡组槽位"，像素给出每一格的精确位置），注册表里的
 // 实测值只当提示。所以换一个新游戏也能直接换装，不必先量一遍。
 
-import { cropToBase64 } from "../../ego-browser-core/scripts/pixels.mjs";
+import { cropToBase64, decodePng } from "../../ego-browser-core/scripts/pixels.mjs";
 import { makeContext } from "../../ego-ui-locate/scripts/targets.mjs";
 
 // ---------------------------------------------------------------- 稀有度
@@ -410,6 +410,26 @@ export function slotsToBoxes(slots, img, size = 64) {
 const idKey = (p) => `${String(p?.name || "").toLowerCase()}|${String(p?.rarity || "").toLowerCase()}`;
 
 /**
+ * 按「像素底色的稀有度」给背包候选格子排序（高的在前），并列时保持原检测顺序。
+ *
+ * 纯像素、**不调模型**，所以可以免费地对**全部**检测到的格子跑一遍。
+ * 用途：认名字是"一格一次模型调用"，必须限量；限量时必须先按这张表排序，
+ * 否则就会按"检测顺序"截断 —— 而检测顺序来自连通块尺寸/密度启发式，与稀有度无关，
+ * 真机上会把最高的那张卡截在门外（正是"装备并没有换上最高等级的"的一种成因）。
+ * 读不出底色的格子 rarityRank 得 -1，排到最后。
+ */
+export function rankBagTiles(img, tiles, opts = {}) {
+  const boxSize = opts.boxSize ?? 64;
+  return (tiles || [])
+    .map((t, i) => ({
+      t, i,
+      r: rarityRank(rarityFromColor(tileFillColor(img, slotsToBoxes([t.rel], img, boxSize)[0], { inner: opts.fillInner })?.rgb, opts.color)),
+    }))
+    .sort((a, b) => b.r - a.r || a.i - b.i)
+    .map((x) => x.t);
+}
+
+/**
  * 把「决策」翻译成「拖哪一格到哪个槽」。
  *
  * 这是**最后一道安全闸**，所以它独立成纯函数、可以单测。原因：
@@ -491,7 +511,7 @@ export function planToPicks(changes = [], candidates = [], current = []) {
  */
 export async function autoEquip(page, def, core, opts = {}) {
   const out = {
-    attempted: false, scanned: false, applied: 0,
+    attempted: false, scanned: false, applied: 0, issued: 0, unverified: [],
     plan: [], changes: [], picks: [], skipped: [], reason: "skipped", log: [],
     openSource: null, slotSource: null,
   };
@@ -511,7 +531,9 @@ export async function autoEquip(page, def, core, opts = {}) {
   out.attempted = true;
   let opened = false;
   try {
-    const bp = await tales.readBackpack(page, def, core, { ...opts, ctx, maxScan });   // 会点开背包并截图
+    // 检测阶段**不按 maxScan 截断**（检测是纯像素、免费），把看到的格子都拿回来，
+    // 好在下面按底色稀有度排序后再决定"认哪 maxScan 个"。截断只发生在认名字那一步。
+    const bp = await tales.readBackpack(page, def, core, { ...opts, ctx, maxScan: Math.max(maxScan, opts.detectMax ?? 48) });   // 会点开背包并截图
     opened = bp.opened;
     if (!bp.opened || !bp.slots.length) {
       out.reason = bp.reason || "背包没打开或没识别到花瓣格子";
@@ -522,6 +544,25 @@ export async function autoEquip(page, def, core, opts = {}) {
     const img = tales.decodePng(buf);
     out.scanned = true;
 
+    /**
+     * 回读一个卡组槽位的**底色稀有度** —— 用来验证拖拽到底有没有落地。
+     *
+     * 为什么必须回读：真机上"拖了但没换"是**静默**的 —— 鼠标事件照发、游戏没反应、
+     * 而检测代码只看"我发了几次拖动"，于是 applied 报 3、实际 0.
+     * 判据仍走底色（确定性信号）：想换上 unusual，槽位就该读成 unusual。
+     * 读出 null（冷却暗罩把底色压暗/认不出）时不当作"落地"，只当作"验证不了"。
+     */
+    const readSlotRarity = async (rel) => {
+      try {
+        const s = await core.shot(page, opts.key || "game", "loadout-verify");
+        const vimg = decodePng(await fsp.readFile(s.screenshot));
+        const tf = tileFillColor(vimg, slotsToBoxes([rel], vimg, boxSize)[0], { inner: opts.fillInner });
+        return { rarity: rarityFromColor(tf?.rgb, opts.color), rgb: tf?.rgb || null, shot: s.screenshot };
+      } catch {
+        return { rarity: null, rgb: null, shot: null };
+      }
+    };
+
     // 底部卡组槽位：注册表量过就直接用（最快），没量过就现找
     // （模型圈区域 + 像素定每一格）。背包面板不覆盖底部那一排，所以开背包时量到的是同一排。
     const lo = await tales.resolveLoadoutSlots(page, def, core, { key: opts.key, ctx, slots: slotN, vlm, provider, cachePath: opts.cachePath });
@@ -530,7 +571,9 @@ export async function autoEquip(page, def, core, opts = {}) {
     out.slotSource = lo.source;
 
     const boxLoadout = slotsToBoxes(loSlots, img, boxSize);
-    const candTiles = bp.slots.slice(0, maxScan);
+    // 背包格子**先按"像素底色稀有度"排序**，再只把前 maxScan 个交给模型认名字。
+    // 为什么必须排：见 rankBagTiles 的注释 —— 不排就会把高阶卡截在门外。
+    const candTiles = rankBagTiles(img, bp.slots, { boxSize, fillInner: opts.fillInner, color: opts.color }).slice(0, maxScan);
     const boxBag = slotsToBoxes(candTiles.map((s) => s.rel), img, boxSize);
 
     const current = await identifyPetals(vlm, provider, img, boxLoadout, { scale: 4 });
@@ -586,12 +629,25 @@ export async function autoEquip(page, def, core, opts = {}) {
       out.log.push("dryRun：只算不改");
     } else {
       for (const p of picks.slice(0, cap)) {
-        const src = bp.slots[p.from];
+        const src = candTiles[p.from];
         const dst = loSlots[p.to];
         await core.dragAt(page, src.rel, dst, { steps: 14, holdMs: 140, settleMs: 300 });
         await page.waitForTimeout(320);
-        out.applied += 1;
-        out.log.push(`拖动 背包#${p.from}「${p.name}」-> 槽位#${p.to + 1}（${p.reason}${p.replaced ? `，换下 ${p.replaced}` : ""}）`);
+        out.issued += 1;
+        // ⚠️ **拖拽会静默失败** —— 这是"装备并没有换上最高等级的"最难查的一层：
+        // 真机上拖了 3 次，卡组一个像素都没变，而日志照样写"拖动 …->槽位#1"、
+        // applied 照样算 3，上层于是以为换好了。所以拖完必须**回读验证**。
+        const chk = await readSlotRarity(dst);
+        const want = p.rarity || null;
+        const was = current[p.to]?.rarity || null;
+        const landed = want ? chk.rarity === want : !!(chk.rarity && chk.rarity !== was);
+        if (landed) {
+          out.applied += 1;
+          out.log.push(`拖动 背包#${p.from}「${p.name}」-> 槽位#${p.to + 1}（${p.reason}${p.replaced ? `，换下 ${p.replaced}` : ""}）✓ 回读确认 ${chk.rarity}`);
+        } else {
+          out.unverified.push({ from: p.from, to: p.to, name: p.name, want, got: chk.rarity, shot: chk.shot });
+          out.log.push(`拖动 背包#${p.from}「${p.name}」-> 槽位#${p.to + 1}：「没落地」（期望 ${want || "?"}，回读到 ${chk.rarity || "读不出"}）`);
+        }
       }
       if (picks.length > cap) out.log.push(`本轮只做前 ${cap} 个改动，剩下的下一轮再说`);
     }
@@ -604,7 +660,12 @@ export async function autoEquip(page, def, core, opts = {}) {
     await page.waitForTimeout(600);
   }
   if (out.applied === 0) {
-    if (out.dryRun && out.picks.length) {
+    if (out.issued > 0) {
+      // 拖了但一次都没落地 —— 这是真机上实际发生过的形态，必须显式报出来，
+      // 而不是像以前那样安静地"applied=0 或 applied=N"让人以为换成功了。
+      out.reason = `${out.reason}；拖拽 ${out.issued} 次全部**没落地**（回读目标槽位底色没变）——`
+        + `多半是"拖动装备"这条交互在这台机器/这个分辨率下没被游戏接受，需要重新确认为什么`;
+    } else if (out.dryRun && out.picks.length) {
       out.reason = `${out.reason}（预演：算出 ${out.picks.length} 个改动，一格都没动）`;
     } else if (out.skipped.length) {
       out.reason = `${out.reason}；但安全闸挡下 ${out.skipped.length} 项（${out.skipped[0].reason}）`;
