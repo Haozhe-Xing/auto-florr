@@ -139,9 +139,12 @@ console.log(JSON.stringify(await runDaemon({
   loadingWaitMs: ${LOADING_WAIT:-0},
   loadingRestartAfter: ${LOADING_RESTART_AFTER:-0},
   talents: $([ "$TALENTS" = "off" ] && echo false || echo true),
-  talentEveryMs: ${TALENT_EVERY:-300000},
+  // ⚠️ 这两个默认值必须和 daemon.mjs 里的保持一致（120000 / 240000）。
+  // 踩过的坑：这里写死 300000/600000 会把 daemon.mjs 的新默认值**整个盖掉**，
+  // 于是"把刷新频率提高"改了代码却在生产上完全不生效，而且很难发现。
+  talentEveryMs: ${TALENT_EVERY:-120000},
   loadout: $([ "$LOADOUT" = "on" ] && echo true || echo false),
-  loadoutEveryMs: ${LOADOUT_EVERY:-600000},
+  loadoutEveryMs: ${LOADOUT_EVERY:-240000},
   afk: $([ "$AFK" = "off" ] && echo false || echo true),
   hud: $([ "$HUD" = "off" ] && echo false || echo true),
   hudEveryMs: ${HUD_MS:-4000},

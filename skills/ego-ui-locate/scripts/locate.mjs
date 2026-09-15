@@ -147,6 +147,31 @@ function clampToImage(b, img) {
 }
 
 /**
+ * 把"画到画面外的框"**整体平移回画面内**，而不是把超出部分裁掉。
+ *
+ * 踩过的坑（loadout 背包格子识别，真机）：模型给出的 region 是 [396,814,584,998]，
+ * 而画面只有 1910×842 —— 下边超出 156px。原实现只做 clamp，于是这个 188×184 的框
+ * 被裁成 **188×28 的一条缝**；缝里当然只找到 2 个元素，而代码看到 found>0 就认为
+ * "识别成功"，于是背包只认出 2 张卡、配装实际是在瞎配（且完全不报错）。
+ *
+ * 判断：框画到外面，绝大多数情况是"位置估偏了一点"，而不是"目标真的只有一条缝"。
+ * 所以保它给的大小、把框挪回来 —— 区域本来就允许偏大（是"包住"语义），
+ * 挪动只会让覆盖范围更宽松，不会漏掉目标。
+ *
+ * 只有真的越界时才动，界内的框原样返回（不影响既有行为）。
+ */
+export function shiftBoxInside(b, img) {
+  let [x0, y0, x1, y1] = normBox(b);
+  if (x0 >= 0 && y0 >= 0 && x1 <= img.width && y1 <= img.height) return [x0, y0, x1, y1];
+  const w = x1 - x0, h = y1 - y0;
+  if (x1 > img.width) { x0 -= x1 - img.width; x1 = img.width; }
+  if (y1 > img.height) { y0 -= y1 - img.height; y1 = img.height; }
+  if (x0 < 0) { x0 = 0; x1 = Math.min(img.width, w); }
+  if (y0 < 0) { y0 = 0; y1 = Math.min(img.height, h); }
+  return clampToImage([x0, y0, x1, y1], img);
+}
+
+/**
  * 把窗口里"明显不同于背景"的像素做成掩码。返回 {mask, W, H, x0, y0, bg, share}。
  * 阈值 tol 是**最大通道差**：默认 45 是实测出来的折中 ——
  * 设太小会把草地纹理也算成元素，设太大则半透明的按钮（和背景混过色）就漏掉了。
@@ -869,8 +894,15 @@ async function regionItems(vlm, provider, img, target, opts, out) {
   if (!prop.found) return { ...out, see: prop.see || null, why: out.why || prop.why || "模型找不到区域" };
 
   const detect = (box) => (target.variable ? detectItems(img, box, opts) : gridFromRegion(img, box, target.count, opts));
-  let g = detect(prop.box);
-  let usedBox = prop.box;
+  // 模型把框画到画面外是常见病；先"平移回画面内"再检测。
+  // 直接 clamp 会把框裁成一条缝、还骗过 found>0 的成功判定（见 shiftBoxInside 的注释）。
+  const inside = shiftBoxInside(prop.box, img);
+  const moved = inside.join(",") !== normBox(prop.box).join(",");
+  let g = detect(inside);
+  let usedBox = inside;
+  if (moved) {
+    (out.log = out.log || []).push(`模型的框超出了画面，已平移回画面内：${normBox(prop.box).join(",")} → ${inside.join(",")}`);
+  }
 
   // 区域里一块都没找到 → **先把框外扩再试一次**。
   // 模型框得偏小/偏一点非常常见；这一步不额外调模型，代价极低。

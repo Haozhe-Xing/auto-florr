@@ -13,7 +13,7 @@ import {
   colorDist, normBox, expandBox, modalColor, estimateBackground, foregroundMask, blobsIn, splitWideBlob,
   pickBySize, snapToElement, gridFromRegion, buildAsk, loadCache, recordHit, recordMiss,
   invalidate, cacheGet, detectItems, locate, locateGrid, locateItems, snapPoint, writeCache,
-  refineByZoom, withCross, boxW, boxH, persist,
+  refineByZoom, withCross, boxW, boxH, persist, shiftBoxInside,
 } from "./locate.mjs";
 import { decodePng } from "../../ego-browser-core/scripts/pixels.mjs";
 
@@ -585,6 +585,35 @@ check("救回来之后 region 用的是放大后的框", rGrow.ok && rGrow.regio
 // (c) 关掉重试就应当还是失败 —— 证明上面的成功**确实来自重试**，不是碰巧
 const rNoGrow = await locate(smallVlm, { model: "x" }, rowImg2, { ask: "一排格子", count: 5 }, { b64: "x", retryGrow: false });
 check("retryGrow:false 时不重试（仍然失败）", rNoGrow.ok === false, JSON.stringify(rNoGrow.why));
+
+// ---------------------------------------------------------------- 越界框
+//
+// 真机事故（loadout 背包格子）：模型给出 region=[396,814,584,998]，
+// 画面只有 1910×842。原实现直接 clamp → 框被裁成 188×28 的一条缝，
+// 缝里找到 2 个元素就当成"识别成功"，于是背包里几十张卡只认出 2 张，
+// 配装实际在瞎配、且全程不报错。修法：把框**平移**回画面内，而不是裁掉。
+console.log("[越界框] 模型把框画到画面外");
+{
+  const img = makeImg(400, 300);
+  const moved = shiftBoxInside([396, 814, 584, 998], { width: 400, height: 300 });
+  check("越界框被平移回画面内", moved[0] >= 0 && moved[1] >= 0 && moved[2] <= 400 && moved[3] <= 300, JSON.stringify(moved));
+  check("保留了模型给的大小（没被裁成一条缝）", moved[2] - moved[0] === 188 && moved[3] - moved[1] === 184, JSON.stringify(moved));
+  check("下边贴到画面底边", moved[3] === 300, JSON.stringify(moved));
+
+  const inb = shiftBoxInside([10, 10, 110, 60], { width: 400, height: 300 });
+  check("界内的框原样不动", JSON.stringify(inb) === JSON.stringify([10, 10, 110, 60]), JSON.stringify(inb));
+
+  const tiny = shiftBoxInside([-900, -900, 50, 50], { width: 400, height: 300 });
+  check("整块跑到画面外时退化为画面内合法框", tiny[0] >= 0 && tiny[1] >= 0 && tiny[2] <= 400 && tiny[3] <= 300 && tiny[2] > tiny[0], JSON.stringify(tiny));
+
+  // 端到端：同样的图，模型给一个越界框，修复后应当仍能凑出 5 个格子
+  const img2 = makeImg(400, 300);
+  for (let i = 0; i < 5; i++) fillBox(img2, [20 + i * 70, 90, 70 + i * 70, 150], [200, 60, 60]);
+  const oobVlm = { call: async () => '{"found": true, "region": [10, 90, 390, 460]}', extractJson: (t) => t };
+  const rOob = await locate(oobVlm, { model: "x" }, img2, { ask: "一排格子", count: 5 }, { b64: "x" });
+  check("越界框经过平移后仍能识别成功", rOob.ok === true, JSON.stringify({ ok: rOob.ok, why: rOob.why, n: rOob.items?.length }));
+  check("框被平移回了画面内", rOob.ok && rOob.region[3] <= 300, JSON.stringify(rOob.region));
+}
 
 console.log(`\n${fail === 0 ? "全部通过" : "有失败"}：${pass} passed, ${fail} failed`);
 process.exit(fail === 0 ? 0 : 1);

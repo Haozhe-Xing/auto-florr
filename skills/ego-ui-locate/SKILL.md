@@ -2,8 +2,8 @@
 name: ego-ui-locate
 description: Turn "the thing the model described in words" into a precise clickable/draggable coordinate on any canvas screen - the model supplies semantics, relative judgement supplies the where, pixels supply the exact position, and verified results are cached so the plugin learns a new game's layout by looking at it. Use whenever a UI element must be found on a screen with no DOM, especially for games the registry has never measured.
 metadata:
-  version: "1.1.0"
-  date: "2026-09-14"
+  version: "1.2.0"
+  date: "2026-09-15"
   agent_created: true
 ---
 
@@ -52,6 +52,15 @@ metadata:
 
 5. **`expectSize` 是调用方定的，不能被"传进来的框有多大"撑大。**
    框给的是"搜索范围"，不是"元素尺寸"。混淆这两个，搜索窗会漂到隔壁面板上。
+
+6. **模型把框画到画面外时，要"平移回来"，不能"裁掉"。**
+   真机事故（loadout 认背包）：模型给 `region=[396,814,584,998]`，画面只有 1910×842 ——
+   下边超出 156px。原实现只 `clampToImage`，于是 188×184 的框被裁成 **188×28 的一条缝**；
+   缝里找到 2 个元素，而代码看到 `found>0` 就当作"识别成功"，**全程不报错** ——
+   结果背包里几十张卡只认出 2 张，配装实际上在瞎配。
+   → `shiftBoxInside()`：保它给的大小、把框整体挪回画面内（区域本来就是"包住"语义，
+   挪动只会更宽松，不会漏目标）。界内的框原样返回，不影响既有行为。
+   判据：**"一条缝里找到了东西"几乎总是假成功**，不是真目标。
 
 ## 链路顺序（每步都可能提前返回）
 

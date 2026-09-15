@@ -838,12 +838,16 @@ export async function runDaemon(cfg) {
     // 分配成功后直接 continue：面板刚开合过，画面状态得重新判读，不拿这一步去打架。
     // 安全门槛：**开面板 = 站着不动 + 看不见战场**，比打架时更脆。
     // 真机踩到过：新一轮第 0 步就弹天赋面板占了约 34 秒，紧接着被蜜蜂打死，
-    // 这条命只活了 45 秒（livedMs=45668）。所以三个条件同时满足才开：
+    // 这条命只活了 45 秒（livedMs=45668）。所以条件同时满足才开：
     //   ① 模型上一步说安全（danger 低于更严的 panelDanger）；
     //   ② 没有连续高危（dangerStreak==0）；
-    //   ③ 策略不是 rebuild —— "刚复活还很脆"时别停下来点面板。
-    const talentDue = cfg.talents !== false && Date.now() - lastTalentAt >= talentEveryMs;
-    const talentSafe = lastDanger < panelDanger && dangerStreak === 0 && activeMode !== "rebuild";
+    //   ③ 天赋额外要求"这条命已经活过 30 秒" —— 刚复活还很脆时别停下来点面板。
+    // 两道门槛要分开，别混用（混用会把配装锁死，见下面 panelSafe 的注释）：
+    const lifeAliveMs = Date.now() - lifeStartAt;
+    // panelSafe：只看模型说危不危险。配装必须用**这一道**。
+    const panelSafe = lastDanger < panelDanger && dangerStreak === 0;
+    // talentSafe：在 panelSafe 之上再要求"这条命已经活过一阵"。
+    const talentSafe = panelSafe && lifeAliveMs >= (cfg.panelAfterRespawnMs ?? 30000);
     if (talentDue && !talentSafe) {
       lastTalentAt = Date.now() - talentEveryMs + talentRetryMs;
       await emit({
@@ -883,8 +887,11 @@ export async function runDaemon(cfg) {
           loadoutWaiting = true;
           await emit({ event: "loadout_wait", i, lifeMs: lifeMsNow, reason: "不是刚复活，等新的一条命再换装（换装要站着不动开面板）" });
         }
-      } else if (!talentSafe) {
-        // 和天赋同一套安全门槛：刚复活 ≠ 安全，模型说危险就别站着开背包
+      } else if (!panelSafe) {
+        // ⚠️ 这里只能用 panelSafe，**不能**用 talentSafe（踩过的坑）：
+        // 配装的窗口是"复活后 90 秒内"（故意挑怪最少的时刻），而这段时间策略模式
+        // 一定是 rebuild（复活 25 秒内触发 + 90 秒滞回锁住）。若把"不是 rebuild"
+        // 也算进来，配装会被永久挡掉、一次都跑不起来。配装只看模型说危不危险。
         lastLoadoutAt = Date.now() - loadoutEveryMs + loadoutRetryMs;
         await emit({
           event: "loadout_deferred", i, danger: lastDanger, streak: dangerStreak,
