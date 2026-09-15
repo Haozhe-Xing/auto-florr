@@ -72,6 +72,14 @@ export const VOCAB = {
     // 背包里可见的花瓣数量**事先不知道**（受背包容量、翻页影响），
     // 所以用 variable 而不是"应该有几个"。调用方拿到 items 之后自己截前 N 个。
     variable: true,
+    // "全部框住"是**硬要求**，而模型给这片区域的框经常只圈住一个角 ——
+    // 真机踩到：模型圈了背包面板左下角，只找到 3 个格子，而面板里实际有 3 排约 15 张卡。
+    // 因为 found>0，原逻辑判定"成功"，于是配装只看得到 1/5 的卡，且全程不报错。
+    // → 打开"长大一点看看会不会更多"：这类目标**多一点就是更全**，不存在"多了反而错"。
+    growWhileMore: true,
+    // 外扩会卷进画面边缘的干扰物（左下角的花瓣轮盘图标长得和背包格很像），
+    // 而背包格子是**成行**的 → 只保留"同一行至少 2 个"的，孤立的一律当误检丢掉。
+    gridRowsOnly: true,
     ask: "背包里那一整片**花瓣格子**（每个格子是一个圆角方块、里面有个图标；把它们全部框住）",
     expectSize: 68,
   },
@@ -131,6 +139,10 @@ export function resolveTarget(def, kind, key, extra = {}) {
     expectSize: extra.expectSize ?? ov.expectSize ?? base.expectSize ?? 56,
     variable: extra.variable ?? ov.variable ?? base.variable ?? false,
     region: extra.region ?? ov.region ?? base.region ?? false,
+    // ⚠️ 这里是**白名单**：VOCAB 里新加的字段如果不在这里列一遍，就会被静默丢掉，
+    //    表现为"改了配置完全没效果、也不报错"（踩过：growWhileMore 加进 VOCAB 后不生效）。
+    growWhileMore: extra.growWhileMore ?? ov.growWhileMore ?? base.growWhileMore ?? false,
+    gridRowsOnly: extra.gridRowsOnly ?? ov.gridRowsOnly ?? base.gridRowsOnly ?? false,
     count: base.variable ? 0 : count,
     cacheKey: extra.cacheKey || `${key || "game"}.${kind}`,
   };

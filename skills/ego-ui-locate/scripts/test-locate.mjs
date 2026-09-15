@@ -615,5 +615,50 @@ console.log("[越界框] 模型把框画到画面外");
   check("框被平移回了画面内", rOob.ok && rOob.region[3] <= 300, JSON.stringify(rOob.region));
 }
 
+// ---------------------------------------------------------------- 漏检（found>0 ≠ 找全了）
+//
+// 真机事故：背包面板里 3 排约 15 张卡，模型只圈住了左下角一个角 → 找到 3 个，
+// 而代码看到 found>0 就判"成功"，于是配装只看得见 1/5 的卡，且全程不报错。
+// 修法：对声明了 growWhileMore 的目标（"这类元素全都要"），持续外扩直到不再明显变多；
+//      再用 gridRowsOnly 把外扩时卷进来的孤立误检（画面边缘长得像的东西）滤掉。
+console.log("[漏检] 模型只圈住一角 → 外扩补齐 + 滤掉孤立误检");
+{
+  const img = makeImg(400, 300);
+  // 3×3 的格子，间距 60（40×40）
+  for (let r = 0; r < 3; r++) {
+    for (let c = 0; c < 3; c++) {
+      fillBox(img, [40 + c * 60, 60 + r * 60, 80 + c * 60, 100 + r * 60], [200, 60, 60]);
+    }
+  }
+  // 画面右下角放一个"长得像但其实是别的 UI"的孤立块 —— 外扩后会被卷进来
+  fillBox(img, [330, 250, 370, 290], [200, 60, 60]);
+
+  // 模型只圈了第一行
+  const vlm1 = { call: async () => '{"found": true, "region": [30, 50, 210, 110]}', extractJson: (t) => t };
+  const tgt = { region: true, variable: true, ask: "格子", expectSize: 40 };
+
+  // 注意：locate 返回的 items 是**归一化**坐标（at=[fx,fy]），不是像素 cx/cy
+  const noGrow = await locate(vlm1, { model: "x" }, img, tgt, { b64: "x" });
+  const grew = await locate(vlm1, { model: "x" }, img, { ...tgt, growWhileMore: true }, { b64: "x" });
+  const nNo = noGrow.items?.length || 0, nGrew = grew.items?.length || 0;
+  check("不开外扩：只能找到模型圈住的那部分", nNo > 0 && nNo < 9, String(nNo));
+  check("开外扩：找回了漏掉的格子", nGrew > nNo && nGrew >= 9, `${nNo} -> ${nGrew}`);
+  check("外扩后区域确实变大了", grew.region[2] >= 300 || grew.region[3] >= 200, JSON.stringify(grew.region));
+
+  const filtered = await locate(vlm1, { model: "x" }, img, { ...tgt, growWhileMore: true, gridRowsOnly: true }, { b64: "x" });
+  const fit = filtered.items || [];
+  check("加行一致性过滤：孤立误检被丢掉", fit.length === 9, `${nGrew} -> ${fit.length}`);
+  check(
+    "保留下来的都是成行的格子（同一行至少 2 个）",
+    fit.every((it) => fit.filter((o) => Math.abs(o.at[1] - it.at[1]) <= 0.04).length >= 2),
+    JSON.stringify(fit.map((i) => i.at.map((v) => Math.round(v * 100) / 100)))
+  );
+  check(
+    "右下角那个孤立块不在结果里",
+    !fit.some((it) => it.at[0] > 0.8 && it.at[1] > 0.8),
+    JSON.stringify(fit.map((i) => i.at.map((v) => Math.round(v * 100) / 100)))
+  );
+}
+
 console.log(`\n${fail === 0 ? "全部通过" : "有失败"}：${pass} passed, ${fail} failed`);
 process.exit(fail === 0 ? 0 : 1);

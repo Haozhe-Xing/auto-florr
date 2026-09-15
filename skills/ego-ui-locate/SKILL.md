@@ -2,7 +2,7 @@
 name: ego-ui-locate
 description: Turn "the thing the model described in words" into a precise clickable/draggable coordinate on any canvas screen - the model supplies semantics, relative judgement supplies the where, pixels supply the exact position, and verified results are cached so the plugin learns a new game's layout by looking at it. Use whenever a UI element must be found on a screen with no DOM, especially for games the registry has never measured.
 metadata:
-  version: "1.2.0"
+  version: "1.3.0"
   date: "2026-09-15"
   agent_created: true
 ---
@@ -61,6 +61,23 @@ metadata:
    → `shiftBoxInside()`：保它给的大小、把框整体挪回画面内（区域本来就是"包住"语义，
    挪动只会更宽松，不会漏目标）。界内的框原样返回，不影响既有行为。
    判据：**"一条缝里找到了东西"几乎总是假成功**，不是真目标。
+
+7. **`found > 0` 不等于"找全了"。** 对 `variable` 目标（"这类元素全都要"，
+   如背包里的花瓣格子），模型只圈住面板一个角也照样能找到几个 ——
+   于是判"成功"，功能降级成只看得到一部分，**且不报错**。
+   真机事故：背包面板 3 排约 15 张卡，模型只圈住左下角 → 只找到 3 个，
+   配装只看得见 1/5 的卡。
+   → `growWhileMore`：持续外扩，只要格子数**明显变多**（≥1.3 倍）就采纳，不再变多就停。
+   实测 3 → 12 个，且坐标是整齐的 3 行网格。
+
+8. **外扩会卷进画面边缘的干扰物，要用"行一致性"滤掉。**
+   背包外扩到画面左边缘后，把左下角的**花瓣轮盘图标**（玩家的装备轮盘，不是背包格）
+   也当成了格子。背包格子是**成行**的 → `gridRowsOnly`：只保留"同一行至少 2 个"的，
+   孤零零一个的基本是误检（实测滤掉 2 个，剩 12 个正好 3 行）。
+   格数 <4 时不过滤，免得把小背包清空。
+
+9. **`resolveTarget` 是白名单 —— VOCAB 里新加的字段不在那里列一遍就会被静默丢掉。**
+   表现是"改了配置完全没效果、也不报错"（踩过：`growWhileMore` 加进 VOCAB 后不生效）。
 
 ## 链路顺序（每步都可能提前返回）
 

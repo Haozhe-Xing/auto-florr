@@ -914,6 +914,48 @@ async function regionItems(vlm, provider, img, target, opts, out) {
     if ((g2.found || 0) > 0) { g = g2; usedBox = grown; }
   }
 
+  // 目标说"把这一类元素**全部**框住"时（variable 目标，如背包里的花瓣格子），
+  // found>0 **不等于找全了** —— 模型把框只圈住面板一个角，照样能找到几个。
+  // 真机事故：背包面板里 3 排约 15 张卡，模型只圈了左下角 → 只找到 3 个，
+  // 而代码认为"成功"，于是配装只看得见 1/5 的卡，且不报任何错。
+  // 所以这里持续外扩，只要格子数**明显变多**（≥1.3 倍）就采纳；不再变多就停。
+  // 只对显式声明 growWhileMore 的目标生效，不动其它目标的既有行为。
+  if (target.growWhileMore && (g.found || 0) > 0 && opts.growWhileMore !== false) {
+    const rounds = opts.growRounds ?? 2;
+    const frac = opts.growFrac ?? 0.5;
+    for (let k = 0; k < rounds; k++) {
+      const pad = Math.round(Math.max(boxW(usedBox), boxH(usedBox)) * frac);
+      const grown = expandBox(usedBox, pad, img);
+      if (grown.join(",") === usedBox.join(",")) break;   // 已经顶到画面边界，扩不动了
+      const g2 = detect(grown);
+      if ((g2.found || 0) >= Math.max(2, Math.ceil((g.found || 0) * 1.3))) {
+        g = g2;
+        usedBox = grown;
+        (out.log = out.log || []).push(`外扩第 ${k + 1} 轮：找到的格子 ${g.found} 个，区域扩到 ${grown.join(",")}`);
+      } else {
+        break;
+      }
+    }
+  }
+
+  // 外扩能找回漏掉的格子，但也会把画面边缘"长得像"的东西一起卷进来
+  // （真机踩到：背包外扩后把左下角的花瓣轮盘图标也当成格子，它是玩家的装备轮盘，不是背包格）。
+  // 背包格子是**成行**的，所以这里只保留"同一行至少有 2 个"的格子 —— 孤零零一个的基本是误检。
+  // 只在格数够多时才过滤：小背包本来就只有一两格，不能把它清空。
+  if (target.gridRowsOnly && (g.items?.length || 0) >= 4) {
+    const rows = [];
+    for (const it of g.items) {
+      const row = rows.find((r) => Math.abs(r.cy - it.cy) <= 12);
+      if (row) { row.items.push(it); row.cy = (row.cy * (row.items.length - 1) + it.cy) / row.items.length; }
+      else rows.push({ cy: it.cy, items: [it] });
+    }
+    const kept = rows.filter((r) => r.items.length >= 2).flatMap((r) => r.items);
+    if (kept.length >= 4 && kept.length < g.items.length) {
+      (out.log = out.log || []).push(`按行一致性过滤掉 ${g.items.length - kept.length} 个孤立格（${g.items.length} → ${kept.length}）`);
+      g = { ...g, items: kept, found: kept.length };
+    }
+  }
+
   if (!g.ok) {
     return { ...out, see: prop.see || null, region: usedBox, why: `区域里没凑出目标元素（只找到 ${g.found}${target.count ? `，要 ${target.count}` : ""}）` };
   }
