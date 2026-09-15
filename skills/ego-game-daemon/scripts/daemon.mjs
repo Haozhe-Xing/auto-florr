@@ -851,9 +851,14 @@ export async function runDaemon(cfg) {
     const talentDue = cfg.talents !== false && Date.now() - lastTalentAt >= talentEveryMs;
     if (talentDue && !talentSafe) {
       lastTalentAt = Date.now() - talentEveryMs + talentRetryMs;
+      // 把**具体是哪一条**不满足写出来。踩过：原来统一写"当前不安全"，
+      // 而实际是"刚复活不满 30 秒"（danger=0），日志读起来自相矛盾、白排一遍障。
+      const why = dangerStreak > 0 ? `连续 ${dangerStreak} 步高危`
+        : lastDanger >= panelDanger ? `模型报危险度 ${lastDanger}`
+        : `这条命才活 ${Math.round(lifeAliveMs / 1000)} 秒（刚复活还脆）`;
       await emit({
         event: "talents_deferred", i, danger: lastDanger, streak: dangerStreak,
-        mode: activeMode, reason: "开面板要站着不动，当前不安全，推迟 30 秒",
+        mode: activeMode, reason: `开面板要站着不动，但${why}，推迟 30 秒`,
       });
     } else if (talentDue) {
       // 先把计时器推到"短重试"档：这样万一这整段抛异常（或者面板没打开），
