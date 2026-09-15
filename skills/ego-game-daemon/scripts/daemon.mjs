@@ -166,6 +166,10 @@ export async function runDaemon(cfg) {
   let cursorAt = [0.5, 0.5];
   let dangerStreak = 0;                   // 连续多少步被模型判定为"几秒内会死"
   const hazardDanger = cfg.hazardDanger ?? 0.7;   // danger 到多少算"紧急、必须停手"
+  let lastDanger = 0;                     // 上一步模型报的危险度（开面板前拿它判断安不安全）
+  // 开"天赋/背包"这类面板时人是站着不动、而且看不见战场的，比正常打架更脆弱。
+  // 所以门槛比 hazardDanger 更严：模型只要说"有点危险"就不开，等它说安全了再说。
+  const panelDanger = cfg.panelDanger ?? 0.35;
   // ---- 每条命（life）的口径 ----
   // 踩过的坑：死亡事件原来用 `Date.now() - t0`，也就是**距本轮运行起点**的时间。
   // 一局死两次时，第二条命的"存活时长"会把第一条命的时间也算进去，越死越长。
@@ -256,6 +260,13 @@ export async function runDaemon(cfg) {
     hygieneClosed: hygiene?.closedSpaces || [], hygieneKept: hygiene?.kept || [],
   });
 
+  // 模型调度器接线情况：日志里要能一眼看出"到底有没有用上多模型切换"。
+  // 接上了就把模型池打出来；没接上也明说，免得排障时靠猜。
+  const routerInfo = await vlm.routerInfo().catch((e) => ({ ok: false, reason: String(e?.message || e) }));
+  await emit({ event: "router", ...routerInfo });
+
+  let vlmMeta = null;      // 每步实际是哪个模型答的（由 decide 的 onMeta 回填）
+  let lastModelName = null; // 上一次的模型名 —— 变了就说明发生了切换（降级/恢复）
   let stepErrors = 0;      // 连续异常步数：无人值守时靠它区分"偶发一下"和"真的坏了"
   let stepErrorTotal = 0;  // 累计异常步数（收尾 summary 里要看，判断这轮到底稳不稳）
   // 挂机检测的失败退避：连着解不开就冷却一段时间（不然每步都在面板上乱拖）
@@ -549,8 +560,10 @@ export async function runDaemon(cfg) {
     try {
       // 把准星画在截图上再问模型 —— 它才看得见"自己现在指在哪"，从而校准坐标
       const sp = await shotPix();
+      vlmMeta = null;
       action = await vlm.decide(cfg.provider, withCursor(sp.img, sp.b64, cursorAt), def, {
         knowledge: knowledgeBlock, strategy: strategyBlock, cursorAt,
+        onMeta: (m) => { vlmMeta = m; },
       });
       consecutiveFail = 0;
       // 死亡结算页兜底（dsh 视觉模型复核确认）：决策模型偶尔把死亡页误判成 ingame/loading，
@@ -573,6 +586,8 @@ export async function runDaemon(cfg) {
       //     这里强制归零 —— 贪刀是主要死因之一，而游戏加载慢，死一次的代价不低。
       //  ② 连续高危累加 dangerStreak，交给策略层绕过 90 秒滞回立刻转"保守求生"。
       const dangerNow = Number(action.danger) || 0;
+      // 非 ingame 画面（死亡页/菜单/加载）谈不上危险，别把上一命的危险度带过来
+      lastDanger = action.screen === "ingame" ? dangerNow : 0;
       if (action.screen === "ingame" && dangerNow >= hazardDanger) {
         dangerStreak += 1;
         if (action.hold > 0) {
@@ -593,8 +608,24 @@ export async function runDaemon(cfg) {
       continue;
     }
 
+    // 模型发生了切换（主模型挂了降级 / 冷却结束恢复）就单独记一条：
+    // 静默降级和"表面在跑其实一直在用备胎"是无人值守最难发现的问题。
+    if (vlmMeta?.model && vlmMeta.model !== lastModelName) {
+      if (lastModelName) {
+        await emit({
+          event: "model_switch", i, from: lastModelName, to: vlmMeta.model,
+          tries: vlmMeta.attempts, via: vlmMeta.via,
+        });
+      }
+      lastModelName = vlmMeta.model;
+    }
+
     steps += 1;
-    await emit({ event: "decision", i, ...action, screenshot: s.screenshot });
+    await emit({
+      event: "decision", i, ...action,
+      model: vlmMeta?.model || null, via: vlmMeta?.via || null, tries: vlmMeta?.attempts || null,
+      screenshot: s.screenshot,
+    });
 
     // ---- 记账：VLM 回报的成果指标 ----
     const st = action.stats || {};
@@ -805,7 +836,21 @@ export async function runDaemon(cfg) {
     // 插在"确认在对局中"这个位置：loading / dead / menu 三段都已经 continue 走了。
     // 这点很重要 —— 左下角那三个方块在别的界面含义完全不同，在主菜单上乱点会点出别的东西。
     // 分配成功后直接 continue：面板刚开合过，画面状态得重新判读，不拿这一步去打架。
-    if (cfg.talents !== false && Date.now() - lastTalentAt >= talentEveryMs) {
+    // 安全门槛：**开面板 = 站着不动 + 看不见战场**，比打架时更脆。
+    // 真机踩到过：新一轮第 0 步就弹天赋面板占了约 34 秒，紧接着被蜜蜂打死，
+    // 这条命只活了 45 秒（livedMs=45668）。所以三个条件同时满足才开：
+    //   ① 模型上一步说安全（danger 低于更严的 panelDanger）；
+    //   ② 没有连续高危（dangerStreak==0）；
+    //   ③ 策略不是 rebuild —— "刚复活还很脆"时别停下来点面板。
+    const talentDue = cfg.talents !== false && Date.now() - lastTalentAt >= talentEveryMs;
+    const talentSafe = lastDanger < panelDanger && dangerStreak === 0 && activeMode !== "rebuild";
+    if (talentDue && !talentSafe) {
+      lastTalentAt = Date.now() - talentEveryMs + talentRetryMs;
+      await emit({
+        event: "talents_deferred", i, danger: lastDanger, streak: dangerStreak,
+        mode: activeMode, reason: "开面板要站着不动，当前不安全，推迟 30 秒",
+      });
+    } else if (talentDue) {
       // 先把计时器推到"短重试"档：这样万一这整段抛异常（或者面板没打开），
       // 也只是 30 秒后再来一次，而**不会每一步都去点 [X]**。
       // 面板真的打开了，下面再把它推满一整轮。
@@ -838,6 +883,13 @@ export async function runDaemon(cfg) {
           loadoutWaiting = true;
           await emit({ event: "loadout_wait", i, lifeMs: lifeMsNow, reason: "不是刚复活，等新的一条命再换装（换装要站着不动开面板）" });
         }
+      } else if (!talentSafe) {
+        // 和天赋同一套安全门槛：刚复活 ≠ 安全，模型说危险就别站着开背包
+        lastLoadoutAt = Date.now() - loadoutEveryMs + loadoutRetryMs;
+        await emit({
+          event: "loadout_deferred", i, danger: lastDanger, streak: dangerStreak,
+          mode: activeMode, reason: "开背包要站着不动，当前不安全，推迟 30 秒",
+        });
       } else {
         loadoutWaiting = false;
         // 先推到短重试档：万一这一段抛异常/没打开背包，也只是 30s 后再来

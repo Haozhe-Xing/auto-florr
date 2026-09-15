@@ -2,8 +2,8 @@
 name: ego-vlm-decide
 description: Vision decision layer - turns a screenshot plus a control model into a structured action via an OpenAI-compatible VLM gateway. Use when a loop needs to look at a screen and decide what to do next, for games or any other visual task.
 metadata:
-  version: "1.0.0"
-  date: "2026-09-13"
+  version: "1.1.0"
+  date: "2026-09-15"
   agent_created: true
 ---
 
@@ -20,10 +20,30 @@ metadata:
 | 导出 | 作用 |
 |---|---|
 | `buildPrompt(def, opts)` | 由控制模型生成提示词（**不为单个游戏硬编码**） |
-| `call(provider, b64, prompt)` | 调 `/chat/completions`，返回原始文本 |
+| `callOnce(provider, b64, prompt, opts)` | 只发一次请求，**不管调度**（含硬超时） |
+| `call(provider, b64, prompt, opts)` | 走调度器调一次，返回原始文本（调度器不在就退回直连） |
 | `parseAction(text)` | 抠出 JSON（容忍 ` ```json ` 代码块） |
 | `decide(provider, b64, def, opts)` | 一步到位：图 + 定义 → 结构化动作 |
+| `routerInfo()` | 调度器接线情况（给日志用：`{ok, mode, pool}`） |
 | `resolveProvider(input)` | 按名字取 provider，或直接收 `{api,key,model}` |
+
+`call()` 的 `opts.onMeta(meta)` 会拿到 `{model, key, attempts, via}` —— 实际是哪个模型答的、
+重试了几次、走的调度器还是直连。无人值守时靠它发现"静默降级"。
+
+## 模型调度（dsh auto-model）
+
+`call()` 默认**走 dsh 的 `auto-model` 调度器**（`~/.dsh/skills/auto-model/scripts/router.mjs`），
+拿到的是多模型并发 + 压力感知 + 失败自动切换；找不到调度器就退回单点直连，
+所以本技能在没有 dsh 的机器上照常能用（`router-bridge.mjs` 就是干这个的）。
+
+三个关键设计，都是真机踩出来的：
+
+- **必须 quality 模式**（`router.mode`）。顺序调用时所有模型压力都是 0，若按"延迟优先"排序，
+  又快又弱的小模型会**永远**中选，主力大模型一次都用不上 —— 输出质量直接塌掉。
+  quality 是"权重高 → 压力小 → 延迟低"：强模型只要还有余量就一定用强的。
+- **失败不更新延迟 EWMA**。失败往往来得特别快（404 只要几十毫秒），
+  把失败耗时算进延迟，那个坏模型反而会变成"最快"的，冷却一过又被优先选中。
+- **失败要冷却 + 指数退避**，否则每次都先撞一遍南墙。
 
 `opts.knowledge` 是一段**现成的文本块**（由 `ego-game-daemon/knowledge.mjs` 生成），
 内容是"这个玩家自己的实测经验 + 外部攻略"。本层不认识它怎么来的，只管拼进去 ——

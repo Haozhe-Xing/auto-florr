@@ -23,6 +23,7 @@ const DEFAULTS = {
   queueTimeoutMs: 10000,    // 全忙时最多等多久
   queuePollMs: 50,
   latencyAlpha: 0.3,        // 延迟 EWMA 平滑系数
+  mode: "balanced",         // 选模策略：balanced | quality | speed（见 pick 的注释）
 };
 
 /**
@@ -85,16 +86,35 @@ export function createRouter(cfg = {}, opts = {}) {
   const healthy = (e) => Date.now() >= e.cooldownUntil;
   const has = (e) => healthy(e) && e.inFlight < e.maxConcurrency;
 
-  /** 挑一个能用的模型：先最闲 → 再最快 → 再权重高。 */
+  /**
+   * 挑一个能用的模型。排序规则由 mode 决定 —— **这个选择很要紧**，踩过的坑写在下面：
+   *
+   *  - balanced（默认）：压力小 → 延迟低 → 权重高。
+   *    适合"批量并发、谁快谁干"的场景。
+   *  - quality：权重高 → 压力小 → 延迟低。
+   *    **画质/准确率敏感的场景必须用这个**（比如游戏决策、文档抽取）。
+   *    原因：单个顺序调用时所有模型压力都是 0，balanced 会退化成"纯比延迟"，
+   *    于是又快又弱的小模型（qwen2.5vl:3b）会**永远**被选中 —— 主力大模型一次都用不上，
+   *    输出质量直接塌掉。quality 模式下只要强模型还有余量就一定用强的，
+   *    压力只在"同权重"和"强模型已满（不进候选）"时才起作用。
+   *  - speed：延迟低 → 压力小 → 权重高。纯低延迟场景。
+   */
   function pick() {
     const cands = pool.filter(has);
     if (!cands.length) return null;
+    const byPressure = (a, b) => pressure(a) - pressure(b);
+    const byLatency = (a, b) => (a.ewma ?? Infinity) - (b.ewma ?? Infinity);
+    const byWeight = (a, b) => (b.weight ?? 1) - (a.weight ?? 1);
+    const order =
+      D.mode === "quality" ? [byWeight, byPressure, byLatency]
+      : D.mode === "speed" ? [byLatency, byPressure, byWeight]
+      : [byPressure, byLatency, byWeight];
     cands.sort((a, b) => {
-      const pa = pressure(a), pb = pressure(b);
-      if (pa !== pb) return pa - pb;
-      const la = a.ewma ?? Infinity, lb = b.ewma ?? Infinity;
-      if (la !== lb) return la - lb;
-      return (b.weight ?? 1) - (a.weight ?? 1);
+      for (const cmp of order) {
+        const d = cmp(a, b);
+        if (d !== 0) return d;
+      }
+      return 0;
     });
     return cands[0];
   }

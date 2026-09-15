@@ -110,5 +110,48 @@ console.log("[7] map：并发跑一批且保持顺序");
   ok("结果顺序对应输入", out.map((x) => x.result).join("") === "ABCDE", out.map((x) => x.result).join(""));
 }
 
+// 这个坑是真机踩出来的：顺序调用时所有模型压力都是 0，若按"延迟优先"排序，
+// 又快又弱的小模型会永远中选，主力大模型一次都用不上 —— 画质直接塌掉。
+console.log("[8] 选模策略 mode：quality / balanced / speed");
+{
+  const CFG_W = {
+    providers: {
+      local: {
+        api: "http://x/v1",
+        models: [
+          { name: "strong", weight: 10, maxConcurrency: 1 },
+          { name: "weak", weight: 1, maxConcurrency: 1 },
+        ],
+      },
+    },
+  };
+  const seed = (r) => {
+    r.pool.find((e) => e.key === "local:strong").ewma = 9000; // 强但慢
+    r.pool.find((e) => e.key === "local:weak").ewma = 1;      // 弱但快
+  };
+
+  const rq = createRouter(CFG_W, { mode: "quality" });
+  seed(rq);
+  ok("quality：全空闲也挑权重最高的强模型", rq.pick()?.key === "local:strong", rq.pick()?.key);
+
+  const rb = createRouter(CFG_W, { mode: "balanced" });
+  seed(rb);
+  ok("balanced：全空闲时挑最快的", rb.pick()?.key === "local:weak", rb.pick()?.key);
+
+  const rs = createRouter(CFG_W, { mode: "speed" });
+  seed(rs);
+  ok("speed：挑最快的", rs.pick()?.key === "local:weak", rs.pick()?.key);
+
+  const rd = createRouter(CFG_W);
+  seed(rd);
+  ok("默认 mode 是 balanced", rd.pick()?.key === "local:weak", rd.pick()?.key);
+
+  // 强模型占满（压力=1）时不进候选，quality 也得让位 —— "考虑压力"仍然生效
+  const rq2 = createRouter(CFG_W, { mode: "quality" });
+  seed(rq2);
+  rq2.pool.find((e) => e.key === "local:strong").inFlight = 1;
+  ok("quality：强模型占满时让给弱模型", rq2.pick()?.key === "local:weak", rq2.pick()?.key);
+}
+
 console.log(`\n${fail === 0 ? "全部通过" : "有失败"}：${pass} passed, ${fail} failed`);
 process.exit(fail === 0 ? 0 : 1);

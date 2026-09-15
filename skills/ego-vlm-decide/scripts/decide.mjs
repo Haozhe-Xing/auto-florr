@@ -229,11 +229,12 @@ function normalize(o) {
 // ---------------------------------------------------------------- 调用
 
 /**
- * @param provider { api, key, model }
+ * 真的发一次请求（**只管发，不管调度**）。
+ * @param provider { api, key, model, maxTokens }
  * @param b64      PNG 的 base64
  * @param prompt   由 buildPrompt 生成
  */
-export async function call(provider, b64, prompt) {
+export async function callOnce(provider, b64, prompt, opts = {}) {
   const body = {
     model: provider.model,
     messages: [
@@ -247,18 +248,67 @@ export async function call(provider, b64, prompt) {
     ],
     max_tokens: provider.maxTokens || 200,
   };
-  const res = await fetch(`${provider.api}/chat/completions`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json", Authorization: `Bearer ${provider.key}` },
-    body: JSON.stringify(body),
-  });
+  // 硬超时：网关偶发连得上但一直不回。之前没超时，整步就那么挂着，
+  // 外表看只是"这一步很久"，实际是模型已经失联了。
+  const timeoutMs = opts.timeoutMs ?? provider.timeoutMs ?? 45000;
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), timeoutMs);
+  let res;
+  try {
+    res = await fetch(`${provider.api}/chat/completions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${provider.key}` },
+      body: JSON.stringify(body),
+      signal: ac.signal,
+    });
+  } catch (err) {
+    if (ac.signal.aborted) throw new Error(`模型调用超时 ${timeoutMs}ms（${provider.model}）`);
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
   if (!res.ok) throw new Error(`HTTP ${res.status} ${(await res.text()).slice(0, 200)}`);
   const data = await res.json();
   return data.choices?.[0]?.message?.content || "";
 }
 
+/**
+ * 调一次模型。默认走 dsh auto-model 调度器（多模型 + 压力感知 + 失败自动切换），
+ * 调度器不在就退回单点直连 —— 两种情况下返回值都是回复文本，调用方无感。
+ *
+ * @param opts.router    显式传 false 可强制走直连（排查问题时用）
+ * @param opts.onMeta    (meta) => void，拿到 { model, key, attempts, via } 便于记日志
+ */
+export async function call(provider, b64, prompt, opts = {}) {
+  const bridge = await import(`${SCRIPTS_DIR}/router-bridge.mjs`).catch(() => null);
+  const router = opts.router === false ? null : await bridge?.getRouter?.();
+
+  if (!router) {
+    if (opts.onMeta) opts.onMeta({ model: provider?.model, attempts: 1, via: "direct" });
+    return callOnce(provider, b64, prompt, opts);
+  }
+
+  const { result, entry, attempts } = await router.run(
+    (e) => callOnce(bridge.providerFor(e, provider), b64, prompt, opts),
+    opts.routerOpts
+  );
+  if (opts.onMeta) {
+    opts.onMeta({ model: entry.model, key: entry.key, attempts, via: "router" });
+  }
+  return result;
+}
+
 /** 一步到位：拿到 base64 图 + 游戏定义，返回一个结构化动作。 */
 export async function decide(provider, b64, def, opts = {}) {
-  const text = await call(provider, b64, buildPrompt(def, opts));
+  const text = await call(provider, b64, buildPrompt(def, opts), opts);
   return parseAction(text);
+}
+
+/**
+ * 模型调度器的接线情况（供调用方打日志）。
+ * 无人值守时最怕"以为在用多模型，其实一直在走老路" —— 所以让程序自己说出来。
+ */
+export async function routerInfo() {
+  const bridge = await import(`${SCRIPTS_DIR}/router-bridge.mjs`).catch(() => null);
+  return (await bridge?.info?.()) || { ok: false, reason: "router-bridge 不可用" };
 }

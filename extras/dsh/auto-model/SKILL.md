@@ -61,7 +61,18 @@ const out = await router.map(items, async (item, entry) => call(entry, item), { 
 ]
 ```
 
-`router` 段可覆盖：`attempts / cooldownMs / cooldownMaxMs / timeoutMs / maxConcurrency / queueTimeoutMs`。
+`router` 段可覆盖：`attempts / cooldownMs / cooldownMaxMs / timeoutMs / maxConcurrency / queueTimeoutMs / mode`。
+
+**`mode` 决定选模顺序，别乱改**（`router.mjs` 的 `pick()` 里有详细注释）：
+
+| mode | 排序 | 用在哪 |
+|---|---|---|
+| `quality` | 权重高 → 压力小 → 延迟低 | **画质/准确率敏感**（游戏决策、文档抽取）。当前默认 |
+| `balanced` | 压力小 → 延迟低 → 权重高 | 批量并发、谁快谁干 |
+| `speed` | 延迟低 → 压力小 → 权重高 | 纯低延迟 |
+
+为什么 quality 是默认：**顺序调用时所有模型压力都是 0**，balanced 会退化成"纯比延迟"，
+又快又弱的小模型（`qwen2.5vl:3b`）就会**永远**中选，主力大模型一次都用不上。
 
 ⚠️ **key 不写进配置**，从环境变量 `LOCAL_API_KEY` 注入。
 
@@ -70,6 +81,14 @@ const out = await router.map(items, async (item, entry) => call(entry, item), { 
 - **调度器自己不发网络请求**。它只负责"给你一个能用的模型 + 记健康度"，HTTP 由你传进去的 `task` 发。好处是整个调度器是纯逻辑，能脱离网络单测。
 - **失败由调用方抛异常来判定**。不猜返回内容——所以"模型回了 200 但是一坨解析不了的垃圾"，调用方 `throw` 一下就算失败，调度器会换模型。这对 VLM 很关键（垃圾 JSON 很常见）。
 - **空回复也算失败**（CLI 里已这么处理），否则调度器会以为这模型是好的，一直用它。
+- **失败不更新延迟 EWMA**。踩过的坑：失败往往来得极快（404 只要 31ms），把失败耗时算进延迟，
+  这个坏模型反而会变成"最快"的，冷却一过又被优先选中。EWMA 只统计**成功**调用的耗时。
+
+## 谁在用
+
+`ego-vlm-decide` 的 `call()` 通过 `router-bridge.mjs` **软接**了本调度器：找得到就用，
+找不到退回单点直连（所以它能在没装 dsh 的机器上跑）。接上后日志里会有一条
+`{"event":"router","ok":true,"mode":"quality","pool":[...]}`，据此可确认真的用上了。
 
 ## 测试
 
@@ -77,4 +96,5 @@ const out = await router.map(items, async (item, entry) => call(entry, item), { 
 node ~/.dsh/skills/auto-model/scripts/test-router.mjs
 ```
 
-19 条断言，全离线（用假 task，不发网络），覆盖：池展开、按压力挑最闲、并发不超上限、失败换模型、冷却生效、全失败报错、map 保序。
+24 条断言，全离线（用假 task，不发网络），覆盖：池展开、按压力挑最闲、并发不超上限、
+失败换模型、冷却生效、全失败报错、map 保序、以及三种 `mode` 的选模顺序。
