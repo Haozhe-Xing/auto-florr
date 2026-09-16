@@ -2,7 +2,7 @@
 name: ego-game-daemon
 description: Run a browser game unattended in the background - a fixed-structure loop that screenshots the page, asks a local VLM for one action, applies it, and repeats until a stop condition. Use when the user wants a game played continuously, or says "一直玩"/"后台挂机"/"让它自己玩".
 metadata:
-  version: "1.6.7"
+  version: "1.7.0"
   date: "2026-09-16"
   agent_created: true
 ---

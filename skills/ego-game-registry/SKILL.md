@@ -2,8 +2,8 @@
 name: ego-game-registry
 description: Single source of truth for game definitions - URLs, entry steps, and the control model (how the character moves and attacks) that drives prompt generation. Consult when adding a new game, or when asking how a specific game is meant to be played.
 metadata:
-  version: "1.0.0"
-  date: "2026-09-13"
+  version: "1.1.0"
+  date: "2026-09-16"
   agent_created: true
 ---
 
