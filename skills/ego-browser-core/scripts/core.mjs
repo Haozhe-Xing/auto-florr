@@ -120,6 +120,37 @@ export async function dragAt(page, from, to, opts = {}) {
   return [[x0, y0], [x1, y1]];
 }
 
+/**
+ * 快拖换装（florr.io 专用）—— 解决"装备没换上最高等级"的最深一层（Layer 3）。
+ *
+ * 序列（别随手改，每一段都是真机试出来的）：
+ *   按下 → 停 holdMs(420) → 推两帧(pump) → **一步**移到目标 → 停 postMs(220) → 松开
+ *
+ * ① 必须**单步**移动：旧 dragAt 分步走，在 ego-browser 沙箱里每步 mouse.move 延迟
+ *    14ms~810ms，整段常 >10s；而 florr 拿起后有 ~1.5s 超时，超时即**静默取消**，
+ *    表现为"拖动发过了、卡组一个像素没变"。真机探针(probe-l3b/l3d/l3e)已确认这一点。
+ * ② 必须 pump：画布游戏的输入在 requestAnimationFrame 里处理，单纯 await 定时器
+ *    并不保证这一帧被推进过；少了它会变成"鼠标事件全发了、游戏毫无反应"。
+ *    实测：有 pump 且总保持 ~1.2s → 8/8 落地；没 pump / 总保持 ~0.6s → 0/6、0/9 落地。
+ * ③ **不要加 offset 试探 / 拿起验证**：源坐标现在来自像素质心(detectPetalSlots)，本身很准；
+ *    试探会产生"按下→松开→再按下"的多余回合并把节奏拖慢，实测反而从 8/8 掉到 0/9。
+ * ④ opts.pump 由调用方给（一次截图即可，顺带产出排查用的证据帧）；pumps 默认 2。
+ */
+export async function dragEquipFast(page, from, to, opts = {}) {
+  const { holdMs = 420, postMs = 220, pump = null, pumps = 2 } = opts;
+  const [bx, by] = await at(page, from[0], from[1]);
+  const [x1, y1] = await at(page, to[0], to[1]);
+  await page.mouse.move(bx, by);
+  await page.waitForTimeout(150);          // 先让光标落定，避免按在上一帧的位置上
+  await page.mouse.down();
+  await page.waitForTimeout(holdMs);       // 等游戏确认"拿起"
+  for (let i = 0; i < pumps; i++) if (pump) await pump();
+  await page.mouse.move(x1, y1);
+  await page.waitForTimeout(postMs);       // 到了目标上再停一下，让这次落点被接受
+  await page.mouse.up();
+  return [bx, by];
+}
+
 // ---------------------------------------------------------------- 截图
 
 export async function shot(page, key, tag = "shot") {

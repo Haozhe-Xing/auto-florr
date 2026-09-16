@@ -2,8 +2,8 @@
 name: ego-game-daemon
 description: Run a browser game unattended in the background - a fixed-structure loop that screenshots the page, asks a local VLM for one action, applies it, and repeats until a stop condition. Use when the user wants a game played continuously, or says "一直玩"/"后台挂机"/"让它自己玩".
 metadata:
-  version: "1.6.6"
-  date: "2026-09-15"
+  version: "1.6.7"
+  date: "2026-09-16"
   agent_created: true
 ---
 
@@ -199,6 +199,76 @@ done
   实测「开始」按钮：给提示 **18px**、不给提示也 **18px**。
 - **空转保护**：角色居中类游戏里 `aim` 贴近中心且不开火 = 站着挨打，会强制随机改向。
 
+## 接一个新应用（别的游戏 / auto model 的其他场景）
+
+这套东西是**数据驱动**的：换应用 = 在 `ego-game-registry/games.json` 里加一条，**不改代码**。
+florr 专属的规则（稀有度叫法、花瓣名、格子底色、拖拽时序）已经全部抽成可覆写项，
+不填就用 florr 默认值。
+
+### 第 0 步：不量坐标也能跑（最短路径）
+
+只写 `url` / `controls` / `policy` / `timing` / `entry` + `uiTargets`（每个按钮"长什么样"一句话）。
+`ego-ui-locate` 会自己找按钮，验证过的位置进 `ui-cache.json`，越玩越准。
+某个元素老是找不准时，再量一次坐标当 `hint` 补进去。
+
+### 第 1 步：换装要能用，最小必填
+
+```jsonc
+"backpack": {
+  "openAt": [0.021, 0.777],           // 开背包的点（键名不必叫「背包」，见下）
+  "panel":  { "color": [...], "tol": ..., "box": [...] }   // 判断"面板开了没"
+},
+"ui": { "loadoutSlots": [[...], ...] },                    // 上场槽位（没有就现找）
+"loadout": { "slots": 5 }
+```
+
+**开背包的点**按 `backpack.openAt` → `ui.actionBar` 里名字像背包的项
+（`bag` / `backpack` / `inventory` / `背包` / `物品栏`，大小写不敏感）→ 都没有才交给模型。
+所以**新游戏不用非得把键名叫「背包」**（以前写死中文键，换个叫法就静默失效，表现为"背包永远打不开"）。
+
+### 第 2 步：语义不是"花瓣"时，换这三张表
+
+| `def.loadout` 字段 | 换成什么 |
+|---|---|
+| `rarities` | 稀有度阶梯，**从低到高**（例：`["iron","silver","gold"]`） |
+| `rarityAlias` | 别名映射，让模型回的叫法落回 `rarities` |
+| `roleWords` | `{ heal, defense, utility }` 各自的中英文关键词 |
+
+`minHeal`（至少几个保命卡）/ `maxUtility`（最多几个功能卡）跟着调；
+`identifyPrompt` 可以整段替换认名字的提示词（`{rarityList}` 会换成 `rarities`）。
+
+> ⚠️ `roleWords` 里 **`heal`/`defense` 必须认准** —— "至少留一个保命卡"是唯一的硬约束，
+> 认不出来就全被当 offense，等于没有保命保障。
+
+### 第 3 步：格子底色不同 → 换色板
+
+`rarityColors`（等级 → 格子底色锚点）+ `uiSurface`（面板/背景色，采到就当"读不出"）。
+**底色是比问模型稳得多的确定性信号** —— 实测模型对每一格都回 `common`，完全没法排序。
+
+怎么量：截图后取格子**正中**一小块（默认 46px，**不能采样中心点是图标**），跳过近白/近黑/近灰，
+取**出现最多**的颜色当砖色。等级 → 颜色对上号就写进 `rarityColors`。
+
+### 第 4 步：拖拽落地不了 → 调 `backpack.drag`
+
+`{ holdMs, postMs, pumps }`（florr 实测 420 / 220 / 2）。换游戏/换机器**必须重调**，
+这是真机量出来的、不能靠猜。调法：
+
+1. 先确认"能拿起"：按下后停一会儿截图，看面板有没有收起（收起 = 拿起了）
+2. **总保持时长是最敏感的变量**：florr 是 ~0.6s → 0/6；~1.2s → **8/8**
+3. 拿起了但落不下：先加 `pumps`（推帧），别急着改速度
+4. 落在 1.5s 超时附近的游戏：`holdMs` 要给够，但别让 `holdMs + postMs` 顶到超时
+
+`petalDetect` 那组（`minW/maxW/minArea/maxArea/uiGuard/uiGroups`）是**纯像素找格子**的阈值：
+换应用时按格子实际像素尺寸调；`uiGuard` 是"离已知 UI 多近就算伪装成格子的按钮"
+（实测放过它会把动作栏按钮当成花瓣，拿它当拖拽起点）。
+
+### 排障心法
+
+- **模型找元素偶发失效**（找得到 9 次、第 10 次返 0）→ 必须有**像素兜底**（`detectPetalSlots` 就是这么来的）
+- **"面板开了但 0 格"** → 别用"面板开了"当成功判据，要以"有没有格子"为准，且面板刚弹出时多等 600ms 重试
+- **背包按钮是 toggle** → 点之前先判面板是否已开，盲点第二次会把它关掉
+- **拖拽静默失败** → 日志会撒谎（`issued>0 / applied=0`）。每次拖完**必须回读目标槽位**
+
 ## 成果统计
 
 跑起来会自动记账，不需要额外开关。数据落在 `~/.workbuddy/ego-game-runs/stats.json`（跨轮累计）。
@@ -311,7 +381,18 @@ node ~/.workbuddy/skills/ego-game-daemon/scripts/test-talents.mjs   # 20 项，�
 | **哪 5 张上场** | **dsh** | 有明确规则可依（保命卡硬约束 + 稀有度），而且判断错了当场就能改回来 |
 
 背包副标题写明「**拖动花瓣以装备**」，所以装备是**拖拽**不是点击。
-拖拽必须分步移动（`core.dragAt`），一步到位 canvas 收不到中间的 pointermove，会表现成"没拖动"。
+⚠️ 早先这里写的是"必须分步移动（`core.dragAt`）"，**实测是错的、且已改掉** —— florr 的拖拽
+恰恰相反：必须**一步到位** + 中途"推帧"，顺序是
+`按下 → 停 420ms → pump×2 → 一步移到目标 → 停 220ms → 松开`（`core.dragEquipFast`）：
+
+| 反直觉的点 | 实测结论 |
+|---|---|
+| 分步移动 | ❌ 每步 `mouse.move` 延迟 14~810ms，多步很容易撞上 florr 的 ~1.5s 拿起超时，**静默取消** |
+| 一步到位 | ✅ 但要 `pump`（截图即可）把这一帧推过去：画布游戏的输入在 rAF 里处理，单纯 `await` 定时器不保证推进，没 pump 会出现"鼠标事件全发了、游戏毫无反应" |
+| 松早了 | ❌ 总保持 ~0.6s → 0/6、0/9 落地；~1.2s → **8/8 落地** |
+| offset 试探 / 拿起验证 | ❌ 会产生"按下→松开→再按下"的多余回合，实测把 8/8 打到 0/9。源坐标改用像素质心（`detectPetalSlots`）后本来就准，不需要它 |
+
+改完实测：`issued=2 applied=2 unverified=0`（全部一次落地）。详见 `core.dragEquipFast` 的注释。
 
 ```bash
 S=~/.workbuddy/skills/ego-game-daemon/scripts
@@ -711,11 +792,23 @@ loading / dead / menu 三个分支都要置 `inLife = false`，恢复对局时�
 现在每次拖完都**回读目标槽位的底色**：`applied` = 确认落地的数，另有 `issued` 与
 `unverified[]`；全都没落地时 reason 里直接写明。
 
-**⚠️ 未决**：florr.io 目前**不接受**我们的拖拽（已排除速度：慢拖 262px/s 与快拖都不落地；
-已确认目标坐标正确：注册表 `loadoutSlots` 与 `mon.readDeck` 实测的 HUD 上排中心逐格吻合，
-面板也不覆盖那一排；点选式/拖到角色中心/拖到面板内部均无效）。注意**这个游戏里拖拽本身是能用的**
-（afk 拆题就靠拖），所以是这条交互的细节没对上，不是机制坏了。在查清楚之前，配装即使打开
-也只会消耗一个面板开合周期，**不会有实际效果**。
+**✅ 已解决（2026-09-16）**：拖拽现在能稳定落地（真机 `issued=2 / applied=2 / unverified=0`）。
+根因是**拖拽的实现方式**，不是坐标、也不是速度。正确姿势（见 `core.dragEquipFast`）：
+
+```
+按下 → 停 holdMs(420) → pump×pumps(2) → **一步**移到目标 → 停 postMs(220) → 松开
+```
+
+三个反直觉的点，都是实测打出来的（错一个就从 8/8 掉到 0/9）：
+
+| 做法 | 结果 |
+|---|---|
+| **分步**移动（旧文档写"必须分步"，是错的） | ❌ 每步 move 抖动 14~810ms，容易撞上 florr ~1.5s 的拿起超时，被**静默取消** |
+| **一步到位但不 pump** | ❌ 0/6、0/9。canvas 游戏在 rAF 里处理输入，光 `await` 定时器不保证推帧 → "事件全发了、游戏毫无反应"。pump = 截图推帧 |
+| 总保持 ~0.6s | ❌ 0/6；**~1.2s → 8/8** |
+| 加"拿起验证 + offset 试探" | ❌ 会多出"按下→松开→再按下"的回合，把 8/8 打到 **0/9**。源坐标用像素质心本来就准，不需要它 |
+
+时序可在 `def.backpack.drag` 里调（`holdMs` / `postMs` / `pumps`），换游戏/换机器要重调。
 
 ### 配装：背包候选要按**像素底色**排序后才限流
 

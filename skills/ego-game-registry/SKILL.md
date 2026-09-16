@@ -103,3 +103,33 @@ metadata:
 
 **坐标必须相对化**，写死像素换分辨率就失效。
 **`timing` 宁可偏大** —— 等待不足会让入口点击落在还没渲染的按钮上，且会引发重启风暴。
+
+## 让「自动换装 / 决策」也能复用（不止 florr）
+
+`ego-game-daemon` 的换装链路原本有几处**写死 florr 规则**的地方，现在全部可以在这里覆写。
+**不填 = 用 florr 的默认值**，florr 的行为完全不变；填了就能把同一套决策逻辑搬到别的应用
+（别的游戏，或 auto model 下别的"选 N 个上场"场景）。
+
+### `loadout`：规则表（换语义）
+
+| 字段 | 默认（florr） | 说明 |
+|---|---|---|
+| `rarities` | 10 阶 common→unique | 稀有度阶梯，**从低到高**。换应用就换这张表 |
+| `rarityAlias` | 中文/英文别名 | 把模型回的叫法映射回 `rarities` 里的名 |
+| `rarityColors` | 8 种格子底色 | **按格子底色读稀有度**用的锚点（比问模型稳得多） |
+| `uiSurface` | 面板蓝/灰 | 采到这些色说明没采到格子砖，按"读不出"处理（防误换） |
+| `roleWords` | heal/defense/utility 词表 | 角色分类。**认不准 heal/defense 就没有保命卡保障** |
+| `identifyPrompt` | florr 措辞 | 认名字的整段提示词，`{rarityList}` 会换成 `rarities` |
+| `minHeal` / `maxUtility` | 1 / 1 | 硬约束：至少几个保命卡、最多几个功能卡 |
+
+### `backpack`：实测时序（换机器/换游戏要重调）
+
+`backpack.drag` = `{ holdMs, postMs, pumps }`（默认 420 / 220 / 2）；
+`backpack.petalDetect` = `{ minW, maxW, minArea, maxArea, minBlob, uiGuard, uiGroups }`。
+调法见 `ego-game-daemon` 的「接一个新应用」章节 —— 这两个是**真机量出来的**，不能靠猜。
+
+### 开背包的坐标：键名不再写死
+
+找"打开背包"的点按 `backpack.openAt` → `ui.actionBar` 里名字像背包的项（
+`bag` / `backpack` / `inventory` / `背包` / `物品栏`… 大小写不敏感）→ 都没有才交模型。
+所以**新游戏不用非得把键名叫「背包」**。

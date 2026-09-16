@@ -67,6 +67,7 @@ const fakeCore = {
   shot: async () => ({ screenshot: shotPath }),
   clickAt: async (_page, fx, fy, label) => { seen.clicks.push({ fx, fy, label }); },
   dragAt: async (_page, from, to) => { seen.drags.push({ from, to }); return [from, to]; },
+  dragEquipFast: async (_page, from, to) => { seen.drags.push({ from, to }); return [from, to]; },
   holdAt: async (_page, fx, fy, ms, label) => { seen.clicks.push({ fx, fy, label: label || "hold" }); },
 };
 const fakePage = {

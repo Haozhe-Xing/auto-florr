@@ -16,8 +16,10 @@
 // （模型说"底部那一排卡组槽位"，像素给出每一格的精确位置），注册表里的
 // 实测值只当提示。所以换一个新游戏也能直接换装，不必先量一遍。
 
-import { cropToBase64, decodePng } from "../../ego-browser-core/scripts/pixels.mjs";
+import { cropToBase64, decodePng, countColor } from "../../ego-browser-core/scripts/pixels.mjs";
 import { makeContext } from "../../ego-ui-locate/scripts/targets.mjs";
+
+const hex = (c) => (c ? "#" + c.map((v) => v.toString(16).padStart(2, "0")).join("") : "-");
 
 // ---------------------------------------------------------------- 稀有度
 
@@ -37,9 +39,34 @@ const RARITY_ALIAS = {
   unique: "unique", 唯一: "unique",
 };
 
-export function rarityRank(r) {
-  const k = RARITY_ALIAS[String(r || "").trim().toLowerCase()];
-  const i = RARITIES.indexOf(k);
+/**
+ * 稀有度阶梯 / 别名 / 底色 / 角色词表 —— **全部可被注册表覆写**。
+ *
+ * 这些表原本是 florr.io 专属（稀有度叫 common→unique、花瓣名是玫瑰/仙人掌…）。
+ * 换一个应用时，只要在 `def.loadout` 里给同名的一张表，整套"自动装配"的决策逻辑
+ * 就能照搬过去，不必改一行代码；不给就用 florr 的默认值（行为完全不变）。
+ *
+ * 可覆写的键：`rarities` / `rarityAlias` / `rarityColors` / `uiSurface` / `roleWords`。
+ */
+export function loadoutRules(opts = {}, def = null) {
+  const L = (def && def.loadout) || {};
+  const pick = (k, fb) => opts[k] ?? L[k] ?? fb;
+  return {
+    rarities: pick("rarities", RARITIES),
+    rarityAlias: pick("rarityAlias", RARITY_ALIAS),
+    rarityColors: pick("rarityColors", RARITY_COLORS),
+    uiSurface: pick("uiSurface", UI_SURFACE),
+    roleWords: pick("roleWords", ROLE_WORDS),
+    minHeal: pick("minHeal", 1),
+    maxUtility: pick("maxUtility", 1),
+  };
+}
+
+export function rarityRank(r, rules = null) {
+  const rarities = rules?.rarities ?? RARITIES;
+  const alias = rules?.rarityAlias ?? RARITY_ALIAS;
+  const k = alias[String(r || "").trim().toLowerCase()];
+  const i = rarities.indexOf(k);
   return i < 0 ? -1 : i;   // -1 = 认不出来，排最后（不能默认成 common 之外的东西）
 }
 
@@ -121,9 +148,12 @@ export function tileFillColor(img, box, opts = {}) {
 export function rarityFromColor(rgb, opts = {}) {
   if (!rgb) return null;
   const maxDist = opts.maxDist ?? 60;
-  for (const ui of UI_SURFACE) if (_d2(rgb, ui) <= 40 * 40) return null;
+  // 色板和"面板底色"都可被注册表覆写：换一个应用只要量一遍它的格子底色就能复用这套读法。
+  const colors = opts.rarityColors ?? RARITY_COLORS;
+  const surface = opts.uiSurface ?? UI_SURFACE;
+  for (const ui of surface) if (_d2(rgb, ui) <= 40 * 40) return null;
   let best = null, bestD = Infinity;
-  for (const [name, col] of Object.entries(RARITY_COLORS)) {
+  for (const [name, col] of Object.entries(colors)) {
     const d = _d2(rgb, col);
     if (d < bestD) { bestD = d; best = name; }
   }
@@ -161,11 +191,12 @@ const ROLE_WORDS = {
   ],
 };
 
-export function roleOf(name) {
+export function roleOf(name, rules = null) {
   const n = String(name || "").toLowerCase();
   if (!n) return "offense";
-  for (const [role, words] of Object.entries(ROLE_WORDS)) {
-    if (words.some((w) => n.includes(w))) return role;
+  const words = rules?.roleWords ?? ROLE_WORDS;
+  for (const [role, list] of Object.entries(words)) {
+    if (list.some((w) => n.includes(w))) return role;
   }
   return "offense";
 }
@@ -194,6 +225,8 @@ export function chooseLoadout(candidates = [], current = [], opts = {}) {
   const slots = opts.slots ?? 5;
   const minHeal = opts.minHeal ?? 1;
   const maxUtility = opts.maxUtility ?? 1;
+  // 稀有度阶梯 / 角色词表可被覆写（换应用时不必改代码）。opts.rules 一般是 loadoutRules() 的产物。
+  const rules = opts.rules || null;
 
   // 归一化"身上这张卡"的三种状态：看不见的空位 / 有卡但认不出 / 认出来了
   const norm = (c) => {
@@ -225,7 +258,7 @@ export function chooseLoadout(candidates = [], current = [], opts = {}) {
   //   老数据之所以没炸，是因为那时保命卡来自身上（id="slot:i"），used 里装的是真字符串。
   const pool = raw
     .filter((p) => p && p.name)
-    .map((p, n) => ({ ...p, id: p.id ?? `bag:${p.index ?? n}`, role: p.role || roleOf(p.name), rank: rarityRank(p.rarity) }))
+    .map((p, n) => ({ ...p, id: p.id ?? `bag:${p.index ?? n}`, role: p.role || roleOf(p.name, rules), rank: rarityRank(p.rarity, rules) }))
     .sort((a, b) => b.rank - a.rank || (roleOrder[a.role] ?? 1) - (roleOrder[b.role] ?? 1));
 
   const bagUsable = (candidates || []).filter((p) => p && p.name).length;
@@ -305,9 +338,9 @@ export function chooseLoadout(candidates = [], current = [], opts = {}) {
     // 只把 heal/defense 算"补保命卡"。原来写成 `want.role !== "offense"`，
     // 于是功能卡（utility，比如蒲公英）也会被打上"补保命卡"的标签 —— 误导玩家也误导日志；
     // 而它本来就是稀有度提升，走下面那条理由更准确。
-    const roleFix = (want.role === "heal" || want.role === "defense") && roleOf(have.name) === "offense";
+    const roleFix = (want.role === "heal" || want.role === "defense") && roleOf(have.name, rules) === "offense";
     // 稀有度读不出来就当成"任何卡都比它强"是**最危险的误换**，所以必须有稀有度才算升级
-    const better = have.rarity != null && have.rarity !== "" && rarityRank(have.rarity) < want.rank;
+    const better = have.rarity != null && have.rarity !== "" && rarityRank(have.rarity, rules) < want.rank;
     if (roleFix) {
       // 保命卡优先于"稀有度提升"当理由 —— 对玩家（和日志）来说这才是真正的原因
       changes.push({ slot: i, from: have, to: want, reason: "补保命卡" });
@@ -345,31 +378,46 @@ export function chooseLoadout(candidates = [], current = [], opts = {}) {
  *   { empty: false, name: "rose", rarity: "rare", raritySrc: "color" }
  * 整次调用失败（抛异常）才返回 null。
  */
+/**
+ * 认花瓣的默认提示词（florr.io 专用措辞）。换应用时在 `def.loadout.identifyPrompt` 里
+ * 整段替换即可；`{rarityList}` 会被换成本应用支持的稀有度列表。
+ */
+const DEFAULT_IDENTIFY_PROMPT =
+  '这是游戏《florr.io》里一个花瓣格子的放大截图（已放大）。花瓣格子的样子是：'
+  + '绿色圆角方块 + 中间一个图标 + 底下写着花瓣的中文名，右上角可能有「xN」数量角标。'
+  + '常见中文名对照：基本=basic、玫瑰=rose、刺/尖刺=stinger、轻=light、米/大米=rice、'
+  + '豌豆=peas、玉米=corn、石头/岩石=rock、沙子=sand、仙人掌=cactus、海星=starfish、'
+  + '丝兰=yucca、叶子=leaf、大丽花=dahlia、更快=faster、磁铁=magnet、蛛网=web。'
+  + '**注意：「基本」(basic) 是最常见的花瓣，它是一个真花瓣，绝对不是空格子。**'
+  + '只要看到方块和名字，就一定有花瓣。'
+  + '只输出 JSON，不要解释：'
+  + '{"empty": <true 仅当格子里完全没有方块/图标/名字>, '
+  + '"name": "<花瓣英文名小写；看不清就 null>", '
+  + '"rarity": "<{rarityList} 之一，看不出就 null>"}';
+
 export async function identifyPetals(vlm, provider, img, boxes, opts = {}) {
   if (!vlm?.call || !provider || !boxes?.length) return boxes.map(() => null);
   const scale = opts.scale ?? 4;
   const out = [];
   for (const box of boxes) {
     // 底色先算：它不依赖模型，是**确定性**信号（见上面 RARITY_COLORS 的说明）。
-    const colorRarity = rarityFromColor(tileFillColor(img, box, { inner: opts.fillInner })?.rgb, opts.color);
+    const rules = opts.rules || null;
+    const colorRarity = rarityFromColor(tileFillColor(img, box, { inner: opts.fillInner })?.rgb, {
+      ...(opts.color || {}),
+      rarityColors: opts.color?.rarityColors ?? rules?.rarityColors ?? RARITY_COLORS,
+      uiSurface: opts.color?.uiSurface ?? rules?.uiSurface ?? UI_SURFACE,
+    });
     try {
       const b64 = cropToBase64(img, box, scale);
       // 提示词里必须点明「基本」不是空格子。真机实测：不点明时模型把 4 个「基本」
       // 全当成空格子（它不认识自己看到的这个形状，又看到「基本」二字以为是占位说明），
       // 于是计划变成"往空格子里放玫瑰" —— 这是最坏方向：它以为自己看到的是空位。
       // 顺带把实测认到的中文名 → 英文名对照表给它，避免它因为不认字而放弃。
-      const prompt =
-        '这是游戏《florr.io》里一个花瓣格子的放大截图（已放大）。花瓣格子的样子是：'
-        + '绿色圆角方块 + 中间一个图标 + 底下写着花瓣的中文名，右上角可能有「xN」数量角标。'
-        + '常见中文名对照：基本=basic、玫瑰=rose、刺/尖刺=stinger、轻=light、米/大米=rice、'
-        + '豌豆=peas、玉米=corn、石头/岩石=rock、沙子=sand、仙人掌=cactus、海星=starfish、'
-        + '丝兰=yucca、叶子=leaf、大丽花=dahlia、更快=faster、磁铁=magnet、蛛网=web。'
-        + '**注意：「基本」(basic) 是最常见的花瓣，它是一个真花瓣，绝对不是空格子。**'
-        + '只要看到方块和名字，就一定有花瓣。'
-        + '只输出 JSON，不要解释：'
-        + '{"empty": <true 仅当格子里完全没有方块/图标/名字>, '
-        + '"name": "<花瓣英文名小写；看不清就 null>", '
-        + '"rarity": "<common|unusual|rare|epic|legendary|mythic|ultra|super|eternal|unique 之一，看不出就 null>"}';
+      //
+      // 换应用时整段提示词可以用 `def.loadout.identifyPrompt` 覆写（里面用 {rarityList}
+      // 占位符会被替换成本应用支持的稀有度列表）。
+      const prompt = (opts.identifyPrompt ?? DEFAULT_IDENTIFY_PROMPT)
+        .replaceAll("{rarityList}", (rules?.rarities ?? RARITIES).join("|"));
       const text = await vlm.call(provider, b64, prompt);
       const raw = vlm.extractJson(text);
       const o = typeof raw === "string" ? JSON.parse(raw) : raw;
@@ -385,7 +433,7 @@ export async function identifyPetals(vlm, provider, img, boxes, opts = {}) {
       // 反过来（把"读不出名字"当成空位）会造成最坏的结果：以为格子空着，就往里拖一张
       // 普通卡，把玩家原来的传说卡顶掉了。底色能否决模型的"空"误判（真机实测它会说 basic 是空）。
       const empty = !name && o?.empty === true && !colorRarity;
-      out.push({ empty, name, rarity, raritySrc, role: name ? roleOf(name) : null });
+      out.push({ empty, name, rarity, raritySrc, role: name ? roleOf(name, rules) : null });
     } catch {
       out.push(null);
     }
@@ -523,6 +571,15 @@ export async function autoEquip(page, def, core, opts = {}) {
   const slotN = Math.max(1, opts.slots ?? L.slots ?? measured?.length ?? 5);
   const maxScan = opts.maxScan ?? L.maxScan ?? 12;
   const boxSize = opts.boxSize ?? L.boxSize ?? 64;
+  // 稀有度阶梯/角色词表/色板：注册表里给了就用它的，没给就用 florr 的（行为不变）。
+  // 这条线打通之后，换一个应用只要填 def.loadout 就能复用整套"自动装配"决策。
+  const rules = loadoutRules(opts, def);
+  // 底色判据统一带上"本应用的色板/面板色"，让后面每处 rarityFromColor 都吃到覆写。
+  const colorOpts = {
+    ...(opts.color || {}),
+    rarityColors: opts.color?.rarityColors ?? rules.rarityColors,
+    uiSurface: opts.color?.uiSurface ?? rules.uiSurface,
+  };
 
   const tales = await import("./talents.mjs");
   const fsp = await import("node:fs/promises");
@@ -557,11 +614,29 @@ export async function autoEquip(page, def, core, opts = {}) {
         const s = await core.shot(page, opts.key || "game", "loadout-verify");
         const vimg = decodePng(await fsp.readFile(s.screenshot));
         const tf = tileFillColor(vimg, slotsToBoxes([rel], vimg, boxSize)[0], { inner: opts.fillInner });
-        return { rarity: rarityFromColor(tf?.rgb, opts.color), rgb: tf?.rgb || null, shot: s.screenshot };
+        return { rarity: rarityFromColor(tf?.rgb, colorOpts), rgb: tf?.rgb || null, shot: s.screenshot };
       } catch {
         return { rarity: null, rgb: null, shot: null };
       }
     };
+
+    // 【拿起验证】曾经用它判断"到底抓起花瓣没有"（按下 260ms 后面板应收起、蓝色像素骤降），
+    // 但拖拽主流程**不再调用**它：每次调用都要在拿起的中途截图，一是拖慢节奏，
+    // 二是它的 false-negative 会让 dragEquipFast 进入"松开→换个偏移再按"的多余回合，
+    // 实测反而把成功率从 8/8 打到 0/9。拿起与否统一由下面"槽位回读有没有变化"来判定。
+    // 保留实现是为了排查时还能手动验一次（面板到底收没收起）。
+    const PB = def.backpack?.panel;
+    const panelPx = (img) => (PB ? countColor(img, PB.color, PB.tol, PB.box) : 0);
+    const pickupVerify = async () => {
+      if (!PB) return true; // 没配置面板判据就跳过验证，直接信拖动
+      const s = await core.shot(page, opts.key || "game", "pickup-check");
+      const vimg = decodePng(await fsp.readFile(s.screenshot));
+      return panelPx(vimg) < 5000;
+    };
+    // 槽位"落地"判据：拖前/拖后该槽位底色是否变化。florr.io 槽位显示的是花瓣**本体色**、
+    // 不是稀有度色板，所以光看稀有度会误判"没落地"（成功换上后读出来常是 null）。
+    // 改成"槽位到底变没变"，再结合稀有度（对得上/认不出都算过），才是可信的落地信号。
+    const sameRgb = (a, b, tol = 28) => !a || !b ? false : Math.abs(a[0] - b[0]) <= tol && Math.abs(a[1] - b[1]) <= tol && Math.abs(a[2] - b[2]) <= tol;
 
     // 底部卡组槽位：注册表量过就直接用（最快），没量过就现找
     // （模型圈区域 + 像素定每一格）。背包面板不覆盖底部那一排，所以开背包时量到的是同一排。
@@ -573,11 +648,12 @@ export async function autoEquip(page, def, core, opts = {}) {
     const boxLoadout = slotsToBoxes(loSlots, img, boxSize);
     // 背包格子**先按"像素底色稀有度"排序**，再只把前 maxScan 个交给模型认名字。
     // 为什么必须排：见 rankBagTiles 的注释 —— 不排就会把高阶卡截在门外。
-    const candTiles = rankBagTiles(img, bp.slots, { boxSize, fillInner: opts.fillInner, color: opts.color }).slice(0, maxScan);
+    const candTiles = rankBagTiles(img, bp.slots, { boxSize, fillInner: opts.fillInner, color: colorOpts }).slice(0, maxScan);
     const boxBag = slotsToBoxes(candTiles.map((s) => s.rel), img, boxSize);
 
-    const current = await identifyPetals(vlm, provider, img, boxLoadout, { scale: 4 });
-    const bagRaw = await identifyPetals(vlm, provider, img, boxBag, { scale: 4 });
+    const idOpts = { scale: 4, rules, identifyPrompt: opts.identifyPrompt ?? L.identifyPrompt };
+    const current = await identifyPetals(vlm, provider, img, boxLoadout, idOpts);
+    const bagRaw = await identifyPetals(vlm, provider, img, boxBag, idOpts);
 
     // 默认**不接受"这个格子是空的"这个判断**（allowFill=false）。
     // 真机实测：模型把 4 个「基本」全看成空格子。而两种认错的代价极不对称 ——
@@ -601,7 +677,7 @@ export async function autoEquip(page, def, core, opts = {}) {
     const candidates = [];
     bagRaw.forEach((p, i) => {
       // id 必须给：决策层按 id 去重，缺 id 会让"保命卡来自背包"时整轮只剩 1 张（见 chooseLoadout 的注释）
-      if (p && p.name) candidates.push({ id: `bag:${i}`, index: i, name: p.name, rarity: p.rarity, role: roleOf(p.name) });
+      if (p && p.name) candidates.push({ id: `bag:${i}`, index: i, name: p.name, rarity: p.rarity, role: roleOf(p.name, rules) });
     });
     out.log.push(`槽位识别 ${current.filter((c) => c && c.name).length}/${slotN}，背包可用花瓣 ${candidates.length}/${candTiles.length}`);
 
@@ -609,8 +685,9 @@ export async function autoEquip(page, def, core, opts = {}) {
     // 塌成一个 {name,rarity} 会把"认不出"错当成"空位"（= 敢往里拖卡，最危险的方向）。
     const res = chooseLoadout(candidates, decisionCurrent, {
       slots: slotN,
-      minHeal: opts.minHeal ?? L.minHeal ?? 1,
-      maxUtility: opts.maxUtility ?? L.maxUtility ?? 1,
+      minHeal: rules.minHeal,
+      maxUtility: rules.maxUtility,
+      rules,
     });
     out.plan = res.plan.map((p) => `${p.name}${p.rarity ? `(${p.rarity})` : ""}`);
     out.changes = res.changes;
@@ -631,23 +708,44 @@ export async function autoEquip(page, def, core, opts = {}) {
       for (const p of picks.slice(0, cap)) {
         const src = candTiles[p.from];
         const dst = loSlots[p.to];
-        await core.dragAt(page, src.rel, dst, { steps: 14, holdMs: 140, settleMs: 300 });
-        await page.waitForTimeout(320);
-        out.issued += 1;
-        // ⚠️ **拖拽会静默失败** —— 这是"装备并没有换上最高等级的"最难查的一层：
-        // 真机上拖了 3 次，卡组一个像素都没变，而日志照样写"拖动 …->槽位#1"、
-        // applied 照样算 3，上层于是以为换好了。所以拖完必须**回读验证**。
-        const chk = await readSlotRarity(dst);
         const want = p.rarity || null;
         const was = current[p.to]?.rarity || null;
-        const landed = want ? chk.rarity === want : !!(chk.rarity && chk.rarity !== was);
-        if (landed) {
-          out.applied += 1;
-          out.log.push(`拖动 背包#${p.from}「${p.name}」-> 槽位#${p.to + 1}（${p.reason}${p.replaced ? `，换下 ${p.replaced}` : ""}）✓ 回读确认 ${chk.rarity}`);
-        } else {
-          out.unverified.push({ from: p.from, to: p.to, name: p.name, want, got: chk.rarity, shot: chk.shot });
-          out.log.push(`拖动 背包#${p.from}「${p.name}」-> 槽位#${p.to + 1}：「没落地」（期望 ${want || "?"}，回读到 ${chk.rarity || "读不出"}）`);
+        let landed = false, chk = null, held = null, beforeRgb = null;
+        // 单步快拖（见 core.dragEquipFast 注释）—— 拖拽超时是静默的，所以最多重试 3 次，
+        // 每次都回读验证，避免"发了拖动但没落地"被当成成功。
+        for (let attempt = 1; attempt <= 3 && !landed; attempt++) {
+          beforeRgb = (await readSlotRarity(dst)).rgb; // 拖前槽位底色
+          // pump：拿起后推两帧（默认两次截图）——缺了它整次拖拽会被游戏无视，
+          // 实测 8/8 落地 vs 0/9。详见 core.dragEquipFast 的注释。
+          const dragPump = async () => {
+            try { await core.shot(page, opts.key || "game", "drag-pump"); } catch { /* 推不动就算了 */ }
+          };
+          // 拖拽时序（holdMs/postMs/pumps…）从注册表取，别写死在代码里 ——
+          // 这几个数是 florr 实测出来的，换游戏/换机器都要重新调（见 def.backpack.drag）。
+          const dragCfg = def?.backpack?.drag || def?.loadout?.drag || {};
+          held = await core.dragEquipFast(page, src.rel, dst, { pump: dragPump, ...dragCfg });
+          // 松手后等游戏画完再回读（实测 320ms 偶尔读到"还没重绘"的中间态，450ms 稳）
+          await page.waitForTimeout(450);
+          out.issued += 1;
+          // ⚠️ **拖拽会静默失败** —— 这是"装备并没有换上最高等级的"最难查的一层：
+          // 真机上拖了 3 次，卡组一个像素都没变，而日志照样写"拖动 …->槽位#1"、
+          // applied 照样算 3，上层于是以为换好了。所以拖完必须**回读验证**。
+          chk = await readSlotRarity(dst);
+          const changed = beforeRgb && chk.rgb && !sameRgb(beforeRgb, chk.rgb);
+          const rarityOk = want ? (chk.rarity === want || chk.rarity == null) : true;
+          landed = !!held && changed && rarityOk;
+          if (landed) {
+            out.applied += 1;
+            out.log.push(`拖动 背包#${p.from}「${p.name}」-> 槽位#${p.to + 1}（${p.reason}${p.replaced ? `，换下 ${p.replaced}` : ""}）✓ 槽位底色变了 ${hex(beforeRgb)}→${hex(chk.rgb)}${attempt > 1 ? `（第${attempt}次拖拽）` : ""}`);
+          } else if (!held) {
+            out.unverified.push({ from: p.from, to: p.to, name: p.name, want, got: "拿不起", shot: chk.shot, attempt });
+            out.log.push(`拖动 背包#${p.from}「${p.name}」-> 槽位#${p.to + 1}：第${attempt}次「源拿不起」（格子是空的/坐标没压在花瓣上，offset 搜索也找不到）`);
+          } else {
+            out.unverified.push({ from: p.from, to: p.to, name: p.name, want, got: chk.rarity, shot: chk.shot, attempt });
+            out.log.push(`拖动 背包#${p.from}「${p.name}」-> 槽位#${p.to + 1}：第${attempt}次「没落地」（期望 ${want || "?"}，回读 ${chk.rarity || "读不出"}，槽位 ${hex(beforeRgb)}→${hex(chk.rgb)}）`);
+          }
         }
+        if (!landed) out.log.push(`  ↳ 槽位#${p.to + 1} 连续 3 次拖拽仍未落地`);
       }
       if (picks.length > cap) out.log.push(`本轮只做前 ${cap} 个改动，剩下的下一轮再说`);
     }

@@ -25,7 +25,7 @@
 //    要是每按一次都问模型，一轮下来就是十几次调用。所以区域只问一次，
 //    后续拿新截图直接跑纯像素的 detectItems（零成本）。
 
-import { decodePng, countColor, findBlobs, pickTiles, cropToBase64 } from "../../ego-browser-core/scripts/pixels.mjs";
+import { decodePng, countColor, findBlobs, pickTiles, toMask, labelComponents, rgbAt, cropToBase64 } from "../../ego-browser-core/scripts/pixels.mjs";
 import {
   detectItems, locateGrid, makeContext, findOn, clickTarget, panelOpen, reportMiss,
 } from "../../ego-ui-locate/scripts/targets.mjs";
@@ -325,6 +325,40 @@ export async function allocateTalents(page, def, core, opts = {}) {
  * @param opts.maxScan 最多读几格（模型圈区域时用）
  * @param opts.ctx     复用外部 context（共享缓存）；不传就自己建一个
  */
+/** "背包/物品栏"这一类按钮在注册表里可能的叫法（小写比较）。 */
+const BAG_KEYS = new Set([
+  "bag", "bags", "backpack", "inventory", "items", "item", "equip", "equipment",
+  "背包", "物品", "物品栏", "包裹", "行囊", "装备", "背包按钮",
+]);
+
+/**
+ * 找"打开背包"按钮的坐标 —— **键名绝不能写死**。
+ *
+ * 早先这里写的是 `def.ui.actionBar.背包`，等于把这个插件焊死在"中文 + florr 这一套命名"上：
+ * 换个游戏、或者注册表里换个叫法（bag / inventory / 物品…），这一行就悄悄失效，
+ * 表现为"背包永远打不开"，而且很难想到是键名对不上。
+ *
+ * 取坐标的优先级（从最直白到最兜底）：
+ *   ① def.backpack.openAt  —— 最推荐，新游戏只要量这一个点
+ *   ② def.ui.actionBar 里名字像"背包"的那一项（bag/backpack/inventory/背包…都认）
+ *   ③ 都没有 → 返回 null，交给调用方用模型定位（uiTargets.backpackButton）
+ */
+export function bagOpenCoord(def) {
+  const explicit = def?.backpack?.openAt;
+  if (Array.isArray(explicit) && explicit.length >= 2
+      && typeof explicit[0] === "number" && typeof explicit[1] === "number") return explicit;
+
+  const bar = def?.ui?.actionBar;
+  if (bar && typeof bar === "object") {
+    for (const [k, v] of Object.entries(bar)) {
+      if (!Array.isArray(v) || v.length < 2) continue;
+      if (typeof v[0] !== "number" || typeof v[1] !== "number") continue;
+      if (BAG_KEYS.has(String(k).trim().toLowerCase())) return v;
+    }
+  }
+  return null;
+}
+
 export async function readBackpack(page, def, core, opts = {}) {
   const B = def?.backpack || {};
   const key = opts.key || "game";
@@ -336,25 +370,73 @@ export async function readBackpack(page, def, core, opts = {}) {
   // 游戏却没反应。失败形态很隐蔽：opened=true + 0 格，上层会当成"背包里没卡"，配装白跑一轮且不报错。
   // 判据优先用注册表像素（def.backpack.panel），便宜且稳；没配判据的游戏保持原样（不额外问模型）。
   const hasPred = !!(def?.backpack?.panel?.color && def?.backpack?.panel?.box);
-  let opener = null, g = null, r = null, panelSeen = false;
-  for (let attempt = 0; attempt < 2; attempt++) {
-    // 按钮、面板文案都不再依赖 def.backpack —— 新游戏给一句描述就够了
-    opener = await clickTarget(page, core, ctx, "backpackButton", { label: "打开背包" });
+  // 注册表里量过的"打开背包"坐���是确定性的，优先用它直接点，
+  // 不依赖模型找按钮（模型找按钮是实测最容易静默失效的一环）。
+  const bagCoord = bagOpenCoord(def);
+  let opener = null, g = null, r = null, panelSeen = false, petalSlots = [];
+  for (let attempt = 0; attempt < 3; attempt++) {
+    // 面板已经开了就别再点：florr 的背包按钮是 toggle，再点一下反而关掉。
+    // 先用像素判据确认一次状态（没配判据的游戏跳过这步，按"没开"处理）。
+    let needClick = true;
+    if (hasPred) {
+      try {
+        const pre = await core.shot(page, key, "bp-pre");
+        const preImg = decodePng(await (await import("node:fs/promises")).readFile(pre.screenshot));
+        const po = await panelOpen(opts.vlm, opts.provider, preImg, def, "bagSlots", { pixelOnly: true });
+        needClick = !po.open;
+      } catch { /* 判据失败就当没开，照常点 */ }
+    }
+    if (needClick) {
+      // 两条路轮换：坐标快而确定，模型慢但能适应"按钮被挤走/界面变了一下"。
+      // 只认一条路的话，遇到死亡结算页之类的临时状态就整轮打不开（实测踩过）。
+      const useCoord = bagCoord && attempt !== 1;
+      if (useCoord) {
+        const [bx, by] = await core.at(page, bagCoord[0], bagCoord[1]);
+        await page.mouse.click(bx, by, { delay: 30 });
+        opener = { ok: true, source: "actionBarCoord" };
+      } else {
+        // 按钮、面板文案都不再依赖 def.backpack —— 新游戏给一句描述就够了
+        opener = await clickTarget(page, core, ctx, "backpackButton", { label: "打开背包" });
+      }
+    } else {
+      opener = { ok: true, source: "alreadyOpen" };
+    }
     await page.waitForTimeout(B.openWaitMs ?? 1200);
 
     g = await grab(page, core, key, attempt ? "backpack-retry" : "backpack");
-    const shotCtx = { ...ctx, img: g.img, b64: g.b64 };
-    r = await findOn(page, core, shotCtx, "bagSlots", { count: maxScan });
+    // 主路径：纯像素找花瓣块（不依赖模型，稳，解决 bagSlots 偶发返 0）。
+    // 兜底：像素一颗都没找到时再让模型认一次（模型偶尔能补回像素漏的）。
+    petalSlots = detectPetalSlots(g.img, def);
+    let rWhy = null;
+    if (petalSlots.length === 0) {
+      const shotCtx = { ...ctx, img: g.img, b64: g.b64 };
+      const mr = await findOn(page, core, shotCtx, "bagSlots", { count: maxScan });
+      if (mr?.itemsPixel?.length) {
+        petalSlots = mr.itemsPixel.map((t) => {
+          const [cx, cy] = refineToPetal(g.img, t.cx, t.cy, 42);
+          return { cx, cy };
+        });
+        rWhy = mr.why;
+      }
+    }
+    // r 是循环外声明的 let（见上方 opener/g/r/panelSeen），这里直接赋值，循环体结束后仍可见
+    r = { ok: petalSlots.length > 0, why: rWhy, source: "pixels" };
     if (hasPred) {
       const po = await panelOpen(opts.vlm, opts.provider, g.img, def, "bagSlots", { pixelOnly: true });
       panelSeen = po.open;
     } else {
       panelSeen = r.ok;   // 没判据时只能以"有没有格子"为准
     }
-    if (panelSeen || !opener.ok) break;
-    // 面板没开 → 多半是点击没落到画布上。先截一帧把焦点拿回来，再补一次。
+    // ⚠️ **必须"有格子"才算成功** —— 面板开了但一格都没检测到是**偶发**的
+    // （实测：面板刚弹出还在铺/这一帧正好是空屏），此时若就此罢手，上层会拿到
+    // opened=true + 0 格，表现成"背包里没卡"，整轮配装白跑且不报错。
+    // 所以这里以 r.ok（有没有格子）为准，而不是 panelSeen（面板开没开）。
+    // 重试是安全的：上面 needClick 会先看面板状态，已经开了就不会再点一下把它关掉。
+    if (r.ok || !opener.ok) break;
+    // 面板没开/还没识别到格子 → 多半是点击没落到画布上，或者展开动画还没完。
+    // 先截一帧把焦点拿回来、多等一会儿，再补一次。
     await core.shot(page, key, "backpack-focus").catch(() => {});
-    await page.waitForTimeout(350);
+    await page.waitForTimeout(600);
   }
 
   if (!r?.ok) {
@@ -369,12 +451,138 @@ export async function readBackpack(page, def, core, opts = {}) {
   return {
     opened: true,
     shot: g.path,
-    how: r.source,
-    region: r.region,
+    how: "pixels",
+    region: null,
     openSource: opener.source,
-    // 可见花瓣数量不定，截到 maxScan 为止（识别一格要一次模型调用，不能没上限）
-    slots: r.itemsPixel.slice(0, maxScan).map((t) => ({ cx: t.cx, cy: t.cy, rel: relOf(t, g.img) })),
+    // 像素找出的就是花瓣质心（已经在花瓣上，不用再 refine），截到 maxScan 为止。
+    slots: petalSlots.slice(0, maxScan).map((t) => ({
+      cx: t.cx, cy: t.cy, rel: [t.cx / g.img.width, t.cy / g.img.height],
+    })),
   };
+}
+
+/**
+ * 把"格子中心"收敛到"格子里的花瓣图标质心"。
+ * 模型识别的是绿色方块（背景），花瓣图标常常偏在方块一角；直接按方块中心按下去会按空、
+ * 导致"拿起失败、拖拽静默失败"。做法：取该窗口里出现最多的颜色当背景，
+ * 把明显偏离背景的像素（=花瓣主体/描边）求质心，作为真正的花瓣位置。
+ * 空格子（整片都是背景色）找不到偏离像素 → 退回原中心（交给上层按"拿不起"处理）。
+ */
+function refineToPetal(img, cx, cy, half = 42) {
+  const x0 = Math.max(0, Math.floor(cx - half)), x1 = Math.min(img.width, Math.ceil(cx + half));
+  const y0 = Math.max(0, Math.floor(cy - half)), y1 = Math.min(img.height, Math.ceil(cy + half));
+  const { data, width } = img;
+  if (x1 <= x0 || y1 <= y0) return [cx, cy];
+  // 背景 = 窗口内出现最多的量化颜色
+  const hist = Object.create(null);
+  for (let y = y0; y < y1; y++) {
+    for (let x = x0; x < x1; x++) {
+      const i = (y * width + x) * 4;
+      const key = (data[i] >> 4) + "," + (data[i + 1] >> 4) + "," + (data[i + 2] >> 4);
+      hist[key] = (hist[key] || 0) + 1;
+    }
+  }
+  let bgKey = null, bgN = 0;
+  for (const k in hist) if (hist[k] > bgN) { bgN = hist[k]; bgKey = k; }
+  if (!bgKey) return [cx, cy];
+  const [br, bg, bb] = bgKey.split(",").map((v) => Number(v) * 16);
+  // 偏离背景最多的像素质心 = 花瓣
+  let sx = 0, sy = 0, n = 0;
+  for (let y = y0; y < y1; y++) {
+    for (let x = x0; x < x1; x++) {
+      const i = (y * width + x) * 4;
+      const d = Math.abs(data[i] - br) + Math.abs(data[i + 1] - bg) + Math.abs(data[i + 2] - bb);
+      if (d > 70) { sx += x; sy += y; n++; }
+    }
+  }
+  if (!n) return [cx, cy];
+  return [sx / n, sy / n];
+}
+
+/**
+ * 纯像素找背包里的"花瓣格子"——**不依赖模型**，解决 model-based bagSlots 检测偶发返 0 的问题。
+ *
+ * 思路：florr 背包面板是**连续绿底**（格子底色 rgb≈64,144,80），花瓣是上面一颗颗孤立的亮/暗色块。
+ * 所以不能靠"找绿色方块"（整片绿会糊成一个连通块），而该**排除绿底+蓝面板、剩下的连通块就是花瓣**。
+ * 每个花瓣块质心 = 真正的花瓣位置（直接能按，不需要再 refine）。
+ *
+ * @returns [{ cx, cy }] 按 (y,x) 排序的花瓣质心（全图像素坐标）
+ */
+export function detectPetalSlots(img, def) {
+  const PB = def?.backpack?.panel;
+  // 检测阈值**全部可配**（def.backpack.petalDetect）：这套数字是按 florr 的花瓣大小量出来的，
+  // 换个游戏/别的分辨率就要重标；写死在代码里等于逼着别人改源码。默认值 = florr 实测值。
+  const PD = def?.backpack?.petalDetect || {};
+  const box = PB?.box || [0, 0, img.width, img.height];
+  const blue = PB?.color || PD.fallbackPanelColor || [96, 144, 208];
+  const minW = PD.minW ?? 38, maxW = PD.maxW ?? 95;
+  const minArea = PD.minArea ?? 500, maxArea = PD.maxArea ?? 9000;
+  // 单个连通块小于这个面积就当噪点（文字碎笔画之类）
+  const minBlob = PD.minBlob ?? 120;
+  const [bx0, by0, bx1, by1] = box;
+  const X1 = Math.min(bx1, img.width), Y1 = Math.min(by1, img.height);
+
+  // 1) 推导"格子底色"：面板里出现最多的非蓝颜色（量化后）
+  const hist = new Map();
+  for (let y = by0; y < Y1; y += 2) {
+    for (let x = bx0; x < X1; x += 2) {
+      const c = rgbAt(img, x, y);
+      if (!c) continue;
+      const db = Math.abs(c[0] - blue[0]) + Math.abs(c[1] - blue[1]) + Math.abs(c[2] - blue[2]);
+      if (db < 50) continue; // 蓝面板不算
+      const k = `${c[0] >> 4 << 4},${c[1] >> 4 << 4},${c[2] >> 4 << 4}`;
+      hist.set(k, (hist.get(k) || 0) + 1);
+    }
+  }
+  let bgK = null, bgN = 0;
+  for (const [k, n] of hist) if (n > bgN) { bgN = n; bgK = k; }
+  const bg = bgK ? bgK.split(",").map(Number) : null;
+
+  // 2) mask = 远离蓝面板 且 远离绿底面
+  const maskPred = (c) => {
+    if (!c) return false;
+    const dblue = Math.abs(c[0] - blue[0]) + Math.abs(c[1] - blue[1]) + Math.abs(c[2] - blue[2]);
+    if (dblue < 60) return false;
+    if (bg) {
+      const dbg = Math.abs(c[0] - bg[0]) + Math.abs(c[1] - bg[1]) + Math.abs(c[2] - bg[2]);
+      if (dbg < 55) return false;
+    }
+    return true;
+  };
+  const { mask, w, h, x0, y0 } = toMask(img, maskPred, box);
+  const comps = labelComponents(mask, w, h, { minSize: minBlob, connectivity: 8 });
+  // 3) 过滤：只留"一格花瓣"大小的近似方块（剔除文字横线、被同类色粘在一起的超大块）
+  const sizeOk = comps
+    .map((c) => ({ cx: c.cx + x0, cy: c.cy + y0, w: c.x1 - c.x0, h: c.y1 - c.y0, n: c.n }))
+    .filter((s) => s.w >= minW && s.w <= maxW && s.h >= minW && s.h <= maxW
+      && s.n >= minArea && s.n <= maxArea);
+
+  // 4) 剔除"伪装成花瓣的 UI 元素"（实测踩过）：左下角动作栏那几个按钮就在 panel.box 里，
+  //    且尺寸和连通块大小都落在花瓣的筛选区间里（实测左下角「背包/天赋/合成」三个按钮都被
+  //    误当成花瓣返了回来）。上层拿这种假花瓣当拖拽起点，什么都抓不起来，
+  //    表现为"拖动发过了但槽位没变化（没落地）"。
+  //    注册表里既然量过这些 UI 的坐标，就按"离已知 UI 太近"直接排掉。
+  const uiPts = [];
+  const pushUiGroup = (grp) => {
+    const g = def?.ui?.[grp];
+    if (!g || typeof g !== "object") return;
+    for (const v of Object.values(g)) {
+      if (Array.isArray(v) && v.length >= 2 && typeof v[0] === "number" && typeof v[1] === "number") {
+        uiPts.push([v[0] * img.width, v[1] * img.height]);
+      }
+    }
+  };
+  // 要扫哪些 UI 分组也**可配**（默认这几个是 florr 的；新游戏一般至少要有 loadoutSlots）
+  (PD.uiGroups || ["actionBar", "topRow", "settingsTabs", "loadoutSlots"]).forEach(pushUiGroup);
+  // 半径取宽一点：底部卡组那一排**本身就该排掉**（它们不是背包里的花瓣），
+  // 而"注册表标的 UI 坐标"和"该元素实际占据的中心"之间可能差几十像素
+  // （实测差了 72px —— 槽位图案中心比 loadoutSlots 标称坐标低了整整 72px），
+  // 卡得太紧就会放过它，被当成花瓣拿去当拖拽起点。
+  const UI_GUARD = PD.uiGuard ?? 88;
+  const nearUi = (cx, cy) => uiPts.some(([ux, uy]) => Math.abs(cx - ux) < UI_GUARD && Math.abs(cy - uy) < UI_GUARD);
+
+  const slots = sizeOk.filter((s) => !nearUi(s.cx, s.cy)).sort((a, b) => a.cy - b.cy || a.cx - b.cx);
+  return slots;
 }
 
 /**
@@ -413,15 +621,38 @@ export async function equipDeck(page, def, core, picks, opts = {}) {
   }
   out.slotSource = slots.source;
 
+  // 【拿起验证】按下后背包面板应收起（蓝色像素骤降），否则说明格子是空的/没压在花瓣上。
+  // ⚠️ 保留备用/调试用：主流程刻意不传它，原因见下面 dragEquipFast 的注释（中途截图会拖过 1.5s 超时）。
+  const PB = def.backpack?.panel;
+  const panelPx = (img) => (PB ? countColor(img, PB.color, PB.tol, PB.box) : 0);
+  const pickupVerify = async () => {
+    if (!PB) return true;
+    const s = await core.shot(page, opts.key || "game", "pickup-check");
+    const vimg = decodePng(await fsp.readFile(s.screenshot));
+    return panelPx(vimg) < 5000;
+  };
   for (const p of list) {
     const src = bp.slots[p.from];
     const dst = slots.slots[p.to];
     if (!src || !dst) { out.log.push(`跳过越界项 ${JSON.stringify(p)}`); continue; }
-    // 分步拖拽：canvas 游戏的拖拽多半自己算增量，一步到位会收不到中间的 pointermove
-    await core.dragAt(page, src.rel, dst, { steps: 14, holdMs: 140, settleMs: 300 });
-    await page.waitForTimeout(320);
-    out.equipped++;
-    out.log.push(`拖动 背包#${p.from} -> 槽位#${p.to + 1}`);
+  // 单步快拖（见 core.dragEquipFast 注释）：florr.io 拿起后有 ~1.5s 拖拽超时，
+  // 多步拖拽会被静默取消，花瓣落不到槽位。
+  //
+  // 必须带 pump（推帧），否则整次拖拽会被游戏无视 —— 见 core.dragEquipFast 的注释。
+  // 注意 dragEquipFast 恒返回"已拿起"，所以 held 不再是可靠信号；
+  // equipped 只能表示"拖动已发出"，真是否落地要看槽位回读（equipDeck 由调用方/上层校验）。
+  const dragPump = async () => {
+    try { await core.shot(page, opts.key || "game", "drag-pump"); } catch { /* 推不动就算了 */ }
+  };
+  const dragCfg = def?.backpack?.drag || def?.loadout?.drag || {};
+  const held = await core.dragEquipFast(page, src.rel, dst, { pump: dragPump, ...dragCfg });
+  await page.waitForTimeout(450);   // 松手后等重绘完成再继续
+    if (held) {
+      out.equipped++;
+      out.log.push(`拖动 背包#${p.from} -> 槽位#${p.to + 1} ✓`);
+    } else {
+      out.log.push(`拖动 背包#${p.from} -> 槽位#${p.to + 1}：源拿不起（空格子？坐标没压在花瓣上）`);
+    }
   }
 
   await closeBackpack(page, def, core, opts).catch(() => {});

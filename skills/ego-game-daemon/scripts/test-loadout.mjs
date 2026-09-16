@@ -5,7 +5,7 @@
 //
 // 跑法：node test-loadout.mjs
 
-import { rarityRank, roleOf, chooseLoadout, slotsToBoxes, planToPicks, identifyPetals } from "./loadout.mjs";
+import { rarityRank, roleOf, chooseLoadout, slotsToBoxes, planToPicks, identifyPetals, loadoutRules, rarityFromColor } from "./loadout.mjs";
 
 let pass = 0, fail = 0;
 function check(name, cond, extra = "") {
@@ -355,10 +355,20 @@ function smartVlm(answers) {
 const seen = { clicks: [], drags: [] };
 const fakeCore = {
   shot: async () => ({ screenshot: shotPath }),
+  // 相对坐标 → 像素（真 core.at 就是这么干的；注册表里给的 openAt 是 0~1）
+  at: async (page, fx, fy) => [Math.round(fx * IMG_W), Math.round(fy * IMG_H)],
   clickAt: async (page, fx, fy, label) => { seen.clicks.push({ fx, fy, label }); },
   dragAt: async (page, from, to, opts) => { seen.drags.push({ from, to }); return [from, to]; },
+  dragEquipFast: async (page, from, to, opts) => { seen.drags.push({ from, to }); return [from, to]; },
 };
-const fakePage = { waitForTimeout: async () => {} };
+// 开背包走的是"注册表坐标 → 直接点画布"，所以 fakePage 得有 mouse
+const fakePage = {
+  waitForTimeout: async () => {},
+  mouse: {
+    click: async (x, y, opts) => { seen.clicks.push({ x, y, label: (opts && opts.label) || "mouse.click" }); },
+    move: async () => {}, down: async () => {}, up: async () => {},
+  },
+};
 
 const curSlot = (name, rarity) => ({ name, rarity, empty: false, role: roleOf(name) });
 const bagCard = (name, rarity) => ({ name, rarity, empty: false, role: roleOf(name) });
@@ -382,7 +392,7 @@ check("预演 → 计划里有 mythic 的 stinger", eq.plan.some((p) => p.includ
 seen.drags.length = 0;
 eq = await autoEquip(fakePage, DEF, fakeCore, { key: "t", vlm: smartVlm(answers), provider: { model: "m" } });
 check("真换 → 拖了若干次", seen.drags.length > 0, JSON.stringify(seen.drags));
-check("真换 → 次数与 picks 一致", seen.drags.length === Math.min(eq.picks.length, 3), `drags=${seen.drags.length} picks=${eq.picks.length}`);
+check("真换 → 每个 pick 拖 1~3 次（含单步快拖重试）", seen.drags.length >= Math.min(eq.picks.length, 3) && seen.drags.length <= 3 * Math.min(eq.picks.length, 3), `drags=${seen.drags.length} picks=${eq.picks.length}`);
 check("真换 → 目标槽位是卡组槽位坐标",
   seen.drags.every((d) => LOADOUT.some((s) => s[0] === d.to[0] && s[1] === d.to[1])), JSON.stringify(seen.drags));
 check("真换 → 起点在背包格子附近",
@@ -606,6 +616,64 @@ console.log("[16] 回归：背包候选按底色稀有度排序（限量认名�
   check("顺序 = legendary, unusual, common, 认不出的垫底", JSON.stringify(rar) === JSON.stringify(["legendary", "unusual", "common", null]), JSON.stringify(rar));
   check("排序不丢格子", ranked.length === tiles.length, `${ranked.length} vs ${tiles.length}`);
   check("只取前 2 格拿到的是最高阶那两张", rarOf(ranked.slice(0, 2)).join(",") === "legendary,unusual", JSON.stringify(rarOf(ranked.slice(0, 2))));
+}
+
+// ---- 可复用性：稀有度/角色规则必须能被注册表覆写，否则这套决策只能用在 florr 上 ----
+// 换一个应用（别的游戏、或 auto model 的其他场景）时，只要在 def.loadout 里给一张表，
+// 整套"自动装配"就该照搬过去，不必改一行代码。
+console.log("[17] 可复用性：稀有度阶梯 / 角色词表 / 色板可被 def.loadout 覆写");
+{
+  // —— 一个假想的应用：稀有度只有三档，名字叫「铁/银/金」 ——
+  const OTHER = {
+    loadout: {
+      rarities: ["iron", "silver", "gold"],
+      rarityAlias: { 铁: "iron", 银: "silver", 金: "gold" },
+      roleWords: { heal: ["药瓶"], defense: ["盾"], utility: ["靴"] },
+      minHeal: 2,
+      maxUtility: 0,
+    },
+  };
+  const R = loadoutRules({}, OTHER);
+
+  check("① 自定义稀有度阶梯能排序（金 > 银 > 铁）",
+    rarityRank("金", R) > rarityRank("银", R) && rarityRank("银", R) > rarityRank("铁", R));
+  check("② 不传 rules 时仍是 florr 阶梯（行为不变）",
+    rarityRank("legendary") > rarityRank("common") && rarityRank("金") === -1);
+  check("③ 自定义阶梯里 florr 的阶名应当认不出（不该串台）", rarityRank("mythic", R) === -1);
+
+  check("④ 自定义角色词表生效：药瓶=heal、盾=defense、靴=utility",
+    roleOf("大药瓶", R) === "heal" && roleOf("铁盾", R) === "defense" && roleOf("疾行靴", R) === "utility");
+  check("⑤ 不传 rules 时角色判定仍是 florr 那套（玫瑰=heal）", roleOf("rose") === "heal");
+  check("⑥ 自定义词表里没有的名字落回 offense", roleOf("长剑", R) === "offense");
+
+  check("⑦ def.loadout 的 minHeal/maxUtility 被吃到", R.minHeal === 2 && R.maxUtility === 0);
+  check("⑧ 没配时默认值不变（minHeal=1,maxUtility=1）",
+    loadoutRules({}, {}).minHeal === 1 && loadoutRules({}, {}).maxUtility === 1);
+
+  // 硬约束跟着走：自定义应用要 2 张保命卡，就真该留 2 张
+  const plan = chooseLoadout(
+    [
+      { id: "b1", name: "长剑", rarity: "gold" },
+      { id: "b2", name: "巨斧", rarity: "gold" },
+      { id: "b3", name: "药瓶", rarity: "silver" },
+      { id: "b4", name: "盾", rarity: "iron" },
+      { id: "b5", name: "疾行靴", rarity: "gold" },
+      { id: "b6", name: "匕首", rarity: "silver" },   // 多一张非功能卡，好让"功能卡限流"真的有得选
+    ],
+    [], { slots: 5, rules: R },
+  );
+  const roles = plan.plan.map((p) => roleOf(p.name, R));
+  check("⑨ chooseLoadout 用上了自定义规则：保命卡留够 2 张",
+    roles.filter((r) => r === "heal" || r === "defense").length >= 2, JSON.stringify(roles));
+  check("⑩ maxUtility=0 时功能卡上不了场", !roles.includes("utility"), JSON.stringify(roles));
+  check("⑩b 有得选时限流生效，空位用非功能卡补上", plan.plan.length === 5, JSON.stringify(plan.plan.map((p) => p.name)));
+
+  // 色板覆写：另一个应用的格子底色应当按它自己的色板读
+  const MY_COLORS = { low: [10, 10, 10], high: [250, 250, 250] };
+  check("⑪ 自定义色板生效：近白 → high",
+    rarityFromColor([248, 249, 250], { rarityColors: MY_COLORS }) === "high");
+  check("⑫ 同一颜色在 florr 色板下读不出来（说明没串台）",
+    rarityFromColor([248, 249, 250]) === null);
 }
 
 console.log(`\n${fail === 0 ? "全部通过" : "有失败"}：${pass} passed, ${fail} failed`);

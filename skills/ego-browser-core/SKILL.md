@@ -2,8 +2,8 @@
 name: ego-browser-core
 description: Low-level ego-browser plumbing - ensure the browser is running, resume or create persistent TaskSpaces, take screenshots, and map viewport-relative coordinates. Use for ANY browser automation task, not just games. Other ego-* plugins build on this.
 metadata:
-  version: "1.1.0"
-  date: "2026-09-14"
+  version: "1.1.1"
+  date: "2026-09-16"
   agent_created: true
 ---
 

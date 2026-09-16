@@ -9,7 +9,7 @@
 
 import zlib from "node:zlib";
 import { decodePng, findBlobs, pickTiles, countColor } from "../../ego-browser-core/scripts/pixels.mjs";
-import { judgeTalentPress } from "./talents.mjs";
+import { judgeTalentPress, bagOpenCoord } from "./talents.mjs";
 
 // ---------------------------------------------------------------- 迷你 PNG 编码器
 const CRC_TABLE = (() => {
@@ -123,6 +123,34 @@ check("点数不变 = 没生效", judgeTalentPress(3, 3) === "noop");
 check("读不到点数(prev) = unknown, 不能当 0", judgeTalentPress(null, 0) === "unknown");
 check("读不到点数(next) = unknown, 不能当 0", judgeTalentPress(2, null) === "unknown");
 check("读不到点数(undefined) = unknown", judgeTalentPress(2, undefined) === "unknown");
+
+// ---- 可复用性：找"打开背包"按钮的坐标，**不能依赖中文键名** ----
+// 早先写死 `def.ui.actionBar.背包`，换个游戏/换个叫法就悄悄失效（表现为"背包永远打不开"）。
+console.log("[7] bagOpenCoord：换游戏/换语言也要能找到开背包的点");
+{
+  const A = [0.021, 0.777];
+  check("① def.backpack.openAt 优先（新游戏只要量这一个点）",
+    JSON.stringify(bagOpenCoord({ backpack: { openAt: A } })) === JSON.stringify(A));
+  check("② 英文键 bag 认得出来",
+    JSON.stringify(bagOpenCoord({ ui: { actionBar: { bag: A } } })) === JSON.stringify(A));
+  check("③ 英文键 BackPack 大小写不敏感",
+    JSON.stringify(bagOpenCoord({ ui: { actionBar: { BackPack: A } } })) === JSON.stringify(A));
+  check("④ 中文键「背包」也还认（兼容老注册表）",
+    JSON.stringify(bagOpenCoord({ ui: { actionBar: { 背包: A } } })) === JSON.stringify(A));
+  check("⑤ 别的语言/叫法：inventory、物品栏",
+    JSON.stringify(bagOpenCoord({ ui: { actionBar: { inventory: A } } })) === JSON.stringify(A)
+    && JSON.stringify(bagOpenCoord({ ui: { actionBar: { 物品栏: A } } })) === JSON.stringify(A));
+  check("⑥ 键名陌生（如「天赋」）→ 不认，返回 null 交给模型兜底",
+    bagOpenCoord({ ui: { actionBar: { 天赋: [0.1, 0.1] } } }) === null);
+  check("⑦ 什么都没配 → null（不该硬编一个坐标出来）", bagOpenCoord({}) === null);
+  check("⑧ 值不是数字数组 → 忽略", bagOpenCoord({ backpack: { openAt: ["a", "b"] } }) === null);
+  // florr 真实 def 两条路都有，且是同一个点 —— 保证重构后行为不变
+  check("⑨ openAt 与 actionBar 同时存在时以 openAt 为准",
+    JSON.stringify(bagOpenCoord({
+      backpack: { openAt: [0.02, 0.78] },
+      ui: { actionBar: { 背包: [0.99, 0.99] } },
+    })) === JSON.stringify([0.02, 0.78]));
+}
 
 console.log(`\n${fail === 0 ? "全部通过" : "有失败"}：${pass} passed, ${fail} failed`);
 process.exit(fail === 0 ? 0 : 1);
