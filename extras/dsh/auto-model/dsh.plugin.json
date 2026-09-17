@@ -1,0 +1,15 @@
+{
+  "name": "auto-model",
+  "description": "模型自动调度层：多模型并发 + 压力感知 + 失败自动切换（quality/balanced/speed 三种选模策略）。",
+  "version": "1.0.0",
+  "type": "provider",
+  "provides": ["model-router"],
+  "exports": {
+    "model-router": "scripts/router.mjs#createRouter"
+  },
+  "requires": {
+    "dsh": ">=1.0",
+    "services": [],
+    "peerPlugins": []
+  }
+}

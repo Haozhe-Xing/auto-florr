@@ -47,6 +47,31 @@ let _cache; // undefined = 还没试过；null = 试过但没接上（别每次�
 async function load() {
   if (_cache !== undefined) return _cache;
 
+  // 新路径：走 dsh 能力注册表（dsh-interface 的 getCapability）。
+  // 找到 model-router 能力 → 直接拿到 createRouter，无需硬编码路径。
+  // dsh-interface 没装 / 能力解析失败时整段抛错，落入下方老路径，向后兼容。
+  try {
+    const capMod = await import(
+      pathToFileURL(`${HOME}/.dsh/skills/dsh-interface/scripts/dsh-capabilities.mjs`).href
+    );
+    const createRouter = await capMod.getCapability("model-router");
+    if (createRouter) {
+      const cfg = await firstExisting(
+        CFG_CANDIDATES,
+        async (p) => JSON.parse(await readFile(p, "utf8"))
+      );
+      if (cfg) {
+        const mode = cfg.value?.router?.mode || "quality";
+        const router = createRouter(cfg.value, { mode });
+        _cache = { router, mode, routerPath: "dsh-capabilities:model-router", cfgPath: cfg.path };
+        return _cache;
+      }
+    }
+  } catch {
+    /* dsh-interface 未安装 → 退回老路径 */
+  }
+
+  // 老路径：按路径软查找（兼容未装 dsh-interface 的情况）
   const mod = await firstExisting(ROUTER_CANDIDATES, (p) => import(pathToFileURL(p).href));
   if (!mod) {
     _cache = null;
