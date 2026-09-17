@@ -2,8 +2,8 @@
 name: ego-ui-locate
 description: Turn "the thing the model described in words" into a precise clickable/draggable coordinate on any canvas screen - the model supplies semantics, relative judgement supplies the where, pixels supply the exact position, and verified results are cached so the plugin learns a new game's layout by looking at it. Use whenever a UI element must be found on a screen with no DOM, especially for games the registry has never measured.
 metadata:
-  version: "1.3.0"
-  date: "2026-09-15"
+  version: "1.4.0"
+  date: "2026-09-17"
   agent_created: true
 ---
 
@@ -78,6 +78,26 @@ metadata:
 
 9. **`resolveTarget` 是白名单 —— VOCAB 里新加的字段不在那里列一遍就会被静默丢掉。**
    表现是"改了配置完全没效果、也不报错"（踩过：`growWhileMore` 加进 VOCAB 后不生效）。
+
+10. **坐标对了 ≠ 点得中：画布里有些控件只认特定输入序列。**
+    florr.io 设置面板实测（同一屏、同一坐标系）：顶部页签、下拉框**本身**，普通 `click` 就打中；
+    但**下拉展开后的选项行**和**方形勾选框**，普通点击、`down+up`、按下后长按 220ms、
+    先 hover 再点、拖拽（按住框拖到行上再松）—— **全都不生效**，列表照旧开着。
+    最后唯一奏效的是：**`move` 到该行 → 等 ~0.5s → `down` → 按下后再 `move` 2~6px → `up`**
+    （= 按住并轻抖一下）。勾选框连这套也不认。
+    → 定位准确只是必要条件。这类控件要**换交互原语**（首选"按下后小幅位移再松开"），
+    并且**优先去找非 UI 的等价开关** —— florr 的服务器设置直接写 `localStorage.florrio_realm` 即可，
+    完全不必点那个下拉。**能用存储/接口改的状态，就别去点画布。**
+
+11. **拿截图哈希当"点中了没"的探针时，探针区必须静止且只含目标。**
+    两次踩坑，都很隐蔽：
+    ① 探针区落在面板外 → 游戏背景一直在动（标题页的浮动花瓣），于是**每次哈希都不同**，
+       被读成"点击生效了"，得出一串假阳性；
+    ② 探针区圈进了**会随状态变形的部件**（下拉框右端的 ▼ 展开后变 ▲），
+       于是"列表打开"就被误判成"选中了新值"。
+    → 做法：探针区选在**不透明面板内部**（可先连拍两帧确认哈希稳定，稳=静止=面板在），
+    并把箭头/边框/滚动条这类会变的像素排除在外；再配一个"只打开不选择"的**对照帧**，
+    三态（原值 / 打开了 / 选中了）分开判。
 
 ## 链路顺序（每步都可能提前返回）
 
