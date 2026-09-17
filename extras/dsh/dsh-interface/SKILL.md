@@ -48,6 +48,8 @@ node ~/.dsh/skills/dsh-interface/scripts/dsh.mjs cap model-router      # 解析�
 node ~/.dsh/skills/dsh-interface/scripts/dsh.mjs check <dir>            # 校验清单 + 预览注册
 node ~/.dsh/skills/dsh-interface/scripts/dsh.mjs register <dir> [--dry-run]   # 注册（client-plugin 写 cordis.patch.yml + 打运行时 API）
 node ~/.dsh/skills/dsh-interface/scripts/dsh.mjs unregister <name>      # 摘除
+node ~/.dsh/skills/dsh-interface/scripts/dsh.mjs new <type> <name> [--dir <path>] [--title <T>] [--url <U>] [--cap <C>]   # 脚手架生成新插件
+node ~/.dsh/skills/dsh-interface/scripts/dsh.mjs validate               # 校验所有已发现插件的清单合规
 ```
 
 `register` 关键性质：**幂等**——cordis.patch.yml 里若已含同样的 Loader 条目就跳过，绝不重复插入；
@@ -63,6 +65,19 @@ const createRouter = await getCapability("model-router");  // 找不到 → null
 ```
 
 `ego-vlm-decide/scripts/router-bridge.mjs` 已改用此方式（先试能力注册表，失败退回原路径软查找，向后兼容）。
+
+## 从零新建插件（dsh new）
+
+不用手敲那份易错的客户端入口，直接填空生成合规骨架：
+
+```bash
+node ~/.dsh/skills/dsh-interface/scripts/dsh.mjs new client-plugin dsh-mypanel --url http://127.0.0.1:8799/
+node ~/.dsh/skills/dsh-interface/scripts/dsh.mjs new provider dsh-myrouter --cap my-cap
+node ~/.dsh/skills/dsh-interface/scripts/dsh.mjs new skill dsh-mytool
+node ~/.dsh/skills/dsh-interface/scripts/dsh.mjs new game dsh-mygame
+```
+
+`client-plugin` 模板把正确的 `window.__ModuleLoader__.load({id, factory})` 入口 + `betterSidebar.registerTab` 直接固化，避免再踩「客户端入口格式写错」的坑；生成后即 `dsh register <dir> --dry-run` 预览、`dsh validate` 复检。默认落点 `~/.dsh/skills/<name>`，`client-plugin` 的 `install.copyTo` 已指向 `node_modules/<name>`，交给 `register` 复制。
 
 ## 已知坑（改这里前先读）
 

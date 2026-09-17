@@ -7,6 +7,8 @@
 //   dsh check <dir>                          校验插件清单 + 预览注册会做什么（不改文件）
 //   dsh register <dir> [--dry-run]           注册插件（client-plugin 会写 cordis.patch.yml + 打运行时 API）
 //   dsh unregister <id>                      摘除插件注册（Loader 条目）
+//   dsh new <type> <name> [--dir ...]        脚手架生成新插件（skill/client-plugin/provider/game）
+//   dsh validate                             校验所有已发现插件的清单合规
 //
 // 设计要点：
 //   - client-plugin 的注册是**幂等**的：cordis.patch.yml 里若已含同样的 `- insert:` 块就原样跳过。
@@ -19,13 +21,24 @@ import { resolve, join } from "node:path";
 
 import * as cap from "./dsh-capabilities.mjs";
 import * as reg from "./dsh-register-lib.mjs";
+import { scaffold } from "./dsh-scaffold.mjs";
 
 const HOME = homedir();
 const argv = process.argv.slice(2);
 const cmd = argv[0];
 const flags = new Set(argv.filter((a) => a.startsWith("--")));
 const arg = argv.find((a, i) => i > 0 && !a.startsWith("--"));
+const subArgs = argv.filter((a) => !a.startsWith("--")).slice(1); // 去掉 cmd 后的位置参数
 const DRY = flags.has("--dry-run");
+
+/** 取 flag 值，支持 `--name value` 与 `--name=value` 两种写法。 */
+function flagVal(name, dflt) {
+  const eq = argv.find((a) => a.startsWith(`--${name}=`));
+  if (eq) return eq.split("=", 2)[1];
+  const i = argv.indexOf(`--${name}`);
+  if (i >= 0 && argv[i + 1] && !argv[i + 1].startsWith("--")) return argv[i + 1];
+  return dflt;
+}
 
 function readManifest(dir) {
   const p = resolve(dir, "dsh.plugin.json");
@@ -170,6 +183,53 @@ async function cmdRegister(dir) {
   console.log("完成。侧边栏 → 🌐 浏览器 tab 输入插件 url 即可。");
 }
 
+async function cmdNew() {
+  const type = subArgs[0];
+  const name = subArgs[1];
+  if (!type || !name) {
+    console.error("用法：dsh new <type> <name> [--dir <path>] [--title <T>] [--url <U>] [--cap <C>] [--description <D>]");
+    console.error("  type ∈ skill | client-plugin | provider | game");
+    process.exit(1);
+  }
+  try {
+    const { dir, files } = scaffold(type, name, {
+      dir: flagVal("dir"),
+      title: flagVal("title"),
+      url: flagVal("url"),
+      cap: flagVal("cap"),
+      description: flagVal("description"),
+    });
+    console.log(`已生成 ${type} 插件骨架 → ${dir.replace(HOME, "~")}`);
+    for (const f of files) console.log("  + " + f.replace(HOME, "~"));
+    console.log("\n下一步：");
+    if (type === "client-plugin")
+      console.log(`  dsh register ${dir.replace(HOME, "~")} --dry-run   # 预览写入 cordis.patch.yml`);
+    else if (type === "provider")
+      console.log(`  dsh cap ${name.replace(/^dsh-/, "")}   # 验证能力可被 getCapability 解析`);
+    else console.log(`  dsh validate   # 校验清单合规`);
+  } catch (e) {
+    console.error("生成失败：" + e.message);
+    process.exit(1);
+  }
+}
+
+async function cmdValidate() {
+  const mans = cap.listManifests();
+  let fail = 0;
+  console.log(`校验 ${mans.length} 个已发现插件的 dsh.plugin.json：`);
+  for (const x of mans) {
+    const m = x.manifest;
+    const v = reg.validateManifest(m, x.dir);
+    if (!v.ok) fail++;
+    console.log(
+      `  ${v.ok ? "✓" : "✗"} ${m.name || m.id || "(无名)"}  [${m.type || "(native)"}]` +
+        (v.ok ? "" : "  —— " + v.errors.join("; "))
+    );
+  }
+  console.log(fail ? `\n${fail} 个不合规` : "\n全部合规 ✓");
+  if (fail) process.exit(1);
+}
+
 async function cmdUnregister(id) {
   if (!id) {
     console.error("用法：dsh unregister <id>");
@@ -234,13 +294,21 @@ async function main() {
     case "unregister":
       await cmdUnregister(arg);
       break;
+    case "new":
+      await cmdNew();
+      break;
+    case "validate":
+      await cmdValidate();
+      break;
     default:
       console.log(`dsh 接口 CLI
   dsh list                                  列出插件 + 能力
   dsh cap [name]                            列出能力 / 解析某个能力
   dsh check <dir>                           校验清单 + 预览注册
   dsh register <dir> [--dry-run]            注册插件
-  dsh unregister <id>                       摘除注册`);
+  dsh unregister <id>                       摘除注册
+  dsh new <type> <name> [--dir ...]         脚手架生成新插件（skill/client-plugin/provider/game）
+  dsh validate                              校验所有已发现插件的清单`);
   }
 }
 

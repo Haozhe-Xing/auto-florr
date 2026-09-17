@@ -39,8 +39,9 @@ export function validateManifest(m, dir = "") {
   if (!m || typeof m !== "object") return { ok: false, errors: ["清单不是对象"] };
   // 兼容 dsh 原生清单：身份字段是 name（我的扩展约定也接受 id 作为别名）
   if (!m.name && !m.id) errors.push("缺少 name（或 id）");
-  if (!m.type) errors.push("缺少 type");
-  else if (!VALID_TYPES.has(m.type)) errors.push(`type 非法：${m.type}（允许 ${[...VALID_TYPES].join("/")}）`);
+  // type 是接口扩展字段；原生 dsh 清单（仅 name/description/version/entry）无 type 也合法，
+  // 只是无法被 `dsh register` 全流程托管（register 会按「暂无需注册动作」跳过）。
+  if (m.type && !VALID_TYPES.has(m.type)) errors.push(`type 非法：${m.type}（允许 ${[...VALID_TYPES].join("/")}）`);
 
   if (m.type === "client-plugin") {
     const ui = m.ui || {};
