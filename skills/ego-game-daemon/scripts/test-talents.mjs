@@ -9,7 +9,8 @@
 
 import zlib from "node:zlib";
 import { decodePng, findBlobs, pickTiles, countColor } from "../../ego-browser-core/scripts/pixels.mjs";
-import { judgeTalentPress, bagOpenCoord } from "./talents.mjs";
+import { judgeTalentPress, bagOpenCoord, noClickZones, installUiClickGuard, planTalentRetry } from "./talents.mjs";
+import * as core from "../../ego-browser-core/scripts/core.mjs";
 
 // ---------------------------------------------------------------- 迷你 PNG 编码器
 const CRC_TABLE = (() => {
@@ -150,6 +151,71 @@ console.log("[7] bagOpenCoord：换游戏/换语言也要能找到开背包的�
       backpack: { openAt: [0.02, 0.78] },
       ui: { actionBar: { 背包: [0.99, 0.99] } },
     })) === JSON.stringify([0.02, 0.78]));
+}
+
+// ---- 点击禁区：玩家明令禁止点进商店 / 退出 ----
+// 模型是会指错的，所以防护做成坐标级禁区，而不是"相信模型不会指到那儿"。
+console.log("[8] 点击禁区：商店/退出不许点，其余一切照常");
+{
+  const def = { ui: { topRow: {
+    "$comment": "对局中左上角一排",
+    "设置": [0.017, 0.038], "成就": [0.0458, 0.038], "公会": [0.0738, 0.038],
+    "生物图鉴": [0.1026, 0.038], "商店": [0.1314, 0.038], "退出": [0.1602, 0.038],
+  } } };
+  const zones = noClickZones(def);
+  check("① 识别出 2 个禁区（商店 + 退出）", zones.length === 2, `got ${zones.length}`);
+  check("② 名字命得对", zones.map((z) => z.name).sort().join(",") === "商店,退出", JSON.stringify(zones.map((z) => z.name)));
+
+  // 装上后，core.clickAt 命中禁区要抛错（失败优于静默）
+  const n = installUiClickGuard(core, def);
+  check("③ 装上了 2 处禁区", n === 2);
+
+  // 直接问守卫：用相对坐标判断
+  const g = core.getClickGuard();
+  check("④ 商店坐标被挡", g(0.1314, 0.038) != null);
+  check("⑤ 退出坐标被挡", g(0.1602, 0.038) != null);
+  check("⑥ 商店附近偏一点（仍在容差内）也被挡", g(0.14, 0.05) != null);
+  check("⑦ 背包坐标（左下角）放行", g(0.02, 0.78) === null);
+  check("⑧ 正中央（开始按钮位置）放行", g(0.5, 0.5) === null);
+  check("⑨ 设置/成就不在禁区名单里（不误伤）", g(0.017, 0.038) === null && g(0.0458, 0.038) === null);
+
+  // clickAt 真命中要抛错且带 blocked 标记
+  let blocked = false;
+  try { await core.clickAt({ mouse: { click() {} }, info() {} }, 0.1314, 0.038, "test"); }
+  catch (e) { blocked = !!e.blocked; }
+  check("⑩ clickAt 命中商店会抛 blocked 错误", blocked);
+
+  core.setClickGuard(null);   // 别污染其它用例
+}
+
+// ---- 天赋刷新的三档排期（planTalentRetry，纯函数）----
+// 核心诉求：提高刷新频率不是"无脑更勤"，而是"有存货没花完时立刻补，没货时别白开面板"。
+const CFG = { everyMs: 60000, idleMs: 180000, busyMs: 30000, busyCap: 3 };
+console.log("[9] 天赋排期：有货快补、无货躺平、连击熔断");
+{
+  // ① 还剩点数没花完（按到已分配节点→停手）→ 30 秒后就补
+  const a = planTalentRetry({ opened: true, points: 3 }, { ...CFG, busyStreak: 0 });
+  check("① 剩 3 点 → busy 30s，且 streak 自增", a.waitMs === 30000 && a.busyStreak === 1, JSON.stringify(a));
+
+  // ② 确认 0 点、且之后没升级 → 拉长到 idle 180s
+  const b = planTalentRetry({ opened: true, points: 0 }, { ...CFG, lastLevelUpAt: 100, lastTalentZeroAt: 200 });
+  check("② 0 点且未升级 → idle 180s", b.waitMs === 180000, JSON.stringify(b));
+
+  // ③ 确认 0 点、但中间升过级 → 不拉长，按常规 60s
+  const c = planTalentRetry({ opened: true, points: 0 }, { ...CFG, lastLevelUpAt: 500, lastTalentZeroAt: 200 });
+  check("③ 0 点但升过级 → 常规 60s", c.waitMs === 60000, JSON.stringify(c));
+
+  // ④ busy 连击到上限 → 熔断，退回常规 60s，不无限加速
+  const d = planTalentRetry({ opened: true, points: 1 }, { ...CFG, busyStreak: 3 });
+  check("④ busy 熔断 → 常规 60s", d.waitMs === 60000 && d.busyStreak === 3, JSON.stringify(d));
+
+  // ⑤ 面板没打开 → 常规（交给调用方短重试）
+  const e = planTalentRetry({ opened: false }, CFG);
+  check("⑤ 面板没打开 → 常规间隔", e.waitMs === 60000, JSON.stringify(e));
+
+  // ⑥ 读不到点数（null）→ 常规，不误伤
+  const f = planTalentRetry({ opened: true, points: null }, CFG);
+  check("⑥ 读不到点数 → 常规", f.waitMs === 60000, JSON.stringify(f));
 }
 
 console.log(`\n${fail === 0 ? "全部通过" : "有失败"}：${pass} passed, ${fail} failed`);

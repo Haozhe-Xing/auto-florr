@@ -88,16 +88,37 @@ export async function runDaemon(cfg) {
   // 所以默认开着，每 talentEveryMs 检查一次（打开面板 -> 像素找可点节点 -> 点掉 -> 关掉）。
   // 没点数时它会自己快速收手，成本很低，所以不需要更聪明的触发条件。
   const talents = await import("./talents.mjs");
-  // 天赋检查间隔：300000(5 分钟) → 120000(2 分钟)。
-  // 升级就会拿到天赋点，点数攥在手里不点 = 白亏战力，所以查得勤一点。
-  // 另外升级那一刻会立刻触发一次（见下方 level_up 分支），不必干等轮询。
-  const talentEveryMs = cfg.talentEveryMs ?? 120000;
+
+  // 天赋检查间隔 300000(5 分钟) → 120000(2 分钟) → **60000(1 分钟)**。
+  // 升级那一刻会立刻触发一次（见下方 level_up 分支），不必干等轮询。
+  //
+  // 但**轮询间隔不该是一根直线**。实测一轮下来 34 次尝试里：
+  //   19 次是"没有可用天赋点"（纯空转，却付了完整的开→读→关代价）
+  //   14 次是"按到已分配节点→停手"（还剩点数没花完，却要白等满一整轮）
+  // 也就是说"查得更勤"本身收益很小 —— 点数只可能从升级来，没升级时勤查就是白开面板。
+  // 真正要快的是**有存货没花完**的时候。所以按上一次的结果分三档：
+  //
+  //   talentBusyMs 上次还剩点数（没花完）→ 30 秒后就再来（这才是"提高刷新频率"该发力的地方）
+  //   talentEveryMs 常规 / 读不到点数 → 60 秒
+  //   talentIdleMs  上次确认 0 点且这期间没升级 → 180 秒（没货源，不必常开面板）
+  //
+  // ⚠️ busy 档有次数上限：连着 N 次都没花完就退回常规档。否则遇到"某节点反复误判"
+  // 会每 30 秒开一次面板，把角色一直钉在原地 —— 这比漏点一次严重得多。
+  const talentEveryMs = cfg.talentEveryMs ?? 60000;
+  const talentIdleMs = cfg.talentIdleMs ?? Math.max(talentEveryMs * 3, 180000);
+  const talentBusyMs = cfg.talentBusyMs ?? 30000;
+  const talentBusyCap = cfg.talentBusyCap ?? 3;
   // 面板**没打开**时的重试间隔。实测第一轮很容易撞在"刚进对局、画面还没稳定"的时候
   // （上一次挂在 ms=10s 时 [X] 点下去面板没起来），这属于瞬时问题。要是照样把计时器
   // 推满一整轮，就得白等 5 分钟才重试 —— 所以失败时用这个短间隔。
   const talentRetryMs = cfg.talentRetryMs ?? 30000;
   let lastTalentAt = 0;
   let talentsTotal = 0;
+  // 连续"还剩点数没花完"的次数（busy 档的熔断计数）。
+  // 另需知道"上次确认 0 点之后有没有升过级" —— 复用下面已有的 lastLevelUpAt
+  // （本条命没升级时它是 null），避免重复声明。
+  let talentBusyStreak = 0;
+  let lastTalentZeroAt = 0;   // 上一次**确认**背包里 0 天赋点的时刻
 
   // ---- 知识体系：自己的实战经验 + 外部攻略 ----
   // 提示词不再只有 games.json 里那条**手写的静态 policy**：每跑一条命就写一条经验，
@@ -273,6 +294,25 @@ export async function runDaemon(cfg) {
   // 接上了就把模型池打出来；没接上也明说，免得排障时靠猜。
   const routerInfo = await vlm.routerInfo().catch((e) => ({ ok: false, reason: String(e?.message || e) }));
   await emit({ event: "router", ...routerInfo });
+
+  // ---- 点击禁区（玩家明令禁止：不许点进商店）----
+  // 放这里而不是声明处，是因为要用 emit 记一条事件（同样的取舍见下面 inert_seeded）。
+  // florr.io 左上角那排有「商店」和「退出」：退出会直接回主菜单，商店会弹出购买面板
+  // 把整套无人值守流程卡在读不懂的弹窗上。以前完全靠"模型应该不会指到那儿"，
+  // 而模型是会指错的。现在按 def.ui 装**坐标级禁区**，之后所有 core.clickAt 先过这一关。
+  // 一个禁区都没装上也要写进日志 —— "这次没有护栏"本身是必须知道的事。
+  try {
+    const zones = talents.installUiClickGuard(core, def);
+    const list = talents.noClickZones(def).map((z) => `${z.group}.${z.name}`);
+    await emit({
+      event: "click_guard", zones, names: list,
+      reason: zones > 0
+        ? `已挡住 ${zones} 处 UI（${list.join("、")}），全部禁止点击`
+        : "注册表里没识别出禁区项，本轮没有护栏",
+    });
+  } catch (err) {
+    await emit({ event: "click_guard_fail", error: String(err.message || err) });
+  }
 
   let vlmMeta = null;      // 每步实际是哪个模型答的（由 decide 的 onMeta 回填）
   let lastModelName = null; // 上一次的模型名 —— 变了就说明发生了切换（降级/恢复）
@@ -672,9 +712,12 @@ export async function runDaemon(cfg) {
         // "升到 5 级时经验条才走了 3%"这种异常说明读数或对局有问题，事后能查。
         await emit({ event: "level_up", from: prevLevel, to: st.level, lifeMs, xpPct: run.xpPct });
         lastLevelUpAt = Date.now();
-        // 升级 = 刚拿到天赋点 —— 下一步立刻去点掉，比干等 2 分钟轮询更准、也更及时。
+        // 升级 = 刚拿到天赋点 —— 下一步立刻去点掉，比干等轮询更准、也更及时。
         // （置 0 让下面的 interval 判定立即成立；真正执行完会由 talentRetryMs 重新排期）
-        lastTalentAt = 0;   // 重置停滞计时，否则会误判成"一直没升级"
+        lastTalentAt = 0;
+        // 新货源到了，busy 档的熔断计数也该清零：上一轮"卡在某节点反复花不完"
+        // 不代表这一轮还会卡，不清零的话 busy 档一旦熔断就再也回不来了。
+        talentBusyStreak = 0;
         // 升级速度是策略层的另一个核心信号：记下"从 X 级升到 Y 级花了多久"
         await know.recordLevelUp(key, { runId, from: prevLevel, to: st.level, lifeMs });
       }
@@ -900,7 +943,22 @@ export async function runDaemon(cfg) {
         const r = await talents.allocateTalents(page, def, core, {
           key, vlm, provider: cfg.provider, cachePath: uiCachePath, ctx: uiCtx,
         });
-        if (r.opened) lastTalentAt = Date.now();
+        // 面板真打开了 → 按结果重新排期（而不是一律推满一整轮）。
+        // 排期公式：`lastTalentAt = now - talentEveryMs + X` ⇒ 恰好 X 毫秒后再次到期。
+        // 决策逻辑抽到了 planTalentRetry（纯函数，有单测）。
+        if (r.opened) {
+          const plan = talents.planTalentRetry(r, {
+            everyMs: talentEveryMs, idleMs: talentIdleMs, busyMs: talentBusyMs,
+            busyCap: talentBusyCap, lastLevelUpAt, lastTalentZeroAt, busyStreak: talentBusyStreak,
+          });
+          if (plan.hint === "确认 0 点且未升级" || plan.hint === "确认 0 点（中间升过级，按常规间隔）") {
+            lastTalentZeroAt = Date.now();
+          }
+          talentBusyStreak = plan.busyStreak;
+          lastTalentAt = Date.now() - talentEveryMs + plan.waitMs;
+          r.nextInMs = plan.waitMs;
+          r.nextHint = plan.hint;
+        }
         if (r.attempted) {
           talentsTotal += r.allocated;
           await emit({ event: "talents", i, ...r });

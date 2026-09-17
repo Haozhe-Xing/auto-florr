@@ -311,6 +311,11 @@ export async function allocateTalents(page, def, core, opts = {}) {
   }
 
   await closePanel(page, def, core, { ctx, vlm, provider, which: "talents", label: "关闭天赋" });
+  // 把**还剩几点**回给调用方：这是 daemon 决定"多久之后再来一次"的唯一依据。
+  //   剩 >0  = 这次没花完（多半是撞到已分配节点中途停手）→ 该尽快再试；
+  //   剩 =0  = 确实没有了 → 没必要频繁开面板（开面板 = 站着不动，是最脆的时候）。
+  // 读不到点数（面板没开/没 VLM）时是 null，调用方按"不知道"处理，走常规间隔。
+  out.points = typeof points === "number" ? points : null;
   return out;
 }
 
@@ -359,6 +364,113 @@ export function bagOpenCoord(def) {
   return null;
 }
 
+/**
+ * **绝对不许点**的 UI 名字（小写比较）——玩家明令禁止，点错一次就是事故。
+ *
+ * florr.io 左上角那排里，「退出」直接回主菜单、「商店」弹出氪金面板，
+ * 两种都是"点了就必须人工救场"。以前全靠"模型应该不会指到那儿"，
+ * 而模型是会指错的，所以这里做成**坐标级禁区**（见 installUiClickGuard）。
+ *
+ * 语言无关：shop/store/quit/exit/leave + 商店/退出 都认。
+ * 换应用可以用 `def.ui.noClick` 追加（或者整个替换名单）。
+ */
+const NO_CLICK_KEYS = new Set([
+  "shop", "store", "market", "quit", "exit", "leave", "logout",
+  "商店", "商城", "市集", "退出", "离开", "登出",
+]);
+
+/**
+ * 收集 def.ui 里所有"禁止点击"的坐标（各分组都扫一遍，键名不写死语言）。
+ * @returns [{ name, at:[fx,fy], tol:[dx,dy] }]
+ */
+export function noClickZones(def) {
+  const ui = def?.ui;
+  if (!ui || typeof ui !== "object") return [];
+  const tol = Array.isArray(def?.ui?.noClickTol) ? def.ui.noClickTol : [0.035, 0.05];
+  const extra = new Set((def?.ui?.noClickNames || []).map((s) => String(s).trim().toLowerCase()));
+  const zones = [];
+  for (const [group, entries] of Object.entries(ui)) {
+    if (!entries || typeof entries !== "object" || Array.isArray(entries)) continue;
+    if (String(group).startsWith("$")) continue;
+    for (const [k, v] of Object.entries(entries)) {
+      if (!Array.isArray(v) || v.length < 2) continue;
+      if (typeof v[0] !== "number" || typeof v[1] !== "number") continue;
+      const key = String(k).trim().toLowerCase();
+      if (key.startsWith("$")) continue;
+      if (!NO_CLICK_KEYS.has(key) && !extra.has(key)) continue;
+      zones.push({ name: String(k), at: v, tol, group: String(group) });
+    }
+  }
+  return zones;
+}
+
+/**
+ * 把禁区装到 core 上。之后**所有** `core.clickAt` 都会先过这一关；
+ * 命中就抛 `blocked` 错误（失败如上所述优于静默成功）。
+ *
+ * @returns 装了几个禁区（0 表示注册表里没有这类项，那就没护栏，得留意）
+ */
+/**
+ * 天赋面板打开后，按这次的结果决定"多久之后再试一次"。
+ *
+ * 这是 daemon 里那段排期逻辑的**纯函数版本**（抽出来好测）：
+ *   - 还有点数没花完（实测最常见的"按到已分配节点→停手"）→ 短间隔 busy，尽快补一次
+ *   - 确认 0 点、且这期间没升过级 → 拉长 idle（没货源，不必常开面板）
+ *   - 确认 0 点、中间升过级 → 常规（升级会重新触发，但稳妥起见不拉太长）
+ *   - 读不到点数 → 常规
+ *   - busy 连着没花完达到上限 → 熔断，退回常规（别把人钉在原地反复开面板）
+ *
+ * @param r   allocateTalents 的返回值（看 r.opened 与 r.points）
+ * @param ctx { everyMs, idleMs, busyMs, busyCap, lastLevelUpAt, lastTalentZeroAt, busyStreak }
+ * @returns  { waitMs, hint, busyStreak }  —— daemon 据此 `lastTalentAt = now - everyMs + waitMs`
+ */
+export function planTalentRetry(r, ctx) {
+  const {
+    everyMs = 60000, idleMs = 180000, busyMs = 30000, busyCap = 3,
+    lastLevelUpAt = null, lastTalentZeroAt = 0, busyStreak = 0,
+  } = ctx || {};
+  if (!r || !r.opened) {
+    return { waitMs: everyMs, hint: "面板没打开", busyStreak };
+  }
+  const left = typeof r.points === "number" ? r.points : null;
+  if (left != null && left > 0 && busyStreak < busyCap) {
+    return { waitMs: busyMs, hint: `还有 ${left} 点没花完`, busyStreak: busyStreak + 1 };
+  }
+  if (left !== null && left <= 0) {
+    const idle = lastLevelUpAt == null || lastLevelUpAt <= lastTalentZeroAt;
+    return {
+      waitMs: idle ? idleMs : everyMs,
+      hint: idle ? "确认 0 点且未升级" : "确认 0 点（中间升过级，按常规间隔）",
+      busyStreak: 0,
+    };
+  }
+  if (left != null && left > 0) {
+    return { waitMs: everyMs, hint: `连续 ${busyStreak} 次没花完，退回常规间隔`, busyStreak };
+  }
+  return { waitMs: everyMs, hint: "读不到点数", busyStreak: 0 };
+}
+
+/**
+ * 把禁区装到 core 上。之后**所有** `core.clickAt` 都会先过这一关；
+ * 命中就抛 `blocked` 错误（失败如上所述优于静默成功）。
+ *
+ * @returns 装了几个禁区（0 表示注册表里没有这类项，那就没护栏，得留意）
+ */
+export function installUiClickGuard(core, def) {
+  const zones = noClickZones(def);
+  if (!core?.setClickGuard) return 0;
+  core.setClickGuard((fx, fy) => {
+    if (!Number.isFinite(fx) || !Number.isFinite(fy)) return null;
+    for (const z of zones) {
+      if (Math.abs(fx - z.at[0]) <= z.tol[0] && Math.abs(fy - z.at[1]) <= z.tol[1]) {
+        return `禁止点「${z.group}.${z.name}」（玩家指定不许碰）`;
+      }
+    }
+    return null;
+  });
+  return zones.length;
+}
+
 export async function readBackpack(page, def, core, opts = {}) {
   const B = def?.backpack || {};
   const key = opts.key || "game";
@@ -391,8 +503,9 @@ export async function readBackpack(page, def, core, opts = {}) {
       // 只认一条路的话，遇到死亡结算页之类的临时状态就整轮打不开（实测踩过）。
       const useCoord = bagCoord && attempt !== 1;
       if (useCoord) {
-        const [bx, by] = await core.at(page, bagCoord[0], bagCoord[1]);
-        await page.mouse.click(bx, by, { delay: 30 });
+        // 走 core.clickAt 而不是裸 page.mouse.click —— 前者会先过**点击禁区**
+        // （详见 installUiClickGuard）。绕过它就等于给"点进商店"留了一扇后门。
+        await core.clickAt(page, bagCoord[0], bagCoord[1], "打开背包");
         opener = { ok: true, source: "actionBarCoord" };
       } else {
         // 按钮、面板文案都不再依赖 def.backpack —— 新游戏给一句描述就够了

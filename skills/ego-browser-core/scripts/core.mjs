@@ -73,8 +73,47 @@ export async function at(page, fx, fy) {
 //
 // 相对坐标进、相对坐标出。屏幕上的 UI 一律按 0..1 记，换分辨率不用改配置。
 
-/** 点一下（相对坐标）。 */
+// ---------------------------------------------------------------- 点击禁区
+//
+// 有些地方**点错一次的代价极大**，而且错得很隐蔽：
+//   florr.io 左上角那排是 设置/成就/公会/生物图鉴/**商店**/退出 ——
+//     · 「退出」会直接回主菜单，整轮挂机报废；
+//     · 「商店」会弹出购买面板，把人机流程卡在读不懂的弹窗上。
+//   这两处**玩家（用户）明确要求不许点**。
+// 以前完全指望"模型应该不会指到那儿"，但模型是会指错的 —— 指错就是一次事故。
+//
+// 所以做成**模块级守卫**：上层按 def.ui 装上禁区后，所有 clickAt 都会先过这一关。
+// 命中禁区时**抛错**而不是返回 null：静默返回会让调用方以为点成功了，比报错危险得多。
+let CLICK_GUARD = null;
+
+/** 装禁区。` check(fx, fy)` 返回 null/undefined = 放行，返回字符串 = 禁止，字符串就是原因。 */
+export function setClickGuard(check) {
+  CLICK_GUARD = typeof check === "function" ? check : null;
+}
+
+export function getClickGuard() {
+  return CLICK_GUARD;
+}
+
+/** 问一句"这个点能不能点"。返回 null = 能点，返回字符串 = 不能点的原因。 */
+export function guardCheck(fx, fy) {
+  if (!CLICK_GUARD) return null;
+  try {
+    return CLICK_GUARD(fx, fy) || null;
+  } catch {
+    return null;   // 守卫自己出错时放行：宁可点错，也不要整个流程卡死
+  }
+}
+
+/** 点一下（相对坐标）。命中点击禁区会抛 `blocked` 错误。 */
 export async function clickAt(page, fx, fy, label = "click") {
+  const why = guardCheck(fx, fy);
+  if (why) {
+    const err = new Error(`禁止点击（${why}）：${fx},${fy} —— ${label}`);
+    err.blocked = true;
+    err.reason = why;
+    throw err;
+  }
   const [x, y] = await at(page, fx, fy);
   await page.mouse.click(x, y, { label });
   return [x, y];

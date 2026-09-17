@@ -46,6 +46,9 @@ while [ $# -gt 0 ]; do
     --loading-restart-after) LOADING_RESTART_AFTER="$2"; shift 2 ;;
     --talents) TALENTS="$2"; shift 2 ;;
     --talent-every) TALENT_EVERY="$2"; shift 2 ;;
+    --talent-idle) TALENT_IDLE="$2"; shift 2 ;;
+    --talent-busy) TALENT_BUSY="$2"; shift 2 ;;
+    --talent-busy-cap) TALENT_BUSY_CAP="$2"; shift 2 ;;
     --loadout) LOADOUT="$2"; shift 2 ;;
     --loadout-every) LOADOUT_EVERY="$2"; shift 2 ;;
     --afk) AFK="$2"; shift 2 ;;
@@ -55,7 +58,8 @@ while [ $# -gt 0 ]; do
     -h|--help)
       echo "usage: daemon.sh <game> [--minutes M] [--steps N] [--model M] [--provider P] [--api URL]"
       echo "                  [--interval MS] [--loading-wait MS] [--loading-restart-after N]"
-      echo "                  [--talents on|off] [--talent-every MS]"
+      echo "                  [--talents on|off] [--talent-every MS] [--talent-idle MS]"
+      echo "                  [--talent-busy MS] [--talent-busy-cap N]"
       echo "                  [--loadout on|off] [--loadout-every MS] [--force]"
       echo "                  [--afk on|off] [--hud on|off] [--hud-ms MS]"
       echo ""
@@ -139,10 +143,14 @@ console.log(JSON.stringify(await runDaemon({
   loadingWaitMs: ${LOADING_WAIT:-0},
   loadingRestartAfter: ${LOADING_RESTART_AFTER:-0},
   talents: $([ "$TALENTS" = "off" ] && echo false || echo true),
-  // ⚠️ 这两个默认值必须和 daemon.mjs 里的保持一致（120000 / 240000）。
-  // 踩过的坑：这里写死 300000/600000 会把 daemon.mjs 的新默认值**整个盖掉**，
+  // ⚠️ 这三个默认值必须和 daemon.mjs 里的保持一致（60000 / 180000 / 30000）。
+  // 踩过的坑：这里写死旧值会把 daemon.mjs 的新默认值**整个盖掉**，
   // 于是"把刷新频率提高"改了代码却在生产上完全不生效，而且很难发现。
-  talentEveryMs: ${TALENT_EVERY:-120000},
+  // 同理，新增任何 cfgtalent*/loadout* 默认值都要在这里一并透传，否则永远是 undefined。
+  talentEveryMs: ${TALENT_EVERY:-60000},
+  talentIdleMs: ${TALENT_IDLE:-180000},
+  talentBusyMs: ${TALENT_BUSY:-30000},
+  talentBusyCap: ${TALENT_BUSY_CAP:-3},
   loadout: $([ "$LOADOUT" = "on" ] && echo true || echo false),
   loadoutEveryMs: ${LOADOUT_EVERY:-240000},
   afk: $([ "$AFK" = "off" ] && echo false || echo true),
@@ -187,7 +195,7 @@ echo "已启动后台自动游玩"
 echo "  game    = $GAME"
 echo "  model   = ${MODEL:-<providers.json 默认>}   上限 ${MINUTES} 分钟 / ${STEPS} 步"
 echo "  loading = 每次等待 ${LOADING_WAIT:-<registry timing>}ms，连续 ${LOADING_RESTART_AFTER:-12} 次才重来"
-echo "  talents = ${TALENTS}（每 ${TALENT_EVERY:-300000}ms 自动分配一次天赋点）"
+echo "  talents = ${TALENTS}（常规 ${TALENT_EVERY:-60000}ms / 有存货未花完 ${TALENT_BUSY:-30000}ms / 确认 0 点 ${TALENT_IDLE:-180000}ms）"
 echo "  loadout = ${LOADOUT}（每 ${LOADOUT_EVERY:-600000}ms 检查一次是否换装；合成始终归你）"
 echo "  afk     = ${AFK}（挂机检测：弹面板时自动把圆球拖进圆环）"
 echo "  hud     = ${HUD}（进度监控：经验条等级进度% + 卡组花瓣，每 ${HUD_MS:-4000}ms 读一次）"
