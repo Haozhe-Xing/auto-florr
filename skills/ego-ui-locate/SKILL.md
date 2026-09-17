@@ -2,7 +2,7 @@
 name: ego-ui-locate
 description: Turn "the thing the model described in words" into a precise clickable/draggable coordinate on any canvas screen - the model supplies semantics, relative judgement supplies the where, pixels supply the exact position, and verified results are cached so the plugin learns a new game's layout by looking at it. Use whenever a UI element must be found on a screen with no DOM, especially for games the registry has never measured.
 metadata:
-  version: "1.4.0"
+  version: "1.5.0"
   date: "2026-09-17"
   agent_created: true
 ---
@@ -99,6 +99,15 @@ metadata:
     并把箭头/边框/滚动条这类会变的像素排除在外；再配一个"只打开不选择"的**对照帧**，
     三态（原值 / 打开了 / 选中了）分开判。
 
+12. **测像素吸附这类"以真实截图为输入"的用例，必须用 `assets/` 里钉死的基准图，不能 `pick()` 最新一张。**
+    2026-09-17 踩到：`pick()` 取的是目录里**最新**的截图，而卡住那轮把最新截图刷成了
+    「连接中……」画面 —— 那一帧上左下角动作栏根本不存在，于是
+    "杂乱背景下的小按钮，抖动后能校正回来（≥4/6）"**持续报红 0/6**，
+    看着像吸附逻辑坏了，实际是**图不对**（同一份代码在 3339 张真对局帧上都能过）。
+    → 两条规矩：**① 基准图钉进 `assets/`**（`fixture-backpack.png` / `fixture-ingame.png`），
+    测试只读它；**② 降级路径必须先判"这张图适不适合测"**（不抖动的种子都吸不上
+    = 画面上没有动作栏），不适合就**跳过并提示去补基准图**，绝不误报失败。
+
 ## 链路顺序（每步都可能提前返回）
 
 ```
@@ -157,9 +166,12 @@ locate()      二分定方位 → 像素定精确位置 → 动作复核过就�
 ## 自测与标定
 
 ```bash
-node scripts/test-locate.mjs     # 81 项单测（含实机截图当标准答案）
-node scripts/test-targets.mjs    # 31 项（词表 / 提示降级 / 动作封装安全）
+node scripts/test-locate.mjs     # 104 项单测（含实机截图当标准答案；截图来自 assets/ 里钉死的基准图）
+node scripts/test-targets.mjs    #  33 项（词表 / 提示降级 / 动作封装安全）
 ```
+
+基准图（**别用"最新截图"**，理由见教训 12）：
+`assets/fixture-backpack.png`（背包/卡组）、`assets/fixture-ingame.png`（对局帧，左下角动作栏）。
 
 **实机标定**（换新游戏、或改了评分/阈值之后，量一下有没有退化）：
 

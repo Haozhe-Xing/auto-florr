@@ -2,8 +2,8 @@
 name: ego-game-daemon
 description: Run a browser game unattended in the background - a fixed-structure loop that screenshots the page, asks a local VLM for one action, applies it, and repeats until a stop condition. Use when the user wants a game played continuously, or says "一直玩"/"后台挂机"/"让它自己玩".
 metadata:
-  version: "1.7.0"
-  date: "2026-09-16"
+  version: "1.8.0"
+  date: "2026-09-17"
   agent_created: true
 ---
 
@@ -26,6 +26,7 @@ $S/stats.sh                               # **累计**战绩（跨轮）
 $S/stop-daemon.sh
 # 常用开关：--afk on|off（挂机检测） --hud on|off --hud-ms 4000（进度监控）
 #           --loadout on|off（自动换装） --talents on|off
+#           HUNG_PROBE_MS=3000（主线程探活超时；页面卡死时靠它秒级发现，见「自愈」）
 ```
 
 ### 三个查询脚本，各管一件事
@@ -148,18 +149,26 @@ wrapper 把 key 注入 600 权限的临时脚本，**进程结束后自动删除
 
 ```bash
 N=~/.workbuddy/binaries/node/versions/22.22.2-3/bin/node
-$N ~/.workbuddy/skills/ego-ui-locate/scripts/test-locate.mjs      # 91
-$N ~/.workbuddy/skills/ego-ui-locate/scripts/test-targets.mjs     # 33
-$N ~/.workbuddy/skills/ego-game-daemon/scripts/test-knowledge.mjs # 33
-$N ~/.workbuddy/skills/ego-game-daemon/scripts/test-strategy.mjs  # 45
-$N ~/.workbuddy/skills/ego-game-daemon/scripts/test-loadout.mjs   # 104
-$N ~/.workbuddy/skills/ego-game-daemon/scripts/test-talents.mjs   #  20
-$N ~/.workbuddy/skills/ego-vlm-decide/scripts/test-parse.mjs      #   7
+$N ~/.workbuddy/skills/ego-browser-core/scripts/test-core.mjs      #  58（步骤执行器 + 挂死探测 + STEP_TYPES 不漂移）
+$N ~/.workbuddy/skills/ego-game-registry/scripts/test-registry.mjs #  44（games.json 数据校验 + 入口韧性护栏 + 挂死自愈端到端）
+$N ~/.workbuddy/skills/ego-ui-locate/scripts/test-locate.mjs      # 104
+$N ~/.workbuddy/skills/ego-ui-locate/scripts/test-targets.mjs     #  33
+$N ~/.workbuddy/skills/ego-game-daemon/scripts/test-knowledge.mjs #  49
+$N ~/.workbuddy/skills/ego-game-daemon/scripts/test-strategy.mjs  #  54
+$N ~/.workbuddy/skills/ego-game-daemon/scripts/test-loadout.mjs   # 142
+$N ~/.workbuddy/skills/ego-game-daemon/scripts/test-talents.mjs   #  45
+$N ~/.workbuddy/skills/ego-vlm-decide/scripts/test-parse.mjs      #  12
 $N ~/.workbuddy/skills/ego-game-daemon/scripts/test-afk.mjs       #   9（合成+负样本）；带真图参数时 +12
 $N ~/.workbuddy/skills/ego-game-daemon/scripts/test-afk-live.mjs <真面板.png>  #   8（端到端，假 page）
 $N ~/.workbuddy/skills/ego-game-daemon/scripts/test-monitor.mjs   #  52（HUD：经验条比例 + 卡组变化 + 认卡标注/外接框 + 稀有度归属 + 死亡页检测）
-$N ~/.workbuddy/skills/ego-game-daemon/scripts/test-daemon.mjs    #  16（stats.json 历史条目字段迁移）
+$N ~/.workbuddy/skills/ego-game-daemon/scripts/test-daemon.mjs    #  23（stats 迁移 + 挂死自愈接线）
 ```
+
+⚠️ **要真截图的测试必须用 `assets/` 里钉死的基准图，不能 `pick()` 最新一张。**
+2026-09-17 踩到：`pick()` 取的是"最新截图"，而卡住那轮把最新截图刷成了「连接中……」画面，
+于是"抖动后能校正回来"这条断言**持续报红**，看着像吸附坏了、其实是图不对。
+现在 `test-locate` 优先用 `assets/fixture-ingame.png`；没有基准图时会先判"这张图是不是对局画面"，
+不是就**跳过**（并提示去补基准图），绝不误报。
 
 **硬规矩：新 bug 必须先补一条回归测试再合。** 这不是流程洁癖 ——
 定位层那两个修复（区域为空时 `found` 字段缺失、天赋颜色判据只抓到已分配节点）
@@ -898,6 +907,17 @@ loading / dead / menu 三个分支都要置 `inLife = false`，恢复对局时�
 - **单步异常隔离**（`step_error`）：每一步都单独 `try/catch` 兜住。
   **无人值守长跑时，一次意外异常不该让整轮挂掉** —— 记一条 `step_error` 继续跑，
   连续失败到上限（默认 8 次）才收手。否则一个"页面刚好在切场景"就把几小时的挂机带走了。
+- **主线程挂死**（最阴的一类，**实测踩过**）：`page.evaluate` 一直不返回，但
+  **截图照常能拍**（截图不走页面 JS）、画面看着也像个正常界面 —— 只靠截图永远看不出"卡了"，
+  而点击与点击后的判定**全部静默失效**。florr.io 点完「以游客身份游玩」卡在「连接中……」就是这种。
+  - 旧流程只能等模型连判 `loading`（默认 12×25s ≈ **5 分钟** + 十几次模型调用）才触发重载，白烧。
+  - 现在每步开始先做一次**廉价探活**（`core.probeAlive`，默认 3s）：挂了就立刻
+    `reload` → 重放 `def.entry` → 记 `restart(screen=page_hung)`，**秒级**恢复。
+  - 连着重载也救不回来（说明是服务端/网络侧，不是偶发卡顿）→ **退避**而不是猛刷：
+    30s → 1min → 2min … 上限 15min（事件 `page_hung_backoff`），既不空转烧资源，也不把整轮判死。
+  - 阈值由 `hungProbeMs`（`HUNG_PROBE_MS`）控制；`0`/缺省用 3000。
+  - 探活通过即把连续计数清零；探活本身**不抛错**（拿不到 `evaluate` 的老接口一律当活着，
+    探测绝不该成为新的故障点）。
 - **卡死/崩溃自动再起**：交给外层的 `autopilot.sh`（日志长时间无新内容 → 杀掉重起）。
 
 都自己处理，不用人工干预。

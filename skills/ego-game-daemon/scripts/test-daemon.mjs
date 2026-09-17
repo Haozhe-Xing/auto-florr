@@ -68,5 +68,39 @@ console.log("== 复现真机那次崩溃：老条目上直接 push ==");
   ok(g.totals.runs === 5, "迁移没有破坏已有的 totals.runs");
 }
 
+// ─────────────────────── 挂死自愈的"接线"（源码级，不跑浏览器）
+// 这两条都是真机/改代码时踩出来的，而且是**静默**的：
+//   a) `hungProbeMs` 用了却没声明 → 整轮直接 ReferenceError 挂掉（我改这轮时真丢了声明）
+//   b) 新加的 cfg 键忘了在 daemon.sh 里透传 → daemon.mjs 的默认值被 shell 侧盖掉，
+//      表现成"改了代码在生产上完全不生效"（daemon.sh 里专门写了这条约定）
+console.log("\n== 挂死自愈的接线 ==");
+{
+  const { readFileSync } = await import("node:fs");
+  const dm = readFileSync(`${S}/ego-game-daemon/scripts/daemon.mjs`, "utf8");
+  const ds = readFileSync(`${S}/ego-game-daemon/scripts/daemon.sh`, "utf8");
+
+  ok(/const\s+hungProbeMs\s*=/.test(dm), "daemon.mjs 声明了 hungProbeMs（丢了它 = 整轮 ReferenceError）");
+  ok(/\b(?:let|const|var)\s+hungStreak\s*=/.test(dm), "daemon.mjs 声明了 hungStreak（退避计数）");
+  ok(/core\.probeAlive\(\s*page\s*,\s*hungProbeMs\s*\)/.test(dm),
+    "挂死分支用 probeAlive + hungProbeMs 探测（不是靠模型连判 loading）");
+  ok(/page_hung/.test(dm) && /page_hung_backoff/.test(dm), "挂了会发 page_hung / page_hung_backoff 事件");
+  ok(/recordRestart\([\s\S]{0,120}page_hung/.test(dm), "挂死恢复会记进知识库（下次少走弯路）");
+
+  ok(/hungProbeMs\s*:/.test(ds), "daemon.sh 透传了 hungProbeMs（否则默认值被 shell 盖掉）");
+  // 这条约定适用于所有新键：既然后面注释这么写，就得有测试盯着
+  ok(/cfg\.hungProbeMs/.test(dm) && !/cfg\.hungProbeMs\s*\?\?/.test(dm),
+    "hungProbeMs 用 `Number(...) > 0` 兜底（shell 缺省传 0，`??` 会把 0 当成合法值）");
+
+  // 入口重放必须**统一走 replayEntry**（永不冒泡）。
+  // 踩过：4 处重启路径里直接 `core.runSteps(page, def.entry)`，而 entry 带 retry+probe，
+  // 页面挂着时末次重试会抛 → 冒泡成 step_error → 连撞 8 次以 step_error_cap **判死整轮**。
+  const entryCalls = (dm.match(/core\.runSteps\(page,\s*def\.entry/g) || []).length;
+  const replayCalls = (dm.match(/await\s+replayEntry\(/g) || []).length;
+  ok(entryCalls === 1, "入口重放只有一处直接调 runSteps（即 replayEntry 内部）", `实际 ${entryCalls} 处`);
+  ok(replayCalls >= 4, "4 条重启路径都走 replayEntry（挂死/loading/死亡/菜单）", `实际 ${replayCalls} 处`);
+  ok(/entry_error/.test(dm) && /hung:\s*!!err\?\.hung/.test(dm),
+    "replayEntry 失败会记 entry_error 并带上 hung 标记（区分挂死与配置错）");
+}
+
 console.log(`\n${fail === 0 ? "全部通过" : "有失败"}：${pass} 通过 / ${fail} 失败`);
 process.exit(fail === 0 ? 0 : 1);

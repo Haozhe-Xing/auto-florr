@@ -80,6 +80,12 @@ export async function runDaemon(cfg) {
   const afterStartMs = cfg.afterStartMs || def.timing?.afterStartMs || 20000;
   const loadingRestartAfter = cfg.loadingRestartAfter || 12; // 12 × 25s ≈ 5 分钟耐心
 
+  // 主线程探活超时。比 loadingRestartAfter 那条路快两个数量级：3s 就能判出"页面挂了"，
+  // 而等模型连判 12 次 loading 要 ~5 分钟。
+  // 用 `> 0` 而不是 `?? 3000`：daemon.sh 会透传这个键，shell 侧缺省是 0
+  // （见 daemon.sh 里"新增任何 cfg 默认值都要一并透传"那条约定），0 表示"没配"而不是"0 毫秒"。
+  const hungProbeMs = Number(cfg.hungProbeMs) > 0 ? Number(cfg.hungProbeMs) : 3000;
+
   // 提示词由 vlm.decide() 每步现拼（因为要带上随时在变的知识块），这里不再预先构建一份。
   const learned = await core.readJson(learnedPath, {});
 
@@ -175,6 +181,7 @@ export async function runDaemon(cfg) {
   let deadStreak = 0;
   let loadingStreak = 0;
   let dismissStreak = 0;
+  let hungStreak = 0;                     // 连续"主线程挂死"次数；连着重载也救不回来时按它退避
   const dismissCap = cfg.dismissCap || 8; // 同一个浮层最多点 8 次，防死循环
   const inertClicks = [];                 // 试过、确认点不动的浮层坐标（跨轮持久化，见下方预置）
   const inertCap = 32;                    // 上限：预置+新增都不能无限涨，否则误伤面越来越大
@@ -283,10 +290,31 @@ export async function runDaemon(cfg) {
     console.log(line);
   };
 
+  /**
+   * 重放入口步骤 —— **4 处重启路径统一走这里，永不冒泡**。
+   *
+   * 为什么必须兜住：`def.entry` 里带 `retry` + `probe`（见 games.json），页面真挂着时
+   * 最后一次重试会抛 `PageHungError`。那个信息由**每步开头的廉价探活**（`probeAlive`）负责消费，
+   * 不该在这里被冒泡：否则会落进外层的 `step_error`，一路逼近 `stepErrorCap`（默认 8）
+   * 把好端端的一轮以 `step_error_cap` **判死** —— 而它其实只是"页面又挂了"，不是步骤写错。
+   */
+  const replayEntry = async (where, i) => {
+    try {
+      await core.runSteps(page, def.entry || []);
+      return true;
+    } catch (err) {
+      await emit({
+        event: "entry_error", i, where, hung: !!err?.hung,
+        error: String(err?.message || err).slice(0, 120),
+      });
+      return false;
+    }
+  };
+
   await emit({
     event: "start", game: key, spaceId: task.spaceId, reused,
     model: cfg.provider.model, steps: cfg.steps, maxMs: cfg.maxMs,
-    loadingWaitMs, afterStartMs, loadingRestartAfter,
+    loadingWaitMs, afterStartMs, loadingRestartAfter, hungProbeMs,
     hygieneClosed: hygiene?.closedSpaces || [], hygieneKept: hygiene?.kept || [],
   });
 
@@ -597,6 +625,36 @@ export async function runDaemon(cfg) {
     };
 
     let action = null;
+
+    // ---- 廉价挂死快判：主线程卡住时，后面的 AFK 检测/模型决策/点击全是白费 ----
+    // 实测（florr.io 卡在「连接中……」）：**截图照常能拍**（截图不走页面 JS），画面看着也
+    // 像个正常界面，但 `page.evaluate` 一直不返回 —— 光看截图永远看不出"卡了"。
+    // 旧流程只能等模型连续判 loading（默认 12×25s ≈ 5 分钟）才触发重载，白烧几分钟 + 十几次调用。
+    // 这里 3 秒探一次：挂了就立刻重载 + 重放入口步骤。
+    if (!(await core.probeAlive(page, hungProbeMs))) {
+      hungStreak += 1;
+      // 连着重载也挂 → 说明不是"偶发卡顿"而是服务端/网络侧的问题。此时**退避**而不是猛刷：
+      // 30s → 1min → 2min …（上限 15min）。既不空转烧资源，也不至于把整轮挂机判死。
+      if (hungStreak > 1) {
+        const backoffMs = Math.min(30000 * 2 ** (hungStreak - 2), 15 * 60 * 1000);
+        await emit({ event: "page_hung_backoff", i, hungStreak, backoffMs });
+        await page.waitForTimeout(backoffMs);
+      }
+      await emit({ event: "page_hung", i, streak: hungStreak, probeMs: hungProbeMs });
+      await page.reload({ waitUntil: "domcontentloaded" });
+      await page.waitForTimeout(def.loadMs || 15000);
+      await replayEntry("page_hung_replay", i);
+      restarts += 1;
+      run.restarts += 1;
+      loadingStreak = 0;
+      dismissStreak = 0;
+      inLife = false;
+      await know.recordRestart(key, { screen: "hung", reason: "page_hung", runId });
+      await emit({ event: "restart", i, screen: "page_hung", restarts });
+      continue;
+    }
+    hungStreak = 0;   // 探活通过 = 页面是活的，连续挂死计数清零
+
     // 挂机检测优先于模型决策：面板有时限，而且挡着画面时模型会误判
     try {
       if (await handleAfk()) continue;
@@ -778,7 +836,7 @@ export async function runDaemon(cfg) {
       if (loadingStreak >= loadingRestartAfter) {
         await page.reload({ waitUntil: "domcontentloaded" });
         await page.waitForTimeout(def.loadMs || 15000);
-        await core.runSteps(page, def.entry || []);
+        await replayEntry("loading_restart", i);
         restarts += 1;
         run.restarts += 1;
         loadingStreak = 0;
@@ -840,7 +898,7 @@ export async function runDaemon(cfg) {
       if (!respawn || deadStreak >= 4) {
         await page.reload({ waitUntil: "domcontentloaded" });
         await page.waitForTimeout(def.loadMs || 15000);
-        await core.runSteps(page, def.entry || []);
+        await replayEntry("dead_restart", i);
         restarts += 1;
         run.restarts += 1;
         deadStreak = 0;
@@ -888,7 +946,7 @@ export async function runDaemon(cfg) {
       if (!startAt || menuStreak >= 4) {
         await page.reload({ waitUntil: "domcontentloaded" });
         await page.waitForTimeout(def.loadMs || 15000);
-        await core.runSteps(page, def.entry || []);
+        await replayEntry("menu_restart", i);
         restarts += 1;
         run.restarts += 1;
         menuStreak = 0;

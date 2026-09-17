@@ -339,40 +339,243 @@ export async function dedupeOriginSessions(task, page, origin, opts = {}) {
   return out;
 }
 
-// ---------------------------------------------------------------- 步骤执行
+// ---------------------------------------------------------------- 挂死探测
+
+/** 页面主线程被卡住（`evaluate` 不返回）。见 probeAlive。 */
+export class PageHungError extends Error {
+  constructor(ms, label = "") {
+    super(`页面主线程无响应（>${ms}ms）${label ? "：" + label : ""}`);
+    this.name = "PageHungError";
+    this.hung = true;
+    this.timeoutMs = ms;
+  }
+}
 
 /**
- * entry / routine 步骤执行器。支持：
- *   { type:"wait", ms }
- *   { type:"click", at:[fx,fy], label }
- *   { type:"key", key:"t", label }
- *   { type:"waitCanvas", timeout }
+ * 主线程健康探测 —— 画布游戏里**最阴的一类故障**就是"页面卡死"：
+ *   截图照常能拍（截图不走页面 JS），画面看着也像个正常界面，
+ *   但一切点击、以及点击后的判定**全部无效**。
+ * 实测 florr.io 卡在「连接中……」时正是如此：`page.evaluate` 一直不返回，
+ * 而只靠截图永远看不出"卡了"，于是要等上层判 loading 判够次数才发现（几分钟 + 十几次模型调用）。
+ *
+ * 这里的信号便宜且明确：让 `evaluate` 和一个短超时赛跑。
+ * 返回 `true` = 活着 / `false` = 挂死；**不抛错**（调用方按布尔用）。
+ * 拿不到 `evaluate` 的页面（老接口 / 被 mock）一律当活着 —— 探测本身绝不该成为新的故障点。
  */
+export async function probeAlive(page, timeoutMs = 3000) {
+  if (!page || typeof page.evaluate !== "function") return true;
+  let timer = null;
+  try {
+    await Promise.race([
+      page.evaluate(() => 1),
+      new Promise((_res, rej) => {
+        timer = setTimeout(() => rej(new PageHungError(timeoutMs)), timeoutMs);
+      }),
+    ]);
+    return true;
+  } catch {
+    return false;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+// ---------------------------------------------------------------- 步骤执行
+
+/** 写/删 localStorage。返回实际写了什么、删了什么，以及 `k=v` 明细（排障时要能看见值）。 */
+async function writeStorage(page, s) {
+  const items = s.items || {};
+  const remove = s.remove || [];
+  return page.evaluate(
+    ({ items, remove }) => {
+      const written = [];
+      const detail = [];
+      const removed = [];
+      for (const [k, v] of Object.entries(items)) {
+        const sv = String(v);
+        localStorage.setItem(k, sv);
+        written.push(k);
+        detail.push(`${k}=${sv.length > 40 ? `${sv.slice(0, 40)}…` : sv}`);
+      }
+      for (const k of remove) {
+        if (localStorage.getItem(k) !== null) {
+          localStorage.removeItem(k);
+          removed.push(k);
+        }
+      }
+      return { written, removed, detail };
+    },
+    { items, remove },
+  );
+}
+
+/** 读一组 localStorage 键的当前值（不存在为 null）。 */
+async function readStorage(page, keys) {
+  return page.evaluate(
+    (keys) => Object.fromEntries(keys.map((k) => [k, localStorage.getItem(k)])),
+    keys,
+  );
+}
+
+/**
+ * entry / routine 步骤执行器。不认识 `type` 的步骤**记一条 skip 继续跑**（向前兼容，
+ * 所以往注册表里加新类型不会打挂老版本）。
+ *
+ *   { type:"wait",          ms }                                  死等
+ *   { type:"click",         at:[fx,fy], label }                   点一下（**过点击禁区**，命中即抛 blocked）
+ *   { type:"key",           key, label }                          按键
+ *   { type:"waitCanvas",    timeout }                             等 canvas 就绪
+ *   { type:"waitFor",       js, timeout }                         等页面里某个表达式为真
+ *   { type:"probe",         timeout, label }                      主线程健康探测；挂了**抛 PageHungError**
+ *   { type:"setStorage",    items:{k:v}, remove:[k] }             写/删 localStorage（无条件）
+ *   { type:"ensureStorage", items, remove, settleMs, waitUntil }  同上，但**已是目标值就整步跳过**；
+ *                                                                 真改了才 reload 让设置生效
+ *   { type:"reload",        waitUntil, timeout, settleMs }        显式整页重载
+ *   { type:"retry",         times, steps:[...], settleMs, ... }   跑子步骤；失败/挂死 → **重载后重试**
+ *
+ * `retry` 是给"入口一次点不进去"用的：florr.io 点完『以游客身份游玩』可能永久卡在
+ * 「连接中……」（主线程挂死），配 `probe` 就能立刻判出来并重载重来，而不是干等到天亮。
+ * 点击禁区被挡（`err.blocked`）**不重试** —— 那是配置错了，重载一百次也一样。
+ */
+/**
+ * `runSteps` 认识的步骤类型 —— **单一真值**。
+ * 注册表测试拿它去校验 games.json（写错一个 type 名会被立刻抓住，而不是运行时静默 skip），
+ * 文档也照它写。加新步骤类型就改这一行。
+ */
+export const STEP_TYPES = [
+  "wait",
+  "click",
+  "key",
+  "waitCanvas",
+  "waitFor",
+  "probe",
+  "setStorage",
+  "ensureStorage",
+  "reload",
+  "retry",
+];
+
 export async function runSteps(page, steps) {
   const log = [];
   for (const s of steps || []) {
-    if (s.type === "wait") {
-      await page.waitForTimeout(s.ms ?? 1000);
-      log.push(`wait ${s.ms ?? 1000}ms`);
-    } else if (s.type === "click") {
-      const [x, y] = await at(page, s.at[0], s.at[1]);
-      await page.mouse.click(x, y, { label: s.label || "click" });
-      log.push(`click (${x},${y}) ${s.label || ""}`.trim());
-    } else if (s.type === "key") {
-      await page.keyboard.press(s.key);
-      log.push(`key ${s.key} ${s.label || ""}`.trim());
-    } else if (s.type === "waitCanvas") {
-      await page.waitForFunction(
-        () => {
-          const c = document.querySelector("canvas");
-          return !!c && c.width > 0 && c.height > 0;
-        },
-        undefined,
-        { timeout: s.timeout ?? 30000 },
-      );
-      log.push("canvas ready");
-    } else {
-      log.push(`skip unknown step: ${s.type}`);
+    switch (s.type) {
+      case "wait": {
+        const ms = s.ms ?? 1000;
+        await page.waitForTimeout(ms);
+        log.push(`wait ${ms}ms`);
+        break;
+      }
+
+      case "click": {
+        // 走 clickAt：入口点击同样要过点击禁区（用户明确要求"商店/退出绝不许点"）
+        const [x, y] = await clickAt(page, s.at[0], s.at[1], s.label || "click");
+        log.push(`click (${x},${y}) ${s.label || ""}`.trim());
+        break;
+      }
+
+      case "key": {
+        await page.keyboard.press(s.key);
+        log.push(`key ${s.key} ${s.label || ""}`.trim());
+        break;
+      }
+
+      case "waitCanvas": {
+        await page.waitForFunction(
+          () => {
+            const c = document.querySelector("canvas");
+            return !!c && c.width > 0 && c.height > 0;
+          },
+          undefined,
+          { timeout: s.timeout ?? 30000 },
+        );
+        log.push("canvas ready");
+        break;
+      }
+
+      case "waitFor": {
+        await page.waitForFunction(s.js, undefined, { timeout: s.timeout ?? 15000 });
+        log.push(`waitFor ${String(s.js).slice(0, 48)}`);
+        break;
+      }
+
+      case "probe": {
+        const ms = s.timeout ?? 3000;
+        if (!(await probeAlive(page, ms))) {
+          log.push(`probe HUNG>${ms}ms ${s.label || ""}`.trim());
+          throw new PageHungError(ms, s.label || "");
+        }
+        log.push(`probe ok ${s.label || ""}`.trim());
+        break;
+      }
+
+      case "setStorage": {
+        const r = await writeStorage(page, s);
+        log.push(`setStorage +[${r.detail.join(",")}]${r.removed.length ? ` -[${r.removed.join(",")}]` : ""}`);
+        break;
+      }
+
+      case "ensureStorage": {
+        const keys = [...Object.keys(s.items || {}), ...(s.remove || [])];
+        if (!keys.length) {
+          log.push("ensureStorage 没给 items/remove，跳过");
+          break;
+        }
+        // 读当前值要跑页面 JS —— 页面挂着就会卡住，所以先探活，挂了就抛给 retry 处理
+        if (!(await probeAlive(page, s.timeout ?? 3000))) throw new PageHungError(s.timeout ?? 3000, "ensureStorage 读当前值");
+        const cur = await readStorage(page, keys);
+        let need = false;
+        for (const [k, v] of Object.entries(s.items || {})) if (cur[k] !== String(v)) need = true;
+        for (const k of s.remove || []) if (cur[k] !== null) need = true;
+        if (!need) {
+          log.push(`ensureStorage 已是目标值，跳过（不刷新）`);
+          break;
+        }
+        const r = await writeStorage(page, s);
+        // 设置类改动（florr 的服务器/语言）**只在游戏重启后生效** → 必须自己重载一次
+        await page.reload({ waitUntil: s.waitUntil || "commit", timeout: s.timeout ?? 30000 });
+        await page.waitForTimeout(s.settleMs ?? 8000);
+        log.push(`ensureStorage +[${r.detail.join(",")}]${r.removed.length ? ` -[${r.removed.join(",")}]` : ""} → 已重载生效`);
+        break;
+      }
+
+      case "reload": {
+        await page.reload({ waitUntil: s.waitUntil || "commit", timeout: s.timeout ?? 30000 });
+        const settle = s.settleMs ?? 0;
+        if (settle) await page.waitForTimeout(settle);
+        log.push(`reload${settle ? ` + ${settle}ms` : ""}`);
+        break;
+      }
+
+      case "retry": {
+        const times = Math.max(1, s.times ?? 2);
+        let lastErr = null;
+        for (let attempt = 1; attempt <= times; attempt++) {
+          try {
+            const sub = await runSteps(page, s.steps || []);
+            log.push(`retry#${attempt} ok（${sub.length} 步）`);
+            lastErr = null;
+            break;
+          } catch (err) {
+            if (err && err.blocked) throw err;   // 点了禁区 = 配置错，重试无意义
+            lastErr = err;
+            log.push(`retry#${attempt} 失败：${String((err && err.message) || err).slice(0, 90)}`);
+            if (attempt >= times) break;
+            if (s.reloadOnRetry !== false) {
+              try {
+                await page.reload({ waitUntil: s.waitUntil || "commit", timeout: s.timeout ?? 30000 });
+              } catch (e2) {
+                log.push(`retry 重载失败：${String((e2 && e2.message) || e2).slice(0, 60)}`);
+              }
+            }
+            await page.waitForTimeout(s.settleMs ?? 10000);
+          }
+        }
+        if (lastErr) throw lastErr;
+        break;
+      }
+
+      default:
+        log.push(`skip unknown step: ${s.type}（已知：${STEP_TYPES.join("/")}）`);
     }
   }
   return log;

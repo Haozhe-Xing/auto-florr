@@ -2,8 +2,8 @@
 name: ego-game-registry
 description: Single source of truth for game definitions - URLs, entry steps, and the control model (how the character moves and attacks) that drives prompt generation. Consult when adding a new game, or when asking how a specific game is meant to be played.
 metadata:
-  version: "1.1.0"
-  date: "2026-09-16"
+  version: "1.2.0"
+  date: "2026-09-17"
   agent_created: true
 ---
 
@@ -27,7 +27,7 @@ metadata:
 | `loadMs` | 打开页面后的初始等待 |
 | `space` | 任务空间名（**同名幂等**，重开时会加时间戳） |
 | `timing.connectMs` / `afterStartMs` | 连接与进入的耐心值。io 类游戏的"连接中"可能持续一分钟以上 |
-| `entry` | 进入游戏的步骤：`wait` / `click` / `waitCanvas` |
+| `entry` | 进入游戏的步骤：`wait` / `click` / `key` / `waitCanvas` / `waitFor` / `probe` / `setStorage` / `ensureStorage` / `reload` / `retry`。不认识的 `type` 只记一条 skip（加新类型打不挂老版本）；`probe` 判"主线程挂死"、`retry` 失败即重载重来 |
 | `menuStartAt` | 菜单里"开始"按钮的相对坐标，用于轻量重进 |
 | `controls` | **控制模型**，驱动提示词生成（见下） |
 | `policy` | 玩法策略，原样进提示词 |
@@ -103,6 +103,28 @@ metadata:
 
 **坐标必须相对化**，写死像素换分辨率就失效。
 **`timing` 宁可偏大** —— 等待不足会让入口点击落在还没渲染的按钮上，且会引发重启风暴。
+
+## 自测：改完 `games.json` 必跑（毫秒级，不需要浏览器）
+
+```bash
+node scripts/test-registry.mjs    # 34 项
+```
+
+注册表是**纯数据驱动**，所以所有错误都长成"数据写错了"，而数据错误的典型症状是**运行时静默失效**：
+
+| 写错了什么 | 不测的后果 |
+|---|---|
+| 步骤 `type` 拼错一个字母 | `runSteps` 只记一条 skip，**那一步等于没执行**，日志看着正常 |
+| 坐标忘了写成小数（`[0.5, 44]`） | 点飞了，且不报错 |
+| `retry.steps` 里漏了 `probe` | 页面挂死时不会触发重载 → 退化成"干等到天亮" |
+| `ensureStorage` 忘了 `settleMs` | 改完设置没重载，设置**不生效** |
+
+测试覆盖：`url/canvas/loadMs/entry` 必填、每个步骤类型都在 `runSteps` 白名单里（照
+`STEP_TYPES` 的**单一真值**校验）、`at` 必须是 0..1 的相对坐标、`ui` 段里所有 `[x,y]` 与
+`*X/*Y` 标量都在 0..1、`uiTargets` 每条都有可读描述、`controls` 取值必须来自文件自带的
+`$controlsSchema`（**校验规则从文档解析**，所以两者不可能漂移）。
+另有 florr 专属护栏：入口必须带 `retry` 且其中含 `probe`、`ui.realm` 四档映射与
+`storageValues` 键一一对应、`ui.settingsGame` 记着"选项行要先悬停再按下再微移"那个交互坑。
 
 ## 让「自动换装 / 决策」也能复用（不止 florr）
 

@@ -9,7 +9,7 @@
     "menuStartAt": "[fx,fy] 菜单里「开始/Play」按钮的相对坐标。**只是提示** —— 真正定位靠 uiTargets.menuStart 的描述 + 像素（ego-ui-locate）；填了能省一次模型调用",
     "deadRespawnAt": "[fx,fy] 死亡结算页里绿色「继续」（复活）按钮的坐标。**不要填灰色「关闭」** —— 那个只关弹窗不复活。同样只是提示",
     "uiTargets": "每个界面元素「长什么样、在哪儿」的**自然语言描述**。这是找元素的主路径（模型认样子、像素定位置，见 ego-ui-locate），所以**新游戏只要写这个、不必量坐标**。可写成一句话，或 { ask, hint, expectSize, count } 覆盖默认",
-    "entry": "进入游戏的步骤序列：wait / click / waitCanvas",
+    "entry": "进入游戏的步骤序列：wait / click / key / waitCanvas / waitFor / probe / setStorage / ensureStorage / reload / retry。**不认识的 type 只记一条 skip、不报错**（所以往这里加新类型不会打挂老版本）。probe = 主线程挂死探测（挂住即抛 PageHungError）；retry = 子步骤失败/挂死后**重载再重试**；ensureStorage = 幂等地写 localStorage（已是目标值就整步跳过）并自动重载让设置生效",
     "stats": "{ fields } 要统计的成果指标。每个字段 { type: int|ratio|text, desc }，desc 会原样拼进 VLM 提示词。引擎侧还会自动统计死亡/复活/等级等硬指标（见 stats.sh）",
     "timing": "{ connectMs, afterStartMs } 连接与进入的耐心值；io 类游戏的『连接中』可能持续一分钟以上",
     "ui": "画布 UI 地图。**已降级为提示**：这里的坐标只用来省一次模型调用、并给像素当搜索种子，删掉也能跑（会走「让模型找」这条路）",
@@ -34,16 +34,34 @@
           "timeout": 30000
         },
         {
-          "type": "click",
-          "at": [
-            0.5,
-            0.441
-          ],
-          "label": "以游客身份游玩"
-        },
-        {
-          "type": "wait",
-          "ms": 45000
+          "$comment": "点完『以游客身份游玩』有两条路：正常到标题页，或者**主线程直接挂死**卡在「连接中……」（2026-09-17 实测）。后者截图看着还像个正常界面、点击与判定却全部无效，只能靠 probe 判出来 → 重载再点一次。times=3 是耐心值：若是服务端/网络侧问题，重载多少次也没用，所以不再往上加。",
+          "type": "retry",
+          "times": 3,
+          "settleMs": 12000,
+          "waitUntil": "commit",
+          "steps": [
+            {
+              "type": "waitCanvas",
+              "timeout": 30000
+            },
+            {
+              "type": "click",
+              "at": [
+                0.5,
+                0.441
+              ],
+              "label": "以游客身份游玩"
+            },
+            {
+              "type": "wait",
+              "ms": 45000
+            },
+            {
+              "type": "probe",
+              "timeout": 4000,
+              "label": "点完游客后主线程是否还活着"
+            }
+          ]
         },
         {
           "type": "click",
@@ -226,6 +244,7 @@
             "vultr-tokyo"
           ],
           "appliesAfterReload": true,
+          "howToSet": "在 def.entry 里加一步：{ type: ensureStorage, items: { florrio_realm: vultr-tokyo }, settleMs: 8000 }。**已是目标值就整步跳过**（重放入口时是免费的），真改了才自动重载让设置生效。想回「自动」就用 remove: [florrio_realm]。注意：切区域**治不了**卡「连接中」（已实测），那是主线程挂死，用 probe + retry 兜。",
           "verified": "2026-09-17 实测：在设置里选 Sierra (亚洲) 后，localStorage 出现 florrio_realm=vultr-tokyo；重载页面后设置仍在（已持久化）。wasm 内嵌配置里的 regions 正好是这 3 个节点，与 Realms/1..3 一一对应。"
         }
       },

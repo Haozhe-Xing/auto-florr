@@ -497,7 +497,15 @@ const pick = (kw) => {
 const FIXTURE = new URL("../assets/fixture-backpack.png", import.meta.url);
 const hasFixture = fs.existsSync(FIXTURE);
 const bagShot = hasFixture ? FIXTURE : pick("-backpack.png");
-const gameShot = pick("-d25.png") || pick("-d24.png") || pick("-d23.png");
+// 同理，对局截图也**必须钉死**：`pick()` 取的是"最新一张"，而最新一张可能是
+// 「连接中……」那一帧、或开着面板的一帧 —— 那些画面上左下角动作栏根本不在，
+// 于是吸附测试必然 0/6，看着像"吸附坏了"，其实是**图不对**（2026-09-17 真踩到：
+// 卡住那轮把 -d25.png 刷成连接中画面，这条断言就一直红）。
+const FIXTURE_INGAME = new URL("../assets/fixture-ingame.png", import.meta.url);
+const hasIngameFixture = fs.existsSync(FIXTURE_INGAME);
+const gameShot = hasIngameFixture
+  ? FIXTURE_INGAME
+  : pick("-d25.png") || pick("-d24.png") || pick("-d23.png");
 
 if (!bagShot) {
   console.log("  · 跳过（这台机器上没有背包截图）");
@@ -555,8 +563,22 @@ if (!gameShot) {
   // 这三个是**小按钮压在杂乱的草地背景上**，是最难的一种。
   // 只要 6 次里有 4 次能校正回来，就说明这条路在真实场景下成立；
   // 剩下的靠 locate() 的缓存学习 + 动作复核来兜（模型坐标 + 一次验证）。
-  check("杂乱背景下的小按钮，抖动后能校正回来（≥4/6）", snapped >= 4, `snapped=${snapped}/6`);
-  console.log(`    （说明：${snapped}/6 —— 剩下的靠缓存学习和动作复核兜底，这也是把 source 标出来的原因）`);
+  // 降级路径（没钉死基准图、只能拿最新截图）要先确认**这张图确实是对局画面**：
+  // 不抖动的种子都吸不上 → 画面上根本没有动作栏（连接中 / 面板挡着）→ 跳过，别误报。
+  const looksInGame = ACTIONS.filter((a) => {
+    const gt = [a.at[0] * img.width, a.at[1] * img.height];
+    const size = 44;
+    const seed = [gt[0] - size / 2, gt[1] - size / 2, gt[0] + size / 2, gt[1] + size / 2];
+    return snapToElement(img, seed, { expectSize: size }).ok;
+  }).length;
+
+  if (!hasIngameFixture && looksInGame < 2) {
+    console.log(`  · 跳过（最新截图不是对局画面：3 个动作按钮里只有 ${looksInGame} 个在位。` +
+      `想要稳定跑这条，就放一张 assets/fixture-ingame.png）`);
+  } else {
+    check("杂乱背景下的小按钮，抖动后能校正回来（≥4/6）", snapped >= 4, `snapped=${snapped}/6`);
+    console.log(`    （说明：${snapped}/6 —— 剩下的靠缓存学习和动作复核兜底，这也是把 source 标出来的原因）`);
+  }
 }
 
 // ------------------------------------------------- 空区域诊断 + 外扩重试

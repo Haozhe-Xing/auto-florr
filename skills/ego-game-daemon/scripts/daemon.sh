@@ -142,6 +142,9 @@ console.log(JSON.stringify(await runDaemon({
   intervalMs: ${INTERVAL},
   loadingWaitMs: ${LOADING_WAIT:-0},
   loadingRestartAfter: ${LOADING_RESTART_AFTER:-0},
+  // 主线程探活超时（ms）。0/缺省 = 用 daemon.mjs 的默认 3000。
+  // 页面卡死时截图照常能拍、画面看着也正常，但 evaluate 不返回 —— 这个值就是判它的。
+  hungProbeMs: ${HUNG_PROBE_MS:-0},
   talents: $([ "$TALENTS" = "off" ] && echo false || echo true),
   // ⚠️ 这三个默认值必须和 daemon.mjs 里的保持一致（60000 / 180000 / 30000）。
   // 踩过的坑：这里写死旧值会把 daemon.mjs 的新默认值**整个盖掉**，

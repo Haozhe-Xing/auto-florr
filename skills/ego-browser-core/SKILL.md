@@ -2,8 +2,8 @@
 name: ego-browser-core
 description: Low-level ego-browser plumbing - ensure the browser is running, resume or create persistent TaskSpaces, take screenshots, and map viewport-relative coordinates. Use for ANY browser automation task, not just games. Other ego-* plugins build on this.
 metadata:
-  version: "1.1.1"
-  date: "2026-09-16"
+  version: "1.2.0"
+  date: "2026-09-17"
   agent_created: true
 ---
 
@@ -27,7 +27,10 @@ ego-browser 的底座插件：**只管浏览器和任务空间，不关心你在
 | `clickAt(page, fx, fy, label)` | 点一下（相对坐标） |
 | `holdAt(page, fx, fy, ms, label)` | **长按**：move → down → 等 → up。画布游戏里"长按"和"单击"常绑不同逻辑，不能拿 click 糊弄 |
 | `dragAt(page, from, to, opts)` | **拖拽**：分步移动（一步到位会让 canvas 收不到中间 pointermove，表现成"没拖动"） |
-| `runSteps(page, steps)` | 执行 `wait` / `click` / `key` / `waitCanvas` 步骤 |
+| `runSteps(page, steps)` | 执行入口/流程步骤：`wait` / `click` / `key` / `waitCanvas` / `waitFor` / `probe` / `setStorage` / `ensureStorage` / `reload` / `retry`；不认识的 `type` 只记一条 skip（向前兼容）。`click` 同样过点击禁区，命中即抛 `blocked` |
+| `probeAlive(page, ms)` | **主线程健康探测**（`evaluate` 竞速短超时），返回布尔、不抛错。卡死是画布游戏最阴的故障：截图照常能拍、画面看着还正常，但点击与判定全部静默失效 |
+| `PageHungError` | `probe` 步骤判出挂死时抛的错误（`err.hung === true`），给 `retry` 当触发条件 |
+| `STEP_TYPES` | `runSteps` 认识的步骤类型清单 —— **单一真值**。注册表测试拿它校验 `games.json`（写错 type 名当场红），文档照它写；加新步骤类型只改这一处 |
 | `sibling(...parts)` | 取兄弟插件的绝对路径 |
 | `readJson` / `writeJson` / `exists` / `clamp01` / `pair` | 通用小工具 |
 
@@ -101,3 +104,18 @@ console.log(r.targetInfos.filter(t => t.type === "page").map(t => t.url));
   参数只能靠生成的 stdin 脚本或磁盘文件传递。
 - **`mouse.down()` / `up()` 不接受 `label`**，只有 click/hover/drag/wheel/move 支持。
 - **同一时间只开一个浏览器实例**。
+
+## 自测（不需要浏览器、不需要网络）
+
+```bash
+node scripts/test-core.mjs    # 58 项：步骤执行器 + 挂死探测 + STEP_TYPES 不漂移
+```
+
+用假 page + 假 localStorage 跑，覆盖：
+`wait/click/key/waitCanvas/waitFor/probe/setStorage/ensureStorage/reload/retry` 全部类型、
+点击禁区（`blocked`）、挂死时 `probeAlive` 返回 false / `probe` 抛 `PageHungError`、
+`retry` 的"重载后重试"与"禁区不重试"、以及 **`STEP_TYPES` 里每个类型都真的被执行**
+（防"加了新类型却忘了在 `switch` 里实现"→ 运行时静默 skip）。
+
+⚠️ 加了新步骤类型要**同时**改三处：`STEP_TYPES`、`runSteps` 的 `case`、`test-core.mjs` 的样例表。
+测试里有断言盯着前两处的一致性。
