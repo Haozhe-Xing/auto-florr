@@ -64,6 +64,13 @@ const createRouter = await getCapability("model-router");  // 找不到 → null
 
 `ego-vlm-decide/scripts/router-bridge.mjs` 已改用此方式（先试能力注册表，失败退回原路径软查找，向后兼容）。
 
+## 已知坑（改这里前先读）
+
+- **`copyTo` 与源同路径会清空插件**：`dsh-register-lib.mjs` 的 `copyPackage` 在复制前会 `rmSync(dest)`。若插件本就住在 `node_modules/xxx`（即 `install.copyTo` 指向自己），`dest===srcDir`，删掉的就是源自身 → 整包消失。已加 `resolve(src)===resolve(dest)` 守卫跳过复制；改这段代码时别再去掉它。
+- **`removeLoaderEntry` 的正则必须能编译**：曾有死代码块 `re2` 含未配对 `)`，`new RegExp` 构造即抛错让 `unregister` 崩溃。只保留受管块 `re`（匹配 `# >>> dsh-register: <id> >>>`）和兜底 `re3`（匹配裸 `- insert:` 块）。
+- **register 合成别丢 Loader 条目**：`register` 必须 `ensureLoopback(le.text, ...)`（在已含 Loader 条目的文本上叠加白名单），不能写成 `lb.changed ? lb.text : le.text` —— 否则白名单一变就把 Loader 条目整个冲掉。
+- **unregister 要连带清回环白名单**：只删 Loader 条目会留下 `127.0.0.1:xxxx` 残留。`unregister` 现已调用 `removeLoopback()` 一并摘除插件自己的 host。
+
 ## 测试
 
 ```bash
