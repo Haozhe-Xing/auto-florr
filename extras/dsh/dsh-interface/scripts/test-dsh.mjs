@@ -9,6 +9,7 @@ import { tmpdir } from "node:os";
 import * as cap from "./dsh-capabilities.mjs";
 import * as reg from "./dsh-register-lib.mjs";
 import * as sc from "./dsh-scaffold.mjs";
+import * as doc from "./dsh-doctor.mjs";
 
 let pass = 0,
   fail = 0;
@@ -114,6 +115,101 @@ async function main() {
   try { sc.scaffold("skill", "dsh-testskill2", { dir: stmp + "/sk" }); } catch { threw = true; }
   ok(threw, "冲突保护：目标已含 dsh.plugin.json 时拒绝覆盖");
   rmSync(stmp, { recursive: true, force: true });
+
+  // ── 6. doctor（体检） ────────────────────────────────────────────────
+  // 用一个「假 nmDir + 假 patch」跑体检，把历史事故固化成断言。
+  const dtmp = join(tmpdir(), "dsh-doctor-test-" + Date.now());
+  const fakeNm = join(dtmp, "node_modules");
+  mkdirSync(fakeNm, { recursive: true });
+  // 装一个「健康」的假插件
+  mkdirSync(join(fakeNm, "pkg-ok", "lib"), { recursive: true });
+  writeFileSync(join(fakeNm, "pkg-ok", "lib/client.js"), "// ok\n");
+  const mkPatch = (name) =>
+    [
+      `- insert:`,
+      `    - id: fake${name}`,
+      `      name: ${name}`,
+      `- id: some-builtin`,
+      `  config:`,
+      `    x: 1`,
+    ].join("\n") + "\n";
+
+  // 6a 健康：包存在且非空 → 不报故障
+  let dr = await doc.runDoctor({ nmDir: fakeNm, patchText: mkPatch("pkg-ok") });
+  ok(!dr.checks.some((c) => c.level === "fail"), "doctor: 包实体健康时无故障");
+
+  // 6b 事故复现①：条目在，但包目录被清空 → FAIL（florr-dashboard 那次）
+  mkdirSync(join(fakeNm, "pkg-emptied"), { recursive: true });
+  dr = await doc.runDoctor({ nmDir: fakeNm, patchText: mkPatch("pkg-emptied") });
+  const emptied = dr.checks.find((c) => c.title === "条目 → 包实体");
+  ok(
+    dr.counts.fail === 1 && emptied.level === "fail",
+    "doctor: 包目录被清空 → FAIL（捕获历史事故）"
+  );
+  ok(emptied.detail.join(" ").includes("空目录"), "doctor: 清空故障指明是空目录");
+
+  // 6c 事故复现②：条目在，包整个没了 → FAIL
+  dr = await doc.runDoctor({ nmDir: fakeNm, patchText: mkPatch("pkg-missing") });
+  ok(
+    dr.counts.fail === 1 && dr.exitCode === 1,
+    "doctor: 条目指向不存在的包 → FAIL 且退出码 1"
+  );
+
+  // 6d 顶层条目（无显式 name）解析不到包时**不判故障**（多为内置/捆绑插件）
+  const topOnly = "- id: some-other-builtin\n  config:\n    y: 2\n";
+  dr = await doc.runDoctor({ nmDir: fakeNm, patchText: topOnly });
+  ok(dr.counts.fail === 0, "doctor: 顶层内置条目缺失不误报为故障");
+
+  // 6e 解析：insert 子条目 / 顶层条目 / disabled / enable 无效键
+  const parsed = doc.parseLoaderEntries(
+    [
+      "- id: obsidian",
+      "  disabled: true",
+      "- id: dsh-context-console",
+      "  enable: true",
+      "- insert:",
+      "    - id: florr-dashboard",
+      "      name: dsh-florr-dashboard",
+    ].join("\n")
+  );
+  ok(parsed.length === 3, "doctor.parseLoaderEntries: 解析出 3 个条目");
+  const flo = parsed.find((e) => e.id === "florr-dashboard");
+  ok(flo.nested && flo.name === "dsh-florr-dashboard", "doctor: insert 子条目取到显式 name");
+  ok(parsed.find((e) => e.id === "obsidian").disabled === true, "doctor: 顶层 disabled 被识别");
+  const ecc = parsed.find((e) => e.id === "dsh-context-console");
+  ok(ecc.disabled === false && ecc.badKeys.includes("enable"), "doctor: enable: 记为无效键但不当作禁用");
+
+  // 6f 回环白名单解析
+  ok(
+    JSON.stringify(doc.parseLoopbackHosts('  browserAllowedLoopback: "a:1, b:2"')) === '["a:1","b:2"]',
+    "doctor.parseLoopbackHosts: 逗号分隔解析正确"
+  );
+  ok(doc.parseLoopbackHosts("# no config").length === 0, "doctor.parseLoopbackHosts: 无配置返回空数组");
+
+  // 6g 渲染回归：字符串 detail 不得被逐字符拆行（曾经把 "4 个…" 渲染成竖排）
+  const fmt = doc.formatDoctor({ checks: [{ level: "ok", title: "标题", detail: ["一句话说明"] }], counts: { ok: 1, warn: 0, fail: 0 } });
+  ok(fmt.split("\n").length <= 4, "doctor.formatDoctor: 长文本不被逐字符拆行");
+  ok(fmt.includes("一句话说明"), "doctor.formatDoctor: detail 完整保留");
+
+  // 6h 无认领的回环 host → WARN（demo-panel 残留那次）
+  dr = await doc.runDoctor({ nmDir: fakeNm, patchText: 'browserAllowedLoopback: "127.0.0.1:9999"\n' });
+  const lb = dr.checks.find((c) => c.title === "回环白名单");
+  ok(lb.level === "warn" && lb.detail.join(" ").includes("127.0.0.1:9999"), "doctor: 无认领的残留 host → WARN");
+
+  // 6i 整体写入不变量：register 打运行时用的是「合并后的完整列表」，
+  //    而不是只写自己的 host —— 后者会把别人的冲掉（曾把面板端口 8787 冲成 8799）。
+  const merged = reg.ensureLoopback('browserAllowedLoopback: "127.0.0.1:8787"\n', ["127.0.0.1:9000"]).text;
+  ok(
+    JSON.stringify(reg.parseLoopbackHosts(merged)) === '["127.0.0.1:8787","127.0.0.1:9000"]',
+    "register: 运行时写入的是合并后的完整列表（不覆盖他人）"
+  );
+  ok(
+    JSON.stringify(reg.removeLoopback(merged, ["127.0.0.1:9000"]).text.match(/8787/) !== null) &&
+      reg.parseLoopbackHosts(reg.removeLoopback(merged, ["127.0.0.1:9000"]).text).length === 1,
+    "unregister: 摘除自己后仍保留他人的 host"
+  );
+
+  rmSync(dtmp, { recursive: true, force: true });
 
   console.log(`\n结果：${pass} passed, ${fail} failed`);
   process.exit(fail ? 1 : 0);

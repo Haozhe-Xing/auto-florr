@@ -9,11 +9,13 @@
 //   dsh unregister <id>                      摘除插件注册（Loader 条目）
 //   dsh new <type> <name> [--dir ...]        脚手架生成新插件（skill/client-plugin/provider/game）
 //   dsh validate                             校验所有已发现插件的清单合规
+//   dsh doctor [--runtime] [--json]          整体一致性体检（只读，装好后排静默故障）
 //
 // 设计要点：
 //   - client-plugin 的注册是**幂等**的：cordis.patch.yml 里若已含同样的 `- insert:` 块就原样跳过。
 //   - 默认行为尽量安全：任何写操作前自动备份 cordis.patch.yml。
 //   - 运行时生效靠 settings.update API（不走它，运行中的 dsh 读不回新白名单）。
+//   - doctor 只读：把「清单→实体→条目→进程」四段逐一对齐，专抓不报错的静默故障。
 
 import { readFileSync, existsSync } from "node:fs";
 import { homedir } from "node:os";
@@ -22,6 +24,7 @@ import { resolve, join } from "node:path";
 import * as cap from "./dsh-capabilities.mjs";
 import * as reg from "./dsh-register-lib.mjs";
 import { scaffold } from "./dsh-scaffold.mjs";
+import { runDoctor, formatDoctor } from "./dsh-doctor.mjs";
 
 const HOME = homedir();
 const argv = process.argv.slice(2);
@@ -173,10 +176,15 @@ async function cmdRegister(dir) {
     console.log(`  已写入 cordis.patch.yml（备份：${bak}）`);
   }
 
-  // 3) 运行时生效（白名单）
-  if (m.ui.loopbackWhitelist?.length) {
-    console.log("  打运行时 settings.update + 自检 probe：");
-    const r = await reg.applyLoopbackRuntime(m.ui.loopbackWhitelist);
+  // 3) 运行时生效：写入 patch 里的**完整**白名单（不是只写本插件的 host）
+  //    因为 browserAllowedLoopback 是整串覆盖语义，只写自己会把别人的冲掉。
+  const wantHosts = reg.parseLoopbackHosts(next);
+  if (wantHosts.length) {
+    console.log(`  打运行时 settings.update（完整白名单）+ 自检 probe：`);
+    const r = await reg.applyLoopbackRuntime(wantHosts);
+    if (!r.results.length) {
+      console.log(`    ! ${r.reason || "未连上运行中的 dsh"}（配置已落盘，重启后生效）`);
+    }
     for (const o of r.results)
       console.log(`    - ${o.host}: ${o.reachable ? "可达 ✓" : "不可达 ✗"} ${o.error || ""}`);
   }
@@ -230,6 +238,27 @@ async function cmdValidate() {
   if (fail) process.exit(1);
 }
 
+/**
+ * 体检：把「清单 → node_modules 实体 → cordis.patch.yml 启用条目 → 运行中进程」
+ * 四段逐一对齐。只读，不改任何文件。
+ * 退出码：有 FAIL 时为 1（可当 CI/脚本断言用）。
+ */
+async function cmdDoctor() {
+  const wantRuntime = flags.has("--runtime");
+  const asJson = flags.has("--json");
+  const result = await runDoctor({ runtime: wantRuntime });
+  if (asJson) {
+    console.log(JSON.stringify(result, null, 2));
+  } else {
+    console.log("dsh 体检（只读）：");
+    console.log(formatDoctor(result));
+    if (!wantRuntime) {
+      console.log("\n提示：加 --runtime 可顺带比对运行中进程的白名单（需 dsh 在跑）。");
+    }
+  }
+  if (result.exitCode) process.exit(result.exitCode);
+}
+
 async function cmdUnregister(id) {
   if (!id) {
     console.error("用法：dsh unregister <id>");
@@ -254,20 +283,30 @@ async function cmdUnregister(id) {
     lbChanged = lb.changed;
   }
   const changed = rm.changed || lbChanged;
-  if (!changed) {
-    console.log("  cordis.patch.yml 里没有该插件的注册块 / 回环白名单（已摘除或本就无）。");
-    return;
-  }
   if (DRY) {
     printPatchDiff(patch, finalText);
     console.log("  [dry-run] 不写文件。");
     return;
   }
-  const bak = reg.backupPatch();
-  reg.writePatch(finalText);
-  console.log(
-    `  已摘除 ${id} 的 Loader 条目${hosts.length ? " + 回环白名单 " + hosts.join(",") : ""}（备份：${bak}）。`
-  );
+  if (changed) {
+    const bak = reg.backupPatch();
+    reg.writePatch(finalText);
+    console.log(
+      `  已摘除 ${id} 的 Loader 条目${hosts.length ? " + 回环白名单 " + hosts.join(",") : ""}（备份：${bak}）。`
+    );
+  } else {
+    console.log("  cordis.patch.yml 里没有该插件的注册块 / 回环白名单（已摘除或本就无）。");
+  }
+
+  // 同步运行态：期望值 = 文件里剩下的**完整**白名单。
+  // 这一步同时回收「文件已清、进程还留着」的残留（demo-panel 那次就是这种半清状态）。
+  const want = reg.parseLoopbackHosts(finalText);
+  const r = await reg.applyLoopbackRuntime(want, { probe: false });
+  if (r.synced) {
+    console.log(`  运行态白名单已同步为：${want.join(", ") || "（空）"}`);
+  } else {
+    console.log(`  ! 运行态未同步：${r.reason}（文件已落盘，重启 dsh 后自动生效）`);
+  }
 }
 
 function dirnameSafe(p) {
@@ -300,6 +339,9 @@ async function main() {
     case "validate":
       await cmdValidate();
       break;
+    case "doctor":
+      await cmdDoctor();
+      break;
     default:
       console.log(`dsh 接口 CLI
   dsh list                                  列出插件 + 能力
@@ -308,7 +350,8 @@ async function main() {
   dsh register <dir> [--dry-run]            注册插件
   dsh unregister <id>                       摘除注册
   dsh new <type> <name> [--dir ...]         脚手架生成新插件（skill/client-plugin/provider/game）
-  dsh validate                              校验所有已发现插件的清单`);
+  dsh validate                              校验所有已发现插件的清单
+  dsh doctor [--runtime] [--json]           整体一致性体检（选项 --runtime 需 dsh 在跑）`);
   }
 }
 

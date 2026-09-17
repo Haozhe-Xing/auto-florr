@@ -201,26 +201,68 @@ function apiCall(base, token, method, payload, timeout = 8) {
   });
 }
 
-/** 把白名单打到运行中的 dsh（settings.update + 自检 probe）。返回可读结果。 */
-export async function applyLoopbackRuntime(hosts) {
+/** 解析 cordis.patch.yml 里的 browserAllowedLoopback 整串 → host 数组。 */
+export function parseLoopbackHosts(text) {
+  const m = text.match(/^[ \t]*browserAllowedLoopback:[ \t]*"?([^"\n]*?)"?[ \t]*$/m);
+  if (!m) return [];
+  return m[1]
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+/**
+ * 把回环白名单**整体**同步到运行中的 dsh。
+ *
+ * ⚠️ 关键语义：`browserAllowedLoopback` 是**一个键存整串**（"a, b"），所以
+ * `settings.update { patch: { browserAllowedLoopback: 单个host } }` 的效果是**整体替换**而非追加。
+ * 早期实现按 host 逐个 update，导致后一个把前一个冲掉——体检当场抓到：
+ * patch 里是 127.0.0.1:8787（面板端口），运行态却变成了测试残留的 127.0.0.1:8799，
+ * 面板因此被侧边栏浏览器静默拦截。故此处一次性写入完整列表。
+ *
+ * @param {string[]} hosts 期望的**完整**白名单（传 [] 表示清空该键）
+ * @param {{probe?:boolean}} opts probe:false 表示只写不探测
+ */
+export async function applyLoopbackRuntime(hosts, opts = {}) {
   const ep = readDshToken();
-  if (!ep) return { ok: false, reason: "没找到运行中的 dsh（看 ~/.dsh/dsh.stdout.log）" };
-  const out = [];
-  for (const host of hosts) {
+  if (!ep) return { ok: false, synced: false, reason: "没找到运行中的 dsh（看 ~/.dsh/dsh.stdout.log）", results: [] };
+  const want = (hosts || []).filter(Boolean);
+  try {
+    await apiCall(ep.base, ep.token, "settings.update", {
+      patch: { browserAllowedLoopback: want.join(", ") },
+    });
+  } catch (e) {
+    return { ok: false, synced: false, reason: String(e?.message || e).split("\n")[0], results: [] };
+  }
+  if (opts.probe === false) return { ok: true, synced: true, results: want.map((host) => ({ host })) };
+  const results = [];
+  for (const host of want) {
     try {
-      const cur = await apiCall(ep.base, ep.token, "settings.get", {});
-      const have = ((cur.value?.value) || {}).browserAllowedLoopback || "";
-      if (!new RegExp(`\\b${escapeRe(host)}\\b`).test(have || "")) {
-        await apiCall(ep.base, ep.token, "settings.update", { patch: { browserAllowedLoopback: host } });
-      }
       const probe = await apiCall(ep.base, ep.token, "browser.probe", { url: `http://${host}/` });
-      const reachable = probe?.ok && probe?.value?.reachable;
-      out.push({ host, reachable: !!reachable, probe });
+      results.push({ host, reachable: !!(probe?.ok && probe?.value?.reachable) });
     } catch (e) {
-      out.push({ host, reachable: false, error: String(e?.message || e) });
+      results.push({ host, reachable: false, error: String(e?.message || e).split("\n")[0] });
     }
   }
-  return { ok: out.every((o) => o.reachable), results: out };
+  return { ok: results.every((o) => o.reachable), synced: true, results };
+}
+
+/**
+ * 只读：读取**运行中** dsh 的当前设置。体检专用——绝不产生副作用。
+ * 失败（没在跑 / 超时）不算致命，返回 ok:false + reason 供上层降级成警告。
+ */
+export async function inspectRuntime(timeout = 5) {
+  const ep = readDshToken();
+  if (!ep) {
+    return { ok: false, reason: "没找到运行中的 dsh（~/.dsh/dsh.stdout.log 无 `dsh web: …?token=…`）" };
+  }
+  try {
+    const cur = await apiCall(ep.base, ep.token, "settings.get", {}, timeout);
+    const settings = cur?.value?.value || cur?.value || {};
+    return { ok: true, base: ep.base, settings };
+  } catch (e) {
+    return { ok: false, base: ep.base, reason: String(e?.message || e).split("\n")[0] };
+  }
 }
 
 // ─────────────────────── 4. 文件写 + 备份 ───────────────────────
