@@ -1,0 +1,15 @@
+{
+  "name": "dsh-interface",
+  "description": "DSH 插件接口工具：能力注册表解析（getCapability）+ 原子注册命令（dsh register）。",
+  "version": "0.1.0",
+  "type": "skill",
+  "provides": ["dsh-capabilities"],
+  "exports": {
+    "dsh-capabilities": "scripts/dsh-capabilities.mjs"
+  },
+  "requires": {
+    "dsh": ">=1.0",
+    "services": [],
+    "peerPlugins": []
+  }
+}
