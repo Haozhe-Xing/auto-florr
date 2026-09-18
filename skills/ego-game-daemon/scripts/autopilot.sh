@@ -19,6 +19,7 @@ set -uo pipefail
 
 SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 RUNS="${HOME}/.workbuddy/ego-game-runs"
+NODE="${NODE:-/Users/claw/.workbuddy/binaries/node/versions/22.22.2-3/bin/node}"
 
 GAME=""
 TOTAL=480          # 总时长（分钟）
@@ -31,11 +32,13 @@ INTERVAL=""
 MODEL=""
 HANG=240           # 日志多久没新内容就判定卡死（秒）
 GUIDES=""          # 每轮开局是否联网查攻略刷新知识库
+DOCTOR="on"        # 每轮结束是否让医生自检自愈（默认开；见下方说明）
 
 usage() {
   cat <<'EOF'
 用法: autopilot.sh <game> [--total 分钟] [--round 分钟] [--loadout on|off]
                           [--talents on|off] [--interval 毫秒] [--model 名] [--hang 秒]
+                          [--doctor on|off]
 
   --total    总时长（分钟，默认 480）。用完就收工。
   --round    单轮时长（分钟，默认 60）。每轮结束会写一份 summary。
@@ -43,6 +46,8 @@ usage() {
   --afk      是否自动解除挂机检测（默认 on；关掉就会被踢下线）
   --hud      是否做 HUD 进度监控——经验条等级进度% + 卡组花瓣（默认 on）
   --hang     日志超过这么久没写入就判定卡死并重起（秒，默认 240）
+  --doctor   每轮结束后让"值班医生"自检：发现退化就会诊自愈、没好就撤回、反复失败就交人。
+             默认 on。想纯手动就 --doctor off。
 
 停止：stop-daemon.sh
 EOF
@@ -60,6 +65,7 @@ while [ $# -gt 0 ]; do
     --model) MODEL="$2"; shift 2 ;;
     --hang) HANG="$2"; shift 2 ;;
     --guides) GUIDES=on; shift ;;
+    --doctor) DOCTOR="$2"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) GAME="$1"; shift ;;
   esac
@@ -124,6 +130,20 @@ while [ "$(date +%s)" -lt "$DEADLINE" ]; do
     [ "$(date +%s)" -ge "$DEADLINE" ] && break
     sleep 15
   done
+
+  [ "$(date +%s)" -ge "$DEADLINE" ] && break
+
+  # 一轮结束（或卡死杀了重起）→ 让值班医生自检一轮。
+  # 它做的事：先给上一味药结账（症状没了就保留、没好就撤回），再对当前日志诊断、必要时下新方。
+  # 一切改动落在覆盖层（overrides.json），源码 games.json 不动，且每种药都有回滚方案 —— 出错也不怕。
+  if [ "$DOCTOR" = "on" ]; then
+    DOCTOR_DIR="${HOME}/.dsh/skills/florr-doctor/scripts"
+    if [ -f "$DOCTOR_DIR/doctor.mjs" ]; then
+      echo "[autopilot] 值班医生自检中…"
+      DOUT=$(bash -c "cd '$DOCTOR_DIR' && '${NODE:-node}' doctor.mjs once --no-images" 2>&1)
+      echo "$DOUT" | grep -E '"phase"|"type"|"effect"|diagnosis' | head -8
+    fi
+  fi
 
   [ "$(date +%s)" -ge "$DEADLINE" ] && break
   echo "[autopilot] 5 秒后起下一轮"

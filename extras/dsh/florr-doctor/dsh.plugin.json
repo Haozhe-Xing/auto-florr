@@ -1,0 +1,15 @@
+{
+  "name": "florr-doctor",
+  "description": "florr.io 挂机的值班医生：每轮自动体检，发现退化就会诊自愈，没好就撤回，反复失败就交人。让 dsh 自己修自己，少等 WorkBuddy 来改代码。",
+  "version": "1.0.0",
+  "type": "skill",
+  "provides": ["doctor", "self-heal"],
+  "exports": {
+    "doctor": "scripts/doctor.mjs#runOnce"
+  },
+  "requires": {
+    "dsh": ">=1.0",
+    "peerPlugins": ["auto-model"],
+    "services": []
+  }
+}
