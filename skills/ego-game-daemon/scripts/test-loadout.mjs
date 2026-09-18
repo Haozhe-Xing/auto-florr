@@ -676,5 +676,29 @@ console.log("[17] 可复用性：稀有度阶梯 / 角色词表 / 色板可被 d
     rarityFromColor([248, 249, 250]) === null);
 }
 
+// ---------------------------------------------------------------------------
+console.log("\n[18] 注册表不变量：卡组槽位数必须与槽位坐标数一致");
+// 为什么专门钉这一条：florr 的卡组是**两排共 10 格**（上排 5 大槽 + 下排 5 小槽），
+// 而 registry 曾经只给了上排 5 个坐标、loadout.slots 也写 5 —— 于是自动配装
+// **只优化半副卡组**，下排 5 格永远没人管，表现就是"装备似乎不是最优解"。
+// 而这个漏洞能躲过整套单测，正是因为没有任何一条约束把这两个数绑在一起。
+// 这条不变量就是那个缺失的约束：以后加槽/减槽必须同时改两处。
+try {
+  const { registry, resolveGame } = await import("../../ego-game-registry/scripts/registry.mjs");
+  const reg = await registry();
+  const { def } = resolveGame(reg, "florr.io");
+  const coords = def?.ui?.loadoutSlots || [];
+  const nSlots = def?.loadout?.slots ?? coords.length;
+  check(`loadout.slots(${nSlots}) === ui.loadoutSlots 坐标数(${coords.length})`, nSlots === coords.length,
+    "两者不一致 → 配装只会管理前 N 格，其余格子无声无息地不被优化");
+  check("florr 卡组是两排共 10 格（上排 5 大槽 + 下排 5 小槽）", coords.length === 10, `实际 ${coords.length}`);
+  const ys = coords.map(([, y]) => y);
+  check("槽位顺序是 row-major（上排 5 个在前、y 更小），与 readDeck 的下标一致",
+    ys.length === 10 && ys.slice(0, 5).every((y) => y < ys[5]) && ys.slice(5).every((y) => y > ys[4]),
+    JSON.stringify(ys));
+} catch (err) {
+  check("能读到注册表里的 florr 定义", false, String(err.message || err));
+}
+
 console.log(`\n${fail === 0 ? "全部通过" : "有失败"}：${pass} passed, ${fail} failed`);
 process.exit(fail === 0 ? 0 : 1);

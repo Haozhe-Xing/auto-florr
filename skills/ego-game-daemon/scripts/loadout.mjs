@@ -601,6 +601,21 @@ export async function autoEquip(page, def, core, opts = {}) {
     const img = tales.decodePng(buf);
     out.scanned = true;
 
+    // 分辨率一致性自查。
+    // 为什么必须有：检测这一步里的判据**全是绝对像素**（花瓣块 38~95px、连通块面积 500~9000、
+    // 邻近 UI 的排除半径 88px、背包面板 minPx 3 万），都按 1910x842 这一档标定。
+    // 历史上截图出现过 955x421 / 1910x842 两种尺寸，换算档位一变这些阈值就整体失效 ——
+    // 表现是"背包明明开了却一格都认不出"或"槽位全认错"，而日志里看不到任何异常。
+    // 这里**只显式报警，不猜着自动缩放**：猜错档位比报错危险得多（会往错格子拖卡，不可回滚）。
+    try {
+      const vpNow = await core.viewport(page);
+      if (vpNow && Math.abs(vpNow.w - img.width) > 2) {
+        out.log.push(`⚠️ 分辨率不一致：截图 ${img.width}x${img.height} vs 视口 ${vpNow.w}x${vpNow.h}`
+          + ` —— 绝对像素阈值（花瓣块尺寸/面积/UI 排除半径/面板 minPx）可能整体失效，坐标换算也可能偏移`);
+        out.resolutionMismatch = { shot: [img.width, img.height], viewport: [vpNow.w, vpNow.h] };
+      }
+    } catch { /* 取不到视口就算了，不能因为这个打断配装 */ }
+
     /**
      * 回读一个卡组槽位的**底色稀有度** —— 用来验证拖拽到底有没有落地。
      *
@@ -710,7 +725,7 @@ export async function autoEquip(page, def, core, opts = {}) {
         const dst = loSlots[p.to];
         const want = p.rarity || null;
         const was = current[p.to]?.rarity || null;
-        let landed = false, chk = null, held = null, beforeRgb = null;
+        let landed = false, chk = null, pressAt = null, beforeRgb = null;
         // 单步快拖（见 core.dragEquipFast 注释）—— 拖拽超时是静默的，所以最多重试 3 次，
         // 每次都回读验证，避免"发了拖动但没落地"被当成成功。
         for (let attempt = 1; attempt <= 3 && !landed; attempt++) {
@@ -723,7 +738,12 @@ export async function autoEquip(page, def, core, opts = {}) {
           // 拖拽时序（holdMs/postMs/pumps…）从注册表取，别写死在代码里 ——
           // 这几个数是 florr 实测出来的，换游戏/换机器都要重新调（见 def.backpack.drag）。
           const dragCfg = def?.backpack?.drag || def?.loadout?.drag || {};
-          held = await core.dragEquipFast(page, src.rel, dst, { pump: dragPump, ...dragCfg });
+          // ⚠️ 返回值**只是按下点坐标**，不是"拿起来了"的判据：dragEquipFast 无论
+          // 成功失败都无条件返回它。曾经写成 `landed = !!held && ...`，于是
+          // `!held` 那条"源拿不起"分支成了**死代码**、永不触发，
+          // 把"没拿起"和"拿起了但没落下"两种完全不同的故障混成一句"没落地"，
+          // 真因就被埋掉了（这是"查不出为什么换不上"的一层）。
+          pressAt = await core.dragEquipFast(page, src.rel, dst, { pump: dragPump, ...dragCfg });
           // 松手后等游戏画完再回读（实测 320ms 偶尔读到"还没重绘"的中间态，450ms 稳）
           await page.waitForTimeout(450);
           out.issued += 1;
@@ -731,18 +751,22 @@ export async function autoEquip(page, def, core, opts = {}) {
           // 真机上拖了 3 次，卡组一个像素都没变，而日志照样写"拖动 …->槽位#1"、
           // applied 照样算 3，上层于是以为换好了。所以拖完必须**回读验证**。
           chk = await readSlotRarity(dst);
-          const changed = beforeRgb && chk.rgb && !sameRgb(beforeRgb, chk.rgb);
-          const rarityOk = want ? (chk.rarity === want || chk.rarity == null) : true;
-          landed = !!held && changed && rarityOk;
+          // 落地判据：**只看目标格底色变没变**（确定性像素信号）。
+          // 为什么不能再用"回读稀有度对不对得上"当判据：卡组槽位显示的是花瓣**本体色**
+          // （玫瑰=红、基本=绿、豌豆=绿），**不是**稀有度色板；拿它去比 want，
+          // 会把一次**真落地**判成失败（换上玫瑰后读出红→被当成 legendary≠unusual 而否决）。
+          // 所以稀有度只写进日志供人看，**不参与裁决**。
+          const changed = !!(beforeRgb && chk.rgb && !sameRgb(beforeRgb, chk.rgb));
+          landed = changed;
           if (landed) {
             out.applied += 1;
             out.log.push(`拖动 背包#${p.from}「${p.name}」-> 槽位#${p.to + 1}（${p.reason}${p.replaced ? `，换下 ${p.replaced}` : ""}）✓ 槽位底色变了 ${hex(beforeRgb)}→${hex(chk.rgb)}${attempt > 1 ? `（第${attempt}次拖拽）` : ""}`);
-          } else if (!held) {
-            out.unverified.push({ from: p.from, to: p.to, name: p.name, want, got: "拿不起", shot: chk.shot, attempt });
-            out.log.push(`拖动 背包#${p.from}「${p.name}」-> 槽位#${p.to + 1}：第${attempt}次「源拿不起」（格子是空的/坐标没压在花瓣上，offset 搜索也找不到）`);
           } else {
-            out.unverified.push({ from: p.from, to: p.to, name: p.name, want, got: chk.rarity, shot: chk.shot, attempt });
-            out.log.push(`拖动 背包#${p.from}「${p.name}」-> 槽位#${p.to + 1}：第${attempt}次「没落地」（期望 ${want || "?"}，回读 ${chk.rarity || "读不出"}，槽位 ${hex(beforeRgb)}→${hex(chk.rgb)}）`);
+            // 这里**刻意不下"是没拿起还是没落下"的结论** —— 只看像素分不出来，
+            // 硬猜会把排查引向错的方向（历史上就是这么把真因埋掉的）。
+            // 按下点记进 unverified，配合 shot 可以离线复盘。
+            out.unverified.push({ from: p.from, to: p.to, name: p.name, want, got: chk.rarity, pressAt, shot: chk.shot, attempt });
+            out.log.push(`拖动 背包#${p.from}「${p.name}」-> 槽位#${p.to + 1}：第${attempt}次「没落地」（目标格底色 ${hex(beforeRgb)}→${hex(chk.rgb)} 未变；回读稀有度 ${chk.rarity || "读不出"}，仅参考）`);
           }
         }
         if (!landed) out.log.push(`  ↳ 槽位#${p.to + 1} 连续 3 次拖拽仍未落地`);

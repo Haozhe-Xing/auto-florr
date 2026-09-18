@@ -180,7 +180,7 @@ $N ~/.workbuddy/skills/ego-ui-locate/scripts/test-locate.mjs      # 104
 $N ~/.workbuddy/skills/ego-ui-locate/scripts/test-targets.mjs     #  41（元素定位 + 点到禁区=定位错误要能自愈）
 $N ~/.workbuddy/skills/ego-game-daemon/scripts/test-knowledge.mjs #  49
 $N ~/.workbuddy/skills/ego-game-daemon/scripts/test-strategy.mjs  #  54
-$N ~/.workbuddy/skills/ego-game-daemon/scripts/test-loadout.mjs   # 142
+$N ~/.workbuddy/skills/ego-game-daemon/scripts/test-loadout.mjs   # 145
 $N ~/.workbuddy/skills/ego-game-daemon/scripts/test-talents.mjs   #  51
 $N ~/.workbuddy/skills/ego-vlm-decide/scripts/test-parse.mjs      #  12
 $N ~/.workbuddy/skills/ego-game-daemon/scripts/test-afk.mjs       #   9（合成+负样本）；带真图参数时 +12
@@ -259,6 +259,38 @@ done
   命中就抛 `blocked` 错误、绝不静默放行。`installUiClickGuard` 在 daemon 启动时按 `def.ui` 装上，
   并 log 一条 `click_guard` 事件——装了几个、叫什么，一眼可见；一个都装不上会明说"本轮无护栏"。
   换游戏想要"绝不触碰"的 UI，在 `def.ui.<分组>` 里把名字取进禁区名单即可（shop/退出类自动识别）。
+- **配装（换卡）的真实故障链 —— 三层，每层都是"不报错但没用"**。玩家原话：**"装备似乎不是最优解"**。
+  排查结论按重要性排：**决策没错，错在"只管理了一半卡组"和"两个判据在说假话"**。
+  - **① 卡组是两排共 10 格，注册表只标了 5 格**（上排 5 大槽）→ 自动配装**只优化半副卡组**，
+    下排 5 格永远没人管。这是"装备不是最优解"的**结构性原因**。
+    `monitor.mjs` 的 `readDeck` 早就写着"读卡组**两排共 10 个槽位**"、`hud_deck` 的 `vector`
+    也是 10 段 —— **同一个项目里 HUD 说 10、配装说 5，这个自相矛盾摆了几天没人发现。**
+    下排几何直接取 `DECK_ROWS[1]`（y=795.5 / x0=841 / pitch=56.75，基准 1910×842），
+    并用定向拖拽实测确认下排**同样接受拖拽装备**（底色 `#88d870→#5048c8`）。
+    现在 `ui.loadoutSlots` 10 个、`loadout.slots=10`，顺序必须是 row-major（上排 0-4 → 下排 5-9）
+    以对齐 `readDeck` 的下标。**改一个必须同步改另一个** —— `test-loadout.mjs` 的
+    `[18] 注册表不变量` 就是为此加的（`loadout.slots === ui.loadoutSlots.length`）。
+    这条不变量当初缺失，是全套单测都绿却照样漏掉这个 bug 的原因。
+  - **② `dragEquipFast` 的返回值不是"拿起来了"的判据**：它无论成功失败都**无条件**返回按下坐标，
+    所以 `landed = !!held && ...` 里的 `!!held` 恒为真，`!held` 那条"源拿不起"分支是**死代码**。
+    后果是把"没拿起"和"拿起了但没落下"两种完全不同的故障混成一句"没落地"，真因被埋掉 ——
+    这正是"查不出为什么换不上"的一层。现在按下点记进 `unverified[].pressAt` 供离线复盘，
+    **不硬猜是哪一环失败**（只看像素分不出来，硬猜会把排查引向错方向）。
+  - **③ 别拿"回读稀有度对不对得上"当落地判据**：卡组槽位显示的是花瓣**本体色**
+    （玫瑰=红、基本=绿），**不是**稀有度色板 —— 拿它比 `want` 会把一次**真落地判成失败**
+    （换上玫瑰后读出红 → 被当成 legendary ≠ unusual 而否决）。现在**只看"目标格底色变没变"**，
+    稀有度只写进日志不参与裁决。
+  - **④ 顺手钉住的实测事实**（下次别再走一遍）：
+    - **单步移动是必须的**：单步 3/3 落地，分步 12 步（每步 `waitForTimeout(16)`）0/1 落地。
+    - **pump 不是越慢越好**：`core.shot` 中位仅 **84ms**，2 个 pump≈170ms，
+      按下→松开≈960ms，距游戏 ~1.5s 的拿起超时还有 ~540ms 余量。**别再加 pumps/holdMs**。
+    - **"落点坐标偏低 72px"是错的**：把 registry 坐标画到真截图上抠图标质心，实测只差 **3~5px**。
+      注释已改正 —— 错的说法留在代码里会一直把排查带偏。
+  - **⑤ 分辨率换档会静默毁掉一切绝对像素判据**：花瓣块 38~95px、连通块面积 500~9000、
+    UI 排除半径 88px、背包面板 minPx 3 万 —— 全按 1910×842 标定。
+    截图出现过 955×421 / 1910×842 两档，换档这些数就整体失效。
+    现在 `autoEquip` 里加了**显式报警**（截图尺寸 ≠ 视口尺寸就写进 log），
+    **刻意不自动缩放**：猜错档位比报错危险（会往错格子拖卡，不可回滚）。
 
 ## 接一个新应用（别的游戏 / auto model 的其他场景）
 
@@ -280,8 +312,15 @@ florr 专属的规则（稀有度叫法、花瓣名、格子底色、拖拽时�
   "panel":  { "color": [...], "tol": ..., "box": [...] }   // 判断"面板开了没"
 },
 "ui": { "loadoutSlots": [[...], ...] },                    // 上场槽位（没有就现找）
-"loadout": { "slots": 5 }
+"loadout": { "slots": 5 }                                  // ⚠️ 必须等于 loadoutSlots 的条数！
 ```
+
+> **⚠️ 这两个数必须相等，而且很容易只标一半。** florr.io 就踩了这个坑：卡组是**两排共 10 格**
+> （上排 5 大槽 + 下排 5 小槽），`ui.loadoutSlots` 却只给了上排 5 个、`slots` 也写 5 ——
+> 于是自动配装**只优化半副卡组**，下排那 5 格永远没人管，表现就是很含糊的**"装备似乎不是最优解"**。
+> 更糟的是 HUD 那边（`monitor.mjs` 的 `readDeck`）一直按 10 格读、`hud_deck` 的 vector 也是 10 段，
+> **同一个项目里两个模块自相矛盾却没被发现**。所以：新应用一定要先把"总共几格"数清楚再填，
+> 并且改一处必须同步改另一处 —— `test-loadout.mjs` 里有条不变量专门盯这个。
 
 **开背包的点**按 `backpack.openAt` → `ui.actionBar` 里名字像背包的项
 （`bag` / `backpack` / `inventory` / `背包` / `物品栏`，大小写不敏感）→ 都没有才交给模型。

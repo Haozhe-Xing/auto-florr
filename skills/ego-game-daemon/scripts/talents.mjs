@@ -732,10 +732,13 @@ export function detectPetalSlots(img, def) {
   };
   // 要扫哪些 UI 分组也**可配**（默认这几个是 florr 的；新游戏一般至少要有 loadoutSlots）
   (PD.uiGroups || ["actionBar", "topRow", "settingsTabs", "loadoutSlots"]).forEach(pushUiGroup);
-  // 半径取宽一点：底部卡组那一排**本身就该排掉**（它们不是背包里的花瓣），
-  // 而"注册表标的 UI 坐标"和"该元素实际占据的中心"之间可能差几十像素
-  // （实测差了 72px —— 槽位图案中心比 loadoutSlots 标称坐标低了整整 72px），
-  // 卡得太紧就会放过它，被当成花瓣拿去当拖拽起点。
+  // 半径取宽一点：底部卡组那一排（现在两排都算了）**本身就该排掉**（它们不是背包里的花瓣），
+  // 而"注册表标的 UI 坐标"和"该元素实际占据的中心"之间可能差几十像素。
+  // 【已证伪的旧说法】这里原来写着"实测差了 72px —— 槽位图案中心比 loadoutSlots 标称坐标低了
+  // 整整 72px"。2026-09-18 用像素校验重测（把 registry 坐标画到 1910x842 真截图上，
+  // 再用"亮且低饱和"抠出图标团块求质心）：实测图标中心 (795,720)(874,718)(955,719)(1034,719)
+  // vs registry (795,723)(875,723)(955,723)(1034,723) —— **只差 3~5px**，72px 那个数站不住，
+  // 极可能是当时把另一档分辨率的数记混了。所以这个半径只是**保险**，不是必需的补偿。
   const UI_GUARD = PD.uiGuard ?? 88;
   const nearUi = (cx, cy) => uiPts.some(([ux, uy]) => Math.abs(cx - ux) < UI_GUARD && Math.abs(cy - uy) < UI_GUARD);
 
