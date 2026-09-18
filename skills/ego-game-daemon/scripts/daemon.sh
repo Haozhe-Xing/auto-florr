@@ -23,6 +23,10 @@ KEY="${LOCAL_API_KEY:-}"
 INTERVAL=1200
 LOADING_WAIT=""
 LOADING_RESTART_AFTER=""
+LOADING_FIRST_RELOAD=""
+RELOAD_BACKOFF=""
+RELOAD_BACKOFF_MAX=""
+RELOAD_WAIT_TICK=""
 TALENTS="on"
 TALENT_EVERY=""
 LOADOUT="off"
@@ -44,6 +48,10 @@ while [ $# -gt 0 ]; do
     --interval) INTERVAL="$2"; shift 2 ;;
     --loading-wait) LOADING_WAIT="$2"; shift 2 ;;
     --loading-restart-after) LOADING_RESTART_AFTER="$2"; shift 2 ;;
+    --loading-first-reload) LOADING_FIRST_RELOAD="$2"; shift 2 ;;
+    --reload-backoff) RELOAD_BACKOFF="$2"; shift 2 ;;
+    --reload-backoff-max) RELOAD_BACKOFF_MAX="$2"; shift 2 ;;
+    --reload-wait-tick) RELOAD_WAIT_TICK="$2"; shift 2 ;;
     --talents) TALENTS="$2"; shift 2 ;;
     --talent-every) TALENT_EVERY="$2"; shift 2 ;;
     --talent-idle) TALENT_IDLE="$2"; shift 2 ;;
@@ -58,6 +66,8 @@ while [ $# -gt 0 ]; do
     -h|--help)
       echo "usage: daemon.sh <game> [--minutes M] [--steps N] [--model M] [--provider P] [--api URL]"
       echo "                  [--interval MS] [--loading-wait MS] [--loading-restart-after N]"
+      echo "                  [--loading-first-reload MS] [--reload-backoff MS] [--reload-backoff-max MS]"
+      echo "                  [--reload-wait-tick MS]"
       echo "                  [--talents on|off] [--talent-every MS] [--talent-idle MS]"
       echo "                  [--talent-busy MS] [--talent-busy-cap N]"
       echo "                  [--loadout on|off] [--loadout-every MS] [--force]"
@@ -142,6 +152,15 @@ console.log(JSON.stringify(await runDaemon({
   intervalMs: ${INTERVAL},
   loadingWaitMs: ${LOADING_WAIT:-0},
   loadingRestartAfter: ${LOADING_RESTART_AFTER:-0},
+  // ⚠️ 整页重载的限流闸门（见 daemon.mjs / reload-gate.mjs）。全部 0 = 用代码里的默认：
+  //    首次耐心 12×45s≈9 分钟；之后 5→10→20→40→60 分钟退避封顶；被拦下时每 3 分钟回来看一眼。
+  //    为什么要有它：服务端三个节点全忙时页面会一直"连接中"，猛刷页面解决不了任何问题，
+  //    只会把日志刷满 restart、把真原因埋掉（实测一夜 35 次刷新、进局 0 次）。
+  //    同理这四个键也必须在这里透传，否则 shell 的 0 会把 daemon.mjs 的默认值整个盖掉。
+  loadingFirstReloadMs: ${LOADING_FIRST_RELOAD:-0},
+  reloadBackoffMs: ${RELOAD_BACKOFF:-0},
+  reloadBackoffMaxMs: ${RELOAD_BACKOFF_MAX:-0},
+  reloadWaitTickMs: ${RELOAD_WAIT_TICK:-0},
   // 主线程探活超时（ms）。0/缺省 = 用 daemon.mjs 的默认 3000。
   // 页面卡死时截图照常能拍、画面看着也正常，但 evaluate 不返回 —— 这个值就是判它的。
   hungProbeMs: ${HUNG_PROBE_MS:-0},

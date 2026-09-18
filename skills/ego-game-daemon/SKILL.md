@@ -132,7 +132,11 @@ daemon 照样跑到 `time_cap`，只是每轮都白干。`diag.sh` 把这些挑�
 | `--provider P` | providers.json 的 default | 换网关 |
 | `--interval MS` | 1200 | 每步间隔 |
 | `--loading-wait MS` | registry 的 `timing.connectMs` | 每次看到 loading 等多久 |
-| `--loading-restart-after N` | 12 | 连续 N 次 loading 才整套重来 |
+| `--loading-restart-after N` | 12 | 连续 N 次 loading 才**攒够耐心**去申请重来（不再等于"立刻刷"） |
+| `--loading-first-reload MS` | `restart-after × loading-wait`（≈9 分钟） | 显式指定这个耐心门槛 |
+| `--reload-backoff MS` | 300000 | 整页重来的首次退避间隔（之后翻倍） |
+| `--reload-backoff-max MS` | 3600000 | 退避封顶（默认每小时最多刷一次） |
+| `--reload-wait-tick MS` | 180000 | 被退避拦下时每次最多等多久再回来看一眼 |
 | `--talents on\|off` | on | 是否定期自动分配天赋点 |
 | `--talent-every MS` | 60000 | 常规检查间隔（1 分钟） |
 | `--talent-idle MS` | 180000 | 确认 0 点且之后没升级时的拉长间隔（3 分钟，避免空转开面板） |
@@ -182,7 +186,7 @@ $N ~/.workbuddy/skills/ego-vlm-decide/scripts/test-parse.mjs      #  12
 $N ~/.workbuddy/skills/ego-game-daemon/scripts/test-afk.mjs       #   9（合成+负样本）；带真图参数时 +12
 $N ~/.workbuddy/skills/ego-game-daemon/scripts/test-afk-live.mjs <真面板.png>  #   8（端到端，假 page）
 $N ~/.workbuddy/skills/ego-game-daemon/scripts/test-monitor.mjs   #  52（HUD：经验条比例 + 卡组变化 + 认卡标注/外接框 + 稀有度归属 + 死亡页检测）
-$N ~/.workbuddy/skills/ego-game-daemon/scripts/test-daemon.mjs    #  23（stats 迁移 + 挂死自愈接线）
+$N ~/.workbuddy/skills/ego-game-daemon/scripts/test-daemon.mjs    #  72（stats 迁移 + 挂死自愈接线 + 重载闸门单测/一夜模拟/接线）
 ```
 
 ⚠️ **要真截图的测试必须用 `assets/` 里钉死的基准图，不能 `pick()` 最新一张。**
@@ -224,8 +228,25 @@ done
   就记进 `inertClicks`，后续只记 `click_skipped` 不再点击。
   florr.io 的教程「继续」按钮（39×19px）实测**点正中心也无反应**，
   不拉黑的话模型会把一半步数耗在它身上。这类浮层通常只是挡视线，**忽略它反而能正常游玩**。
-- **不轻易整页刷新**。菜单里优先只点一下"开始"；连续 4 次无效才重来。
-  频繁刷新会形成重启风暴，把一次正常的等待打成永久失败。
+- **不轻易整页刷新 —— 而且刷新次数由一道"闸门"统一限流**（`scripts/reload-gate.mjs`）。
+  菜单里优先只点一下"开始"；连续 4 次无效才考虑重来。频繁刷新会形成重启风暴，
+  把一次正常的等待打成永久失败。玩家原话：**"三个服务器都繁忙（只能等待），不用反复刷新"**。
+  - 三条"整页重来"路径（loading 超时 / 死亡页点不中复活 / 菜单点不中开始）**全部**收进
+    `reloadIfAllowed()` 这一个出口，共用一只退避时钟。别再往任何地方直接写 `page.reload()`。
+  - **先攒耐心再谈刷新**：「连接中」只代表服务端繁忙，不代表页面坏了。
+    耐心门槛 `loadingFirstReloadMs` 默认 `loadingRestartAfter × loadingWaitMs`（12 × 45s ≈ 9 分钟），
+    攒够之前只 `waitForTimeout` + 重新判读画面，**绝不刷新**。
+  - **过了门槛也要过闸门**：首次放行，之后 `5→10→20→40→60…` 分钟指数退避并封顶
+    （`reloadBackoffMs` / `reloadBackoffMaxMs`）。被拦下时发 `reload_throttled`，
+    按 `reloadWaitTickMs`（默认 3 分钟）睡一觉再回来"看一眼"——退避期间**保持观察**，
+    所以服务端一恢复就能立刻接住，而不是瞎等到退避结束。
+  - **回到对局就归零**（`reloadGate.reset()`，发 `reload_gate_reset`）：
+    昨晚的繁忙不该连累今早一次偶发掉线的恢复速度。
+  - **只有"页面主线程冻死"不走这道闸门**：那是 `probeAlive` 3 秒判出来的另一种病
+    （截图正常但 `page.evaluate` 不返回），页面不会自己好转，越早重载越好，
+    它有自己的退避（30s→15min）。服务端繁忙时页面是**活的**，根本不会走到那条路。
+  - 实测代价（12 小时全忙、进局 0 次）：老逻辑刷 **77** 次 → 新逻辑 **15** 次，
+    且每小时最多 1 次；而"第一次刷新"仍然及时（攒够耐心即放行）。
 - **找按钮不靠模型的绝对坐标**（实测它能偏 500px+），走 `ego-ui-locate` 那条链：
   注册表实测值当**提示** → 像素在它附近校正；没有提示就**逐级二分**（"在中线哪一侧"，
   实测很稳）→ 像素精确定位；验证过的位置写进 `ui-cache.json`，越玩越准。
@@ -632,7 +653,19 @@ node ~/.workbuddy/skills/ego-game-daemon/scripts/test-strategy.mjs   # 45 项，
    新连接会**永远卡在「连接中……」**，看起来完全像服务端故障。
    实测：清掉多余标签后**秒连**。`start` 事件里的 `hygieneClosed` / `hygieneKept` 可核对。
 2. 确认页面本身能打开、canvas 有尺寸。
-3. 最后才考虑调大 `--loading-wait`。
+3. **查证书链是否完整**（2026-09-17 实测确认的根因，全程看起来一模一样）。
+   游戏节点（`*.s.m28n.net`，一共三个）只发了**叶子证书**、没带中间证书时：
+   Chromium 判 `ERR_CERT_AUTHORITY_INVALID` → WebSocket 立刻 `1006` → 页面永远停在「连接中……」。
+   诡异之处在于**命令行全都正常**：`curl` / `openssl s_client` 走系统 AIA 把中间证书补齐了，
+   所以"能 ping 通、能 curl 到、就是进不去"。核验办法是看链长：
+   ```bash
+   curl -sSv --noproxy '*' https://s.m28n.net 2>&1 | grep -i "subject\|issuer\|SSL certificate"
+   ```
+   实测三个节点链长都是 1（正常应为 2+）。**这是服务端问题，客户端修不了** ——
+   不要为此反复重载页面（重载只会重新看到同一张错误页）。
+   正确做法就是 player 说的：**等**。守护进程会自动接住恢复（`probeAlive` 仍判"页面是活的"，
+   所以走的是 `loading` 那条"攒耐心 + 闸门退避"的路，一小时最多刷一次）。
+4. 最后才考虑调大 `--loading-wait`。
 
 ## 挂机检测（AFK Check）—— 不解除就等于没挂
 

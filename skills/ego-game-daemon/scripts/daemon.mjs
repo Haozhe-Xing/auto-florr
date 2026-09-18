@@ -21,6 +21,7 @@ const vlm = await import(`${SKILLS_ROOT}/ego-vlm-decide/scripts/decide.mjs`);
 const uiLoc = await import(`${SKILLS_ROOT}/ego-ui-locate/scripts/targets.mjs`);
 const afk = await import(`${SCRIPTS_DIR}/afk.mjs`);
 const mon = await import(`${SCRIPTS_DIR}/monitor.mjs`);
+const { ReloadGate, loadingKickoffMs } = await import(`${SCRIPTS_DIR}/reload-gate.mjs`);
 
 const fs = await import("node:fs/promises");
 
@@ -79,6 +80,23 @@ export async function runDaemon(cfg) {
   const loadingWaitMs = cfg.loadingWaitMs || def.timing?.connectMs || 25000;
   const afterStartMs = cfg.afterStartMs || def.timing?.afterStartMs || 20000;
   const loadingRestartAfter = cfg.loadingRestartAfter || 12; // 12 × 25s ≈ 5 分钟耐心
+
+  // ---- 整页重载的限流闸门（实现见 reload-gate.mjs）----
+  // 「连接中」是**等**，不是**错**。服务端繁忙/不可达时反复刷新既解决不了问题，又让日志
+  // 失去信噪比（一夜实测：7 轮刷了 35 次页面、进局 0 次，真正的原因被满屏 restart 淹没）。
+  // 所以所有"整页重来"统一收口到这道闸：首次放行，其后 5→10→20→40→60 分钟退避封顶。
+  // 探活（probeAlive）单独负责"页面真卡死"，那条路不靠计时器。
+  // 用 `> 0` 而不是 `??`：daemon.sh 会把这些键一并透传，shell 侧缺省是 0，0 表示"没配"。
+  const loadingFirstReloadMs =
+    Number(cfg.loadingFirstReloadMs) > 0
+      ? Number(cfg.loadingFirstReloadMs)
+      : loadingKickoffMs({ loadingRestartAfter, loadingWaitMs });
+  const reloadGate = new ReloadGate({
+    firstDelayMs: Number(cfg.reloadBackoffMs) > 0 ? Number(cfg.reloadBackoffMs) : 300000,
+    maxDelayMs: Number(cfg.reloadBackoffMaxMs) > 0 ? Number(cfg.reloadBackoffMaxMs) : 3600000,
+  });
+  // 被闸门拦下时每次最多等这么久再回来"看一眼"（否则退避到 60 分钟时中间完全失明）
+  const reloadWaitTickMs = Number(cfg.reloadWaitTickMs) > 0 ? Number(cfg.reloadWaitTickMs) : 180000;
 
   // 主线程探活超时。比 loadingRestartAfter 那条路快两个数量级：3s 就能判出"页面挂了"，
   // 而等模型连判 12 次 loading 要 ~5 分钟。
@@ -181,6 +199,7 @@ export async function runDaemon(cfg) {
   let deadStreak = 0;
   let loadingStreak = 0;
   let dismissStreak = 0;
+  let loadingSince = 0;                   // 本轮「连接中」从何时开始（0 = 不在 loading）；用来攒"耐心"
   let hungStreak = 0;                     // 连续"主线程挂死"次数；连着重载也救不回来时按它退避
   const dismissCap = cfg.dismissCap || 8; // 同一个浮层最多点 8 次，防死循环
   const inertClicks = [];                 // 试过、确认点不动的浮层坐标（跨轮持久化，见下方预置）
@@ -311,10 +330,42 @@ export async function runDaemon(cfg) {
     }
   };
 
+  /**
+   * 受闸门管制的整页重载。**所有**"整页重来"都必须走这里，不要再直接调 page.reload()。
+   *
+   * 返回 true = 真的重载了（可以接着 replayEntry）；false = 被退避拦下，本步只等了一会儿。
+   * 被拦下时按 reloadWaitTickMs 睡一觉，调用方 continue 即可 —— 等价于"耐心等下一次窗口"。
+   */
+  const reloadIfAllowed = async (why, i) => {
+    const gate = reloadGate.check();
+    if (!gate.allowed) {
+      const tick = Math.min(gate.waitMs, reloadWaitTickMs);
+      await emit({
+        event: "reload_throttled", i, why,
+        nextReloadInMs: gate.waitMs, tick,
+        reloads: reloadGate.used, lastDelayMs: reloadGate.lastDelayMs,
+      });
+      await page.waitForTimeout(tick);
+      return false;
+    }
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await page.waitForTimeout(def.loadMs || 15000);
+    const delay = reloadGate.recordUse();
+    restarts += 1;
+    run.restarts += 1;
+    await emit({
+      event: "reload", i, why,
+      reloads: reloadGate.used, nextReloadInMs: delay,
+    });
+    return true;
+  };
+
   await emit({
     event: "start", game: key, spaceId: task.spaceId, reused,
     model: cfg.provider.model, steps: cfg.steps, maxMs: cfg.maxMs,
     loadingWaitMs, afterStartMs, loadingRestartAfter, hungProbeMs,
+    loadingFirstReloadMs, reloadWaitTickMs,
+    reloadBackoffMs: reloadGate.firstDelayMs, reloadBackoffMaxMs: reloadGate.maxDelayMs,
     hygieneClosed: hygiene?.closedSpaces || [], hygieneKept: hygiene?.kept || [],
   });
 
@@ -641,6 +692,10 @@ export async function runDaemon(cfg) {
         await page.waitForTimeout(backoffMs);
       }
       await emit({ event: "page_hung", i, streak: hungStreak, probeMs: hungProbeMs });
+      // ⚠️ 这一处**故意不走 reloadGate**：它治的是"页面 JS 冻死"（evaluate 3 秒不返回），
+      //    与"服务端繁忙、一直连接中"是两种病。冻死时页面不会再自己好起来，越早重载越好，
+      //    而且这里本来就有自己的退避（30s→1min→2min…上限 15min，见上面 hungStreak）。
+      //    反过来说：三个节点繁忙时页面是**活的**（probeAlive 通过），根本不会走到这里。
       await page.reload({ waitUntil: "domcontentloaded" });
       await page.waitForTimeout(def.loadMs || 15000);
       await replayEntry("page_hung_replay", i);
@@ -750,6 +805,11 @@ export async function runDaemon(cfg) {
       lifeStartLevel = null;
       lastLevelUpAt = lifeStartAt;
       inLife = true;
+      // 真的回到对局 = 服务端这一轮是好的，退避时钟从头开始。
+      // 这样"曾经繁忙过一晚上"不会连累一次偶发掉线的恢复速度：
+      // 下次再卡住时，第一刷仍是"攒够耐心就刷"，而不是接着昨晚的 60 分钟慢慢磨。
+      const usedReloads = reloadGate.reset();
+      if (usedReloads > 0) await emit({ event: "reload_gate_reset", i, usedReloads });
       await emit({ event: "life_start", i, reason: "回到对局，这条命开始计时" });
     }
 
@@ -832,24 +892,34 @@ export async function runDaemon(cfg) {
       }
 
       loadingStreak += 1;
-      await emit({ event: "loading", i, streak: loadingStreak, note: action.note });
-      if (loadingStreak >= loadingRestartAfter) {
-        await page.reload({ waitUntil: "domcontentloaded" });
-        await page.waitForTimeout(def.loadMs || 15000);
+      if (!loadingSince) loadingSince = Date.now();
+      const loadingMs = Date.now() - loadingSince;
+      await emit({
+        event: "loading", i, streak: loadingStreak, note: action.note,
+        loadingMs, reloads: reloadGate.used,
+      });
+
+      // 「连接中」只是**等**，不是**错**。先攒够耐心（loadingFirstReloadMs）再考虑整页重来；
+      // 耐心够不上的时候一律只等，绝不刷新 —— 这正是"服务端繁忙时静候"的那条路。
+      if (loadingMs < loadingFirstReloadMs) {
+        await page.waitForTimeout(loadingWaitMs);
+        continue;
+      }
+      // 耐心够了才走闸门：能不能刷由退避决定，被拦下就只等一会儿再回来（见 reloadIfAllowed）。
+      // 注意 loadingSince **不重置**：这样第一次刷新之后的节奏完全由退避决定，
+      // 不会"退避 5 分钟 + 再重新攒 9 分钟耐心"两笔叠加。
+      if (await reloadIfAllowed("loading_timeout", i)) {
         await replayEntry("loading_restart", i);
-        restarts += 1;
-        run.restarts += 1;
         loadingStreak = 0;
         dismissStreak = 0;
         await know.recordRestart(key, { screen: "loading", reason: "loading_timeout", runId });
         await emit({ event: "restart", i, screen: "loading_timeout", restarts });
-      } else {
-        await page.waitForTimeout(loadingWaitMs);
       }
       continue;
     }
     loadingStreak = 0;
     dismissStreak = 0;
+    loadingSince = 0;
 
     // ---- dead：点绿色「继续」复活。**千万别整页刷新** —— 刷新会丢掉这局攒的花瓣/等级 ----
     if (action.screen === "dead") {
@@ -895,29 +965,40 @@ export async function runDaemon(cfg) {
       } catch (err) {
         respawnWhy = String(err.message || err);
       }
-      if (!respawn || deadStreak >= 4) {
-        await page.reload({ waitUntil: "domcontentloaded" });
-        await page.waitForTimeout(def.loadMs || 15000);
+      // 想整页重来只有两种理由：① 复活点根本没定位到；② 连点 4 次都点不中。
+      // 但**能不能重来由闸门说了算** —— 服务端繁忙时（三个节点都在发半截证书）重来一次
+      // 只是把"连接中"原样再走一遍，白白丢掉这局攒的花瓣/等级。
+      const wantRestart = !respawn || deadStreak >= 4;
+      const didRestart = wantRestart ? await reloadIfAllowed("dead_restart", i) : false;
+
+      if (didRestart) {
         await replayEntry("dead_restart", i);
-        restarts += 1;
-        run.restarts += 1;
+        // restarts / run.restarts 由 reloadIfAllowed 统一记账（真刷了才加），这里不要再加一遍
         deadStreak = 0;
         // 这里**不**给 lifeStartAt 赋值：整页重开后还要走 loading/menu，
         // 真要过好几分钟才回到对局。统一由"判出 ingame"那一步起算。
         await know.recordRestart(key, { screen: "dead", reason: "dead", runId });
         await emit({ event: "restart", i, screen: "dead", restarts, respawn, source, why: respawnWhy });
-      } else {
+      } else if (respawn) {
+        // 闸门不放行 → 退回点击。原来 deadStreak>=4 的含义是"点了 4 次都没中"，
+        // 既然不许刷新，就把这个计数器归零，让点击这条路继续走下去：
+        // 点一次的代价只有 20 秒，比空等一轮退避（默认 5 分钟起）划算得多，也没有副作用。
+        if (deadStreak >= 4) deadStreak = 0;
         const [dx, dy] = await core.at(page, respawn[0], respawn[1]);
         await page.mouse.click(dx, dy, { label: "复活" });
         cursorAt = [respawn[0], respawn[1]];
         await page.waitForTimeout(afterStartMs);
         await emit({ event: "dead_respawn", i, at: respawn, source, streak: deadStreak, why: respawnWhy });
         run.respawns += 1;
-        // 这里**不**给 lifeStartAt 赋值（原来在这里赋值，是配装跑不起来的元凶之一）：
-        // 真机实测点了绿色「继续」之后，画面连着 4 步都被判成 menu，要再等 2 分多钟
-        // 才真的回到对局。若在这里起算，配装"刚复活 90 秒内"的窗口会被这段等待吃光，
-        // 等真正回到对局时早就超时了。统一由下面"判出 ingame"那一步起算。
+      } else {
+        // 既没定位到复活点、闸门又不放行 → 什么都不做，静候下一轮重新判读画面。
+        // （reloadIfAllowed 被拦下时已经等过一个 tick，所以这里不会变成死循环空转。）
+        await emit({ event: "dead_wait", i, streak: deadStreak, note: "重载在退避中，静候下一轮再试" });
       }
+      // ⚠️ 这段"整页重来/点击复活"的代码里**不要**给 lifeStartAt 赋值。
+      //    原来是配装跑不起来的元凶之一：真机实测点了绿色「继续」之后，画面连着 4 步
+      //    都被判成 menu，要再等 2 分多钟才真的回到对局。若在这里起算，配装"刚复活
+      //    90 秒内"的窗口会被这段等待吃光。统一由下面"判出 ingame"那一步起算。
       continue;
     }
     deadStreak = 0;
@@ -943,21 +1024,27 @@ export async function runDaemon(cfg) {
         source = "fallback";
       }
 
-      if (!startAt || menuStreak >= 4) {
-        await page.reload({ waitUntil: "domcontentloaded" });
-        await page.waitForTimeout(def.loadMs || 15000);
+      const wantRestart = !startAt || menuStreak >= 4;
+      const didRestart = wantRestart ? await reloadIfAllowed("menu_restart", i) : false;
+
+      if (didRestart) {
         await replayEntry("menu_restart", i);
-        restarts += 1;
-        run.restarts += 1;
+        // restarts / run.restarts 由 reloadIfAllowed 统一记账（真刷了才加），这里不要再加一遍
         menuStreak = 0;
         await know.recordRestart(key, { screen: "menu", reason: "menu", runId });
         await emit({ event: "restart", i, screen: action.screen, restarts, startAt, source });
-      } else {
+      } else if (startAt) {
+        // 闸门不放行 → 宁可再点一次「开始」，也别空等。menuStreak>=4 的语义是
+        // "点了 4 次都没进去"，既然不许刷新就把它归零，让点击继续试。
+        if (menuStreak >= 4) menuStreak = 0;
         const [x, y] = await core.at(page, startAt[0], startAt[1]);
         await page.mouse.click(x, y, { label: "点击开始" });
         cursorAt = [startAt[0], startAt[1]];
         await page.waitForTimeout(afterStartMs);
         await emit({ event: "menu_click", i, at: startAt, source, streak: menuStreak });
+      } else {
+        // 连「开始」按钮都没定位到、闸门又不放行 → 静候下一轮（loading 出不来时就是这种情况）
+        await emit({ event: "menu_wait", i, streak: menuStreak, note: "重载在退避中，静候下一轮再试" });
       }
       continue;
     }
