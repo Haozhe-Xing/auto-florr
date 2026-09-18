@@ -239,5 +239,22 @@ console.log("\n== 天赋流程抛异常时的退避 ==");
   check("20 分钟内的失败次数从 40 次降到个位数", oldCount === 40 && n <= 10, `老 ${oldCount} → 新 ${n}`);
 }
 
+// ---------------------------------------------------------------- 面板判据的"翻面"事故
+// 这条是源码级断言（那段代码要真页面才跑得起来，离线测不了行为）。
+// 事故：`def.talents.panel` 的绝对像素判据在两种分辨率下会**翻面** ——
+//   真天赋面板 955×421  → 红像素 37674 < 50000 → 判"没开"（假阴性）
+//   成就面板   1910×842 → 红像素 65338 ≥ 50000 → 判"已开"（假阳性）
+// 于是"长按节点之后"的那次像素复检必然说"面板意外关闭"→ break → 天赋点一个都花不出去。
+console.log("\n== 面板判据不可靠时不许当判据 ==");
+{
+  const { readFileSync } = await import("node:fs");
+  const src = readFileSync(new URL("./talents.mjs", import.meta.url), "utf8");
+  check("像素判据说「没开」时**不再 break**（改由点数读取裁决）",
+    !/if\s*\(\s*!openNow\.open\s*\)\s*\{\s*out\.reason\s*=\s*"面板意外关闭，收手";\s*break;/.test(src));
+  check("保留了 openNow 的提示（排障时能看到判据说了什么）", /像素判据说面板已关闭/.test(src));
+  check("紧接着仍有点数读取（那才是真判据）", /if\s*\(next == null\)\s*\{\s*out\.reason\s*=\s*"读不到天赋点，收手";\s*break;/.test(src));
+  check("注释里记着翻面的实测数字（37674 / 65338），别被后人删掉", /37674/.test(src) && /65338/.test(src));
+}
+
 console.log(`\n${fail === 0 ? "全部通过" : "有失败"}：${pass} passed, ${fail} failed`);
 process.exit(fail === 0 ? 0 : 1);

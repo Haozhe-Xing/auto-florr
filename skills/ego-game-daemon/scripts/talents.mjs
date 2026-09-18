@@ -246,8 +246,20 @@ export async function allocateTalents(page, def, core, opts = {}) {
 
       g = await grab(page, core, key, "talent-after");
       img = g.img;
+      // 面板还在不在：**只当"省一次调用"的提前优化，绝不当判据。**
+      // 为什么不能当判据（2026-09-18 实测数字）：`def.talents.panel` 是**绝对像素**判据
+      //   · 真天赋面板 955×421  → 红像素 37674  < 阈值 50000  → 被判"没开"（假阴性！）
+      //   · 成就面板   1910×842 → 红像素 65338  ≥ 阈值 50000  → 被判"已开"（假阳性）
+      // 而且同一台机器上并存两种截图分辨率（DPR 1 的 955×421 与 DPR 2 的 1910×842），
+      // 绝对像素阈值在两种分辨率下会直接翻面 —— `panel.box` / `minPx` 是这份注册表里
+      // **唯一**与分辨率相关的数据，其余坐标都是 0..1 的比例。
+      // 真判据是**紧接着那次点数读取**：面板真关了必然读不到 → 下一行已经处理了。
+      // 原来这里直接 `break`，后果是"面板明明开着、节点也找到了，却在长按之后被判成
+      // 意外关闭" → **天赋点一个都花不出去**（整轮 allocated:0 的直接原因之一）。
       const openNow = await panelOpen(vlm, provider, img, def, "talentNodes", { b64: g.b64, pixelOnly: first.how === "color" });
-      if (!openNow.open) { out.reason = "面板意外关闭，收手"; break; }
+      if (!openNow.open) {
+        out.log.push(`提示：像素判据说面板已关闭（${openNow.how}${openNow.n != null ? `，n=${openNow.n}` : ""}）—— 该判据已知不可靠，以点数读取为准`);
+      }
 
       let next = await readTalentPoints(vlm, provider, img, T.pointsBox, { locateBox: askPointsBox });
       if (next == null) { out.reason = "读不到天赋点，收手"; break; }
