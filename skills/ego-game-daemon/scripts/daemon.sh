@@ -216,7 +216,10 @@ echo "$LOG" > "$RUNS/daemon.log.path"
 echo "已启动后台自动游玩"
 echo "  game    = $GAME"
 echo "  model   = ${MODEL:-<providers.json 默认>}   上限 ${MINUTES} 分钟 / ${STEPS} 步"
-echo "  loading = 每次等待 ${LOADING_WAIT:-<registry timing>}ms，连续 ${LOADING_RESTART_AFTER:-12} 次才重来"
+echo "  loading = 每次等待 ${LOADING_WAIT:-<registry timing>}ms；连续 ${LOADING_RESTART_AFTER:-12} 次只代表「攒够耐心去申请重来」，不等于立刻刷"
+if [ -n "${LOADING_FIRST_RELOAD}${RELOAD_BACKOFF}${RELOAD_BACKOFF_MAX}${RELOAD_WAIT_TICK}" ]; then
+  echo "  重载闸门 = 耐心 ${LOADING_FIRST_RELOAD:-<auto=restart-after×loading-wait>}ms / 退避 ${RELOAD_BACKOFF:-300000}ms→${RELOAD_BACKOFF_MAX:-3600000}ms / 回看间隔 ${RELOAD_WAIT_TICK:-180000}ms"
+fi
 echo "  talents = ${TALENTS}（常规 ${TALENT_EVERY:-60000}ms / 有存货未花完 ${TALENT_BUSY:-30000}ms / 确认 0 点 ${TALENT_IDLE:-180000}ms）"
 echo "  loadout = ${LOADOUT}（每 ${LOADOUT_EVERY:-600000}ms 检查一次是否换装；合成始终归你）"
 echo "  afk     = ${AFK}（挂机检测：弹面板时自动把圆球拖进圆环）"
