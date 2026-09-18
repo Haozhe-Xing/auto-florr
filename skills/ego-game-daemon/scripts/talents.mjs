@@ -310,6 +310,18 @@ export async function allocateTalents(page, def, core, opts = {}) {
     }
   }
 
+  // ── 自愈：判成"面板已打开"，但既读不到点数、又没看到任何可点节点 ──
+  // 真面板一定有点数框 + 若干绿节点，所以"两样都没有"时，"开对了"几乎肯定不成立。
+  // 真机踩到（2026-09-18）：`ui-cache.json` 把「天赋按钮」学成了「成就」奖杯
+  // （坐标 0.0455,0.038 == ui.topRow.成就），点开的是**成就面板**；成就面板也是红色，
+  // 于是 `panelOpen` 的红像素判据被骗过（`how:"pixel"`），一路走到"关闭天赋"时又点到
+  // 「商店」被禁区拦下 → 每 30 秒 `talents_fail` 一次，吃掉 42% 的步数。
+  // 这里记一次 miss，连着两次就把那条缓存丢掉，下一轮改用注册表提示/模型重找。
+  if (out.opened && out.allocated === 0 && (out.nodesSeen || 0) === 0 && points == null) {
+    out.log.push("⚠ 判成已打开，但既读不到点数、也没看到任何节点 → 判定为「点错了按钮」，记一次 miss");
+    await reportMiss(ctx, "talentButton");
+  }
+
   await closePanel(page, def, core, { ctx, vlm, provider, which: "talents", label: "关闭天赋" });
   // 把**还剩几点**回给调用方：这是 daemon 决定"多久之后再来一次"的唯一依据。
   //   剩 >0  = 这次没花完（多半是撞到已分配节点中途停手）→ 该尽快再试；
@@ -330,6 +342,27 @@ export async function allocateTalents(page, def, core, opts = {}) {
  * @param opts.maxScan 最多读几格（模型圈区域时用）
  * @param opts.ctx     复用外部 context（共享缓存）；不传就自己建一个
  */
+/**
+ * 天赋流程**整段抛异常**时的退避（纯函数，有单测）。
+ *
+ * 和 `planTalentRetry` 是**两件事**，别混：
+ *   · `planTalentRetry` 管的是"面板开对了、但点数没花完"——那时该**更快**再试（30 秒档）；
+ *   · 这里管的是"流程本身挂了"（例如缓存被污染，点到了禁区被判定位错误）——
+ *     再试也没有用，必须**退避**。
+ *
+ * 真机踩到（2026-09-18）：缓存把「天赋按钮」学成「成就」奖杯后，这里每 30 秒撞一次、
+ * 一轮撞了 56 次，吃掉整轮 **42%** 的步数而毫无产出。指数退避 → 60s/120s/180s 封顶。
+ *
+ * @param streak 连续失败次数（从 1 开始）
+ * @param busyMs 第一次退避（默认 30 秒）
+ * @param idleMs 封顶值（默认 3 分钟；同时也是"确认 0 点"的那档，量级与之对齐）
+ */
+export function talentFailBackoffMs(streak, { busyMs = 30000, idleMs = 180000 } = {}) {
+  const n = Math.max(1, Math.floor(Number(streak) || 1));
+  const cap = Math.max(Number(busyMs) || 0, Number(idleMs) || 0);
+  return Math.min((Number(busyMs) || 0) * 2 ** (n - 1), cap);
+}
+
 /** "背包/物品栏"这一类按钮在注册表里可能的叫法（小写比较）。 */
 const BAG_KEYS = new Set([
   "bag", "bags", "backpack", "inventory", "items", "item", "equip", "equipment",
@@ -809,7 +842,12 @@ export async function closePanel(page, def, core, opts = {}) {
   }
   const r = await clickTarget(page, core, { ...ctx, img, b64 }, "closePanel", { hint, label: opts.label || "关闭面板" });
   await page.waitForTimeout(opts.waitMs ?? 650);
-  return { ok: r.clicked === true, source: r.source, at: r.at, why: r.why };
+  // 没关掉（含"点到禁区被判为定位错误"）→ 记一次 miss。
+  // 缓存是**自证**的：`snapToElement` 只验"那儿有没有元素"，不验"是不是对的元素"，
+  // 所以一条错缓存会一直被当成命中用下去（真机：closePanel 被学成了「商店」，
+  // 313 次命中 0 次未命中）。没关掉就是最直接的反证，让它能自愈。
+  if (r.clicked !== true) await reportMiss(ctx, "closePanel").catch(() => {});
+  return { ok: r.clicked === true, source: r.source, at: r.at, why: r.why, blocked: r.blocked === true };
 }
 
 /** 关掉背包面板（readBackpack 的搭档）。 */

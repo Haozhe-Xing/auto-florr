@@ -177,11 +177,11 @@ N=~/.workbuddy/binaries/node/versions/22.22.2-3/bin/node
 $N ~/.workbuddy/skills/ego-browser-core/scripts/test-core.mjs      #  58（步骤执行器 + 挂死探测 + STEP_TYPES 不漂移）
 $N ~/.workbuddy/skills/ego-game-registry/scripts/test-registry.mjs #  44（games.json 数据校验 + 入口韧性护栏 + 挂死自愈端到端）
 $N ~/.workbuddy/skills/ego-ui-locate/scripts/test-locate.mjs      # 104
-$N ~/.workbuddy/skills/ego-ui-locate/scripts/test-targets.mjs     #  33
+$N ~/.workbuddy/skills/ego-ui-locate/scripts/test-targets.mjs     #  41（元素定位 + 点到禁区=定位错误要能自愈）
 $N ~/.workbuddy/skills/ego-game-daemon/scripts/test-knowledge.mjs #  49
 $N ~/.workbuddy/skills/ego-game-daemon/scripts/test-strategy.mjs  #  54
 $N ~/.workbuddy/skills/ego-game-daemon/scripts/test-loadout.mjs   # 142
-$N ~/.workbuddy/skills/ego-game-daemon/scripts/test-talents.mjs   #  45
+$N ~/.workbuddy/skills/ego-game-daemon/scripts/test-talents.mjs   #  51
 $N ~/.workbuddy/skills/ego-vlm-decide/scripts/test-parse.mjs      #  12
 $N ~/.workbuddy/skills/ego-game-daemon/scripts/test-afk.mjs       #   9（合成+负样本）；带真图参数时 +12
 $N ~/.workbuddy/skills/ego-game-daemon/scripts/test-afk-live.mjs <真面板.png>  #   8（端到端，假 page）
@@ -402,36 +402,51 @@ daemon 默认**每 1 分钟**轮询一次 `talents`（`--talents off` 可关，`
 
 天赋点是白给的永久属性（实测花朵生命值 232 → 302），不花掉就是浪费。
 
-### ⚠️ 未修复：天赋分配在实际运行中 100% 失败（2026-09-18 实测，尚未定位到可信根因）
+### 天赋分配曾经 100% 失败：根因是"缓存自证"，已修（2026-09-18）
 
-**现象**（两轮独立复现，一轮 7 分钟、一轮刚开局就中）：
-- `talentsAllocated: 0`；每轮 `talents_fail` 约每 30 秒一条（走的正是上面的 `busy` 短档），
-  一轮 5 条 —— **`talentBusyCap=3` 的熔断没有兜住**，5 > 3 说明这种失败没被计进熔断计数。
-- 每条错误都是同一句：
-  ```
-  禁止点击（禁止点「topRow.商店」（玩家指定不许碰））：0.1314,0.038 —— 关闭天赋
-  ```
-  即失败点在**"关闭天赋"这一步**：定位层把 `closePanel` 解析到了 `ui.topRow.商店` 的坐标
-  （`0.1314, 0.038`），于是被点击禁区拦下。**护栏本身是对的**（玩家明令不许点商店），
-  但结果是天赋流程直接卡死。
-- **关键证据**（日志目录里存了逐步截图）：代码认为"天赋面板已打开"的那一刻，
-  截图上开着的其实是**成就面板**（红色、`已完成 15/133`）。
-  `def.talents.panel` 的判据是"`box [100,180,740,820]` 内红色像素 ≥ 50000"，
-  而成就面板同样是红色、落在这个框里 → **判据被冒充了**。
-  于是"面板根本没开"却一路走到"关面板"，后面所有动作都是瞎点。
+**现象**：`talentsAllocated: 0`，一轮 35 分钟里 `talents_fail` **56 次**（每 30 秒一次），
+吃掉整轮 **42%** 的步数、零产出。错误全是同一句：
+```
+禁止点击（禁止点「topRow.商店」（玩家指定不许碰））：0.1314,0.038 —— 关闭天赋
+```
 
-**为什么没有当场改**：这需要一张**真的天赋面板**截图来重新标定判据 ——
-盲改就会重复"证书链那次"的错误（拿一个看起来像根因的东西当结论，第二天被自己推翻）。
+**根因（一条链，四环相扣，每一环都让下一环更隐蔽）**：
+1. **缓存被学错了**。`ui-cache.json` 里：
+   - `florr.io.talentButton` = `0.0455,0.038` —— 恰好是 **`ui.topRow.成就`**（奖杯）
+   - `florr.io.closePanel` = `0.1314,0.038` —— 恰好是 **`ui.topRow.商店`**
+   所以「打开天赋」点开的是**成就面板**，「关闭天赋」去点**商店**被护栏拦下。
+2. **缓存是自证的**。`locate()` 的缓存路径走 `snapToElement`，它只验"那个位置附近
+   **有没有**元素"，不验"**是不是对的**元素"。奖杯图标是真元素 → 每次都"校正成功" →
+   `source:"cache"` → 一直是命中。**329 次命中 / 0 次未命中。**
+3. **自愈机制被第 2 条掐死了**。`recordHit` 会把 `misses` 归零，而一次"用缓存 → 点下去
+   → 失败"的回合里，`locate` 先记 hit、调用方紧接着记 miss，于是 `misses` **永远停在 1**、
+   永远到不了 `recordMiss` 的阈值 2。**一条错缓存会永远被当成命中用下去。**
+4. **失败还带连锁反应**。`closePanel` 点到禁区是**抛异常**的，异常打断了整个
+   `allocateTalents`，于是 daemon 既拿不到 `r.opened` 去重新排期，也留在 30 秒的
+   "busy 补刀"档上 → 每 30 秒再来一次，循环放大。
 
-**三个候选修法**（按性价比，需要先补证据再动手）：
-1. **收紧"面板已打开"判据**：红色不够。加上天赋面板的独有特征
-   （例如节点绿饼的数量/尺寸，或标题栏位置），或者显式识别并**排除成就面板**。
-   —— 这是真根因所在的那一层。
-2. **`closePanel` 不该在禁区上硬着陆**：解析出的坐标命中点击禁区时，
-   应当换一个候选（退回注册表里已知安全的 `def.<which>.closeAt`，或换一种关闭方式），
-   而不是记一条 `talents_fail` 就退出。这条不需要标定，**风险最低**。
-3. **把 `talents_fail` 计入熔断**：同类失败连续 N 次就该退回常规间隔，
-   否则每 30 秒开一次面板、每次都失败，等于把人钉在原地白挨打。
+**四处修法（都在对应位置写了注释，附真机数字）**：
+
+| 位置 | 改动 |
+|---|---|
+| `ego-ui-locate/scripts/locate.mjs` `persist()` | `source:"cache"` **不再**记 hit —— 用旧知识不是学到新知识。这条让"连着两次失败就丢掉"**第一次真正生效** |
+| `ego-ui-locate/scripts/targets.mjs` `clickTarget`/`holdTarget` | 点到禁区 → `reportMiss` + **返回 `blocked:true` 而不抛异常**。禁区坐标表是人工实测的、可信；它说这是「商店」，那手里这个「天赋按钮」的位置就肯定是错的 → 这是**定位错误**，不是"点错"。一处定位错误不该打挂整条业务流程。（非 `blocked` 的真异常照旧抛） |
+| `talents.mjs` `allocateTalents` 收尾 | 判成"面板已打开"、但**既读不到点数又没看到任何节点** → 真面板不可能两样都没有 → `reportMiss(talentButton)` 让它自愈 |
+| `talents.mjs` `closePanel` + `daemon.mjs` | 关闭失败也记 miss；`talents_fail` 按 `talentFailBackoffMs`（纯函数，30s→60s→120s→180s 封顶）退避，不再把计时器留在 30 秒快档 |
+
+**数据侧**：清掉那两条被污染的缓存条目（备份在 `ui-cache.json.bak-*`）。
+「天赋按钮」的真实位置由注册表的 `talents.openAt = [0.0215, 0.8658]` 当提示、
+定位层重新校正 —— 不再走缓存。
+
+**教训（比这个 bug 本身更值钱）**：
+> "缓存命中率 100%" 不是好消息，是**警报**。一个会学习的位置缓存，如果它的"命中"
+> 只验"那儿有东西"、而"未命中"又会被自己的命中清零，那它**永远学不错、也永远改不对**。
+> 学习型系统一定要有一条**独立于自身**的证伪通道（这里就是：调用方的实际结果 = miss）。
+
+**仍未解决**：`def.talents.panel` 的"红像素 ≥5 万"判据会被**成就面板**骗过
+（成就面板同样是红色、同样落在 `box [100,180,740,820]` 里）—— 上面第 3 条修法只是让
+"被骗过之后能自己纠正"，并没有让判据本身变准。真要收紧，需要一张**真·天赋面板**截图来标定
+（例如加上"节点绿饼的数量"或标题栏特征）。别在没截图的情况下盲改。
 
 **计时器只在"面板真的打开了"时才重新排期**。实测第一轮很容易撞在"刚进对局、画面还没稳定"的时候
 （有一次挂在 ms=10s 点 [X] 面板没起来），这属于瞬时问题；计时器**在尝试之前**就先推到短档 ——
@@ -466,7 +481,8 @@ daemon 默认**每 1 分钟**轮询一次 `talents`（`--talents off` 可关，`
 就是为了能脱离浏览器做单元测试 —— 这是整套逻辑里唯一会对外界造成破坏的一环，判错就弄丢玩家天赋。
 
 ```bash
-node ~/.workbuddy/skills/ego-game-daemon/scripts/test-talents.mjs   # 20 项，纯 Node，不用浏览器
+node ~/.workbuddy/skills/ego-game-daemon/scripts/test-talents.mjs   # 51 项，纯 Node，不用浏览器
+node ~/.workbuddy/skills/ego-ui-locate/scripts/test-targets.mjs     # 41 项（点到禁区 = 定位错误 → 记 miss 自愈、不抛异常）
 ```
 
 读点数靠 VLM，而且**必须先把那一小块裁出来放大 4 倍再问**：

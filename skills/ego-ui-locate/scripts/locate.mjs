@@ -874,8 +874,17 @@ export async function persist(cache, target, res, cachePath) {
   if (!res?.ok || !target?.cacheKey) return res;
   // `source:"model"` 是"连像素都没锁上、只能拿模型的绝对坐标顶着"的**未验证猜测** ——
   // 把它写进缓存等于把脏位置当成"学到的东西"，下次还会优先在它附近找。
-  // 其余来源（cache/pixel/hint/zoom）要么是实测值、要么经过像素确认，才值得记。
-  if (res.source !== "model") recordHit(cache, target.cacheKey, res);
+  // 其余来源（pixel/hint/zoom）要么是实测值、要么经过像素确认，才值得记。
+  //
+  // ⚠️ `source:"cache"` 也**不算**"学到了新东西"，所以不记 hit。两个理由：
+  //  ① 语义上它是"用了旧知识"，不是"学到新知识"，拿它涨 hits 只会让日志骗人；
+  //  ② **它会让"学错了能自己忘掉"这条机制彻底失效**。`recordHit` 会把 misses 清零，
+  //     而一次"用缓存 → 点下去 → 失败"的完整回合里，locate 先记 hit、调用方紧接着记 miss，
+  //     于是 misses 永远停在 1、永远到不了 2 —— 一条错缓存会**永远**被当成命中用下去。
+  //     真机证据：florr.io「天赋按钮」被学成「成就」奖杯后，329 次命中 / **0 次未命中**，
+  //     靠 `reportMiss` 自愈的路是死的（2026-09-18 定位到）。
+  //     不在这儿记 hit 之后，"连着两次失败就丢掉"才真的能发生。
+  if (res.source !== "model" && res.source !== "cache") recordHit(cache, target.cacheKey, res);
   const p = cachePath || target.cachePath;
   if (p) await writeCache(cache, p);
   return res;

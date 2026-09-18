@@ -9,7 +9,7 @@
 
 import zlib from "node:zlib";
 import { decodePng, findBlobs, pickTiles, countColor } from "../../ego-browser-core/scripts/pixels.mjs";
-import { judgeTalentPress, bagOpenCoord, noClickZones, installUiClickGuard, planTalentRetry } from "./talents.mjs";
+import { judgeTalentPress, bagOpenCoord, noClickZones, installUiClickGuard, planTalentRetry, talentFailBackoffMs } from "./talents.mjs";
 import * as core from "../../ego-browser-core/scripts/core.mjs";
 
 // ---------------------------------------------------------------- 迷你 PNG 编码器
@@ -216,6 +216,27 @@ console.log("[9] 天赋排期：有货快补、无货躺平、连击熔断");
   // ⑥ 读不到点数（null）→ 常规，不误伤
   const f = planTalentRetry({ opened: true, points: null }, CFG);
   check("⑥ 读不到点数 → 常规", f.waitMs === 60000, JSON.stringify(f));
+}
+
+// ---------------------------------------------------------------- 流程挂了要退避
+// 与 planTalentRetry 是两件事：那个管"面板开对了但没花完"（该更快再试），
+// 这个管"流程本身挂了"（再试没用，必须退避）。
+// 真机事故（2026-09-18）：缓存把「天赋按钮」学成「成就」奖杯，于是每 30 秒撞一次、
+// 一轮 56 次 `talents_fail`，吃掉整轮 42% 的步数而毫无产出。
+console.log("\n== 天赋流程抛异常时的退避 ==");
+{
+  const CFG2 = { busyMs: 30000, idleMs: 180000 };
+  const seq = [1, 2, 3, 4, 5, 6, 7].map((n) => talentFailBackoffMs(n, CFG2));
+  check("指数退避 30s → 60s → 120s → 180s 封顶", JSON.stringify(seq) === JSON.stringify([30000, 60000, 120000, 180000, 180000, 180000, 180000]), JSON.stringify(seq));
+  check("第一次失败不再留在 30 秒快档（这是 42% 浪费的直接来源）", talentFailBackoffMs(1, CFG2) >= 30000);
+  check("封顶不会超过 idleMs", seq.every((v) => v <= CFG2.idleMs));
+  check("脏入参（0/负数/NaN）按第 1 次算，不会返回 0", talentFailBackoffMs(0, CFG2) === 30000 && talentFailBackoffMs(NaN, CFG2) === 30000);
+  check("idleMs 比 busyMs 小也不会倒挂", talentFailBackoffMs(9, { busyMs: 30000, idleMs: 1000 }) === 30000);
+  // 退避一轮 20 分钟能撞几次 vs 老逻辑：直接算出"浪费量级"
+  const oldCount = Math.floor(20 * 60 / 30);          // 老逻辑：20 分钟内每 30 秒一次
+  let t = 0, n = 0;
+  while (t < 20 * 60) { t += talentFailBackoffMs(++n, CFG2) / 1000; }
+  check("20 分钟内的失败次数从 40 次降到个位数", oldCount === 40 && n <= 10, `老 ${oldCount} → 新 ${n}`);
 }
 
 console.log(`\n${fail === 0 ? "全部通过" : "有失败"}：${pass} passed, ${fail} failed`);

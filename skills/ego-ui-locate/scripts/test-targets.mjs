@@ -6,7 +6,7 @@
 // 跑法：node test-targets.mjs   （纯 Node，不需要浏览器）
 
 import {
-  VOCAB, KINDS, hintOf, resolveTarget, describeTarget, makeContext, reportMiss, correctPoint, findOn, clickTarget,
+  VOCAB, KINDS, hintOf, resolveTarget, describeTarget, makeContext, reportMiss, correctPoint, findOn, clickTarget, holdTarget,
 } from "./targets.mjs";
 import { cacheGet, normBox } from "./locate.mjs";
 
@@ -175,6 +175,48 @@ check("把模型偏掉的点拉回元素中心",
   JSON.stringify({ at: cp.at, why: cp.why }));
 const cpBad = correctPoint(makeImg(200, 200), [0.5, 0.5]);
 check("校不动就原样保留（不判失败，因为本来就在用低精度坐标）", cpBad.ok === false && cpBad.at[0] === 0.5);
+
+// ---------------------------------------------------------------- 6. 点到禁区 = 定位错了
+// 真机事故（2026-09-18）：ui-cache.json 把 florr.io 的「天赋按钮」学成了「成就」奖杯
+// （0.0455,0.038 == ui.topRow.成就）、把「关闭面板」学成了「商店」（0.1314,0.038）。
+// 于是点开的是成就面板、关面板时被禁区拦下抛异常 → 每 30 秒失败一次，吃掉整轮 42% 的步数。
+// 关键点：**缓存是自证的**（snapToElement 只验"那儿有没有元素"，不验"是不是对的元素"），
+// 所以一条错缓存会一直被当成命中用下去（那条缓存 329 命中 / 0 未命中）。
+// 修法：点到禁区 = 手里这个位置是错的 → 记 miss 让它自愈，且**不抛异常**打断调用方。
+console.log("[6] 点到禁区（blocked）：记 miss 自愈，且不打断调用方");
+{
+  const blockedCore = {
+    clickAt: async () => { const e = new Error("禁止点击（禁止点「topRow.商店」）：0.1314,0.038 —— 关闭天赋"); e.blocked = true; throw e; },
+    holdAt: async () => { const e = new Error("禁止点击（禁止点「topRow.商店」）：0.1314,0.038 —— 长按节点"); e.blocked = true; throw e; },
+  };
+  const ctxB = { ...ctx, cache: makeContext({ def: unknownGame, key: "new.io" }).cache };
+  await findOn(null, core, ctxB, "backpackButton");            // 先让它学到一条
+  const ck = "new.io.backpackButton";
+  check("先有一条缓存（复现「越学越错」的前提）", cacheGet(ctxB.cache, ck) !== null);
+
+  const pageB = mkPage();
+  let threw = null;
+  let res = null;
+  try { res = await clickTarget(pageB, blockedCore, ctxB, "backpackButton"); } catch (e) { threw = e; }
+  check("点到禁区**不抛异常**（一处定位错误不该打挂整条业务流程）", threw === null, String(threw));
+  check("返回 blocked:true 且 clicked:false（调用方按「没点到」处理）",
+    res && res.blocked === true && res.clicked === false && /定位错误/.test(res.why || ""), JSON.stringify(res && res.why));
+  check("一个鼠标动作都没发出去（禁区确实是硬边界）", pageB.log.length === 0, JSON.stringify(pageB.log));
+  check("记了一次 miss，但一次还没丢（可能只是这一刻画面特殊）", cacheGet(ctxB.cache, ck) !== null);
+  await clickTarget(pageB, blockedCore, ctxB, "backpackButton");
+  check("连着两次点到禁区 → 那条错缓存被丢掉（**这就是自愈**）", cacheGet(ctxB.cache, ck) === null);
+
+  // 不是 blocked 的错误（真异常）必须原样抛上去，别被这条兜底吞掉
+  const boomCore = { clickAt: async () => { throw new Error("页面已关闭"); }, holdAt: async () => {} };
+  let threw2 = null;
+  try { await clickTarget(pageB, boomCore, ctxB, "backpackButton"); } catch (e) { threw2 = e; }
+  check("非 blocked 的错误照旧抛（兜底只兜禁区，不吞真异常）",
+    threw2 !== null && /页面已关闭/.test(String(threw2.message)), String(threw2));
+
+  let threw3 = null;
+  try { await holdTarget(pageB, blockedCore, ctxB, "backpackButton", 500); } catch (e) { threw3 = e; }
+  check("长按（holdTarget）同样不抛、且记 miss", threw3 === null, String(threw3));
+}
 
 console.log(`\n${fail === 0 ? "全部通过" : "有失败"}：${pass} passed, ${fail} failed`);
 process.exit(fail === 0 ? 0 : 1);

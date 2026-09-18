@@ -232,20 +232,50 @@ export async function findOn(page, core, ctx, kind, extra = {}) {
 /**
  * 找到并点一下。找不到（ok:false）**什么也不做**，并如实上报 ——
  * 绝不在没找到的时候"随便点一个位置"，那是把点空的风险换成了点错的风险。
+ *
+ * **点到禁区**（`core.clickAt` 抛 `blocked`）不算"点错"，算**定位错了**：
+ * 守卫的坐标表是人工实测的、可信；既然它说这个位置是「商店」，那我们手里这个
+ * 「天赋按钮」的位置就肯定是错的。所以这时要做两件事，而不是把异常往上抛：
+ *   ① `reportMiss` 记一笔 —— 连着两次就把这条缓存丢掉，**让错误能自愈**；
+ *   ② 返回 `blocked:true` 而不是抛 —— 一处定位错误不该把整条业务流程（比如天赋分配）
+ *      打挂，调用方按"没点到"处理即可。
+ *
+ * 真机踩到：`ui-cache.json` 里 `talentButton` 被学成了「成就」奖杯、
+ * `closePanel` 被学成了「商店」，而缓存路径是**自证**的（`snapToElement` 只验
+ * "那儿有没有元素"，不验"是不是对的元素"），于是 329 次命中、0 次未命中，
+ * 越学越错；再加上抛异常打断了调用方，最后变成每 30 秒失败一次、吃掉 42% 的步数。
  */
 export async function clickTarget(page, core, ctx, kind, extra = {}) {
   const res = await findOn(page, core, ctx, kind, extra);
   if (!res.ok || !res.at) return { ...res, clicked: false };
-  const px = await core.clickAt(page, res.at[0], res.at[1], extra.label || `点击 ${kind}`);
-  return { ...res, clicked: true, px };
+  try {
+    const px = await core.clickAt(page, res.at[0], res.at[1], extra.label || `点击 ${kind}`);
+    return { ...res, clicked: true, px };
+  } catch (err) {
+    if (!err?.blocked) throw err;
+    await reportMiss(ctx, kind).catch(() => {});
+    return {
+      ...res, clicked: false, blocked: true,
+      why: `${err.message}；判定为定位错误（不是点错），已记一次 miss 让缓存自愈`,
+    };
+  }
 }
 
-/** 找到并长按（天赋节点那种"按住才生效"的）。 */
+/** 找到并长按（天赋节点那种"按住才生效"的）。blocked 的处理同 clickTarget。 */
 export async function holdTarget(page, core, ctx, kind, ms, extra = {}) {
   const res = await findOn(page, core, ctx, kind, extra);
   if (!res.ok || !res.at) return { ...res, held: false };
-  const px = await core.holdAt(page, res.at[0], res.at[1], ms, extra.label || `长按 ${kind}`);
-  return { ...res, held: true, px };
+  try {
+    const px = await core.holdAt(page, res.at[0], res.at[1], ms, extra.label || `长按 ${kind}`);
+    return { ...res, held: true, px };
+  } catch (err) {
+    if (!err?.blocked) throw err;
+    await reportMiss(ctx, kind).catch(() => {});
+    return {
+      ...res, held: false, blocked: true,
+      why: `${err.message}；判定为定位错误（不是按错），已记一次 miss 让缓存自愈`,
+    };
+  }
 }
 
 /**

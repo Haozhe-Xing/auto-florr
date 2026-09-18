@@ -142,6 +142,10 @@ export async function runDaemon(cfg) {
   // 另需知道"上次确认 0 点之后有没有升过级" —— 复用下面已有的 lastLevelUpAt
   // （本条命没升级时它是 null），避免重复声明。
   let talentBusyStreak = 0;
+  // "天赋流程整段抛异常"的连击数。和 talentBusyStreak 是**两件事**：
+  // busy 是"面板开对了但没花完"，这个是"流程本身挂了"（例如点到禁区被判定位错误）。
+  // 后者必须退避，否则会每 30 秒撞一次、把整轮步数烧光（真机踩过：56 次 / 一轮）。
+  let talentFailStreak = 0;
   let lastTalentZeroAt = 0;   // 上一次**确认**背包里 0 天赋点的时刻
 
   // ---- 知识体系：自己的实战经验 + 外部攻略 ----
@@ -1106,12 +1110,27 @@ export async function runDaemon(cfg) {
         }
         if (r.attempted) {
           talentsTotal += r.allocated;
+          talentFailStreak = 0;                 // 这次没抛异常 = 流程本身是通的
           await emit({ event: "talents", i, ...r });
           await flushStats(false);
           if (r.allocated > 0) continue;
         }
       } catch (err) {
-        await emit({ event: "talents_fail", i, error: String(err.message || err) });
+        // 抛异常 = 整段流程被打断，这时**绝不能**把计时器留在 30 秒的"busy 补刀"档上：
+        // 那是为"还剩点数没花完、值得马上再试"准备的，而抛异常恰恰说明"再试也没用"。
+        // 真机踩到（2026-09-18）：缓存把「天赋按钮」学成了「成就」奖杯，于是每 30 秒
+        // 失败一次、连续 56 次，吃掉整轮 42% 的步数，而每一分钱都没有产出。
+        // 所以按失败次数指数退避，封顶 talentIdleMs（3 分钟）—— 仍然会自己好起来，
+        // 但不会再把整轮的步数烧在一件确定做不成的事上。
+        talentFailStreak += 1;
+        const failBackoffMs = talents.talentFailBackoffMs(talentFailStreak, {
+          busyMs: talentBusyMs, idleMs: talentIdleMs,
+        });
+        lastTalentAt = Date.now() - talentEveryMs + failBackoffMs;
+        await emit({
+          event: "talents_fail", i, error: String(err.message || err),
+          failStreak: talentFailStreak, retryInMs: failBackoffMs,
+        });
       }
     }
 
