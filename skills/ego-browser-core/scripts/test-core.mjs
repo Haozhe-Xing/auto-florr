@@ -55,6 +55,26 @@ function makeEnv({ evaluateHangs = false, evaluateFails = false, hangFirstN = 0 
   return { page, calls, store };
 }
 
+/**
+ * 造一张合成帧（RGB8，和 pixels.decodePng 的返回结构一致），用来喂纯几何函数。
+ * `draw(fill, set)` 拿到两个画笔：`fill(x0,y0,x1,y1,[r,g,b])` 与 `set(x,y,[r,g,b])`。
+ */
+function mkImg(W, H, draw) {
+  const data = new Uint8Array(W * H * 3);
+  const set = (x, y, c) => {
+    if (x < 0 || y < 0 || x >= W || y >= H) return;
+    const o = (y * W + x) * 3;
+    data[o] = c[0]; data[o + 1] = c[1]; data[o + 2] = c[2];
+  };
+  const fill = (x0, y0, x1, y1, c) => { for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) set(x, y, c); };
+  draw(fill, set);
+  return { width: W, height: H, bpp: 3, colorType: 2, data, palette: null };
+}
+
+const GRASS = [0x45, 0x9a, 0x5c];   // florr.io 草地实测色
+const WHITE = [0xeb, 0xeb, 0xeb];   // 输入框实测色
+const GREY = [0x6c, 0x6c, 0x6c];    // 「确定」未启用时的实测色
+
 // ─────────────────────────── probeAlive
 console.log("== probeAlive：把「卡死」变成便宜又明确的布尔 ==");
 {
@@ -243,6 +263,79 @@ console.log("== reload / waitFor ==");
   ok(calls.waitForFns.length === 1 && calls.waitForFns[0].opts.timeout === 1234, "waitFor 透传 js 与 timeout");
 }
 
+// ─────────────────────────── findNameField：起名页的判据
+// 真机教训（2026-09-18）：点完「以游客身份游玩」，若本地没有可用游客账号，到的**不是**
+// 带「开始」的标题页，而是"这朵美丽的小花叫做……"。daemon 只认「开始」，于是把旧缓存坐标
+// 套上去点空白草地，整轮 0% 在局内。这条测试把"认得出这一页"钉住。
+console.log("\n== findNameField：起名页的输入框与「确定」（纯几何）==");
+{
+  // ① 正样本：照 1910x842 真机实测的几何合成一页
+  const naming = mkImg(1910, 842, (fill, set) => {
+    fill(0, 0, 1909, 841, GRASS);
+    fill(727, 387, 1073, 430, WHITE);          // 输入框（实测 bbox）
+    fill(1085, 387, 1213, 430, GREY);          // 「确定」（实测区间）
+    // 标题 "florr.io"：白色的**短**横段，不该被当成输入框
+    for (let i = 0; i < 8; i++) fill(830 + i * 34, 270, 852 + i * 34, 300, [255, 255, 255]);
+  });
+  const r1 = core.findNameField(naming);
+  ok(r1.ok, "正样本：认得出起名页", r1.why || "");
+  if (r1.ok) {
+    ok(Math.abs(r1.field[0] - 727) <= 2 && Math.abs(r1.field[2] - 1073) <= 2,
+      `输入框横向落在实测位置 (${r1.field[0]}..${r1.field[2]})`);
+    ok(Math.abs(r1.fieldAt[0] - 0.4712) < 0.01 && Math.abs(r1.fieldAt[1] - 0.4852) < 0.01,
+      `输入框中心 rel 对得上实测 (${r1.fieldAt.map((v) => v.toFixed(4)).join(",")})`);
+    ok(!!r1.submitAt, "认出了「确定」按钮");
+    if (r1.submitAt) {
+      ok(Math.abs(r1.submitAt[0] - 0.6018) < 0.02 && Math.abs(r1.submitAt[1] - 0.4852) < 0.02,
+        `「确定」中心 rel 对得上实测 (${r1.submitAt.map((v) => v.toFixed(4)).join(",")})`);
+    }
+  }
+
+  // ② 关键负样本：**只有白色标题字**（短白段）不能被认成起名页
+  //    —— 这就是"对全部近白像素取 bbox"那版的失败模式
+  const title = mkImg(1910, 842, (fill) => {
+    fill(0, 0, 1909, 841, GRASS);
+    for (let i = 0; i < 8; i++) fill(830 + i * 34, 270, 852 + i * 34, 300, [255, 255, 255]);
+    fill(852, 314, 1054, 342, [0x7e, 0xc8, 0x50]);   // 绿「以游客身份游玩」
+    fill(852, 373, 1054, 401, [0x58, 0x65, 0xf2]);   // 蓝 Discord
+    fill(852, 431, 1054, 459, [0x1a, 0x1a, 0x1a]);   // 黑 Apple
+  });
+  const r2 = core.findNameField(title);
+  ok(!r2.ok, "负样本：标题页（只有白色标题字）不认成起名页", JSON.stringify(r2).slice(0, 90));
+
+  // ③ 负样本：一大片白面板（死亡结算那种）不能认成输入框
+  const panel = mkImg(1910, 842, (fill) => {
+    fill(0, 0, 1909, 841, GRASS);
+    fill(455, 250, 1455, 600, WHITE);   // 1000px 宽的大白板 > maxRun
+  });
+  const r3 = core.findNameField(panel);
+  ok(!r3.ok, "负样本：满屏白面板不认成输入框（靠 maxRun 上界）", JSON.stringify(r3).slice(0, 90));
+
+  // ④ 真帧（有就跑，没有跳过）—— 合成图只能证明"几何对"，证明不了"判据在真画面上成立"
+  const fsa = await import("node:fs");
+  const P = await import(`${S}/ego-browser-core/scripts/pixels.mjs`);
+  const RR = `${process.env.HOME}/.workbuddy/ego-game-runs/florr.io/`;
+  const real = `${RR}1789735334107-name-0-before.png`;     // 真·起名页（空输入框）
+  const realTitle = `${RR}1789735166750-reenter-1-after-reload.png`; // 真·标题页
+  if (fsa.existsSync(real)) {
+    const rr = core.findNameField(P.decodePng(fsa.readFileSync(real)));
+    ok(rr.ok, "真帧：起名页认得出", rr.why || "");
+    if (rr.ok) {
+      console.log(`      实测输入框 ${JSON.stringify(rr.field)} 中心 ${rr.fieldAt.map((v) => v.toFixed(4))}`
+        + `  「确定」${rr.submitAt ? `${JSON.stringify(rr.submit)} 中心 ${rr.submitAt.map((v) => v.toFixed(4))}` : "未认出"}`);
+      // 这条是回归护栏：真机量到「确定」横跨 1085~1213，中心 0.602。
+      // 曾经用"非白即断"把按钮截掉一半（中心偏到 0.578），所以钉住它。
+      ok(!!rr.submitAt && Math.abs(rr.submitAt[0] - 0.602) < 0.02,
+        "真帧：「确定」中心要对上实测 0.602（不能被按钮里的白字截断）",
+        rr.submitAt ? rr.submitAt[0].toFixed(4) : "null");
+    }
+  } else console.log("  - 跳过：真·起名页截图不存在");
+  if (fsa.existsSync(realTitle)) {
+    const rt = core.findNameField(P.decodePng(fsa.readFileSync(realTitle)));
+    ok(!rt.ok, "真帧：标题页不误判", rt.ok ? JSON.stringify(rt.field) : rt.why);
+  } else console.log("  - 跳过：真·标题页截图不存在");
+}
+
 // ─────────────────────────── STEP_TYPES 与实现不许漂移
 // 这条是真机教训：注册表里写错一个 type 名（或加了新类型却忘了在 runSteps 里实现）
 // 过去只会**静默 skip**，表现为"这一步莫名其妙没生效"，非常难查。
@@ -260,10 +353,15 @@ console.log("== STEP_TYPES：白名单里的每个类型都必须真的被执行
     ensureStorage: { items: { b: "2" }, settleMs: 1 },
     reload: { waitUntil: "commit" },
     retry: { times: 1, steps: [{ type: "wait", ms: 1 }] },
+    loginIfAsked: { name: "tester", attempts: 1 },
   };
 
   const missing = core.STEP_TYPES.filter((t) => !(t in samples));
   ok(missing.length === 0, "测试对每个白名单类型都提供了样例（新增类型要在这里补）", missing.join(","));
+
+  // 合成帧钩子：让 loginIfAsked 不去真截图。给一张"什么都没有"的绿草地，
+  // 于是它会走"不是起名页 → 跳过"这条路 —— 正好验证"自检幂等"这一半语义。
+  const blank = mkImg(1910, 842, () => {});
 
   for (const t of core.STEP_TYPES) {
     const s = samples[t];
@@ -271,7 +369,7 @@ console.log("== STEP_TYPES：白名单里的每个类型都必须真的被执行
     const { page } = makeEnv();
     let log = null;
     let threw = null;
-    try { log = await core.runSteps(page, [{ type: t, ...s }]); } catch (e) { threw = e; }
+    try { log = await core.runSteps(page, [{ type: t, ...s }], { grab: async () => blank }); } catch (e) { threw = e; }
     const joined = (log || []).join(" | ");
     ok(!threw && log && !log.some((l) => l.includes("skip unknown")),
       `runSteps 真的实现了 ${t}`, threw ? String(threw.message).slice(0, 80) : joined.slice(0, 80));

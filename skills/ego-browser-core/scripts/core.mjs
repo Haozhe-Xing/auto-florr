@@ -175,6 +175,36 @@ export async function dragAt(page, from, to, opts = {}) {
  *    试探会产生"按下→松开→再按下"的多余回合并把节奏拖慢，实测反而从 8/8 掉到 0/9。
  * ④ opts.pump 由调用方给（一次截图即可，顺带产出排查用的证据帧）；pumps 默认 2。
  */
+/**
+ * 推进一帧（给拖拽当 pump 用）。
+ *
+ * 为什么要有它：拖拽的 pump 原来直接调 `shot()`（整页截图 + 落盘 + copyFile latest.png）。
+ * 那玩意**成本是无界的** —— 空闲时中位 84ms，但 daemon 满载（VLM 在跑、磁盘在写）时
+ * 可能几百毫秒一次，两次 pump 就把「按下→松开」从 ~960ms 顶过 florr 拿起超时的 ~1500ms，
+ * 表现成**间歇性**的"拖了但没落地"（09-18 实测 23 次拖拽只落地 11 次，且成败交替）。
+ * 而"推一帧"本质上只需要等一次 rAF，成本 ~16ms 且**不受磁盘/负载影响**。
+ *
+ * 风险与兜底：页面被后台节流时 rAF **不会**回调，那就退化成"根本没推帧" ——
+ * 所以必须有超时，并在超时后调用 `onStalled`（默认行为交给调用方，通常是退回截图强制合成）。
+ *
+ * @returns 是否真的等到 rAF（false = 被节流/超时，已走 onStalled）
+ */
+export async function pumpFrame(page, opts = {}) {
+  const { timeoutMs = 120, onStalled = null } = opts;
+  let fired = false;
+  try {
+    await Promise.race([
+      page.evaluate(() => new Promise((r) => {
+        // 等两帧：拿起后的重绘通常落在下一帧，第二帧才是"稳定态"
+        requestAnimationFrame(() => requestAnimationFrame(() => r(1)));
+      })).then(() => { fired = true; }).catch(() => {}),
+      new Promise((r) => setTimeout(r, timeoutMs)),
+    ]);
+  } catch { /* evaluate 失败就当没推成 */ }
+  if (!fired && onStalled) await onStalled().catch(() => {});
+  return fired;
+}
+
 export async function dragEquipFast(page, from, to, opts = {}) {
   const { holdMs = 420, postMs = 220, pump = null, pumps = 2 } = opts;
   const [bx, by] = await at(page, from[0], from[1]);
@@ -205,6 +235,197 @@ export async function shot(page, key, tag = "shot") {
     /* latest 只是便利副本 */
   }
   return { screenshot: p, latest, viewport: await viewport(page) };
+}
+
+// ---------------------------------------------------------------- 「起名页」
+
+/**
+ * 找「起名页」上的输入框与「确定」按钮（**纯几何、无副作用**，可以直接喂合成图测）。
+ *
+ * 背景（2026-09-18 实测）：florr.io 点完「以游客身份游玩」，如果本地没有可用的游客账号，
+ * 到的**不是**带「开始」的标题页，而是"这朵美丽的小花叫做……"这一页 —— 一个输入框 + 一个
+ * 「确定」。daemon 的 menu 分支只认「开始」按钮，于是把 ui-cache 里那套旧坐标套上去，
+ * 点在**空白草地**上，整轮 0% 在局内（日志里 menu_click 一直 source=cache，坐标永远不变）。
+ *
+ * 判据为什么这么写（两条都是踩出来的）：
+ *  · **不能对所有近白像素取 bbox**：白色的东西不止输入框 —— 白标题 "florr.io"、提示文字、
+ *    右上角的白色小圆点都会被算进去，实测 bbox 被撑成 245px 高（真输入框只有 ~43px）。
+ *    输入框的特征是**一整行连续的白**，所以按行找最长连续白段。
+ *  · **「确定」不能靠颜色找**：它没输入时是灰的、输入有效后变蓝（两种都截图见过）。
+ *    改成"白框右缘往右第一块**既不是白也不是草地绿**的连续块" —— 草地绿实测 #459a5c，
+ *    这个判据对灰/蓝/任何高亮色都成立。
+ *
+ * @returns {{ok:false, why:string} | {ok:true, field:number[], fieldAt:number[], submit:number[]|null, submitAt:number[]|null, ...}}
+ */
+export function findNameField(img, opts = {}) {
+  if (!img || !img.width) return { ok: false, why: "没有可用帧" };
+  const W = img.width, H = img.height;
+  // 白条长度阈值按宽度取比例，别写死像素（换分辨率就废）
+  const minRun = opts.minRun ?? Math.round(W * 0.13);
+  // 上界同样重要：**一大片白面板**（比如死亡结算面板）也会给出很长的白条，
+  // 而输入框从来不会占掉半个屏幕。没有这条上界，别的界面会被误判成起名页。
+  const maxRun = opts.maxRun ?? Math.round(W * 0.45);
+  const yFrom = Math.round(H * (opts.yFrom ?? 0.15));
+  const yTo = Math.round(H * (opts.yTo ?? 0.75));
+  const xFrom = Math.round(W * (opts.xFrom ?? 0.10));
+  const xTo = Math.round(W * (opts.xTo ?? 0.90));
+  const isWhite = (c) => !!c && c[0] > 232 && c[1] > 232 && c[2] > 232;
+  const isGrass = (c) => !!c && c[1] > c[0] + 25 && c[1] > c[2] + 25;
+  const cx = (x, y) => {
+    const o = (y * W + x) * img.bpp;
+    return img.colorType === 3
+      ? [img.palette[img.data[o] * 3], img.palette[img.data[o] * 3 + 1], img.palette[img.data[o] * 3 + 2]]
+      : [img.data[o], img.data[o + 1], img.data[o + 2]];
+  };
+  /** 某一行的最长连续白段长度 */
+  const rowRun = (y) => {
+    let run = 0, start = -1, best = 0, bestX = -1;
+    for (let x = xFrom; x < xTo; x++) {
+      if (isWhite(cx(x, y))) { if (!run) start = x; run++; if (run > best) { best = run; bestX = start; } }
+      else run = 0;
+    }
+    return { len: best >= minRun && best <= maxRun ? best : 0, x0: bestX, x1: bestX + best - 1 };
+  };
+
+  // ① 最长的那条白带
+  let best = null;
+  for (let y = yFrom; y < yTo; y++) {
+    const r = rowRun(y);
+    if (r.len && (!best || r.len > best.len)) best = { y, ...r };
+  }
+  if (!best) {
+    return { ok: false, why: `画面中段没有长度落在 ${minRun}~${maxRun}px 的连续白条 —— 不是起名页` };
+  }
+
+  // ② 上下扩到白条不够长，得到输入框的完整高度
+  let yTop = best.y, yBot = best.y;
+  while (yTop > 0 && rowRun(yTop - 1).len) yTop--;
+  while (yBot < H - 1 && rowRun(yBot + 1).len) yBot++;
+  const field = [best.x0, yTop, best.x1, yBot];
+  const fieldAt = [(field[0] + field[2]) / 2 / W, (field[1] + field[3]) / 2 / H];
+
+  // ③ 白框右缘往右：第一块**非草地**的连续块 = 「确定」
+  //    ⚠️ 终止符只能是**草地绿**，不能是"白"：按钮里的文字本身是白的，
+  //       真机实测用"非白即断"会把按钮截掉一半（中心从 0.602 偏到 0.578）。
+  //    ⚠️ 起步也不能是"第一个非白非草像素"：白框自己带一圈**深色描边**（实测 1074~1078），
+  //       那 5px 会被当成按钮起点，紧接着的 6px 草缝就把它"结束"掉，于是整块按钮认不出来。
+  //       正确做法：**先确认走过了那条缝（连续 ≥3px 草）**，之后的第一个非草像素才算按钮起点。
+  const cyRow = Math.round((yTop + yBot) / 2);
+  const xEnd = Math.min(W, field[2] + 400);
+  let bx0 = -1, bx1 = -1, gapRun = 0, gapSeen = false;
+  for (let x = field[2] + 1; x < xEnd; x++) {
+    const g = isGrass(cx(x, cyRow));
+    if (!gapSeen) {
+      if (g) { gapRun++; if (gapRun >= 3) gapSeen = true; } else gapRun = 0;
+      continue;
+    }
+    if (g) {
+      if (bx0 < 0) continue;   // 缝还没走完（按钮尚未开始）
+      break;                   // 草又出现 = 按钮到此结束
+    }
+    if (bx0 < 0) bx0 = x;
+    bx1 = x;
+  }
+  let submit = null, submitAt = null;
+  if (bx1 > bx0 + 20) {
+    // 竖向：挑一列靠左的"留白"（按钮内没有文字），沿它上下扩。
+    // 判据同样只用草地绿 —— 按钮里面的白字是按钮的一部分，不是边界。
+    let col = bx0 + 4;
+    const colOk = (y) => !isGrass(cx(col, y));
+    let bTop = cyRow, bBot = cyRow;
+    while (bTop > 0 && colOk(bTop - 1)) bTop--;
+    while (bBot < H - 1 && colOk(bBot + 1)) bBot++;
+    // 扩不出高度就退回输入框的竖直范围 —— 两者本来就是同一条带
+    if (bBot - bTop < 10 || bBot - bTop > (yBot - yTop) * 2.5) { bTop = yTop; bBot = yBot; }
+    submit = [bx0, bTop, bx1, bBot];
+    submitAt = [(bx0 + bx1) / 2 / W, (bTop + bBot) / 2 / H];
+  }
+  return { ok: true, field, fieldAt, submit, submitAt, why: submit ? null : "找到输入框但没认出「确定」，调用方需用注册表兜底坐标" };
+}
+
+/**
+ * 「起名页」出现就填昵称并提交；**没出现就什么都不做**。
+ *
+ * 为什么设计成"自检 + 幂等"而不是让调用方先判断页面：
+ * florr.io 这一页是 canvas 画的，DOM 里查不到（`document.querySelector("input")` 是 0 个，
+ * `body.innerText` 只有 "Loading..."），所以"是不是这一页"只能看图。而"先问再答"会把
+ * 判断逻辑散到每个调用点 —— 不如让这一个函数自己看图、自己决定要不要动手。
+ *
+ * 昵称是**永久唯一、确认后不可更改**的，所以这里必须能识别"提交了但没生效"，
+ * 并改用带随机后缀的名字重试（`attempts`）。名字本身由注册表给（`game.login.name`）。
+ *
+ * @param cfg  { name, minLen, maxLen, attempts, fieldAt, submitAt } —— 一般直接传 game.login
+ * @param opts { key, grab } —— grab 是取帧钩子（默认截图），测试可注入合成图
+ */
+export async function loginIfAsked(page, cfg = {}, opts = {}) {
+  const {
+    name = "petal", minLen = 3, maxLen = 12, attempts = 2,
+    fieldAt: fbField = null, submitAt: fbSubmit = null,
+    typeDelay = 55, afterSubmitMs = 9000, settleMs = 400,
+  } = cfg;
+  const key = opts.key || "game";
+
+  const grab = opts.grab || (async () => {
+    if (typeof page.screenshot !== "function") throw new Error("页面不支持截图");
+    const s = await shot(page, key, "login-check");
+    const P = await import("./pixels.mjs");
+    return P.decodePng(await (await fs()).readFile(s.screenshot));
+  });
+
+  const probe = async () => {
+    const img = await grab();
+    return { img, found: findNameField(img, cfg.detect || {}) };
+  };
+
+  // ⚠️ 探测失败**绝不能**把调用方带走：入口步骤链是"点了游客 → 等 → 探活 → 认出起名页就填"，
+  //    这里只是其中一环。取不到帧（假 page / 截图接口缺失 / 解码失败）就如实说"看不到"，
+  //    让调用方按"不是起名页"继续走 —— 与 probeAlive 的立场一致。
+  let f0;
+  try {
+    f0 = await probe();
+  } catch (err) {
+    return { asked: false, why: `取不到帧，无法判断是不是起名页：${String(err && err.message || err).slice(0, 80)}` };
+  }
+  if (!f0.found.ok) return { asked: false, why: f0.found.why };
+
+  const rnd = () => Math.random().toString(36).replace(/[^a-z0-9]/g, "").slice(0, 3);
+  const base = String(name).replace(/[^A-Za-z0-9]/g, "").slice(0, maxLen);
+
+  const tried = [];
+  for (let a = 0; a < attempts; a++) {
+    const nm = (a === 0 ? base : `${base.slice(0, Math.max(minLen, maxLen - 3))}${rnd()}`).slice(0, maxLen);
+    let cur;
+    try {
+      cur = a === 0 ? f0.found : (await probe()).found;
+    } catch (err) {
+      return { asked: true, ok: false, why: `第 ${a + 1} 次复检取不到帧：${String(err && err.message || err).slice(0, 60)}`, tried };
+    }
+    const f = cur;
+    if (!f.ok) break;                                  // 已经不在起名页了 = 上一次生效了
+    const fa = f.fieldAt || fbField;
+    const sa = f.submitAt || fbSubmit;
+    if (!fa) return { asked: true, ok: false, why: "识别到起名页但定位不到输入框坐标", tried };
+    // 点一下输入框让它获得焦点（canvas 版输入框不会靠 DOM focus，只能靠点击）
+    await clickAt(page, fa[0], fa[1], `起名页输入框`);
+    await page.waitForTimeout(250);
+    if (a > 0) for (let i = 0; i < maxLen + 4; i++) await page.keyboard.press("Backspace").catch(() => {});
+    if (typeof page.keyboard.type === "function") await page.keyboard.type(nm, { delay: typeDelay });
+    else for (const ch of nm) await page.keyboard.press(ch);
+    await page.waitForTimeout(settleMs);
+    if (!sa) return { asked: true, ok: false, why: `已填入「${nm}」但没有可点的「确定」`, tried };
+    await clickAt(page, sa[0], sa[1], `起名页确定`);
+    await page.waitForTimeout(afterSubmitMs);
+    tried.push(nm);
+    let after;
+    try {
+      after = await probe();
+    } catch (err) {
+      // 提交后取不到帧 —— 无法判定成败。宁可如实说"不知道"，也不要谎报成功。
+      return { asked: true, ok: false, name: nm, tried, why: `提交后取不到帧，无法确认：${String(err && err.message || err).slice(0, 60)}` };
+    }
+    if (!after.found.ok) return { asked: true, ok: true, name: nm, attempts: a + 1, tried, why: null };
+  }
+  return { asked: true, ok: false, why: "提交后仍停在起名页（名字可能被占用，或服务端拒绝）", tried };
 }
 
 // ---------------------------------------------------------------- 任务空间
@@ -432,6 +653,8 @@ async function readStorage(page, keys) {
  *                                                                 真改了才 reload 让设置生效
  *   { type:"reload",        waitUntil, timeout, settleMs }        显式整页重载
  *   { type:"retry",         times, steps:[...], settleMs, ... }   跑子步骤；失败/挂死 → **重载后重试**
+ *   { type:"loginIfAsked",  name, ...login 配置 }                 **出现「起名页」才**填昵称并确定；
+ *                                                                 不是那一页就整步跳过（自检幂等）
  *
  * `retry` 是给"入口一次点不进去"用的：florr.io 点完『以游客身份游玩』可能永久卡在
  * 「连接中……」（主线程挂死），配 `probe` 就能立刻判出来并重载重来，而不是干等到天亮。
@@ -453,10 +676,14 @@ export const STEP_TYPES = [
   "ensureStorage",
   "reload",
   "retry",
+  "loginIfAsked",
 ];
 
-export async function runSteps(page, steps) {
+export async function runSteps(page, steps, ctx = {}) {
   const log = [];
+  // `loginIfAsked` 的配置默认从注册表取（`game.login`），步骤里可以逐项覆盖。
+  // 步骤名和注册表名必须只有一个真值来源，否则改了一处另一处就漂了。
+  const loginCfg = { ...(ctx.def?.login || {}), ...(ctx.login || {}) };
   for (const s of steps || []) {
     switch (s.type) {
       case "wait": {
@@ -546,12 +773,23 @@ export async function runSteps(page, steps) {
         break;
       }
 
+      case "loginIfAsked": {
+        // 配置优先级：步骤里显式写的 > 注册表 game.login。所以先"步骤覆盖注册表"再合并步骤自身。
+        const merged = { ...loginCfg, ...s };
+        delete merged.type;
+        const r = await loginIfAsked(page, merged, { key: ctx.key, grab: ctx.grab });
+        log.push(r.asked
+          ? `loginIfAsked 起名页：${r.ok ? `已用「${r.name}」提交成功` : `失败（${r.why}）`}`
+          : `loginIfAsked 跳过（${r.why}）`);
+        break;
+      }
+
       case "retry": {
         const times = Math.max(1, s.times ?? 2);
         let lastErr = null;
         for (let attempt = 1; attempt <= times; attempt++) {
           try {
-            const sub = await runSteps(page, s.steps || []);
+            const sub = await runSteps(page, s.steps || [], ctx);
             log.push(`retry#${attempt} ok（${sub.length} 步）`);
             lastErr = null;
             break;

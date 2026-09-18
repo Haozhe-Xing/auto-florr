@@ -85,7 +85,12 @@ export const VOCAB = {
   },
   loadoutSlots: {
     region: true,
-    count: 5,
+    // ⚠️ 这个默认值曾经是 5 —— 那是"只数了上排"的遗留。florr 的卡组是**两排共 10 格**
+    //    （上排 5 大槽 + 下排 5 小槽，下排带 [1]~[5] 键位），monitor.readDeck 也是按 10 读的。
+    //    两处不一致的后果是"自动换装只优化半副卡组"，排查了很久。
+    //    实际调用方（talents.resolveLoadoutSlots）会显式传 count，所以这里只是兜底；
+    //    但兜底写错就等于埋雷，改成 10。
+    count: 10,
     ask: "屏幕**底部**那一排等距排列的**卡组槽位**（就是身上正在装备的花瓣，每个槽位是一个圆角方块）",
     expectSize: 68,
   },

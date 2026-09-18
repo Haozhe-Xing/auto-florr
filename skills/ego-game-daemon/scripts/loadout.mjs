@@ -382,18 +382,31 @@ export function chooseLoadout(candidates = [], current = [], opts = {}) {
  * 认花瓣的默认提示词（florr.io 专用措辞）。换应用时在 `def.loadout.identifyPrompt` 里
  * 整段替换即可；`{rarityList}` 会被换成本应用支持的稀有度列表。
  */
+// ⚠️ 关于 rarity 那一问的实测结论（2026-09-18，30 格真帧测量）：
+//   名字那条路是完美的（30/30 认出），稀有度 90% 由**底色**给出（确定性信号），
+//   剩下 10% 掉进"模型兜底" —— 而**模型一律回 "common"**。
+//   这不是无害的：兜底拿到 common 后，`chooseLoadout` 会把它当成 rank 0，
+//   于是**任何罕见以上的卡都被算成升级** —— 若那一格其实是稀有卡，这次"升级"就是**实际降级**。
+//   根因是旧提示词**没告诉模型怎么判断稀有度**，它只能猜。
+//   对策两件事：① 把"底色 → 稀有度"的对照表写进提示词，让它有据可依；
+//   ② 明确要求"底色看不清就返回 null，绝对不要猜" —— 留空会触发 planToPicks 的安全闸
+//   （"看不懂就不动"），而猜一个 common 会**打开**误换的通道。猜错比留空危险得多。
 const DEFAULT_IDENTIFY_PROMPT =
   '这是游戏《florr.io》里一个花瓣格子的放大截图（已放大）。花瓣格子的样子是：'
-  + '绿色圆角方块 + 中间一个图标 + 底下写着花瓣的中文名，右上角可能有「xN」数量角标。'
+  + '圆角方块（**方块本身有颜色**）+ 中间一个图标 + 底下写着花瓣的中文名，右上角可能有「xN」数量角标。'
   + '常见中文名对照：基本=basic、玫瑰=rose、刺/尖刺=stinger、轻=light、米/大米=rice、'
   + '豌豆=peas、玉米=corn、石头/岩石=rock、沙子=sand、仙人掌=cactus、海星=starfish、'
-  + '丝兰=yucca、叶子=leaf、大丽花=dahlia、更快=faster、磁铁=magnet、蛛网=web。'
+  + '丝兰=yucca、叶子=leaf、大丽花=dahlia、更快=faster、磁铁=magnet、蛛网=web、'
+  + '花粉=pollen、蜜蜂/蜂=bee。'
   + '**注意：「基本」(basic) 是最常见的花瓣，它是一个真花瓣，绝对不是空格子。**'
   + '只要看到方块和名字，就一定有花瓣。'
-  + '只输出 JSON，不要解释：'
+  + '\n稀有度看**方块底色**（不是图标颜色、不是文字），对照表：'
+  + '亮绿=common、黄=unusual、靛蓝/蓝紫=rare、紫=epic、红=legendary、青=mythic、粉=ultra、薄荷绿=super。'
+  + '**底色被遮住/压暗/看不清，就返回 null，绝对不要猜** —— 猜错会让高阶花瓣被当成普通花瓣换掉。'
+  + '\n只输出 JSON，不要解释：'
   + '{"empty": <true 仅当格子里完全没有方块/图标/名字>, '
   + '"name": "<花瓣英文名小写；看不清就 null>", '
-  + '"rarity": "<{rarityList} 之一，看不出就 null>"}';
+  + '"rarity": "<{rarityList} 之一；底色看不清就 null，不要猜>"}';
 
 export async function identifyPetals(vlm, provider, img, boxes, opts = {}) {
   if (!vlm?.call || !provider || !boxes?.length) return boxes.map(() => null);
@@ -728,12 +741,27 @@ export async function autoEquip(page, def, core, opts = {}) {
         let landed = false, chk = null, pressAt = null, beforeRgb = null;
         // 单步快拖（见 core.dragEquipFast 注释）—— 拖拽超时是静默的，所以最多重试 3 次，
         // 每次都回读验证，避免"发了拖动但没落地"被当成成功。
+        // 重试之间**加退避**：原来三次几乎连着做（每次 ~1.5s，中间不留空隙），
+        // 而失败常常是"这一刻游戏正忙/这一帧被卡住"，紧跟着再拖一次等于重复同一个失败条件。
+        // 实测生产里同一槽位会"三连败、过一会儿又成功"，说明等一会儿是有用的。
+        const retryBackoffMs = opts.retryBackoffMs ?? L.retryBackoffMs ?? [0, 400, 1200];
         for (let attempt = 1; attempt <= 3 && !landed; attempt++) {
+          if (attempt > 1) await page.waitForTimeout(retryBackoffMs[attempt - 1] ?? 400);
           beforeRgb = (await readSlotRarity(dst)).rgb; // 拖前槽位底色
-          // pump：拿起后推两帧（默认两次截图）——缺了它整次拖拽会被游戏无视，
-          // 实测 8/8 落地 vs 0/9。详见 core.dragEquipFast 的注释。
+          // pump：拿起后推两帧 —— 缺了它整次拖拽会被游戏无视（实测 8/8 落地 vs 0/9）。
+          // ⚠️ **别用整页截图当 pump**：它的成本是无界的（空闲 84ms，满载可能几百毫秒），
+          // 两次就能把"按下→松开"顶过游戏拿起超时的 ~1.5s，于是出现**间歇性**的没落地
+          // （09-18 生产实测 23 次只落地 11 次、且同槽位成败交替 —— 就是这个）。
+          // 所以默认走 `pumpFrame`（等一次 rAF，~16ms，不受磁盘/负载影响）；
+          // 只有在 rAF 没回调（页面被节流）时才退回截图强制合成，保证最坏情况下不比原来差。
+          let pumpedByFrame = 0, pumpedByShot = 0;
           const dragPump = async () => {
-            try { await core.shot(page, opts.key || "game", "drag-pump"); } catch { /* 推不动就算了 */ }
+            try {
+              const fired = await core.pumpFrame(page, {
+                onStalled: async () => { pumpedByShot += 1; await core.shot(page, opts.key || "game", "drag-pump"); },
+              });
+              if (fired) pumpedByFrame += 1;
+            } catch { /* 推不动就算了 */ }
           };
           // 拖拽时序（holdMs/postMs/pumps…）从注册表取，别写死在代码里 ——
           // 这几个数是 florr 实测出来的，换游戏/换机器都要重新调（见 def.backpack.drag）。

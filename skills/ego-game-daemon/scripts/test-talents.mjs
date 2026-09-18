@@ -256,5 +256,59 @@ console.log("\n== 面板判据不可靠时不许当判据 ==");
   check("注释里记着翻面的实测数字（37674 / 65338），别被后人删掉", /37674/.test(src) && /65338/.test(src));
 }
 
+// ---------------------------------------------------------------- 背包面板判据
+// 这条的由来（2026-09-18）：角色走到海边时，海水实测 (78,131,193) 与面板蓝 (96,144,208)
+// **逐通道**差 (18,13,15) 全部 ≤ 当时配的 tol=32 → countColor 在"没开背包"的画面上数出
+// 36,559 ≥ 阈值 30,000 → 判成"已打开" → readBackpack 跳过点击 → 在一张普通对局画面上
+// 找到 1 个假花瓣格 → 配装得出"无需改动"。**全程不报错**，表现为"装备不是最优解"。
+// 所以这里把"海水不能骗过面板判据"钉死。
+console.log("\n== 背包面板判据：海水不能骗过它 ==");
+{
+  const { readFileSync, existsSync } = await import("node:fs");
+  // ⚠️ 路径必须从 import.meta.url 解，不能用相对 cwd 的 "../../..." ——
+  // 那样只有在"cd 到本脚本目录"时才跑得通，从 skills 根目录跑就会 ENOENT。
+  const REG = JSON.parse(readFileSync(new URL("../../ego-game-registry/games.json", import.meta.url), "utf8"));
+  const PB = REG.games["florr.io"].backpack.panel;
+  const RR = `${process.env.HOME}/.workbuddy/ego-game-runs/florr.io/`;
+  const px = await import("../../ego-browser-core/scripts/pixels.mjs");
+
+  check(`面板判据带 tol 且已收紧（当前 tol=${PB.tol}，必须 ≤16）`, PB.tol <= 16,
+    `tol=${PB.tol} —— 32 会把海水算进来`);
+  check("注释里记着海水那个数（78,131,193）与本次教训", /78,131,193/.test(JSON.stringify(PB)));
+
+  const OCEAN = [78, 131, 193];   // 海水实测色
+  const PANEL = [98, 146, 209];   // 真面板实测色
+  // 逐通道距离（countColor 的判据）—— 海水必须被判掉
+  const per = (c, target) => Math.max(Math.abs(c[0] - target[0]), Math.abs(c[1] - target[1]), Math.abs(c[2] - target[2]));
+  check(`海水到面板色的逐通道距离(${per(OCEAN, PB.color)}) > tol(${PB.tol}) → 不会被算进来`,
+    per(OCEAN, PB.color) > PB.tol);
+  check(`真面板色到目标色的逐通道距离(${per(PANEL, PB.color)}) ≤ tol(${PB.tol}) → 仍然算得进来`,
+    per(PANEL, PB.color) <= PB.tol);
+
+  // 真帧验收：有就跑，没有就跳过
+  const closed = ["1789736006941-backpack.png", "1789736031940-d11.png"].map((f) => RR + f).filter(existsSync);
+  const opened = ["1789730984642-backpack.png", "panel-top.png"].map((f) => RR + f).filter(existsSync);
+  let closedMax = 0, openedMin = Infinity;
+  for (const f of closed) {
+    const n = px.countColor(decodePng(readFileSync(f)), PB.color, PB.tol, PB.box);
+    closedMax = Math.max(closedMax, n);
+    check(`真帧「没开」${f.split("/").pop()} → n=${n} < ${PB.minPx}`, n < PB.minPx);
+  }
+  for (const f of opened) {
+    const n = px.countColor(decodePng(readFileSync(f)), PB.color, PB.tol, PB.box);
+    openedMin = Math.min(openedMin, n);
+    check(`真帧「开着」${f.split("/").pop()} → n=${n} ≥ ${PB.minPx}`, n >= PB.minPx);
+  }
+  if (closed.length && opened.length) {
+    check(`两条线之间有 ≥10 倍间隔（没开 ${closedMax} ↔ 开着 ${openedMin}，${(openedMin / Math.max(closedMax, 1)).toFixed(0)} 倍）`,
+      openedMin >= closedMax * 10);
+  } else console.log("  - 跳过部分真帧断言：截图不全");
+
+  // readBackpack 必须拒绝"有格子但面板判据说没开"这种自相矛盾的组合
+  const tsrc = readFileSync(new URL("./talents.mjs", import.meta.url), "utf8");
+  check("readBackpack 会因「面板判据说没开」而丢弃误检到的格子",
+    /hasPred && r\.ok && !panelSeen/.test(tsrc) && /误检到/.test(tsrc));
+}
+
 console.log(`\n${fail === 0 ? "全部通过" : "有失败"}：${pass} passed, ${fail} failed`);
 process.exit(fail === 0 ? 0 : 1);

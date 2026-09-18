@@ -1011,6 +1011,32 @@ export async function runDaemon(cfg) {
     if (action.screen === "menu") {
       menuStreak += 1;
       inLife = false;   // 主菜单上还没开始这条命
+      // ---- 但先看这是不是「起名页」（"这朵美丽的小花叫做……"）----
+      // 为什么第一件事就查它：这一页长得也像"菜单"，可它**没有「开始」按钮**，
+      // 只有一条输入框 + 一个「确定」。老逻辑会拿 ui-cache 里标题页「开始」的坐标去
+      // snap，点在**空白草地**上；而且日志会一直报 `menu_click source="cache"`、坐标纹丝
+      // 不动 —— 看着像"在正常工作"，实际整轮 0% 在局内（2026-09-18 20:27 起实测 10 步
+      // menu、0 步 ingame，直到人工发现）。
+      // 为什么不把它并进 locateButton 的降级阶梯：那里回答的是"某个元素在哪"，
+      // 这里要回答的是"当前是哪一页"，是两个问题；混在一起会让两边都变模糊。
+      // loginIfAsked 自带自检（不是起名页就整步跳过），所以对标题页是零成本。
+      try {
+        const lr = await core.loginIfAsked(page, def.login || {}, { key });
+        if (lr.asked) {
+          await emit({
+            event: "login_fill", i, ok: !!lr.ok, name: lr.name || null,
+            tried: lr.tried || [], why: lr.why || null,
+          });
+          // 成不成都要 continue：这一页唯一的出路就是填名字，回头再去点「开始」没有意义。
+          // 成功 → 清零 streak，让下一轮重新判断页面；失败 → streak 继续涨，
+          // 涨到 4 就交给重载闸门（重载会重放进入口，入口里同样有这一步）。
+          if (lr.ok) menuStreak = 0;
+          await page.waitForTimeout(afterStartMs);
+          continue;
+        }
+      } catch (err) {
+        await emit({ event: "login_error", i, error: String((err && err.message) || err).slice(0, 120) });
+      }
       // 「开始」按钮的位置同样交给定位层：注册表实测值 / 上一轮学到的值 / 模型这一步给的坐标
       // 都只是**提示**，最终由像素校正（并且验过就写进 ui-cache.json）。
       const learnedAt = learned[key]?.menuStartAt || null;

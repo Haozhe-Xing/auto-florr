@@ -9,10 +9,13 @@
 //
 // 用法： node test-registry.mjs
 import { readFile } from "node:fs/promises";
+import { existsSync as fsa, readFileSync } from "node:fs";
 
 const S = "/Users/claw/.workbuddy/skills";
 const REG = `${S}/ego-game-registry`;
 const { STEP_TYPES } = await import(`${S}/ego-browser-core/scripts/core.mjs`);
+const core = await import(`${S}/ego-browser-core/scripts/core.mjs`);
+const pixels = await import(`${S}/ego-browser-core/scripts/pixels.mjs`);
 const { registry, GAMES_PATH } = await import(`${REG}/scripts/registry.mjs`);
 
 let pass = 0;
@@ -270,6 +273,61 @@ console.log("\n== 端到端：入口在「主线程挂死」下能自愈（假 p
     ok(!!threw && threw.hung === true, "一直挂死 → retry 用尽后抛 PageHungError（err.hung=true）");
     ok(st.reloads === 2, "retry times=3 → 只重载 2 次（最后那次失败不再重载）", String(st.reloads));
   }
+}
+
+// ─────────────────────────── 3. 起名页（本轮新增）
+// 2026-09-18 踩到：点完「以游客身份游玩」，本地游客账号失效时会到**起名页**
+// （"这朵美丽的小花叫做……"）。它是 canvas 画的（DOM 里没有 input），daemon 只认「开始」
+// 按钮，于是把标题页那套旧坐标套上去点空白草地 —— 整轮 0% 在局内。
+// 下面几条把"注册表必须声明起名页怎么过"钉住，缺了就红。
+console.log("\n== florr.io：起名页（本轮新增的入口分支）==");
+{
+  const g = reg.games["florr.io"];
+  const entryTypes = [];
+  const walk = (steps) => (steps || []).forEach((s) => {
+    entryTypes.push(s.type);
+    if (s.type === "retry") walk(s.steps);
+  });
+  walk(g.entry);
+  ok(entryTypes.includes("loginIfAsked"),
+    "entry 里有 loginIfAsked（起名页出现时才会动手，对标题页零副作用）", entryTypes.join(","));
+  // 位置要对：必须排在「点游客」之后。排在前面等于还没到那一页就去看，永远认不出来。
+  const flat = [];
+  const walkOrder = (steps) => (steps || []).forEach((s) => {
+    if (s.type === "retry") walkOrder(s.steps); else flat.push(s);
+  });
+  walkOrder(g.entry);
+  const iGuest = flat.findIndex((s) => s.label === "以游客身份游玩");
+  const iLogin = flat.findIndex((s) => s.type === "loginIfAsked");
+  ok(iGuest >= 0 && iLogin > iGuest,
+    `loginIfAsked 排在「以游客身份游玩」之后（${iGuest} → ${iLogin}）`);
+
+  const lg = g.login || {};
+  ok(typeof lg.name === "string" && lg.name.length >= (lg.minLen || 3) && lg.name.length <= (lg.maxLen || 12),
+    `login.name="${lg.name}" 长度落在 ${lg.minLen}~${lg.maxLen}（florr.io 只收 3~12 位字母数字）`);
+  ok(/^[A-Za-z0-9]+$/.test(lg.name || ""), "login.name 只含字母数字（中文/符号会被服务端拒）");
+  ok(Array.isArray(lg.fieldAt) && lg.fieldAt.every(in01) && Array.isArray(lg.submitAt) && lg.submitAt.every(in01),
+    "login.fieldAt / submitAt 都在 0..1", JSON.stringify([lg.fieldAt, lg.submitAt]));
+  // 兜底坐标必须和「现场识别」量出来的值一致，否则识别一旦失败就会点到别处
+  ok(lg.submitAt && lg.submitAt[0] > lg.fieldAt[0],
+    `「确定」在输入框右侧（${lg.fieldAt?.[0]} → ${lg.submitAt?.[0]}）`);
+  ok(Math.abs((lg.submitAt?.[1] ?? 0) - (lg.fieldAt?.[1] ?? 0)) < 0.05,
+    "「确定」与输入框基本同高（实测同一条带，差 0.0005）");
+  ok(typeof lg.attempts === "number" && lg.attempts >= 1,
+    "login.attempts >= 1（昵称永久唯一，撞名要能自动换后缀重来）");
+
+  // 兜底坐标 vs core 的现场识别：同一个页面必须给出同一个位置，否则两者之中有一个是错的
+  const naming = `${process.env.HOME}/.workbuddy/ego-game-runs/florr.io/1789735334107-name-0-before.png`;
+  if (fsa(naming)) {
+    const rr = core.findNameField(pixels.decodePng(readFileSync(naming)));
+    ok(rr.ok, "真帧：现场识别认得出起名页", rr.why || "");
+    if (rr.ok) {
+      ok(Math.abs(rr.fieldAt[0] - lg.fieldAt[0]) < 0.01 && Math.abs(rr.fieldAt[1] - lg.fieldAt[1]) < 0.01,
+        `现场识别的输入框中心与注册表兜底一致（识别 ${rr.fieldAt.map((v) => v.toFixed(4))} vs 兜底 ${lg.fieldAt.map((v) => v.toFixed(4))}）`);
+      ok(rr.submitAt && Math.abs(rr.submitAt[0] - lg.submitAt[0]) < 0.01,
+        `现场识别的「确定」中心与注册表兜底一致（识别 ${rr.submitAt?.[0]?.toFixed(4)} vs 兜底 ${lg.submitAt[0]}）`);
+    }
+  } else console.log("  - 跳过：真·起名页截图不存在");
 }
 
 console.log(`\n${fail === 0 ? "全部通过" : "有失败"}：${pass} 通过 / ${fail} 失败`);

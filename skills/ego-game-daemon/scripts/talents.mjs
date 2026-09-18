@@ -579,11 +579,24 @@ export async function readBackpack(page, def, core, opts = {}) {
     }
     // r 是循环外声明的 let（见上方 opener/g/r/panelSeen），这里直接赋值，循环体结束后仍可见
     r = { ok: petalSlots.length > 0, why: rWhy, source: "pixels" };
+    let panelN = null;
     if (hasPred) {
       const po = await panelOpen(opts.vlm, opts.provider, g.img, def, "bagSlots", { pixelOnly: true });
       panelSeen = po.open;
+      panelN = po.n ?? null;
     } else {
       panelSeen = r.ok;   // 没判据时只能以"有没有格子"为准
+    }
+    // ⚠️ 判据齐全时，**"有格子"还不够，面板也必须真被认成开着** —— 两个条件都要。
+    // 反例（2026-09-18 实测）：站在海边，海水颜色骗过了面板判据（tol 太松，见 games.json
+    // 的 $tolWhy），于是 readBackpack 跳过"点开背包"这一步，直接在一张**普通对局画面**上
+    // 找花瓣格，找到 1 个假格子（叶子图标）→ 配装得出"无需改动"。整条链**完全不报错**，
+    // 表现为"装备一直不是最优解"。
+    // 这里要求两者一致：不一致就继续重试（needClick 会先看面板状态，已经开着不会再点一下关掉）。
+    // 宁可三试之后如实报"背包没打开"，也不要拿着假清单往下走 —— 沉默的错答案比响亮的失败贵得多。
+    if (hasPred && r.ok && !panelSeen) {
+      r = { ok: false, why: `在非背包画面上误检到 ${petalSlots.length} 个"花瓣格"（面板判据说没开：n=${panelN}）`, source: "pixels" };
+      petalSlots = [];
     }
     // ⚠️ **必须"有格子"才算成功** —— 面板开了但一格都没检测到是**偶发**的
     // （实测：面板刚弹出还在铺/这一帧正好是空屏），此时若就此罢手，上层会拿到

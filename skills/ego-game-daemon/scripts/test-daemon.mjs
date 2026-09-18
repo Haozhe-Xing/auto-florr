@@ -255,6 +255,20 @@ console.log("\n== 整页重来的接线 ==");
     "闸门除 clock 默认值外不直接读系统时钟（保证测试可注入）");
   ok(/loadingFirstReloadMs/.test(dm) && /reloadWaitTickMs/.test(dm),
     "start 事件里汇报了新参数（排障时不用去猜生产上用的是哪套值）");
+
+  // ---- 起名页：menu 分支必须先查它，再谈「开始」按钮 ----
+  // 真机教训（2026-09-18）：起名页（"这朵美丽的小花叫做……"）也长得像菜单，但没有「开始」。
+  // 老逻辑拿 ui-cache 里标题页的坐标去 snap，点在空白草地上，日志却一路报
+  // `menu_click source="cache"` —— 信号看着正常，实际整轮 0% 在局内。所以顺序是硬要求。
+  {
+    const iLogin = dm.indexOf("loginIfAsked(page, def.login");
+    const iLocate = dm.indexOf('locateButton("menuStart"');
+    ok(iLogin > 0, "menu 分支里调了 loginIfAsked（起名页要被正面处理）");
+    ok(iLogin > 0 && iLocate > 0 && iLogin < iLocate,
+      `loginIfAsked 排在 locateButton("menuStart") 之前（${iLogin} < ${iLocate}）`);
+    ok(/event:\s*"login_fill"/.test(dm), "填完起名页会记 login_fill 事件（日志能直接看出这条分支被走到过）");
+    ok(/login_error/.test(dm), "起名页处理抛错时记 login_error，而不是把整轮带走");
+  }
   const tickDefault = Number(
     (dm.match(/reloadWaitTickMs\)\s*>\s*0\s*\?\s*Number\(cfg\.reloadWaitTickMs\)\s*:\s*(\d+)/) || [])[1],
   );
