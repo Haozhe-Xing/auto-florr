@@ -57,6 +57,11 @@ export async function runDaemon(cfg) {
   const reg = await registry();
   const { key, def } = resolveGame(reg, cfg.game);
   const { task, page, reused, hygiene } = await core.ensureSpace(key, def, {});
+  // 视口一开始就钉死。见 core.pinViewport 的长注释：ego lite 的视口会随时间**减半塌缩**
+  // （1910x842→955x421→478x211…），塌了以后 at() 的绝对坐标跟游戏热区对不上 ——
+  // 起名页点「确定」点空、换装拖拽"没落地"。钉不住也继续跑，主循环每步还会再补一次。
+  const vpPin = await core.pinViewport(page);
+  console.log(`[daemon] 视口钉死 ${vpPin.ok ? `${vpPin.w}x${vpPin.h}` : `失败：${vpPin.why}`}`);
 
   const runId = String(Date.now());
   const dir = `${core.RUNS_DIR}/${core.safeName(key)}`;
@@ -404,6 +409,8 @@ export async function runDaemon(cfg) {
   // 挂机检测的失败退避：连着解不开就冷却一段时间（不然每步都在面板上乱拖）
   let afkFailStreak = 0;
   let afkCooldownUntil = 0;
+  let panelStreak = 0;          // 连续把"面板/弹窗"当 blocking 处理的步数（用于退避上限）
+  let lastPanelLikely = false;  // 上一步是否判定为"面板/弹窗打开" —— 供 AFK 检测跳过，避免把面板 UI 误判成挂机走廊
 
   // ---- HUD 进度监控：等级（经验条）+ 花瓣（卡组）----
   // 为什么要有这一层：等级原来只有 VLM 每步回报的**整数级**，看不出"这一级打到多少了"；
@@ -473,6 +480,10 @@ export async function runDaemon(cfg) {
       strategyBlock = strategy.buildStrategyBlock({ ...res, mode: activeMode, label: strategy.MODE_LABEL[activeMode] });
     }
 
+    // 每步开头按需重钉视口：塌了就补一发，正常则什么都不做（只多一次 info()，本来也躲不掉）。
+    const vp = await core.ensureViewport(page);
+    if (vp.repinned) await emit({ event: "viewport_repinned", i, w: vp.w, h: vp.h });
+
     const s = await core.shot(page, key, `d${i}`);
 
     // 本步截图的两种形态，都**懒加载**：
@@ -526,6 +537,14 @@ export async function runDaemon(cfg) {
      */
     const handleAfk = async () => {
       if (cfg.afk === false || Date.now() < afkCooldownUntil) return false;
+      // 上一步画面里有面板/弹窗 → 这一帧别去跑挂机走廊检测。实测（2026-09-19）：背包/合成面板
+      // 的 UI 会被 detectStable 误判成"把圆球拖到终点"的走廊，于是对着面板反复拖、还拖不开
+      // （afk_afk_failed / still_there / failStreak 一路叠到冷却）。面板挡着时角色本来就动不了、
+      // 也不该被踢，所以直接跳过，交给下面的 panel 分支去关面板。
+      if (lastPanelLikely) {
+        await emit({ event: "afk_skipped_panel", i, reason: "panel_or_popup_open_last_frame" });
+        return false;
+      }
       const det = await afk.detectStable(page, core, pixels, { screenshot: s.screenshot });
       if (!det.found) return false;
       // 死亡结算页短路（dsh 视觉模型复核确认：AFK 走廊/圆点判据会把死亡页的
@@ -1043,12 +1062,36 @@ export async function runDaemon(cfg) {
       let startAt = null;
       let source = null;
       try {
-        // 缓存点降级阶梯（实测踩的坑）：缓存里存着上轮学到的开始按钮位置，一旦偏了就连点不中，
-        // 而"连点 3 次不中"会触发整页 reload —— 这游戏加载很慢，一次 reload 就白等好几分钟。
-        // 所以点过 1 次还没进游戏，就不再信缓存，改用模型这一步亲眼看到的坐标。
-        const trustCache = menuStreak < 2;
-        const r = await locateButton("menuStart", action.startAt, 110, trustCache ? learnedAt : null);
-        if (r.ok && r.at) { startAt = r.at; source = r.source; }
+        // 「开始」按钮的**真坐标**来自模型这一步亲眼看到的 decision.startAt：
+        // 它每轮都稳定指在那颗绿色按钮上（~[0.555,0.54]），比上一轮缓存的、或缩放换算的
+        // 坐标可靠得多。缓存一旦偏了就连点不中、还会触发整页 reload（这游戏加载很慢，
+        // 一次 reload 白等好几分钟）。所以**优先用模型坐标做一次免费像素校正（snapPoint）**，
+        // 缓存/缩放只作为"模型没给坐标、或校正没 snap 上"的降级兜底。
+        // （原先的写法把 action.startAt 交给 locateButton 当 hint，但 locateButton 会优先返回
+        //  缓存/缩放坐标、只在那一步失败时才会回退到模型坐标 —— 结果缓存偏了就连点偏，
+        //  实测每轮开头都要空点 2~3 次 + 一次 reload 才进得去。）
+        if (action.startAt) {
+          const sp = await shotPix();
+          // ⚠️ 关键修复（实测 2026-09-19）：
+          // 模型对「开始」按钮的坐标 [0.55,0.54] 是**准的**（连续 48 轮都指在那颗按钮上），
+          // 但 correctPoint 用 110 的方块模板去 snap 这个**宽矩形大按钮**时，面积/长宽比打分
+          // 会判"不像目标"而失败（实测分 -2.20 < -2 门槛）。原代码一旦失败就把好坐标丢掉、
+          // 退回被污染的缓存 [0.5293,0.3955]，于是每轮都点偏、还把错误坐标反复写回缓存（自我强化）。
+          // 修法：① expectSize 降到 90（实测 90 能 snap 到 [0.5571,0.5439]，仅 14px 偏差，
+          //    做免费像素精修）；② **校正失败也保留模型原坐标**，绝不再退回那个毒缓存。
+          const fix = uiLoc.correctPoint(sp.img, action.startAt, { expectSize: 90 });
+          // fix.at 在校正失败时仍回传模型原坐标，所以这里无论成不成都用 fix.at；
+          // 但为稳妥显式区分：成功用精修点，失败用模型原始点（都不碰缓存）。
+          startAt = fix.ok ? fix.at : action.startAt;
+          source = fix.ok ? "model+pixel" : "model";
+        }
+        if (!startAt) {
+          // 模型没给坐标、或像素校正没 snap 上 → 退回定位阶梯。连点不中时才短暂信任缓存，
+          // 避免连点 3 次不中触发整页 reload。
+          const trustCache = menuStreak < 2;
+          const r = await locateButton("menuStart", null, 110, trustCache ? learnedAt : null);
+          if (r.ok && r.at) { startAt = r.at; source = r.source; }
+        }
       } catch (err) {
         startAt = action.startAt || learnedAt || def.menuStartAt || null;
         source = "fallback";
@@ -1080,6 +1123,65 @@ export async function runDaemon(cfg) {
     }
 
     menuStreak = 0;
+
+    // ---- 面板/弹窗遮挡：模型有时报 screen=panel（2026-09-19 新规则），有时仍报 ingame 只在 note 里说"背包打开" ----
+    // 两种情况都要能关掉，否则角色会被面板挡死、原地卡住（真机见 i=33~34 背包、i=38 设置、i=40 公会弹窗）。
+    // 玩家其实还"在对局里"（角色没死、没到菜单），所以**不要**动 life 计时、也**不要**整页重载。
+    // 关法：优先用模型给的 clickAt（关闭按钮坐标）；点不掉 / 没给坐标时，大面板（背包/合成/天赋/设置）
+    // 用缓存的 closePanel 坐标兜底（talents.closePanel 自带 closeAt 注册表兜底），小弹窗（成就/公会/公告）
+    // 多半自动消失，强行点缓存坐标反而误触，先等它自己走。
+    const panelBig = /背包界面|背包打开|打开背包|合成界面|天赋(树)?界面|设置菜单|面板(打开|遮挡)|打开面板/.test(action.note || "");
+    const popup = /弹窗|公告|教程|引导/.test(action.note || "");
+    // 只要 note 里出现"面板/弹窗打开"的明确信号就判定为 blocking —— **不要求** clickAt 为 null。
+    // 实测模型在面板打开时常常仍会给一个无用的 [0.5,0.5] 中心点；若要求 clickAt 为 null 就会漏判，
+    // 结果面板一直开着、bot 卡死（真机 i=0 就挂着个天赋树界面、clickAt=[0.5,0.5]）。screen=panel 是新规则也要覆盖。
+    const panelLikely = action.screen === "panel" || panelBig || popup;
+    lastPanelLikely = panelLikely;
+    if (panelLikely) {
+      panelStreak += 1;
+      const bx = action.clickAt;
+      if (bx) {
+        // 模型给了关闭按钮坐标 → 先点它（复用 loading 分支的"免费像素校正 + 禁区 + 失能黑名单"逻辑）
+        const near = (p) => p && Math.hypot(p[0] - bx[0], p[1] - bx[1]) < 0.02;
+        if (inertClicks.some(near)) {
+          await emit({ event: "panel_click_skipped", i, at: bx, reason: "关闭按钮已知点不掉（panel 分支，转缓存兜底）" });
+        } else {
+          const { img: im } = await shotPix();
+          const fix = uiLoc.correctPoint(im, bx, { expectSize: 52 });
+          const at = fix.ok ? fix.at : bx;
+          const [cx, cy] = await core.at(page, at[0], at[1]);
+          await page.mouse.click(cx, cy, { label: (action.note || "关闭面板").slice(0, 40) });
+          await emit({ event: "panel_dismiss", i, at, streak: panelStreak, source: "model", fixed: fix.ok, moved: fix.moved });
+          await page.waitForTimeout(800);
+          stepErrors = 0;
+          continue;
+        }
+      }
+      // 模型没给坐标 / 给的坐标点不掉：
+      if (panelBig) {
+        // 大面板（背包/合成/天赋/设置）→ 缓存 closePanel 兜底是稳的（这几类面板共享那颗 ×，见 talents.mjs）
+        try {
+          const r = await talents.closePanel(page, def, core, {
+            ctx: uiCtx, vlm, provider: cfg.provider, cachePath: uiCachePath, label: "关闭面板(兜底)",
+          });
+          await emit({ event: "panel_close", i, ok: r.ok, source: r.source, at: r.at, blocked: r.blocked });
+        } catch (err) {
+          await emit({ event: "panel_close_error", i, error: String(err.message || err) });
+        }
+      } else {
+        // 小弹窗（成就/公会/公告）→ 一般会自动消失；等它自己走，别拿大面板的 × 去戳它
+        await emit({ event: "panel_wait", i, note: action.note, reason: "小弹窗无关闭坐标，等它自动消失" });
+      }
+      // 连着关不掉 → 退避一下，别每步都去戳（避免把弹窗当面板反复点、还拖出 AFK）
+      if (panelStreak >= (cfg.panelCloseCap ?? 4)) {
+        await emit({ event: "panel_close_cap", i, streak: panelStreak, note: "连续关不掉面板，退避 15s 再试" });
+        await page.waitForTimeout(15000);
+        panelStreak = 0;
+      }
+      stepErrors = 0;
+      continue;
+    }
+    panelStreak = 0;
 
     // ---- 进阶：定期把天赋点花掉 ----
     // 插在"确认在对局中"这个位置：loading / dead / menu 三段都已经 continue 走了。

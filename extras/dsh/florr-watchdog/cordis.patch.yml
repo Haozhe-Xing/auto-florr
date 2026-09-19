@@ -1,0 +1,14 @@
+# dsh-florr-watchdog —— 把本包注册成一个 dsh Loader 条目。
+#
+# ⚠️ 只把包拷进 ~/.dsh/profiles/web/node_modules/ 是**不生效**的：
+#    dsh-web 的 @deepseek-ai/dsh-client-modules 只扫描「已启用的 Loader 条目」。
+#    条目来源 = dsh.profile.bundles 层栈 ＋ 用户补丁层 cordis.patch.yml 里 insert 的条目。
+#    install.py 会把下面这段 insert 写进 ~/.dsh/profiles/web/cordis.patch.yml。
+#
+# 默认值都在 lib/index.js 的 DEFAULTS 里（game / intervalMinutes / staleSec /
+# cooldownSec / initialDelaySec / totalMinutes / extraArgs …）。要改就加一段 config:，
+# 但注意 **改已有条目的 config 值不会重新初始化插件** —— 得把条目移除再重新 insert
+# （新增/删除条目是热生效的）。
+- insert:
+    - id: florr-watchdog
+      name: dsh-florr-watchdog

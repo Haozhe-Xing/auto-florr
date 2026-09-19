@@ -1,0 +1,29 @@
+{
+  "name": "dsh-florr-watchdog",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "description": "dsh plugin: process-level watchdog for the florr.io autopilot. Relaunches the unattended run only when nothing is alive and the logs have gone stale. Self-contained (Node built-ins only) and self-scheduling - it does NOT depend on WorkBuddy being installed or running.",
+  "main": "./lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "florr",
+    "watchdog"
+  ]
+}

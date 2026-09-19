@@ -69,6 +69,90 @@ export async function at(page, fx, fy) {
   return [Math.round(w * fx), Math.round(h * fy)];
 }
 
+// ---------------------------------------------------------------- 视口钉死
+//
+// ⚠️ 2026-09-19 实测（ego lite 0.5.0.28）：视口会**随时间塌缩**，而且每一步正好减半：
+//     1910x842 → 955x421 → 478x211 → 239x106 → 4x2 …
+//   看着像渲染压力下的"动态降分辨率"。塌缩是**静默**的：页面照常跑、截图照常拍，
+//   只是 page.info() 与 page.screenshot() 一起变小 —— 于是 at() 算出的绝对坐标
+//   跟游戏实际接受的热区对不上。表现：
+//     · 起名页点「确定」点空 → 一直停在起名页（login_fill 反复失败）
+//     · 换装拖拽"没落地"（日志 issued=3 / applied=0，目标格底色纹丝不动）
+//   而在**同一时刻**另开一个 nodejs 客户端去读，info() 又是好的 —— 说明它还会来回抖，
+//   所以"截图时多大"和"拖拽时多大"可能不是同一个值，换算必然错位。
+//
+//   唯一的解法是 CDP 的 Emulation.setDeviceMetricsOverride：把 CSS 视口**锁死**，
+//   info() 与截图都稳定回到 1910x842，落点也就跟着对上。
+//   ⚠️ task.cdp 只接受 `Target.` / `Browser.` 前缀的命令（会报 "only supports Target. and Browser."），
+//      这条必须走 **page.cdp**。
+export const PIN_W = 1910;
+export const PIN_H = 842;
+
+/**
+ * 把视口钉死到固定尺寸（默认 1910x842 —— 注册表里那套相对坐标就是按这一档标定的）。
+ * 幂等、便宜（一次 CDP 往返），随时可以重复调。**绝不抛错**：钉不住也要让调用方继续走。
+ */
+export async function pinViewport(page, w = PIN_W, h = PIN_H) {
+  try {
+    if (typeof page.cdp !== "function") return { ok: false, why: "page.cdp 不可用" };
+    await page.cdp("Emulation.setDeviceMetricsOverride", {
+      width: w, height: h, deviceScaleFactor: 1, mobile: false,
+    });
+    return { ok: true, w, h };
+  } catch (err) {
+    return { ok: false, why: String((err && err.message) || err).slice(0, 120) };
+  }
+}
+
+/**
+ * 视口现在"正不正"？返回 null = 正常；否则返回一个原因串（"size" / "dpr" / "error"）。
+ *
+ * 为什么要**同时**看尺寸与 DPR：
+ *   · 尺寸不对 → 塌缩（info() 直接变小）；
+ *   · 尺寸对但 DPR≠1 → Emulation 覆写掉回了原生 2 倍。实测修好塌缩之后仍偶尔拍到
+ *     3820x1684（正好 1910x842 的 2 倍）—— 因为截图是按 deviceScaleFactor 成像的，
+ *     而 info().w/h 在原生窗口下**也**是 1910x842，光看尺寸发现不了。
+ * 这一档一错，loadout 里那套"按 1910x842 标定"的绝对像素阈值（花瓣块尺寸/面积/排除半径）
+ * 就整体失效 —— 正是"背包明明开了却一格都认不出"的成因。
+ */
+async function dprNow(page, ms = 400) {
+  try {
+    // evaluate 在页面被占满时可能不返回 —— 用超时兜住，绝不让它拖住主循环。
+    const r = await Promise.race([
+      page.evaluate(() => window.devicePixelRatio),
+      new Promise((res) => setTimeout(() => res(null), ms)),
+    ]);
+    return r == null ? null : Number(r);
+  } catch {
+    return null;
+  }
+}
+
+export async function viewportOff(page, w = PIN_W, h = PIN_H) {
+  try {
+    const i = await page.info();
+    const W = i.w || i.pw || 0;
+    const H = i.h || i.ph || 0;
+    if (Math.abs(W - w) > 4 || Math.abs(H - h) > 4) return "size";
+    const dpr = await dprNow(page);
+    if (dpr && Math.abs(dpr - 1) > 0.01) return "dpr";
+    return null;   // dpr 取不到（超时）时按"正常"处理，避免慢页面把主循环拖成每步重钉
+  } catch {
+    return "error"; // 读不到尺寸就当不正，触发一次重钉
+  }
+}
+
+/**
+ * 「按需重钉」：正常就什么都不做，不正才补一发 setDeviceMetricsOverride。
+ * 主循环每步开头调它 —— 多出来的只是一次 info()（本来 also 躲不掉）+ 落 DPR 时的一次 evaluate。
+ */
+export async function ensureViewport(page, w = PIN_W, h = PIN_H) {
+  const why = await viewportOff(page, w, h);
+  if (!why) return { repinned: false, ok: true, w, h };
+  const r = await pinViewport(page, w, h);
+  return { repinned: r.ok, why, ...r };
+}
+
 // ---------------------------------------------------------------- 鼠标动作
 //
 // 相对坐标进、相对坐标出。屏幕上的 UI 一律按 0..1 记，换分辨率不用改配置。

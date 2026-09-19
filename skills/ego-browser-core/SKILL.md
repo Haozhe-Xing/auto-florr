@@ -72,6 +72,34 @@ ego-browser 的底座插件：**只管浏览器和任务空间，不关心你在
 
 `at()` 接受 **0..1 相对值**（= 像素 ÷ 视口边长）。写死像素换分辨率就失效。
 
+## ⚠️ 视口会塌缩 —— 坐标漂移的头号成因（2026-09-19 实测，务必先查这里）
+
+ego lite 的视口**会随时间减半塌缩**，而且是**静默**的（页面照跑、截图照拍）：
+```
+1910x842 → 955x421 → 478x211 → 239x106 → 4x2 → …
+```
+`page.info()` 与 `page.screenshot()` 一起变小，于是 `at()` 把相对坐标乘到一个塌缩的视口上，
+**算出来的绝对落点跟游戏实际接受的热区对不上**。两个最典型的后果：
+- 起名页点「确定」点空 → 一直停在起名页（日志里 `login_fill` 反复 `ok:false`）；
+- 换装拖拽「**没落地**」（日志里 `loadout` 报 `issued=3 / applied=0`，目标槽位底色纹丝不动）。
+
+还有一个更隐蔽的变体：塌缩修好后，**Emulation 覆写会掉回原生 DPR=2**，
+截图变成 3820x1684（正好 2 倍）。此时 `info().w/h` 仍是 1910x842，**光看尺寸发现不了**，
+但 loadout 那套"按 1910x842 标定"的绝对像素阈值（花瓣块 38~95px / 面积 / 排除半径）会整体失效。
+
+**修法（已内置在 `core.mjs`）**：用 CDP 把视口钉死 ——
+```js
+page.cdp("Emulation.setDeviceMetricsOverride",
+  { width: 1910, height: 842, deviceScaleFactor: 1, mobile: false });
+```
+⚠️ **必须走 `page.cdp`**：`task.cdp` 只接受 `Target.` / `Browser.` 前缀的命令（会报
+`task.cdp only supports Target. and Browser. commands`）。
+
+封装：`core.pinViewport(page)`（钉一次）、`core.ensureViewport(page)`（不正才重钉，
+同时看尺寸与 `devicePixelRatio`）。daemon 的做法是**开局钉一次 + 主循环每步按需重钉** ——
+覆写会掉，不每步兜住迟早会拍到塌缩的那一帧。排查"点击/拖拽静默失效"时，
+**第一件事就是量一下最近几帧的 PNG 尺寸对不对**（`sips -g pixelWidth -g pixelHeight`）。
+
 ## 「起名页」：一个长得像菜单、但不是菜单的界面
 
 florr.io 点完「以游客身份游玩」，除了标题页，还可能落到**起名页**（"这朵美丽的小花叫做……"）——

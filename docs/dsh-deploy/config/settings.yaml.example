@@ -1,0 +1,42 @@
+# dsh 配置样例 —— 并入 ~/.dsh/settings.yaml
+# 注意：token 不要写死，使用环境变量 LOCAL_API_KEY（在 ~/.zshrc 中 export）
+
+llm-pi-ai:
+  providers:
+    local:
+      displayName: local
+      apiKeyEnv: LOCAL_API_KEY
+      api: openai-completions
+      baseURL: http://openmac-studio.taila46635.ts.net:3000/v1
+      defaultContextWindow: 262144
+      defaultMaxTokens: 32768
+      # ★ 关键：声明该网关支持图像输入。
+      #   不配这行时，dsh-llm-pi-ai 的 capability gating 会在发送前把 image block 剥掉，
+      #   抛 "pi-ai model \"...\" does not support image input" (UNSUPPORTED_CONTENT)，
+      #   于是 computer_screenshot 拍了图但模型根本看不到。
+      defaultInput: ["text", "image"]
+      models:
+        - id: qwen3.5-122b
+          name: qwen3.5-122b
+          contextWindow: 262144
+          maxTokens: 32768
+        - id: qwen2.5vl:3b          # 轻量 VLM：快速屏幕感知（实测同样支持图像输入）
+          name: qwen2.5vl:3b
+          contextWindow: 32768
+          maxTokens: 4096
+
+agent-default-model:
+  provider: local
+  model: qwen3.5-122b
+
+permission:
+  defaultPreset: danger-full-access   # 自主操控电脑需要；仅在可信工作区开启
+
+# 可选：nuro-control 编排层（若自建插件时启用）
+# nuro-control:
+#   enabled: true
+#   visionModel: qwen2.5vl:3b
+#   reasonModel: qwen3.5-122b
+#   endpoint: http://openmac-studio.taila46635.ts.net:3000/v1
+#   maxSteps: 50
+#   stepIntervalMs: 800

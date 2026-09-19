@@ -306,9 +306,14 @@ export async function allocateTalents(page, def, core, opts = {}) {
         if (restored) {
           out.log.push(`该节点是已分配的，已撤回并装回（剩余 ${points} 点）`);
         } else {
-          out.reason = "按到已分配节点且无法确认装回，停手";
-          out.log.push(`⚠ 尝试装回失败：点数仍为 ${points}（撤销前 ${baseline}），已停手`);
-          break;
+          // 装回没确认成功：这一格本身可能已经被撤销过一次，不能再碰（tried 已记录，
+          // 外层 pickFresh 会自动跳过它）。但**绝不能因为这一格搞不定，就把剩下的天赋点全部作废** ——
+          // 实测旧逻辑在这里 break，导致每轮 ~15/18 点永久没花出去，角色长期"半吊子天赋"，
+          // 这正是玩家觉得"角色不是最优"的真凶之一。
+          // 正确做法：跳过这一格，转去试别的节点；颜色判据的节点都试完后会自动切到
+          // 「模型圈区域」那条路，专门找「可点亮/未锁定」的节点，正好避开已经分配过的。
+          out.log.push(`⚠ 节点 (${t.cx},${t.cy}) 装回未确认（点数仍为 ${points}，撤销前 ${baseline}），跳过该节点，继续尝试其他节点`);
+          continue;
         }
       } else {
         out.log.push(`节点 (${t.cx},${t.cy}) 按了没反应，跳过`);
@@ -869,13 +874,26 @@ export async function closePanel(page, def, core, opts = {}) {
     img = g.img; b64 = g.b64;
   }
   const r = await clickTarget(page, core, { ...ctx, img, b64 }, "closePanel", { hint, label: opts.label || "关闭面板" });
+  // 没关掉（含"点到禁区被判为定位错误"）→ 用注册表量过的 closeAt **直接兜底点一次**。
+  // 为什么兜底（2026-09-18 真机）：closePanel 被缓存学成了「商店」坐标，locate 的 snapToElement
+  // 又只验"那儿有没有元素"、不验"是不是对的"，于是每 30 秒撞一次禁区、整轮天赋 0 产出。
+  // 注册表里的 closeAt 是玩家实测的「关闭」按钮、本身不在禁区表里，比依赖 locate 的 snap 可靠；
+  // 直接 core.clickAt 走显式坐标、完全绕开缓存/缩放/模型，等于给"关面板"上双保险。
+  // 若 closeAt 命中禁区（那是注册表写错，属配置事故），core.clickAt 会抛 blocked，这里不再
+  // 强行重试，如实上报即可 —— 一处定位错不该把整条流程打挂。
+  let closed = r.clicked === true;
+  if (!closed && Array.isArray(hint) && hint.length >= 2) {
+    try {
+      await core.clickAt(page, hint[0], hint[1], (opts.label || "关闭面板") + "（兜底:closeAt）");
+      closed = true;
+    } catch (err) {
+      if (!err?.blocked) throw err;   // 非禁区错误照常往上抛；禁区错误说明 closeAt 自身不可点，放弃兜底
+    }
+  }
   await page.waitForTimeout(opts.waitMs ?? 650);
-  // 没关掉（含"点到禁区被判为定位错误"）→ 记一次 miss。
-  // 缓存是**自证**的：`snapToElement` 只验"那儿有没有元素"，不验"是不是对的元素"，
-  // 所以一条错缓存会一直被当成命中用下去（真机：closePanel 被学成了「商店」，
-  // 313 次命中 0 次未命中）。没关掉就是最直接的反证，让它能自愈。
-  if (r.clicked !== true) await reportMiss(ctx, "closePanel").catch(() => {});
-  return { ok: r.clicked === true, source: r.source, at: r.at, why: r.why, blocked: r.blocked === true };
+  // 只有真没关掉、且不是"命中禁区被拦"（那条 clickTarget 内部已记过一次 miss）才补记。
+  if (!closed && !r.blocked) await reportMiss(ctx, "closePanel").catch(() => {});
+  return { ok: closed, source: closed && r.blocked ? "closeAt" : r.source, at: r.at, why: r.why, blocked: r.blocked === true };
 }
 
 /** 关掉背包面板（readBackpack 的搭档）。 */

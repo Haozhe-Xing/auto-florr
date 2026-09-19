@@ -212,7 +212,7 @@ function normalize(o) {
   const danger = Number.isFinite(dRaw) ? Math.max(0, Math.min(1, dRaw)) : 0;
 
   return {
-    screen: ["ingame", "menu", "loading", "dead"].includes(screen) ? screen : "ingame",
+    screen: ["ingame", "menu", "loading", "dead", "panel"].includes(screen) ? screen : "ingame",
     aim: pair(o.aim),
     startAt: pair(o.startAt),
     clickAt: pair(o.clickAt),

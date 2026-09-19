@@ -231,9 +231,35 @@ bash extras/dsh/florr-guides/install.sh --uninstall # 卸
 | **点不动的浮层** | 同一个坐标连点 2 次无效就拉黑（`inertClicks`），后续只记 `click_skipped`。florr.io 的教程「继续」就是这种死按钮 |
 | **菜单 / 掉线** | 轻量点一下「开始」重进；连续 4 次无效才整页刷新 + 重走 `entry` |
 | **误开两个 daemon** | `daemon.sh` 启动前检查上一轮日志是否还在写，是则拒绝启动（提示先 `stop-daemon.sh`，或显式 `--force`） |
+| **挂机整体死掉** | 上面这些都在**进程活着**的前提下生效。进程整个没了（崩溃 / 被回收 / 重启机器）由 dsh 插件 `dsh-florr-watchdog` 巡检拉起 —— 见下 |
 
 **日志是实时的**：轨迹实时写 `daemon-<ts>.log`，可直接 `tail -f`；
 原始 stdout/stderr 另存 `daemon-<ts>.log.raw`。同目录 `florr.io/daemon-<ts>.jsonl` 是结构化版本。
+
+### 新增：`dsh-florr-watchdog` —— 进程级看门狗（自包含 · 自带定时）
+
+上面那张表处理的全是「进程还活着」时的异常。**进程整个死掉**这一格，之前是
+**WorkBuddy 的每小时自动化**在做（用 Bash + 禁用沙箱去拉起 autopilot）。
+按架构决议（不建 WorkBuddy 定时任务），已搬到 dsh 侧：`extras/dsh/florr-watchdog/`。
+
+| 项 | 值 |
+|---|---|
+| 形式 | 纯**服务端** cordis 插件（`export function apply(ctx, config)`），无 `lib/client.js` |
+| 依赖 | **零** —— 只用 Node 内置（`child_process` / `fs` / `os` / `path`） |
+| 定时 | 启动后 **60 秒**首检，之后每 **5 分钟** |
+| 拉起条件 | **两个 pid 都死** 且 最新 `daemon-*.log` **>420s 没动** 且 无 `STOP` |
+| 拉起方式 | `spawn(..., { detached: true })` + `unref()`，脱离 dsh 进程组 |
+| 防抖 | 两次拉起之间至少 **600s**；参数与正常跑一致（含 `--loadout on`） |
+
+**判活必须容忍过期的 pid 文件**：`autopilot.pid` 经常是旧值（实测 pid 文件写着 96303，
+而真正在跑的是 28095），所以判活是「**任一 pid 存活 或 最新日志还新鲜** → 健康」。
+只有两者都不成立才拉起 —— 否则会和 `autopilot.sh` 自己的「单轮卡死」处理**抢**，
+变成两个 autopilot 驱动同一个浏览器页（真实踩过：四个孤儿 daemon 互踩到视口塌缩）。
+
+**凭据要显式注入**：dsh 通常由 launchd 拉起，其 `EnvironmentVariables` 只有 `HOME`/`PATH`，
+**不含** `LOCAL_API_KEY`；而 `autopilot.sh` 没有 key 会直接 `exit 2`。
+所以插件按 `config.env` → `process.env` → **`~/.zshrc`**（本项目既有约定）→ `envFile` 的顺序找，
+找不到就**拒绝拉起并告警**（绝不制造"每 5 分钟起来即崩"的循环）。
 
 ## 成果统计
 
@@ -435,6 +461,24 @@ ego lite 使用的是**用户已登录的真实浏览器环境**。本专家默�
 头像已自动生成在 `avatars/expert.png`（512×512，468KB）。如需替换：
 格式 PNG（推荐）或 JPG，尺寸 512×512 px，单张不超过 500KB。
 
+## 部署与运维文档（并入）
+
+`docs/dsh-deploy/` 是**原先独立的部署文档线**（仓库 `dsh-nuro-control`，GitHub 上为 `auto-florr`）
+**整体并入**本专家包的结果 —— dsh 侧的部署、配置、排障知识都在这里，内部相对路径保持原样、链接继续有效。
+
+| 文件 | 内容 |
+|---|---|
+| `docs/dsh-deploy/README.md` | 部署存档总览：策略决议、架构分层、关键实测事实 |
+| `docs/dsh-deploy/docs/DEPLOY.md` | **从 0 部署指南**（前置 / 装 dsh / 配模型端点 / 部署 VLM / 装插件 / 授权 / 端到端验证 / 崩溃重建） |
+| `docs/dsh-deploy/docs/PLUGINS.md` | dsh 插件清单与说明（含本包新增的两个自建插件） |
+| `docs/dsh-deploy/dsh-nuro-computer-control-plan.md` | 完整方案：可行性、风险、实测修正 |
+| `docs/dsh-deploy/dsh-interface-spec.md` | dsh 插件接口规范 |
+| `docs/dsh-deploy/florr-loading-tls-diagnosis.md` | 一次「卡 loading」的 TLS 排障记录 |
+| `docs/dsh-deploy/config/` `scripts/` | 指南里引用的配置样例与运维脚本（含经 `api.github.com` 推送的脚本） |
+
+> 这些文档描述的是**本机 dsh 部署**（端点、网关 token、Tailscale 主机名等），
+> 是运维参考，不是使用本文专家包的前置条件。
+
 ## 安装
 
 将专家包目录放到专家目录下：
@@ -456,5 +500,5 @@ python3 <expert-manager>/scripts/register_expert.py <expert-dir>
 python3 <expert-manager>/scripts/package_expert.py <expert-dir> [output-dir]
 ```
 
-打包结果是 **42 个文件** / 约 656 KB 的 zip，解包后顶层目录为 `web-game-autoplay/`。
+打包结果是 **118 个文件** / 约 **1.42 MB** 的 zip，解包后顶层目录为 `web-game-autoplay/`。
 其中 7 份提示词（6 个 `SKILL.md` + `agents/web-game-autoplay.md`）一并在包内，不依赖外部文件。
