@@ -1,0 +1,29 @@
+{
+  "name": "dsh-florr-guides",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "description": "dsh plugin: periodically fetches florr.io guides from the web and writes them into the autoplay bot's knowledge base. Self-contained (Node built-ins only) and self-scheduling - it does NOT depend on WorkBuddy being installed or running.",
+  "main": "./lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "florr",
+    "guides"
+  ]
+}

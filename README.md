@@ -183,6 +183,43 @@ skill 里写明了最容易跑偏的几件事：**"要界面"用 `dashboard.sh`�
 - **单步决策**：节奏由外层控制，避免模型在脚本里自由循环导致挂起零产出。
 - **新游戏可注册**：在 `games.json` 里描述出/入口元素长什么样（不量坐标），下次按名字直接开局，位置由 `ego-ui-locate` 现找并自学。
 
+### 新增：`dsh-florr-guides` —— 定期抓攻略入库（自包含 · 自带定时）
+
+上面那套 dsh skill 的脚本是**转发**到 `~/.workbuddy/skills/ego-game-daemon/scripts/` 的真实现
+（单一实现，避免两边漂移）。代价是 **dsh 侧依赖 WorkBuddy 存在**。
+
+`extras/dsh/florr-guides/` 是第一个**反过来**做的：一个**自包含**的 dsh 插件，
+目标是**项目可以在没有 WorkBuddy 的情况下运行**。
+
+| 项 | 值 |
+|---|---|
+| 形式 | 纯**服务端** cordis 插件（`export function apply(ctx, config)`），无 `lib/client.js` |
+| 依赖 | **零** —— 只用 Node 内置（`fetch` / `fs` / `path` / `os`），**不 import 任何 WorkBuddy 脚本或包** |
+| 定时 | 启动后 **45 秒**首跑，之后每 **24 小时**一轮；每轮 3 个话题（**轮转**，8 话题约 3 天走完一遍） |
+| 幂等 | 每话题写**固定文件名** `<话题>.md` **覆盖**旧的 —— 注入决策只取 top-2，堆近重复会稀释相关性 |
+| 写入位置 | `EGO_RUNS_DIR` → 或已存在的 `~/.workbuddy/ego-game-runs/<game>/guides` → 否则 `~/.dsh/florr-runs/<game>/guides` |
+| 可观测 | `~/.dsh/dsh-florr-guides/run.log` + `status.json`（不用翻 dsh 主日志） |
+
+```bash
+bash extras/dsh/florr-guides/install.sh             # 装（幂等）
+bash extras/dsh/florr-guides/install.sh --check     # 体检
+bash extras/dsh/florr-guides/install.sh --uninstall # 卸
+```
+
+装两件事：① 包拷进 `~/.dsh/profiles/web/node_modules/dsh-florr-guides/`；
+② 往 profile 补丁层 `cordis.patch.yml` **insert 一个 Loader 条目**（带受管标记块，可精确回滚；
+并检查"别处是否已有同 id 条目" —— 重复 id 会 `duplicate loader entry id`，让 dsh 起不来）。
+
+> ⚠️ 只做 ① 是**不生效**的（同上面侧边栏标签那条机制）。好在 `patchReload: live`，
+> **新增条目热生效、不用重启 dsh**。实测：插入条目后 ~70 秒内 dsh 内即跑完首轮
+> （3 个话题各命中 3 条要点、0 错误），`kb.sh florr.io guides` 能读回。
+
+定时用 cordis 惯例：全局 `setInterval` + `timer.unref()` + `ctx.effect` 析构（卸载时清干净）。
+检索走 `www.bing.com`（本沙箱实测 duckduckgo / google / brave 被墙），抽不到再回退内置 curated 源；
+抽取是**确定性**的（切句 + 词元重合度打分），**不调模型** —— 离线可跑、可复现。
+
+> **架构决议**：**不建 WorkBuddy 定时任务；运行期功能一律做成 dsh 插件** —— 目标是无 WorkBuddy 也能跑。
+
 ## 无人值守的自愈能力
 
 长时间挂机会遇到下面这些情况，都已内置处理（`games.json` 里量好坐标即可）：
