@@ -29,6 +29,12 @@ import { decodePng, countColor, findBlobs, pickTiles, toMask, labelComponents, r
 import {
   detectItems, locateGrid, makeContext, findOn, clickTarget, panelOpen, reportMiss,
 } from "../../ego-ui-locate/scripts/targets.mjs";
+// 「像素提议 + 模型复核」那一层（见 review.mjs 的文件头：为什么加、加在哪、边界在哪）。
+// 天赋和装备是它的两个主战场：都是**低频（每轮几次~十几次）、错了代价极大、而且原来
+// 完全由像素单独拍板**的地方。加在这里几乎不影响主循环步频（14.4s/步由模型耗时决定）。
+import {
+  reviewNodeInvested, reviewPanelOpen, readWithVotes, reviewTally,
+} from "./review.mjs";
 
 const safeName = (s) => String(s).replace(/[^a-z0-9._-]/gi, "_").slice(0, 60);
 
@@ -59,6 +65,92 @@ export function judgeTalentPress(prev, next) {
 }
 
 /**
+ * 天赋节点的**填充色鲜艳度** —— 用来区分"还没投资过（可升级）"和"已经投资过"。
+ *
+ * **为什么需要它**（2026-09-19 实测）：整轮的天赋逻辑坏在"按到已分配的节点 → 判撤销 →
+ * 再花最多 3 次长按去装回"这条路上，四轮统计 revoked/allocated ≈ **26%**，
+ * runs 目录里堆了 **1714 张 `talent-revoke` 截图**。而源头是节点判据本身：
+ * 注册表里 `talents.node.color = [125,170,120] tol=45`（注释写着"可点的天赋节点是绿色圆饼"）
+ * 的接受域是个 **90³ 的立方体**，实测把**已投资节点的灰橄榄色圆环 `[147,142,104]`
+ * 和灰色填充 `[108,108,108]` 也一起圈了进去** —— 而它对该命中的**鲜绿填充 `[148,234,120]`
+ * 反而命中率是 0%**（G 差 63 > tol 45）。它其实是靠"深绿圆环"偶然找到节点的，跟注释说的不是一回事。
+ *
+ * **判据**：取节点中心外侧一圈（半径 ≈ 0.30×节点尺寸，避开中间的白色图标）的**逐通道中位数**，
+ * 算 chroma = max−min。跨 16 个真实节点实测，分离度非常干净：
+ *
+ *   | 节点 | 填充色 | chroma | 状态 |
+ *   |---|---|---|---|
+ *   | 鲜绿（两个样本） | [148,234,120] | **114** | 未投资（无等级徽章）|
+ *   | 明黄 | [248,228,101] | **147** | 未投资 |
+ *   | 橄榄（徽章 2） | [150,145,108] | 42 | 已投资 |
+ *   | 蓝（徽章 8） | [100,100,140] | 40 | 已投资 |
+ *   | 灰（徽章 148/116/88…） | [108,108,108] | 0 | 已投资 |
+ *
+ * 已投资的最高 42、未投资的最低 114，**中间是空谷**，阈值取 80。
+ *
+ * ⚠️ 这只是"**优先**按未投资的节点点"，不是硬过滤：万一判错，最坏的后果是少花几个点，
+ * 不会把已投资的节点按坏（那条路由 judgeTalentPress + 复读确认兜着）。
+ *
+ * @returns { chroma, fill, vivid }；图或节点不合法时 vivid 为 null（= 不作判断）。
+ */
+export function nodeFill(img, t, opts = {}) {
+  const vividMin = opts.vividMin ?? 80;
+  if (!img?.data || !t) return { chroma: null, fill: null, vivid: null };
+  const w = t.w || t.x1 - t.x0 || 0;
+  const h = t.h || t.y1 - t.y0 || 0;
+  const r = Math.max(6, Math.round(Math.min(w, h) * (opts.radius ?? 0.3)));
+  const cx = t.cx, cy = t.cy;
+  const ch = [[], [], []];
+  for (let a = 0; a < 360; a += 10) {
+    const x = Math.round(cx + r * Math.cos((a * Math.PI) / 180));
+    const y = Math.round(cy + r * Math.sin((a * Math.PI) / 180));
+    const c = rgbAt(img, x, y);
+    if (!c) continue;
+    ch[0].push(c[0]);
+    ch[1].push(c[1]);
+    ch[2].push(c[2]);
+  }
+  if (ch[0].length < 8) return { chroma: null, fill: null, vivid: null };
+  // 逐通道取中位数：比均值稳，个别角度扫到白色图标/高光也拉不动它。
+  const med = ch.map((arr) => {
+    const s = [...arr].sort((a, b) => a - b);
+    return s[s.length >> 1];
+  });
+  const chroma = Math.max(...med) - Math.min(...med);
+  return { chroma, fill: med, vivid: chroma >= vividMin };
+}
+
+/**
+ * 长按一个节点**前后**，同一格的填充色状态怎么变了 —— 这是"刚才那一下干了什么"的
+ * **像素见证**：不花 VLM 调用、与分辨率无关、也不会因为画面里的数字在跳而说谎。
+ *
+ * **为什么必须再加这一层**（2026-09-19 实测，玩家报「总是在反复升级取消」）：
+ * 原来只用"点数怎么变"反推动作，但点数是**真的会涨**的 —— 把本轮 6 张真截图的点数框
+ * 逐张裁出来核对：`10 / 11 / 17 / 13 / 15 / 15`，数字清晰可读、模型也读对了。
+ * 上涨的来源至少有三种：**升级会发天赋点**、撤销会把点退回、以及读数抖动。
+ * 所以"点数变多"根本不能证明"我刚撤销了天赋"。旧逻辑把每一次上涨都当成撤销，
+ * 再花最多 3 次长按去"装回"——而那 3 次长按本身又在花点/撤销。这就是"反复升级取消"。
+ *
+ * 节点自己的颜色是唯一不会骗人的见证（见 nodeFill 的实测表）：
+ *   未投资 = 鲜绿/明黄（chroma ≥ 80），投资后 = 灰橄榄（chroma ≤ 43）。按压会**翻转**它。
+ *
+ * @returns
+ *   "invested"     未投资 → 已投资：这一下**投进去了**（成功）
+ *   "reverted"     已投资 → 未投资：这一下**把玩家的天赋撤销了**（要装回）
+ *   "still-fresh"  仍是未投资：没生效（点丢/没点到）
+ *   "still-invested" 仍是已投资：没生效
+ *   null           说不准（入参不全 / chroma 读不出来 / 分辨率变了）→ 调用方必须退回别的判据
+ */
+export function pressOutcome(before, after) {
+  if (!before || !after) return null;
+  if (before.vivid == null || after.vivid == null) return null;
+  if (before.vivid === true && after.vivid === false) return "invested";
+  if (before.vivid === false && after.vivid === true) return "reverted";
+  if (before.vivid === true && after.vivid === true) return "still-fresh";
+  return "still-invested";
+}
+
+/**
  * 读面板上的「N 天赋点」。
  *
  * 三个必须踩对的点：
@@ -79,19 +171,29 @@ export async function readTalentPoints(vlm, provider, img, box, opts = {}) {
     useBox = r?.region || r?.box || null;
   }
   if (!useBox) return null;
-  const b64 = cropToBase64(img, useBox, 4);
-  const prompt =
-    '这是一个游戏界面局部截图（已放大）。里面有一个数字，右边写着「天赋点」。' +
-    '只输出 JSON，不要解释：{"points": <数字>}；如果这个位置没有数字或看不到「天赋点」字样，输出 {"points": null}。';
-  try {
-    const text = await vlm.call(provider, b64, prompt);
-    const raw = vlm.extractJson(text);
-    const o = typeof raw === "string" ? JSON.parse(raw) : raw;
-    const n = Number(o?.points);
-    return Number.isFinite(n) ? n : null;
-  } catch {
-    return null;
-  }
+  const one = async () => {
+    const b64 = cropToBase64(img, useBox, 4);
+    const prompt =
+      '这是一个游戏界面局部截图（已放大）。里面有一个数字，右边写着「天赋点」。' +
+      '只输出 JSON，不要解释：{"points": <数字>}；如果这个位置没有数字或看不到「天赋点」字样，输出 {"points": null}。';
+    try {
+      const text = await vlm.call(provider, b64, prompt);
+      const raw = vlm.extractJson(text);
+      const o = typeof raw === "string" ? JSON.parse(raw) : raw;
+      const n = Number(o?.points);
+      return Number.isFinite(n) ? n : null;
+    } catch {
+      return null;
+    }
+  };
+  // votes=1（默认）与老行为完全一致；votes≥2 时**同一帧多读几次取多数**。
+  // 为什么是"同一帧多读"而不是"多截几帧"：抖动是**每次调用**的性质（同一张裁剪图，
+  // 模型数次会给出不同答案），同一帧多读正好互相纠错；而读不同帧会把"点数真的变了"
+  // 混进来 —— 实测点数**真的会涨**（升级发天赋点），那会变成把正常现象当噪声滤掉。
+  // 读不出多数票时返回 null，调用方必须当"收手"（绝不当 0，否则会开始撤销）。
+  const votes = Math.max(1, Number(opts.votes) || 1);
+  if (votes === 1) return one();
+  return await readWithVotes(one, { count: votes, min: 2 });
 }
 
 // ---------------------------------------------------------------- 天赋树
@@ -119,7 +221,10 @@ async function nodesOf(img, def, state, askRegion, opts = {}) {
   // 手里那 1 点天赋**永远花不出去**。
   if (N?.color && !opts.preferModel) {
     const items = pickTiles(findBlobs(img, N.color, N.tol, N.box, N.minSize),
-      { minW: N.minW, maxW: N.maxW, squareTol: 0.5 });
+      { minW: N.minW, maxW: N.maxW, squareTol: 0.5 })
+      // 给每个候选节点贴上"填充鲜艳度"标签（见 nodeFill 的长注释）：
+      // vivid=true 表示**还没投资过**（可升级），这类节点优先点。
+      .map((t) => ({ ...t, ...nodeFill(img, t, { vividMin: T.nodeVividMin }) }));
     return { items, how: "color" };
   }
   if (!state.region) {
@@ -146,7 +251,7 @@ async function nodesOf(img, def, state, askRegion, opts = {}) {
  */
 export async function allocateTalents(page, def, core, opts = {}) {
   const T = def?.talents || {};
-  const out = { attempted: false, opened: false, allocated: 0, revoked: 0, reason: "skipped", log: [], nodesHow: null };
+  const out = { attempted: false, opened: false, allocated: 0, revoked: 0, misreads: 0, pixVeto: 0, modelReviews: 0, modelOverruled: 0, reason: "skipped", log: [], nodesHow: null, nodesVivid: null };
   const key = opts.key || "game";
   const { vlm, provider } = opts;
   const wait = (ms) => page.waitForTimeout(ms);
@@ -193,7 +298,7 @@ export async function allocateTalents(page, def, core, opts = {}) {
   const askPointsBox = (!T.pointsBox && vlm?.call)
     ? () => findOn(page, core, ctx, "talentPoints", {})
     : null;
-  let points = await readTalentPoints(vlm, provider, g.img, T.pointsBox, { locateBox: askPointsBox });
+  let points = await readTalentPoints(vlm, provider, g.img, T.pointsBox, { locateBox: askPointsBox, votes: T.pointsVotes ?? 2 });
   out.log.push(`开局天赋点 ${points}`);
   if (points == null) {
     out.reason = "读不到天赋点，放弃";
@@ -212,12 +317,25 @@ export async function allocateTalents(page, def, core, opts = {}) {
     const first = await nodesOf(img, def, state, askRegion);
     out.nodesHow = first.how;
     out.nodesSeen = first.items.length;
-    out.log.push(`识别到可点节点 ${out.nodesSeen} 个（判据：${first.how}），待分配 ${budget} 点`);
+    const vividN = first.items.filter((n) => n.vivid === true).length;
+    out.nodesVivid = first.how === "color" ? vividN : null;
+    out.log.push(`识别到可点节点 ${out.nodesSeen} 个（判据：${first.how}）`
+      + (first.how === "color" ? `，其中未投资 ${vividN} 个（chroma≥${T.nodeVividMin ?? 80}）` : "")
+      + `，待分配 ${budget} 点`);
     if (first.why) out.log.push(`节点区域说明：${first.why}`);
 
     let modelFallback = false;
-    const pickFresh = (res) => res.items.filter((n) => !tried.has(nodeKey(n)))
-      .sort((a, b) => a.y0 - b.y0 || a.x0 - b.x0);
+    // 硬过滤：**测得"已投资"的节点一律不按** —— 按已投资的节点必然是撤销，永远没有好处。
+    //   · vivid === false：颜色判据量出来是灰橄榄（已投资）→ 排除；
+    //   · vivid === null ：量不出来（说不准）→ 也不在这条路上按，交给模型判据；
+    //   · vivid === true ：未投资，唯一该按的一类；
+    //   · vivid === undefined：模型判据给的节点（没有 chroma 这一说）→ 保留，按模型的
+    //     「可点亮/未锁定」语义去点，按完由 pressOutcome 的像素见证兜底。
+    // 老逻辑不区分这些，于是长按老是落在已分配过的节点上 —— 那是"反复升级取消"的第一步。
+    const pickFresh = (res) => res.items
+      .filter((n) => !tried.has(nodeKey(n)) && n.vivid !== false && n.vivid !== null)
+      .sort((a, b) =>
+        (a.vivid === b.vivid ? 0 : a.vivid ? -1 : 1) || a.y0 - b.y0 || a.x0 - b.x0);
 
     for (let i = 0; i < cap && out.allocated < budget; i++) {
       let again = await nodesOf(img, def, state, askRegion, { preferModel: modelFallback });
@@ -241,11 +359,68 @@ export async function allocateTalents(page, def, core, opts = {}) {
       tried.add(nodeKey(t));
       const [fx, fy] = relOf(t, img);
 
+      // 按压**前**这一格的状态。颜色判据已经量过（`t.vivid`）；模型判据没量过 ——
+      // 就在这个坐标上现量一次（纯像素，不花 VLM 调用）：nodeFill 只需要坐标和填充色，
+      // 不需要连通块判据先认出它是个节点。
+      const beforeFill = t.vivid == null
+        ? nodeFill(img, { cx: t.cx, cy: t.cy, w: t.w, h: t.h }, { vividMin: T.nodeVividMin })
+        : { vivid: t.vivid, chroma: t.chroma };
+      // ⚠️ **按下去之前**的最后一道闸：量出来"已投资"就绝不按。
+      // 按已投资的节点必然是撤销（把玩家加好的天赋取消），没有任何好处 —— 跳过它，
+      // tried 已记录，下一轮不会再选它。这道闸对模型判据同样有效。
+      if (beforeFill.vivid === false) {
+        out.log.push(`跳过节点 (${t.cx},${t.cy})：填充色显示它**已经投资过**（chroma=${beforeFill.chroma} < ${T.nodeVividMin ?? 80}），按下去只会撤销`);
+        continue;
+      }
+      // ⚠️ 像素**量不出来**时（chroma 读不出）—— 这正是"该问模型"的时候（见 review.mjs 的文件头）：
+      // 按错一次就是把玩家已经加好的天赋**撤销**，而颜色判据只覆盖到 4/16 个节点，
+      // 「模型圈区域 + 像素找节点」那条路给的候选**事先没有任何状态判断**。
+      // 花一次调用问模型"这格点过没有"，是这一整层里最划算的一笔。
+      const revBudget = T.maxReviews ?? 4;   // 复核预算：加在低频高风险处，不能变成每步都问
+      if (beforeFill.vivid == null && out.modelReviews < revBudget) {
+        const rv = await reviewNodeInvested(vlm, provider, img, t, { pixelInvested: null });
+        if (rv.model != null) {
+          out.modelReviews += 1;
+          if (rv.invested === true) {
+            out.modelOverruled += 1;
+            out.log.push(`跳过节点 (${t.cx},${t.cy})：像素量不出状态，**模型复核说它已经投资过** → 不按（按下去只会撤销）`);
+            continue;
+          }
+          out.log.push(`节点 (${t.cx},${t.cy}) 像素量不出状态，模型复核说它**还没投资过** → 按它`);
+        } else {
+          // 复核不到 ≠ 模型反对（见 review.mjs）：退回原行为（按），并如实记一句，便于排障
+          out.log.push(`节点 (${t.cx},${t.cy}) 像素量不出状态，模型也没给出答案（超时/答不出）→ 按原计划按它`);
+        }
+      }
+
+      const preW = img.width;
       await core.holdAt(page, fx, fy, T.holdMs ?? 900, "长按天赋");
       await wait(900);
 
       g = await grab(page, core, key, "talent-after");
       img = g.img;
+      // 按压的**像素见证**（见 pressOutcome 的长注释）：回看**同一个坐标**这一格的填充色。
+      // 分辨率变了就放弃（那样坐标对不上，量到的是别的东西）—— 返回 null 走旧判据，不会更糟。
+      const afterFill = beforeFill.vivid != null && preW === img.width
+        ? nodeFill(img, { cx: t.cx, cy: t.cy, w: t.w, h: t.h }, { vividMin: T.nodeVividMin })
+        : null;
+      let pix = pressOutcome(beforeFill, afterFill);
+      // 像素见证**说不准**时（坐标对不上 / chroma 读不出）再问一次模型：这一格现在是不是"已投资"了？
+      // 用途与 pix === "invested" 完全一样 —— 点数上涨、但这一格确实变成了已投资，就**不该去装回**
+      // （那是"反复升级取消"的放大器，见 pressOutcome 的长注释）。
+      if (pix == null && out.modelReviews < (T.maxReviews ?? 4)) {
+        const rv = await reviewNodeInvested(vlm, provider, img, t, { pixelInvested: null });
+        if (rv.model != null) {
+          out.modelReviews += 1;
+          if (rv.invested === true) {
+            pix = "invested";
+            out.modelOverruled += 1;
+            out.log.push(`像素见证说不出 (${t.cx},${t.cy}) 的状态 → **模型复核说它已变成已投资** → 判成功投资，不做装回`);
+          } else {
+            pix = "still-fresh";
+          }
+        }
+      }
       // 面板还在不在：**只当"省一次调用"的提前优化，绝不当判据。**
       // 为什么不能当判据（2026-09-18 实测数字）：`def.talents.panel` 是**绝对像素**判据
       //   · 真天赋面板 955×421  → 红像素 37674  < 阈值 50000  → 被判"没开"（假阴性！）
@@ -274,17 +449,65 @@ export async function allocateTalents(page, def, core, opts = {}) {
       }
 
       const verdict = judgeTalentPress(points, next);
+      const pointsBefore = points;
       if (verdict === "allocated") {
-        out.allocated += points - next;
+        out.allocated += pointsBefore - next;
         points = next;
-        out.log.push(`分配 +${1} -> 剩余 ${points} 点`);
+        // ⚠️ 这里必须打**真实差值**。旧代码写的是 `分配 +${1}`（字面量 1），于是
+        // "开局 13 点、按一下变成 10 点"（差 3）在日志里也记成 `+1` —— 正是这行误导性日志
+        // 让"点数读数在抖"这个关键线索一直没被发现。别改回去。
+        out.log.push(`分配 +${pointsBefore - next} -> 剩余 ${points} 点`
+          + (pix === "invested" ? "｜像素见证：该格已由未投资变成已投资"
+            : pix === "still-fresh" ? "｜像素见证：该格看上去仍是未投资（点数下降可能来自别处）" : ""));
         if (points === 0) { out.reason = "天赋点已用完"; break; }
       } else if (verdict === "revoked") {
-        // 按到了已分配的节点 —— 等于把玩家自己加好的天赋**取消**了。
-        // 这里绝不能"按一次就当装回去了"：万一那一次长按丢了，玩家的天赋就永久少一个。
-        // 所以要按一下、读一次点数，确认点数回到撤销前的值才算装回；最多试 3 次，
-        // 还回不去就**停手**并如实上报，不做更多可能破坏的操作。
+        // 点数变多了 —— 按理会是"按到了已分配的节点，把玩家自己加好的天赋取消了"。
+        //
+        // ⚠️ **但"点数变多"根本不能证明这件事**（2026-09-19 实测把这条钉死）：
+        // 把本轮 6 张真截图的「N 天赋点」框逐张裁出来核对（/tmp/pointsbox-montage.png）——
+        // `10 / 11 / 17 / 13 / 15 / 15`：**数字清晰可读、模型也读对了**，是点数**真的在涨**。
+        // 上涨的来源至少有三种：**升级会发天赋点**、撤销会退点、读数抖动。
+        // 旧逻辑把每一次上涨都当作撤销，再花最多 3 次长按去"装回"，而那 3 次长按本身又在花点/撤销
+        // —— 这就是玩家说的「点天赋的逻辑不对，总是在反复升级取消」。
+        // 实测代价：一轮 1000 秒里 7 次天赋事件，allocated 报 20 / 15 / 17 / 18 / 2 / 20 / 20，
+        // 而每一轮手里最多只有 13 个点 —— 这些数字物理上不可能，全是这条错判的产物。
+        //
+        // 所以顺序改成：① 先看**像素见证**（不花 VLM 调用，也不会因为数字在跳而说谎）；② 说不准才用点数复读。
+        if (pix === "invested") {
+          // 刚才那一格从"未投资"变成了"已投资" —— 这一下**投进去了**，上涨另有原因。
+          out.allocated += 1;
+          out.pixVeto += 1;
+          out.log.push(`点数上涨（${pointsBefore} → ${next}）但像素见证该格已由未投资变成已投资`
+            + ` → 判为成功投资（上涨另有原因：升级发点/读数抖动），**不做装回**`);
+          continue;
+        }
         const baseline = points;
+        if (pix === "reverted") {
+          // 像素独立确认了这一格真的从"已投资"变回"未投资" —— 比点数更硬的证据，不必再花 VLM 复读。
+          out.log.push(`像素见证：该格已由已投资变回未投资（确认是撤销）→ 装回`);
+        } else {
+          // ⚠️ **动手之前必须先复读确认**（这是"反复升级取消"的另一个放大器）：
+          // 同一轮实测读数会抖：开局 13 → 10 → 12 → **17** → 12 → 10（17 比开局还高）；
+          // 还有一次单按 0 → 15。一次误读被判成"撤销"后，旧代码会花最多 3 次长按去"装回"，
+          // 而每次复读的又是同样会抖的点数 —— 日志里留下成片的
+          // `该节点是已分配的，已撤回并装回（剩余 10 点）`，连着四条读数一模一样，
+          // 说明**什么都没发生过**。四轮统计 revoked/allocated ≈ 26%，runs 里堆了 1714 张 `talent-revoke` 截图。
+          //
+          // 复读的判据很简单：真撤销了点数会稳定停在高位（复读必然仍然 > baseline）；
+          // 只是读错了，复读就会回到原值。读错 → 不按键、不计数、跳过这个节点。
+          await wait(250);
+          const chk = await grab(page, core, key, "talent-verify");
+          img = chk.img;
+          const confirm = await readTalentPoints(vlm, provider, chk.img, T.pointsBox, { locateBox: askPointsBox });
+          if (confirm == null || confirm <= baseline) {
+            out.misreads += 1;
+            out.log.push(`点数跳升未被复读确认（${baseline} → 复读 ${confirm ?? "读不到"}），判为误读，不按键（节点 (${t.cx},${t.cy})）`);
+            continue;
+          }
+          points = confirm;
+        }
+        // 确认了才走"装回"：按一下、读一次点数，确认点数回到撤销前的值才算装回；最多试 3 次，
+        // 还回不去就**停手**并如实上报，不做更多可能破坏的操作。
         let restored = false;
         for (let k = 0; k < 3 && !restored; k++) {
           await core.holdAt(page, fx, fy, T.holdMs ?? 900, "长按撤销");
@@ -323,7 +546,20 @@ export async function allocateTalents(page, def, core, opts = {}) {
     // 一个都没分出去的时候，把"看到几个节点、还剩几点"补进原因里：
     // 下次看日志能一眼分清是"树上真没得点"还是"找节点/长按没生效"。
     if (out.allocated === 0) {
-      out.reason += `（识别到 ${out.nodesSeen} 个可点节点[${out.nodesHow}]，剩 ${points} 点未分配）`;
+      out.reason += `（识别到 ${out.nodesSeen} 个可点节点[${out.nodesHow}]`
+        + (out.nodesVivid != null ? `，其中未投资 ${out.nodesVivid} 个` : "")
+        + `，剩 ${points} 点未分配）`;
+    }
+    // 误读次数要单独冒出来：它是"点数读数不可靠"的直接指标，
+    // >0 就说明这一轮有若干次按键被正确地拦住了（而不是白等 45 秒那种沉默的浪费）。
+    if (out.misreads > 0) out.reason += ` ｜拦下 ${out.misreads} 次点数误读`;
+    // 像素见证拦下多少次"假撤销"：这是本轮修复的直接指标（见 pressOutcome 的长注释）。
+    // 每拦下 1 次，就等于少了一次"白按 3 下 + 3 次多余读数"。
+    if (out.pixVeto > 0) out.reason += ` ｜像素见证拦下 ${out.pixVeto} 次假撤销`;
+    // 模型复核的参与度与战果 —— 这一层唯一该看的 KPI（见 review.mjs 的文件头）。
+    // `复核 N 次`衡量"模型被用起来没有"，`其中推翻像素 M 次`衡量"它到底有没有用"。
+    if (out.modelReviews > 0) {
+      out.reason += ` ｜模型复核 ${out.modelReviews} 次（推翻像素结论 ${out.modelOverruled} 次）`;
     }
   }
 
@@ -536,6 +772,10 @@ export async function readBackpack(page, def, core, opts = {}) {
   // 不依赖模型找按钮（模型找按钮是实测最容易静默失效的一环）。
   const bagCoord = bagOpenCoord(def);
   let opener = null, g = null, r = null, panelSeen = false, petalSlots = [];
+  // 「像素提议 + 模型复核」的账（见 review.mjs 的文件头）：复核几次、推翻了像素几次。
+  // 这两个数会带出去给上层写进日志 —— 模型到底有没有被用起来、有没有用，必须看得见。
+  let modelReviews = 0, modelOverruled = 0;
+  const reviewLog = [];
   for (let attempt = 0; attempt < 3; attempt++) {
     // 面板已经开了就别再点：florr 的背包按钮是 toggle，再点一下反而关掉。
     // 先用像素判据确认一次状态（没配判据的游戏跳过这步，按"没开"处理）。
@@ -600,8 +840,29 @@ export async function readBackpack(page, def, core, opts = {}) {
     // 这里要求两者一致：不一致就继续重试（needClick 会先看面板状态，已经开着不会再点一下关掉）。
     // 宁可三试之后如实报"背包没打开"，也不要拿着假清单往下走 —— 沉默的错答案比响亮的失败贵得多。
     if (hasPred && r.ok && !panelSeen) {
-      r = { ok: false, why: `在非背包画面上误检到 ${petalSlots.length} 个"花瓣格"（面板判据说没开：n=${panelN}）`, source: "pixels" };
-      petalSlots = [];
+      // ⚠️ 这里正是**像素判据自己出过事**的地方：站在海边时海水颜色骗过了逐通道比色
+      // （`def.backpack.panel.tol` 太松），判据说"没开"，而那些格子其实是真的 → 上层据此
+      // 得出"无需改动"，**整条链不报错**，表现为"装备一直不是最优解"。
+      //
+      // 所以**丢弃之前先让模型看一眼裁剪图**（review.mjs 的 reviewPanelOpen）：
+      // 玩家口径是"冲突时以模型为准"。代价只在这两条判据冲突时才发生，
+      // 而装备每轮才跑 1~2 次 —— 加在这里几乎不影响主循环步频（14.4s/步由模型耗时决定）。
+      const pbox = def?.backpack?.panel?.box || null;
+      const rv = await reviewPanelOpen(opts.vlm, opts.provider, g.img, pbox, {
+        pixelOpen: panelSeen,
+        label: "背包/卡组面板",
+        extra: "注意：面板是红色的，里面有标题和许多一格格的卡牌格子；海面、草地、怪物、血条都不算。",
+      });
+      if (rv.model != null) {
+        modelReviews += 1;
+        if (rv.overruled) modelOverruled += 1;
+      }
+      reviewLog.push(`面板判据与格子检测冲突（判据说没开 n=${panelN}，却检测到 ${petalSlots.length} 个格子）`
+        + ` → 模型复核说「${rv.model == null ? "答不出" : rv.model ? "开着" : "关着"}」`
+        + ` → ${rv.open ? "以模型为准：保留这些格子" : "维持像素结论：丢弃这批格子"}`);      if (!rv.open) {
+        r = { ok: false, why: `在非背包画面上误检到 ${petalSlots.length} 个"花瓣格"（面板判据说没开：n=${panelN}；模型复核也说是关着）`, source: "pixels" };
+        petalSlots = [];
+      }
     }
     // ⚠️ **必须"有格子"才算成功** —— 面板开了但一格都没检测到是**偶发**的
     // （实测：面板刚弹出还在铺/这一帧正好是空屏），此时若就此罢手，上层会拿到
@@ -622,6 +883,7 @@ export async function readBackpack(page, def, core, opts = {}) {
         : panelSeen ? `没识别到花瓣格子（${r.why}）`
           : "背包没打开（点击没生效，重试一次仍未开）",
       openSource: opener.source,
+      modelReviews, modelOverruled, reviewLog,
     };
   }
   return {
@@ -634,6 +896,7 @@ export async function readBackpack(page, def, core, opts = {}) {
     slots: petalSlots.slice(0, maxScan).map((t) => ({
       cx: t.cx, cy: t.cy, rel: [t.cx / g.img.width, t.cy / g.img.height],
     })),
+    modelReviews, modelOverruled, reviewLog,
   };
 }
 

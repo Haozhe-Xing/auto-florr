@@ -1,6 +1,6 @@
 {
   "name": "web-game-autoplay",
-  "version": "1.11.0",
+  "version": "1.12.0",
   "description": "Automate and play browser games through the ego-browser CLI. The model supplies semantics while relative judgement and pixel analysis supply exact positions, so a new game needs no hand-measured coordinates - verified positions are cached and learned.",
   "author": {
     "name": "alexjingwen",

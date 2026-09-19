@@ -4,10 +4,10 @@
   "providers": {
     "local-tailscale": {
       "api": "http://openmac-studio.taila46635.ts.net:3000/v1",
-      "model": "qwen3.5-122b",
-      "maxTokens": 200,
-      "models": ["qwen2.5vl:3b", "gemma4:latest", "qwen3.5-122b", "muse-glimmer"],
-      "notes": "qwen2.5vl:3b 快但弱（常返回 aim=[0.5,0.5] 原地不动）；qwen3.5-122b 慢些但描述和定位明显更准。网关可用列表会变，用 curl -H \"Authorization: Bearer $LOCAL_API_KEY\" <api>/v1/models 查。"
+      "model": "qwen2.5vl:3b",
+      "maxTokens": 512,
+      "models": ["qwen2.5vl:3b"],
+      "notes": "只列**能看图、且能在单步预算内返回**的模型：qwen2.5vl:3b（本地 ollama）实测 11~31s。已移除 qwen3.5-122b（8088 mlx-vlm，实测 106s，必然超时并拖垮网关并发额度）、muse-glimmer（llama.cpp，capabilities 只有 completion，不看图）、gemma4:latest（无 vision）。想换回 122B 需先做异步/option 化改造。"
     }
   }
 }

@@ -8,6 +8,7 @@
 // 用法： node test-daemon.mjs
 const S = "/Users/claw/.workbuddy/skills";
 const { normalizeGameStats } = await import(`${S}/ego-game-daemon/scripts/daemon.mjs`);
+const pixels = await import(`${S}/ego-browser-core/scripts/pixels.mjs`);
 
 let pass = 0, fail = 0;
 const ok = (cond, name, extra = "") => {
@@ -274,6 +275,98 @@ console.log("\n== 整页重来的接线 ==");
   );
   ok(tickDefault > 0 && tickDefault <= 300000,
     "被拦下时「回看一眼」的间隔默认 ≤5 分钟（否则退避到 60 分钟时中间完全失明）", String(tickDefault));
+}
+
+// ---------------------------------------------------------------- 加载期"边等边看"
+//
+// 背景（2026-09-19 实测）：某轮 27 个被判 loading 的帧里 **22 个其实是正常游戏画面**
+// （角色、花瓣栏、怪物都在 —— 见 fixtures/hud/ 里那两张 mislabel 夹具），而旧实现是
+// 无条件 `waitForTimeout(loadingWaitMs=45s)`：一次误判白站 45 秒，整轮 loading 累计
+// 1059 秒 = **36% 的墙钟时间**。所以这里要锁两头：判据本身准不准、接线有没有漏。
+console.log("\n== 花瓣栏判据 hudBarFrac ==");
+{
+  const { hudBarFrac } = await import(`${S}/ego-game-daemon/scripts/daemon.mjs`);
+  ok(typeof hudBarFrac === "function", "daemon.mjs 导出了 hudBarFrac");
+
+  // 纯函数边界：它是每一步都会跑的代码，坏输入只能返回 0，绝不能抛（抛了就是整轮挂）
+  let threw = null;
+  for (const b of [null, undefined, {}, { data: null }, { width: 0, height: 0, data: Buffer.alloc(0) }]) {
+    try { hudBarFrac(b); } catch (e) { threw = String(e.message || e); }
+  }
+  ok(!threw, "坏输入（null / 空图）返回 0 而不是抛异常", threw || "");
+
+  // 合成图：纯草地 → 0；画上一排黄框花瓣槽 → 过阈值
+  const W = 400, H = 200;
+  const mk = () => {
+    const d = Buffer.alloc(W * H * 3);
+    for (let i = 0; i < W * H; i++) { d[i * 3] = 90; d[i * 3 + 1] = 170; d[i * 3 + 2] = 80; }
+    return { width: W, height: H, bpp: 3, data: d };
+  };
+  const plain = mk();
+  const withBar = mk();
+  for (let s = 0; s < 5; s++) {                       // 5 个花瓣槽：黄框
+    const x0 = Math.round((0.38 + s * 0.05) * W), x1 = x0 + Math.round(0.04 * W);
+    const y0 = Math.round(0.78 * H), y1 = Math.round(0.88 * H);
+    for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) {
+      const o = (y * W + x) * 3;
+      withBar.data[o] = 240; withBar.data[o + 1] = 200; withBar.data[o + 2] = 90;
+    }
+  }
+  ok(hudBarFrac(plain) === 0, "纯草地（没有槽）→ 0");
+  const fBar = hudBarFrac(withBar);
+  ok(fBar >= 0.04, "画上花瓣槽后 ≥ 阈值 0.04", "frac=" + fBar.toFixed(4));
+
+  // 真图夹具：**命名即契约**（跟 afk 那套一致，以后往 fixtures/hud 丢图不用改代码）
+  //   hudbar-*.png → 必须判出"有花瓣栏"（局内，含"被判 loading 但其实是局内"的最险样本）
+  //   nobar-*.png  → 必须判出"没有"（标题页 / 真加载页 / menu 页）
+  const fs2 = await import("node:fs/promises");
+  const dir = `${S}/ego-game-daemon/fixtures/hud`;
+  const names = (await fs2.readdir(dir)).filter((n) => n.endsWith(".png")).sort();
+  ok(names.length >= 6, "fixtures/hud 里有真图夹具", `${names.length} 张`);
+  let maxNo = 0, minYes = 1;
+  for (const n of names) {
+    const v = hudBarFrac(pixels.decodePng(await fs2.readFile(`${dir}/${n}`)));
+    const want = n.startsWith("hudbar-");
+    ok(want === (v >= 0.04), n, "frac=" + v.toFixed(4));
+    if (want) minYes = Math.min(minYes, v); else maxNo = Math.max(maxNo, v);
+  }
+  // 这条才是整个改动的立身之本：阈值必须落在**空谷**里，两边都有余量。
+  // 跨三轮 502 帧量出来的分布：非局内最高 0.0259、局内最低 ~0.050。
+  ok(maxNo < 0.04 && minYes >= 0.04,
+    "阈值 0.04 落在两簇之间的空谷（不是贴着某一簇拍的）",
+    `nobar 最高 ${maxNo.toFixed(4)} < 0.04 ≤ hudbar 最低 ${minYes.toFixed(4)}`);
+}
+
+console.log("== 加载期覆盖的接线 ==");
+{
+  const { readFileSync } = await import("node:fs");
+  const dm = readFileSync(`${S}/ego-game-daemon/scripts/daemon.mjs`, "utf8");
+  const ds = readFileSync(`${S}/ego-game-daemon/scripts/daemon.sh`, "utf8");
+
+  // 声明漏了 = 整轮 ReferenceError（这个文件顶部那条注释记的就是同类事故）
+  ok(/let\s+loadingOverrideStreak\s*=\s*0/.test(dm), "daemon.mjs 声明了 loadingOverrideStreak（丢了 = ReferenceError）");
+  ok(/const\s+waitLoadingReady\s*=/.test(dm) && /waitLoadingReady\(i\)/.test(dm),
+    "waitLoadingReady 既定义了、也被调用了（只定义不接线是同类坑）");
+  ok(/hudFrac\s*=\s*hudBarFrac\(/.test(dm), "loading 分支真的算了 hudFrac");
+  ok(/hudFrac\s*>=\s*hudBarMin/.test(dm), "loading 分支按 hudFrac >= hudBarMin 判");
+  ok(/loadingOverrides\s*\+=\s*1/.test(dm), "覆盖次数有计数（事后能复核这次改动值多少钱）");
+  ok(/^\s*loadingOverrideStreak\s*=\s*0;$/m.test(dm), "离开 loading 时会把覆盖连击清零");
+
+  // 顺序是硬要求：覆盖必须排在"睡满 loadingWaitMs"**之前**，否则等于没改
+  const iOverride = dm.indexOf("hudFrac >= hudBarMin");
+  const iSleep = dm.indexOf("await page.waitForTimeout(loadingWaitMs)");
+  ok(iOverride > 0 && iSleep > 0 && iOverride < iSleep,
+    `覆盖判断排在 waitForTimeout(loadingWaitMs) 之前（${iOverride} < ${iSleep}）`);
+
+  // 默认值兜底一律 `> 0`：daemon.sh 会把这三个键透传过来，shell 侧缺省是 0，用 `??` 会被 0 顶掉
+  for (const k of ["hudBarMin", "loadingOverrideCap", "loadingPollMs"]) {
+    ok(new RegExp(`Number\\(cfg\\.${k}\\)\\s*>\\s*0`).test(dm), `${k} 用 \`> 0\` 兜底（不是 \`??\`）`);
+    ok(new RegExp(`${k}:`).test(ds), `daemon.sh 透传了 ${k}（否则默认值被 shell 的 0 盖掉）`);
+  }
+  ok(/hudBarMin,\s*loadingOverrideCap,\s*loadingPollMs,/.test(dm),
+    "start 事件里汇报了新参数（排障时不用去猜生产上用的是哪套值）");
+  const th = Number((dm.match(/Number\(cfg\.hudBarMin\)\s*>\s*0\s*\?\s*Number\(cfg\.hudBarMin\)\s*:\s*([\d.]+)/) || [])[1]);
+  ok(th === 0.04, "阈值默认 0.04（实测空谷正中）", String(th));
 }
 
 console.log(`\n${fail === 0 ? "全部通过" : "有失败"}：${pass} 通过 / ${fail} 失败`);

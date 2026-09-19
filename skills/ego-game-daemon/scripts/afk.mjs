@@ -157,6 +157,79 @@ function ballBox(ball, img, opts) {
   return [x0, y0, x1, y1];
 }
 
+// ---------------------------------------------------------------- 面板存在性闸门
+//
+// 参考实现（Shiny-Ladybug/florr-auto-afk）的流程是**两段式**：
+//   ① 先检测"AFK 窗口 + 起点球 + 终点圈"（YOLO）—— 判定这一帧到底有没有面板；
+//   ② 有，才去分割通道、找最大间隙路径、拖着走。
+// 本模块当初移植时只搬了 ②，把 ① 省掉了，理由是"我们的截图就是浏览器视口、整屏找通道即可"。
+// 这个省略在 2026-09-19 被证明是**误报的直接来源**：真机上一整轮 134 次"检测到面板"里，
+// 抽样 12 帧**没有一帧含真面板**，全是普通游戏画面（亮绿草地 + 通道状浅色带）；
+// 而"解开了 76 次"是空炮 —— 误报后乱拖一遍、复检发现本来就没面板 → 判成功。
+//
+// 所以这里把 ① 补回来，用两个**与界面语言无关**的证据（都是像素量，不需要模型/权重）：
+//
+//   · 证据 A「被拖的那个球真的被认出来了」= dot != null。
+//     这是参考实现里 "start point" 的对应物，也是我们在真面板上唯一验证过的强特征
+//     （实测 dot.circ=0.98、area=692）。今天那张误报帧 `dotCands=0, dot=null`，
+//     因为它本来就没有球 —— 只有"看着像通道的浅色带"。
+//
+//   · 证据 B「画面被面板整体压暗了」= 亮饱和绿（草地）占比骤降。
+//     AFK 面板是一层**全屏半透明遮罩** + 一张深色卡片，所以整屏都会暗下来：
+//       真面板实测 greenFrac 0.0024~0.0108、darkFrac 0.12~0.73；
+//       普通游戏画面 greenFrac 0.23~0.82（大片亮绿草地）、darkFrac 0.008~0.06。
+//     两者相差 20 倍以上，阈值取 0.06 有很宽的余量。
+//     为什么不用参考实现的 OCR 找 "AFK" 字样：中文客户端上标题是「挂机检测」，
+//     英文才是 "AFK Check"（两张真面板截图都在 /tmp/florr-afk-ref）—— 搜 "AFK" 会漏。
+//
+//   · 证据 C「通道是细带而不是一大片」= 厚度落在合理区间。
+//     误报里出现过 thickness=96/136 的"整片浅色区域"（真面板实测 36）。
+//
+// 判据失效的方向是**安全**的：漏判 → 当成没面板 → 面板真在时会掉线，由 clickReady 点绿按钮重进；
+// 而误判 → 在游戏画面上乱拖一通，既浪费回合又可能点飞。所以宁可漏，不可误。
+const _LUM = (r, g, b) => 0.299 * r + 0.587 * g + 0.114 * b;
+
+function panelEvidence(im, W, H, extra = {}, opts = {}) {
+  // ⚠️ 统计必须在一个**固定尺寸**的块平均图上做，不能直接吃 analyzeCore 传进来的工作图。
+  //
+  // 为什么（2026-09-19 踩到）：工作图的尺度 = 原图 / factor，而 factor 随视口变
+  // （`ceil(max(w,h)/520)`，视口从 496x496 到 1910x842 都可能）。块平均会把"纯绿草地"的
+  // 像素和旁边的杂色平均掉，于是 greenFrac 会随 factor 单调变小 —— 阈值就不再是阈值，
+  // 而是"视口的函数"。实测后果：一张原分辨率 greenFrac=0.25（明显是正常游戏画面）的帧，
+  // 在工作图上算出来 <0.06，被闸门放过去了。
+  // 所以这里先统一归一化到 ~200px 宽再统计，阈值才对所有视口成立。
+  const px = opts.pixels;
+  const k = px ? Math.max(1, Math.round(W / 200)) : 1;
+  const s = px && k > 1 ? px.downscale(im, k) : im;
+  const d = s.data;
+  const N = s.width * s.height;
+  let green = 0, dark = 0;
+  for (let i = 0; i < N; i++) {
+    const r = d[i * 3], g = d[i * 3 + 1], b = d[i * 3 + 2];
+    if (g > 150 && r < 120 && b < 140) green++;          // 亮饱和绿：草地
+    if (_LUM(r, g, b) < 70) dark++;                      // 深色：被遮罩压暗
+  }
+  const greenFrac = green / N;
+  const darkFrac = dark / N;
+  const hasBall = !!extra.dot;
+  // 「被压暗」用两个量一起判，缺一不可：
+  //   · greenFrac：亮饱和绿（草地）占比骤降 —— 面板遮罩把草地压暗了；
+  //   · darkFrac ：深色像素占比明显升高 —— 遮罩本身贡献的暗部。
+  // 只用 greenFrac 不够：深色地形（石头地/夜间）本来就没多少绿，会混过去；
+  // 只用 darkFrac 也不够：暗色地形一样能让它升高。两个一起用，实测能分开：
+  //   真面板 darkFrac 0.196~0.735、greenFrac 0.001~0.035；
+  //   被挡掉的 16 帧 darkFrac 0.047~0.132、greenFrac 0.19~0.82。
+  const dimmed = darkFrac >= (opts.panelDarkMin ?? 0.15) && greenFrac < (opts.panelGreenMax ?? 0.06);
+  const th = extra.thicknessPx;
+  const thicknessOk = th == null || (th >= (opts.panelThMin ?? 6) && th <= (opts.panelThMax ?? 80));
+  const why = !hasBall ? "no_ball" : !dimmed ? "not_dimmed" : !thicknessOk ? "thickness_out_of_range" : null;
+  return {
+    ok: !why, why, greenFrac: +greenFrac.toFixed(4), darkFrac: +darkFrac.toFixed(3),
+    sampleW: s.width, hasBall, thickness: th ?? null,
+    dotCirc: extra.dot ? extra.dot.circ : null,
+  };
+}
+
 function analyzeCore(img, opts = {}, out = null) {
   const pixels = opts.pixels;
   if (!pixels) throw new Error("analyze 需要 opts.pixels（ego-browser-core/pixels.mjs）");
@@ -534,8 +607,15 @@ function analyzeCore(img, opts = {}, out = null) {
   let lenPx = 0;
   for (let i = 1; i < pathPx.length; i++) lenPx += Math.hypot(pathPx[i][0] - pathPx[i - 1][0], pathPx[i][1] - pathPx[i - 1][1]);
   const thicknessPx = thickness * factor;
+  // ★ 参考实现的第 ① 段（"这一帧到底有没有面板"）在这里补回来 —— 见 panelEvidence 的长注释。
+  //   放在**几何都算完之后**：闸门要用的 dot/厚度正好已经有了，不必为了判定多跑一遍像素。
+  const panel = opts.panelGate === false
+    ? { ok: true, why: null, skipped: true }
+    : panelEvidence(im, W, H, { dot, thicknessPx: Math.round(thicknessPx) }, opts);
+  if (!panel.ok) return fail(`no_panel_evidence:${panel.why}`, { panel, dot, holes: holes.length, thickness: Math.round(thicknessPx) });
   return {
     found: true, ok: true, reason: "ok", factor, delta: opts.delta ?? 15,
+    panel,
     corridor: { x0: bbox.x0 * factor, y0: bbox.y0 * factor, x1: bbox.x1 * factor, y1: bbox.y1 * factor },
     corridorArea: best.n * factor * factor,
     corridorThickness: Math.round(thicknessPx),

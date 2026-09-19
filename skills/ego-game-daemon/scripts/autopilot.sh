@@ -74,6 +74,14 @@ done
 [ -z "$GAME" ] && { usage >&2; exit 2; }
 [ -z "${LOCAL_API_KEY:-}" ] && { echo "LOCAL_API_KEY 未设置" >&2; exit 2; }
 
+# 写自己的 pid —— 看门狗 / 自动化靠它判活。
+# ⚠️ 不写的话 autopilot.pid 会**一直是旧值**（只被别的工具写过一次），
+#    而看门狗读到的就是"已死的 pid"，从而误判"挂机死了"→ 重复拉起一个，
+#    两个 autopilot 驱动同一个浏览器页会互相查封对方页面（真实踩过：
+#    页面对同一 origin 只留一个会话，双方反复关闭对方 → 起来即崩的风暴）。
+mkdir -p "$RUNS" 2>/dev/null
+echo $$ > "$RUNS/autopilot.pid" 2>/dev/null
+
 # 组装 daemon 参数。
 # ⚠️ 用 `set --` + `"$@"` 而不是字符串拼接：本沙箱的 shell 是受限 shim，
 #    未加引号的变量**不做词分割**，拼成字符串会整个变成一个参数。
@@ -94,13 +102,63 @@ echo "  loadout = ${LOADOUT}   talents = ${TALENTS}   afk = ${AFK}   hud = ${HUD
 echo "  卡死判定= 日志 ${HANG}s 无新内容"
 echo "  停止    = $SELF_DIR/stop-daemon.sh"
 
+# ── 单实例闸门 ────────────────────────────────────────────────────────────────
+# 踩过的坑（真实事故 2026-09-19）：daemon 是用 setsid **脱离进程组**起的，而收尾时
+# 只 `kill $(cat daemon.pid)` 杀一个 pid —— 脱离会话的子进程（浏览器/在飞的模型调用）
+# 照样活着。于是"上一轮还在跑"的同时下一轮又起来了，几十个 daemon 叠在一起：
+# 每个都去调模型，模型被压到 50s+，每一步都判定超时，连败 5 次触发 vlm_fail_cap，
+# 整轮 steps=0，日志看上去"每几秒重启一次"却查不出原因。
+# 所以在起新一轮之前，必须先确认**没有任何 daemon 还活着**。
+live_daemons() {
+  # ① 进程名（最直接）
+  local byps n=0 now m
+  byps=$(pgrep -f "daemon\.mjs" 2>/dev/null | wc -l | tr -d ' ')
+  # ② "日志最近 20 秒还被写过"兜底 —— pgrep 在受限 shell / 沙箱里可能返回 0，
+  #    而日志新鲜度是纯文件系统信号，一定看得见。
+  now=$(date +%s)
+  for f in "$RUNS"/daemon-*.log; do
+    [ -f "$f" ] || continue
+    m=$(stat -f %m "$f" 2>/dev/null || echo 0)
+    [ "$((now - m))" -le 20 ] && n=$((n + 1))
+  done
+  [ "${byps:-0}" -gt "$n" ] 2>/dev/null && n=$byps
+  echo "$n"
+}
+
+wait_no_live_daemon() {
+  local n waited=0
+  while :; do
+    n=$(live_daemons)
+    [ "$n" = "0" ] && return 0
+    [ "$waited" = "0" ] && echo "[autopilot] ⚠️ 还有 $n 个 daemon 在跑，先等它们结束（多实例叠加会把模型压垮）"
+    if [ "$waited" -ge 60 ]; then
+      PID=$(cat "$RUNS/daemon.pid" 2>/dev/null || echo "")
+      if [ -z "$PID" ] || ! kill -0 "$PID" 2>/dev/null; then
+        echo "[autopilot] daemon.pid 已失效但仍有 $n 个残留 daemon → 强制清理"
+        pkill -f "daemon\.mjs" 2>/dev/null
+        sleep 3
+      fi
+    fi
+    sleep 10; waited=$((waited + 10))
+    if [ "$waited" -ge 300 ]; then
+      echo "[autopilot] 等了 ${waited}s 仍有 $n 个残留 daemon → 强制清理后继续"
+      pkill -f "daemon\.mjs" 2>/dev/null
+      sleep 5
+      return 0
+    fi
+  done
+}
+
 while [ "$(date +%s)" -lt "$DEADLINE" ]; do
   if [ -f "$RUNS/STOP" ]; then echo "[autopilot] 检测到 STOP，收工"; exit 0; fi
+
+  wait_no_live_daemon
 
   round=$((round + 1))
   LEFT=$(( (DEADLINE - $(date +%s)) / 60 ))
   echo "[autopilot] ── 第 $round 轮开始（还剩约 ${LEFT} 分钟）"
 
+  ROUND_T0=$(date +%s)
   OUT=$(bash "$SELF_DIR/daemon.sh" "$@" 2>&1)
   echo "$OUT" | tail -4
   LOG=$(printf '%s\n' "$OUT" | sed -n 's|^ *log *= *\(/[^ ]*\.log\).*|\1|p' | head -1)
@@ -115,15 +173,30 @@ while [ "$(date +%s)" -lt "$DEADLINE" ]; do
   while true; do
     if [ -f "$RUNS/STOP" ]; then echo "[autopilot] 检测到 STOP，收工"; exit 0; fi
     if grep -q '"event":"end"' "$LOG" 2>/dev/null; then
+      # 日志里可能残留上一轮的 end（daemon.sh 因"防重复"拒绝启动时会回显旧日志路径），
+      # 所以不能只看日志就认为本轮结束 —— 必须确认 daemon 真的不在了，
+      # 否则会退化成"几秒一轮"的空转循环（今天的故障现场就是这样）
+      if [ "$(live_daemons)" != "0" ]; then sleep 10; continue; fi
       echo "[autopilot] 第 $round 轮正常结束"
       break
     fi
     MTIME=$(stat -f %m "$LOG" 2>/dev/null || echo 0)
+    # ⚠️ 绝对不能用 0 冒充"读不到 mtime"。踩过的坑（真实事故 2026-09-19）：
+    #    日志文件还没落盘时 stat 会失败 → MTIME=0 → AGE = now-0 = 十七亿秒 →
+    #    每一轮都在几秒内被判"日志 1789813548s 无新内容 → 卡死"，杀进程重起，
+    #    几秒一轮地刷，最后叠出几十个孤儿 daemon 把模型压垮（整轮 steps=0）。
+    #    正确做法：读不到就以"本轮开始时间"为基准，让 AGE 从 0 正常增长。
+    if [ "${MTIME:-0}" -eq 0 ] || [ "$MTIME" -lt "$ROUND_T0" ]; then
+      MTIME=$ROUND_T0
+    fi
     AGE=$(( $(date +%s) - MTIME ))
     if [ "$AGE" -gt "$HANG" ]; then
       echo "[autopilot] 日志已 ${AGE}s 没有新内容（> ${HANG}s），判定卡死 → 杀掉重起"
       PID=$(cat "$RUNS/daemon.pid" 2>/dev/null || echo "")
       [ -n "$PID" ] && kill "$PID" 2>/dev/null
+      # ⚠️ kill 单个 pid 带不走 setsid 起的子进程，必须按名字把整族清干净，
+      #    否则残留 daemon 会和下一轮抢模型/浏览器（见上面 wait_no_live_daemon 的说明）
+      pkill -f "daemon\.mjs" 2>/dev/null
       sleep 3
       break
     fi

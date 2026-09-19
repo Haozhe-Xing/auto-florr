@@ -24,6 +24,7 @@ const mon = await import(`${SCRIPTS_DIR}/monitor.mjs`);
 const { ReloadGate, loadingKickoffMs } = await import(`${SCRIPTS_DIR}/reload-gate.mjs`);
 
 const fs = await import("node:fs/promises");
+const os = await import("node:os");
 
 const isCentered = (def) =>
   (def?.controls?.move || "cursor") === "cursor" && def?.controls?.characterCentered !== false;
@@ -53,10 +54,57 @@ export function normalizeGameStats(g) {
   return g;
 }
 
+/**
+ * 底部「花瓣栏」占比 —— 判断这一帧是不是"人已经在局内、能动"。
+ *
+ * **为什么需要它**：daemon 把 loading 当"等"处理（等完再截图问模型），而原来的等法是
+ * `waitForTimeout(loadingWaitMs)` **无脑睡满 45 秒**。于是"模型把正常游戏画面叫成 loading"
+ * 就从一个小毛病变成了大出血 —— 2026-09-19 实测某轮 27 个 loading 帧里 **22 个其实是
+ * 画着角色/花瓣栏/怪物的正常画面**（见 docs 里的帧拼图），每帧白站 45 秒，
+ * 整轮 loading 累计吃掉 1059 秒 = 36% 的墙钟时间（27 段，每段中位 39 秒）。
+ *
+ * **为什么用"花瓣栏"这个特征**：
+ *   · 那是游戏自绘的 HUD（底部一排黄框花瓣槽），人在局内就一定有；标题页、加载页、
+ *     连接浮层上都不存在。
+ *   · **与语言无关** —— 中英文客户端一样（跟 afk.mjs 的面板闸门同一套思路，那里踩过的
+ *     "别把阈值写成视口的函数"这个坑这里也避开了：条带按**比例**取，不按绝对像素）。
+ *   · 跨三轮 502 帧实测分布：真·非局内帧（标题页 0.0000 / 连接中 / 黑屏）**最大 0.0259**，
+ *     真·局内帧**最小 ~0.050** —— 0.030~0.050 是一段空谷，阈值落在谷底即可。
+ *
+ * 它**只回答"要不要继续傻等"**，绝不替代模型决策：醒来后照旧由模型判 screen，模型说是
+ * loading 下一轮还会进 loading 分支（所以不存在"用像素判据抢模型的方向盘"的风险）。
+ *
+ * @returns 0~1：条带内符合"花瓣槽黄框"颜色的像素占比。
+ */
+export function hudBarFrac(im, opts = {}) {
+  if (!im || !im.data || !im.width || !im.height) return 0;
+  const W = im.width;
+  const H = im.height;
+  const x0 = Math.round((opts.x0 ?? 0.34) * W);
+  const x1 = Math.round((opts.x1 ?? 0.68) * W);
+  const y0 = Math.round((opts.y0 ?? 0.70) * H);
+  const y1 = Math.round((opts.y1 ?? 0.92) * H);
+  if (x1 <= x0 || y1 <= y0) return 0;
+  let n = 0;
+  for (let y = y0; y < y1; y++) {
+    for (let x = x0; x < x1; x++) {
+      const c = pixels.rgbAt(im, x, y);
+      // 花瓣槽的**黄框**：R 高、G 次高、B 明显低。刻意不写"接近某个具体黄色(±tol)"——
+      // 槽里画的是五颜六色的花瓣，只有框是这个颜色，用区间比用中心色稳。
+      if (c && c[0] > 185 && c[1] > 165 && c[2] < 155) n++;
+    }
+  }
+  return n / ((x1 - x0) * (y1 - y0));
+}
+
 export async function runDaemon(cfg) {
   const reg = await registry();
   const { key, def } = resolveGame(reg, cfg.game);
-  const { task, page, reused, hygiene } = await core.ensureSpace(key, def, {});
+  const { task, page, reused, hygiene, urlFix } = await core.ensureSpace(key, def, {});
+  // 游戏站点 origin：主循环的「跑偏自愈」拿它比对当前页面 URL。解析失败就关掉这项自检
+  // （宁可少一层保险，也不要因为一条坏 URL 把整轮跑挂）。
+  let gameOrigin = "";
+  try { gameOrigin = new URL(def.url).origin; } catch { gameOrigin = ""; }
   // 视口一开始就钉死。见 core.pinViewport 的长注释：ego lite 的视口会随时间**减半塌缩**
   // （1910x842→955x421→478x211…），塌了以后 at() 的绝对坐标跟游戏热区对不上 ——
   // 起名页点「确定」点空、换装拖拽"没落地"。钉不住也继续跑，主循环每步还会再补一次。
@@ -108,6 +156,18 @@ export async function runDaemon(cfg) {
   // 用 `> 0` 而不是 `?? 3000`：daemon.sh 会透传这个键，shell 侧缺省是 0
   // （见 daemon.sh 里"新增任何 cfg 默认值都要一并透传"那条约定），0 表示"没配"而不是"0 毫秒"。
   const hungProbeMs = Number(cfg.hungProbeMs) > 0 ? Number(cfg.hungProbeMs) : 3000;
+
+  // ---- 加载期的"边等边看"（判据实现见 hudBarFrac 的长注释）----
+  // 阈值 0.04 是**量出来**的，不是拍的：跨三轮 502 帧汇总，非局内帧最大 0.0259、
+  // 局内帧最小 ~0.050，0.030~0.050 是空谷，0.04 落在谷底。
+  // 一律用 `Number(...) > 0` 而不是 `??`：daemon.sh 会把键透传过来，shell 侧缺省是 0。
+  const hudBarMin = Number(cfg.hudBarMin) > 0 ? Number(cfg.hudBarMin) : 0.04;
+  // 连续覆盖多少次"模型判 loading 但画面明明是局内"之后放弃覆盖、退回原来的长等。
+  // 防的是"模型死活坚持说 loading"时被打成热循环（每次覆盖都要多一次模型往返）。
+  const loadingOverrideCap =
+    Number(cfg.loadingOverrideCap) > 0 ? Number(cfg.loadingOverrideCap) : 8;
+  // 真·加载页的轮询间隔：醒来只为看一眼花瓣栏在不在，在就立刻交回主循环。
+  const loadingPollMs = Number(cfg.loadingPollMs) > 0 ? Number(cfg.loadingPollMs) : 3000;
 
   // 提示词由 vlm.decide() 每步现拼（因为要带上随时在变的知识块），这里不再预先构建一份。
   const learned = await core.readJson(learnedPath, {});
@@ -192,6 +252,7 @@ export async function runDaemon(cfg) {
   // 所以必须显式 --loadout on 才做。开了之后也只做 chooseLoadout 判定为"确实更好"的改动，
   // 并且有 maxChanges 上限 —— 一轮最多动几张，避免一次把整套搭配洗掉。
   const loadoutMod = await import("./loadout.mjs");
+  const review = await import("./review.mjs");
   // 换装（卡组）检查间隔：600000(10 分钟) → 240000(4 分钟)。
   // 注意下面还有"只在刚复活时换"的门槛，所以查得勤不等于换得勤 —— 不会站着挨打。
   const loadoutEveryMs = cfg.loadoutEveryMs ?? 240000;
@@ -201,6 +262,50 @@ export async function runDaemon(cfg) {
   let loadoutTotal = 0;
   let loadoutWaiting = false;   // 已经提示过"在等新的一条命"，避免每步都刷日志
 
+  // ---- 「模型看一眼」：**纯诊断，绝不参与分支** ----
+  //
+  // 与 talents/loadout 里那层"复核"刻意不同：复核层会**改结论**（冲突时以模型为准），
+  // 这一层**只记证据** —— 它返回什么都不改变 bot 的行为，所以它答得再离谱也不会让 bot 变瘸。
+  //
+  // 为什么需要（2026-09-19）：自愈链上最贵的动作是**整页重载**（直接作废这一轮），
+  // 而重载前后手上只有像素判据 + 我们自己的屏幕分类，**没有第二意见**。
+  // 那一轮 4 份日志里 `level_up_rejected` 66 次（屏幕跑偏后从别的网页上读 HUD）、`restart` 10 次，
+  // 全都只有结论、没有证据。这一条补的就是证据：事后能直接看到"重载前模型看到的是什么"。
+  //
+  // 预算：每轮最多 `diagBudget` 次（默认 8，设 0 即关闭）、两次之间至少隔 `diagMinGapMs`（默认 5s）。
+  // 为什么必须封顶：主循环本来就是 **14.4s/步，而且那个节奏是被模型延迟撑出来的**——
+  // 往高频路径上再塞模型调用只会让每一轮都变慢，不会让它更稳（见 SKILL.md 的选点依据）。
+  const diagBudget = Number(cfg.diagBudget) >= 0 ? Number(cfg.diagBudget) : 8;
+  const diagMinGapMs = Number(cfg.diagMinGapMs) > 0 ? Number(cfg.diagMinGapMs) : 5000;
+  let diagUsed = 0;
+  let diagAt = 0;
+  const diagnoseFrame = async (why, i, { img: pre } = {}) => {
+    if (diagBudget <= 0 || diagUsed >= diagBudget) return null;
+    if (Date.now() - diagAt < diagMinGapMs) return null;
+    diagAt = Date.now();
+    diagUsed += 1;
+    try {
+      let im = pre || null;
+      if (!im) {
+        const s2 = await core.shot(page, key, `diag${i}`);
+        im = pixels.decodePng(await fs.readFile(s2.screenshot));
+      }
+      const r = await review.reviewScreenKind(vlm, cfg.provider, im, {});
+      await emit({
+        event: "frame_diag", i, why,
+        kind: r?.kind ?? null, answered: r ? 1 : 0,
+        used: diagUsed, budget: diagBudget,
+      });
+      return r;
+    } catch (err) {
+      // 诊断自己绝不能变成故障源：任何异常都只记一条，不冒泡、不影响主循环
+      try {
+        await emit({ event: "frame_diag_error", i, why, error: String(err?.message || err).slice(0, 160) });
+      } catch { /* 连记账都失败就算了 */ }
+      return null;
+    }
+  };
+
   const t0 = Date.now();
   let restarts = 0;
   let steps = 0;
@@ -209,6 +314,7 @@ export async function runDaemon(cfg) {
   let loadingStreak = 0;
   let dismissStreak = 0;
   let loadingSince = 0;                   // 本轮「连接中」从何时开始（0 = 不在 loading）；用来攒"耐心"
+  let loadingOverrideStreak = 0;          // 连续"判 loading 但画面明明是局内"的次数，用来封顶防热循环
   let hungStreak = 0;                     // 连续"主线程挂死"次数；连着重载也救不回来时按它退避
   const dismissCap = cfg.dismissCap || 8; // 同一个浮层最多点 8 次，防死循环
   const inertClicks = [];                 // 试过、确认点不动的浮层坐标（跨轮持久化，见下方预置）
@@ -374,9 +480,16 @@ export async function runDaemon(cfg) {
     model: cfg.provider.model, steps: cfg.steps, maxMs: cfg.maxMs,
     loadingWaitMs, afterStartMs, loadingRestartAfter, hungProbeMs,
     loadingFirstReloadMs, reloadWaitTickMs,
+    hudBarMin, loadingOverrideCap, loadingPollMs,
     reloadBackoffMs: reloadGate.firstDelayMs, reloadBackoffMaxMs: reloadGate.maxDelayMs,
     hygieneClosed: hygiene?.closedSpaces || [], hygieneKept: hygiene?.kept || [],
+    // 本次启动是否**把跑偏的页面导航回游戏**了（见 core.ensureSpace 的 URL 守卫）。
+    // 有值就说明上一轮留下的标签不在游戏站点上 —— 这是"静默跑偏"的唯一线索，必须进日志。
+    urlFix: urlFix || null,
   });
+  if (urlFix) {
+    console.log(`[daemon] URL 守卫：${urlFix.ok ? "已导航回游戏" : "导航失败"} ${urlFix.from} → ${urlFix.to}${urlFix.error ? ` (${urlFix.error})` : ""}`);
+  }
 
   // 模型调度器接线情况：日志里要能一眼看出"到底有没有用上多模型切换"。
   // 接上了就把模型池打出来；没接上也明说，免得排障时靠猜。
@@ -406,6 +519,12 @@ export async function runDaemon(cfg) {
   let lastModelName = null; // 上一次的模型名 —— 变了就说明发生了切换（降级/恢复）
   let stepErrors = 0;      // 连续异常步数：无人值守时靠它区分"偶发一下"和"真的坏了"
   let stepErrorTotal = 0;  // 累计异常步数（收尾 summary 里要看，判断这轮到底稳不稳）
+  // HUD 报出"不可能跳级"（不是 +1）而被拒掉的次数。见下方 level_up 分支的长注释：
+  // >0 就是"这一轮读到的等级数字不可信"的硬证据，比事后看曲线猜要可靠得多。
+  let levelRejects = 0;
+  // 「模型判 loading 但画面明明是局内」被覆盖掉、免掉一轮长等的次数（判据见 hudBarFrac）。
+  // 粗略收益 = loadingOverrides × loadingWaitMs —— 这是事后复核"这次改动到底值多少"的硬数字。
+  let loadingOverrides = 0;
   // 挂机检测的失败退避：连着解不开就冷却一段时间（不然每步都在面板上乱拖）
   let afkFailStreak = 0;
   let afkCooldownUntil = 0;
@@ -439,9 +558,43 @@ export async function runDaemon(cfg) {
     }
     if (inertClicks.length) await emit({ event: "inert_seeded", count: inertClicks.length });
   } catch { /* 记忆层坏掉不能拖垮主循环 */ }
+
+  // 「跑偏自愈」的两笔账：上次检查的时刻、这一轮一共救回来几次。
+  // 节流到 30 秒：page.url() 是 IPC，没必要每步都问。driftFixes 进收尾汇总。
+  let urlCheckAt = 0;
+  const urlCheckMs = cfg.urlCheckMs ?? 30000;
+  let driftFixes = 0;
+
   for (let i = 0; i < cfg.steps; i++) {
     if (Date.now() - t0 > cfg.maxMs) { stopReason = "time_cap"; break; }
     if (cfg.stopFile && (await core.exists(cfg.stopFile))) { stopReason = "stop_file"; break; }
+
+    // —— 跑偏自愈：确认这一轮驱动的标签**还在游戏站点上** ——
+    //
+    // 为什么必须在循环里也查一遍（2026-09-19 实测）：入口只在**开跑那一刻**校验一次 URL，
+    // 而页面跑偏可能发生在任意时刻 —— 我们的截图里就抓到过整轮 43 分钟都停在一个
+    // 本地服务的后台页（`http://…:3000/`）上。那期间入口步骤全部通过、每步照常出画面、
+    // 决策器还在认真分析那张网页、AFK 检测器把网页面板上的浅色条当成"通道"，
+    // **没有任何一处会报错**。所以这层自检不是锦上添花，是"能不能发现自己在瞎玩"的唯一手段。
+    //
+    // 每 30 秒才查一次：page.url() 是一次 IPC，没必要每步都问。
+    if (gameOrigin && Date.now() - urlCheckAt >= urlCheckMs) {
+      urlCheckAt = Date.now();
+      let u = "";
+      try { u = String((await page.url()) || ""); } catch { /* 页面真挂时由 probeAlive 负责报 */ }
+      if (u && !u.startsWith(gameOrigin)) {
+        await emit({ event: "url_drift", i, url: u.slice(0, 200), want: gameOrigin });
+        // 跑偏这一帧按定义就是"不该看到的东西"，正是最该留证据的时刻（重载前先问一句）。
+        await diagnoseFrame("url_drift", i);
+        try {
+          await page.goto(def.url, { waitUntil: "commit", timeout: cfg.urlFixTimeoutMs ?? 45000 });
+          driftFixes++;
+          await replayEntry("url_drift", i);
+        } catch (err) {
+          await emit({ event: "url_drift_error", i, error: String(err?.message || err).slice(0, 160) });
+        }
+      }
+    }
 
     // —— 每一步单独兜住：**无人值守长跑时，一次意外异常不该让整轮挂掉**。
     //    记一条 step_error 继续跑；连续失败到上限才收手（否则就成了无限刷屏的假活）。
@@ -522,6 +675,50 @@ export async function runDaemon(cfg) {
       } catch {
         return origB64;
       }
+    };
+
+    /**
+     * 加载期等待：**边等边看一眼**，而不是无脑睡满 loadingWaitMs。
+     *
+     * 原来是无条件 `waitForTimeout(loadingWaitMs)`。在真·加载页上这么等没错，但有两种白等：
+     *   ① 游戏在这 45 秒中间就绪了 —— 剩下的时间纯属白站（实测 loading 段中位 39 秒，
+     *      而紧随其后的下一帧往往早就不在加载了）；
+     *   ② 模型把**正常游戏画面**叫成 loading —— 这是大头，由调用方用 hudBarFrac 直接覆盖。
+     *
+     * 这里只处理 ①：每隔 loadingPollMs 拍一张截图判一次花瓣栏，一出现就立刻返回 true，
+     * 把控制权交回主循环（由模型在新的一帧上重新判 screen）。
+     *
+     * 截图走临时文件而不是内存：ego lite 的 `page.screenshot` 文档口径就是 "Capture this
+     * Page to a PNG file"，不带 path 到底回不回 Buffer 没有明确保证 —— 不赌它。
+     * 整个等待期**复用同一个临时文件名**，既不会堆文件，也不会往 runs 的截图序列里塞垃圾。
+     */
+    const waitLoadingReady = async (i) => {
+      const tmp = `${os.tmpdir()}/ego-daemon-loading-poll.png`;
+      const deadline = Date.now() + loadingWaitMs;
+      let ticks = 0;
+      while (Date.now() < deadline) {
+        await page.waitForTimeout(Math.min(loadingPollMs, Math.max(0, deadline - Date.now())));
+        ticks += 1;
+        try {
+          await page.screenshot({ path: tmp });
+          const frac = hudBarFrac(pixels.decodePng(await fs.readFile(tmp)));
+          if (frac >= hudBarMin) {
+            await emit({
+              event: "loading_ready", i, ticks, frac: +frac.toFixed(4),
+              waitedMs: loadingWaitMs - Math.max(0, deadline - Date.now()),
+            });
+            return true;
+          }
+        } catch (err) {
+          // 轮询本身坏掉不能拖垮"等待"这件事：记一次，然后退回"睡满"的老行为。
+          if (ticks === 1) {
+            await emit({ event: "loading_poll_error", i, error: String(err.message || err) });
+            await page.waitForTimeout(Math.max(0, deadline - Date.now()));
+            return false;
+          }
+        }
+      }
+      return false;
     };
 
     /**
@@ -845,7 +1042,27 @@ export async function runDaemon(cfg) {
       if (run.startLevel == null) run.startLevel = st.level;
       if (lifeStartLevel == null) lifeStartLevel = st.level;   // 本条命第一次看到等级，作为起点
       if (run.bestLevel == null || st.level > run.bestLevel) run.bestLevel = st.level;
-      if (prevLevel != null && st.level > prevLevel) {
+      // ★ 合理性校验：florr 的等级只会**一级一级**涨，所以"升级"必须满足 to === from + 1。
+      //
+      // 为什么要在记账处拦一道（2026-09-19 实测，代价是一个假结论）：
+      //   页面跑偏到一张网页后台（`http://…:3000/`）时，HUD 是**从那网页上**读"等级/经验条"的，
+      //   于是日志里出现了 `from=0→to=8`、`from=1→to=9` 这种物理上不可能的跳级。
+      //   我当轮直接把 `level_up` 事件当成了"第一次真的在升级"写进试跑结论 —— 是错的，
+      //   数字本身就自证了它不可能。测量口径比功能更怕被污染：数字一旦会撒谎，后面所有判断都白做。
+      //   所以这里只认 +1；跳级算一次"读数不可信"，只记事件、不进统计。
+      const levelStepOk = prevLevel != null && st.level === prevLevel + 1;
+      if (prevLevel != null && st.level > prevLevel && !levelStepOk) {
+        levelRejects += 1;
+        await emit({
+          event: "level_up_rejected", i, from: prevLevel, to: st.level,
+          why: `跳级 ${prevLevel}→${st.level}（正常只 +1，说明画面里没有可信的游戏 HUD）`,
+          total: levelRejects,
+        });
+        // 这是 4 份日志里出现最多的错误（66 次/4 轮），而它的成因只有推测（"屏幕跑偏了"）。
+        // 在这里问一句"这一帧到底是什么"，就能把推测变成证据 —— 且不改变任何行为。
+        await diagnoseFrame("level_up_rejected", i, { img });
+      }
+      if (levelStepOk) {
         const lifeMs = Date.now() - lifeStartAt;
         gameStats.levelUps.push({ at: new Date().toISOString(), from: prevLevel, to: st.level, runId, lifeMs });
         gameStats.levelUps = gameStats.levelUps.slice(-100);
@@ -917,14 +1134,45 @@ export async function runDaemon(cfg) {
       loadingStreak += 1;
       if (!loadingSince) loadingSince = Date.now();
       const loadingMs = Date.now() - loadingSince;
+      // 模型说 loading，但**画面可能明明是局内**。就用模型刚看见的这一帧判（不再截图），
+      // 并把结果一并落进事件里 —— 万一判据将来失灵，日志自己能自证。
+      const hudFrac = hudBarFrac((await shotPix()).img);
       await emit({
         event: "loading", i, streak: loadingStreak, note: action.note,
-        loadingMs, reloads: reloadGate.used,
+        loadingMs, reloads: reloadGate.used, hudFrac: +hudFrac.toFixed(4),
       });
 
       // 「连接中」只是**等**，不是**错**。先攒够耐心（loadingFirstReloadMs）再考虑整页重来；
       // 耐心够不上的时候一律只等，绝不刷新 —— 这正是"服务端繁忙时静候"的那条路。
       if (loadingMs < loadingFirstReloadMs) {
+        // ① 误判覆盖：花瓣栏就在画面里 = 人已经在局内能动，这一帧根本不是加载页。
+        //    不睡，立刻回去让模型在**新的一帧**上重新判 —— 模型看到正常画面就会给 ingame，
+        //    相当于把 45 秒白等换成一次模型往返（~5 秒）。这是实测里最大的一笔浪费：
+        //    某轮 27 个 loading 帧里 22 个是这种误判，累计白站 1059 秒（占墙钟 36%）。
+        if (hudFrac >= hudBarMin) {
+          if (loadingOverrideStreak < loadingOverrideCap) {
+            loadingOverrideStreak += 1;
+            loadingOverrides += 1;
+            await emit({
+              event: "loading_overridden", i, streak: loadingOverrideStreak,
+              hudFrac: +hudFrac.toFixed(4), note: action.note, savedMs: loadingWaitMs,
+            });
+            continue;
+          }
+          // 覆盖到上限了它还是判 loading：不再硬顶（不然就是热循环），
+          // 落一条日志然后退回原来的长等。只在**刚好到上限**那一次记，避免每轮都刷。
+          if (loadingOverrideStreak === loadingOverrideCap) {
+            loadingOverrideStreak += 1;
+            await emit({
+              event: "loading_override_capped", i, streak: loadingOverrideStreak,
+              hudFrac: +hudFrac.toFixed(4),
+            });
+          }
+        } else {
+          // ② 真·加载页：边等边看，花瓣栏一出现就结束等待（不必干等到 45 秒的整点）。
+          await waitLoadingReady(i);
+          continue;
+        }
         await page.waitForTimeout(loadingWaitMs);
         continue;
       }
@@ -943,6 +1191,7 @@ export async function runDaemon(cfg) {
     loadingStreak = 0;
     dismissStreak = 0;
     loadingSince = 0;
+    loadingOverrideStreak = 0;
 
     // ---- dead：点绿色「继续」复活。**千万别整页刷新** —— 刷新会丢掉这局攒的花瓣/等级 ----
     if (action.screen === "dead") {
@@ -992,6 +1241,10 @@ export async function runDaemon(cfg) {
       // 但**能不能重来由闸门说了算** —— 服务端繁忙时（三个节点都在发半截证书）重来一次
       // 只是把"连接中"原样再走一遍，白白丢掉这局攒的花瓣/等级。
       const wantRestart = !respawn || deadStreak >= 4;
+      // 重载前留一份"模型看到的帧"：整页重载会**作废这一轮**，而想重来的两个理由
+      // （复活点没定位到 / 连点 4 次没中）都可能是"像素判据这次不灵"，不是"真该重来"。
+      // 复用这一步已经解好的 img，不额外截图。
+      if (wantRestart) await diagnoseFrame("dead_restart", i, { img });
       const didRestart = wantRestart ? await reloadIfAllowed("dead_restart", i) : false;
 
       if (didRestart) {
@@ -1415,6 +1668,14 @@ export async function runDaemon(cfg) {
     loadoutApplied: loadoutTotal,
     // 策略层的落点：跑完能直接看到"这局用了哪些打法、最后停在哪个"
     strategyModes: [...new Set(strategyHistory)], finalStrategy: activeMode,
+    // 跑偏自愈：>0 就说明这一轮页面**跑偏过**（被本层导航回来）。这是"整轮在瞎玩"的
+    // 唯一事后线索，所以必须进汇总 —— 否则只能靠事后翻 43 分钟的日志才发现。
+    urlDriftFixes: driftFixes, urlFixAtStart: urlFix || null,
+    // HUD 读出来的"不可能跳级"被拒了几次。>0 = 画面上没有真游戏 HUD 的强证据。
+    levelRejects,
+    // 「判 loading 但画面明明是局内」被覆盖了几次（判据见 hudBarFrac）。
+    // >0 说明这一轮 loading 里有大量误判，覆盖直接省掉了 loadingOverrides × loadingWaitMs 的白等。
+    loadingOverrides,
   };
   await fs.writeFile(summaryPath, JSON.stringify(summary, null, 2));
   await emit({ event: "end", ...summary });

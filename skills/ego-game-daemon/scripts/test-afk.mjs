@@ -67,16 +67,28 @@ function makeSynthetic(opts = {}) {
     return d;
   };
 
-  // 底：彩色噪声（草地/沙地那种，饱和度明显 > 通道）
+  // 底：亮绿草地（和真机一致 —— 游戏里大片地面是饱和绿），随后会被面板遮罩压暗
   for (let y = 0; y < H; y++) {
     for (let x = 0; x < W; x++) {
       const n = (rnd() - 0.5) * 22;
       const o = (y * W + x) * 3;
-      data[o] = Math.max(0, Math.min(255, 112 + n));
-      data[o + 1] = Math.max(0, Math.min(255, 103 + n * 0.8));
-      data[o + 2] = Math.max(0, Math.min(255, 76 + n * 0.6));
+      data[o] = Math.max(0, Math.min(255, 96 + n));
+      data[o + 1] = Math.max(0, Math.min(255, 178 + n));
+      data[o + 2] = Math.max(0, Math.min(255, 82 + n * 0.6));
     }
   }
+  // ★ 面板遮罩：把**背景**整体压暗。
+  //
+  // 这不是装饰，是"真面板长什么样"的核心特征之一：AFK 面板 = 一层**全屏半透明遮罩** +
+  // 上面一张深色卡片，所以整屏都会暗下来。afk.mjs 的「面板存在性闸门」正是靠这一点
+  // 把真假面板分开的（2026-09-19 实测：真面板 darkFrac 0.20~0.74 且 greenFrac <0.04；
+  // 普通游戏画面 darkFrac <0.06、greenFrac 0.19~0.82）。
+  // 之前的 fixture 没画这层遮罩，于是它测的是"一个现实中不存在的亮背景面板" ——
+  // 闸门一上就把这个合成用例判成了假面板。补上遮罩后，fixture 才和官方截图同构。
+  //
+  // 只压背景：通道 / 圆圈 / 圆点是画在遮罩**之上**的 UI，保持原亮度。
+  const SCRIM = opts.scrim ?? 0.45;
+  for (let i = 0; i < W * H * 3; i++) data[i] = Math.round(data[i] * SCRIM);
   // 通道：低饱和浅灰（162,156,144），比底色亮一截
   for (let y = 0; y < H; y++) {
     for (let x = 0; x < W; x++) {
@@ -293,6 +305,36 @@ if (real) {
   }
   const r = afk.locateReady(img, { pixels });
   console.log(`  locateReady: ${JSON.stringify(r)}`);
+}
+
+// ---------------------------------------------------------------- 真图回归（夹具）
+//
+// 为什么要有这一段：合成用例只覆盖"我们知道要画什么"的情形，抓不住"误报"这类 bug ——
+// 2026-09-19 的误报正是这样发生的：真机上一整轮 134 次"检测到面板"，抽样 12 帧**没有一帧**
+// 有面板，全是普通游戏画面（亮绿草地 + 一条看着像通道的浅色带）；而"解开了 76 次"是空炮。
+// 合成用例当时是**全绿**的，因为它画的背景与真机不同构。
+//
+// 所以把真实截图固化成夹具，按文件名约定断言：
+//   fixtures/panel-*.png  → **必须**被认出（含未解的真面板）
+//   fixtures/plain-*.png  → **必须认不出来**（普通游戏画面、以及本地服务后台页）
+// 命名即契约：以后往 fixtures/ 丢图不用改代码。
+const FIX = `${SKILL_DIR}/fixtures`;
+try {
+  const names = (await fs.readdir(FIX)).filter((n) => n.endsWith(".png") && !n.includes(".solved")).sort();
+  if (names.length) {
+    console.log(`\n=== 真图回归：${FIX}（${names.length} 张夹具）===`);
+    for (const n of names) {
+      const p = `${FIX}/${n}`;
+      const a = afk.analyze(pixels.decodePng(await fs.readFile(p)), { pixels });
+      const want = n.startsWith("panel-");
+      const got = !!a.found;
+      const detail = `found=${got} reason=${a.reason || "-"}` +
+        (a.panel ? ` panel=${JSON.stringify(a.panel)}` : "");
+      ok(want === got, `${n} → ${want ? "必须认出" : "必须认不出"}`, detail);
+    }
+  }
+} catch (err) {
+  if (err?.code !== "ENOENT") console.log(`  夹具目录读取失败：${String(err?.message || err)}`);
 }
 
 console.log(`\n结果: ${pass} 通过 / ${fail} 失败`);

@@ -564,10 +564,38 @@ export async function ensureSpace(key, def, opts = {}) {
     reason = opts.fresh ? `created fresh space ${task.spaceId}` : reason;
   }
 
+  // ---- URL 守卫：不管从哪条路拿到页面，都必须确认它**真的在目标站点上** ----
+  //
+  // 为什么这一步不能只是"记个理由"（2026-09-19 实测，代价是一整轮试跑）：
+  //   上游 space 失效后，回退分支 `taskSpace(baseName)` 是**按名字**取空间的，
+  //   取回来的还是同一个空间、同一个 `p1` 标签 —— 于是 `reason` 记着
+  //   `url mismatch`，返回的却仍是那张跑偏的页面。而 florr.io 的入口步骤
+  //   （games.json）里**没有 goto**，只有 waitCanvas/click/wait，
+  //   所以任何一处都不会把页面导航回来：机器人对着一个停在
+  //   `http://…:3000/`（本地另一个服务的后台页）的标签"玩"了 43 分钟，
+  //   入口全过、每步出画面、HUD 还能读出 `0→8` 这种不可能跳级的垃圾数据，
+  //   全程**零报错**。这种"静默跑偏"比崩溃难查得多，所以必须在源头堵死。
+  //
+  // 注意 `waitUntil` 用 "commit"：io 游戏的页面常常卡在资源加载上，
+  // `load` 会一直不触发（见 monitor 模块的同类踩坑），"commit" 拿到导航即返回。
+  let urlFix = null;
+  if (origin) {
+    const u = String((await page.url().catch(() => "")) || "");
+    if (!u.startsWith(origin)) {
+      try {
+        await page.goto(def.url, { waitUntil: "commit", timeout: opts.gotoTimeoutMs ?? 45000 });
+        urlFix = { from: u.slice(0, 160), to: def.url, ok: true };
+      } catch (err) {
+        urlFix = { from: u.slice(0, 160), to: def.url, ok: false, error: String(err?.message || err).slice(0, 160) };
+      }
+      reason = `${reason} | url_fixed(from=${u.slice(0, 80)})`;
+    }
+  }
+
   // 连上之前先做会话卫生：同站点留多个会话会让 io 游戏永远卡在「连接中」
   const hygiene = await dedupeOriginSessions(task, page, origin, opts);
 
-  return { task, page, reused, reason, hygiene };
+  return { task, page, reused, reason, hygiene, urlFix };
 }
 
 export async function saveSpace(key, task, page) {

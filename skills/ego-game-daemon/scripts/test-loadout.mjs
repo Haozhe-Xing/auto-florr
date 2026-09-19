@@ -402,12 +402,20 @@ check("真换 → 没有动 1 号槽（回血卡本来就对）",
   !eq.picks.some((p) => p.to === 0), JSON.stringify(eq.picks));
 
 // ③ 读不出原卡名字 → 一次都不拖（这是最危险的情形：拖错就顶掉玩家的好卡）
+//
+// 应答序列现在是**三段**，别再只写两段（写了会静默串位）：
+//   [0..4]  首轮认当前卡组的 5 个槽
+//   [5..7]  「换大框 + 5 倍放大」补认（预算 idRetryCap=3，所以最多吃 3 条）
+//   [8..10] 认背包里的 3 个花瓣
+// 这里补认那 3 条**故意也给 null**：换了大框仍然认不出 → 这条用例才完整覆盖"安全方向"。
 seen.drags.length = 0;
+const blind = { empty: false, name: null, rarity: null };
 eq = await autoEquip(fakePage, DEF, fakeCore, {
   key: "t",
   vlm: smartVlm([
-    curSlot("rose", "rare"), { empty: false, name: null, rarity: null }, { empty: false, name: null, rarity: null },
-    { empty: false, name: null, rarity: null }, { empty: false, name: null, rarity: null },
+    curSlot("rose", "rare"), blind, blind,
+    blind, blind,
+    blind, blind, blind,
     bagCard("stinger", "mythic"), bagCard("claw", "legendary"), bagCard("light", "epic"),
   ]),
   provider: { model: "m" },
@@ -415,6 +423,28 @@ eq = await autoEquip(fakePage, DEF, fakeCore, {
 check("原卡认不出来 → 一次都不拖", seen.drags.length === 0, JSON.stringify(seen.drags));
 check("原卡认不出来 → 记下了被挡的项", eq.skipped.length > 0, JSON.stringify(eq.skipped));
 check("原卡认不出来 → 说明了原因", /认不出来/.test(eq.reason) || eq.skipped.some((s) => /认不出来/.test(s.reason)), eq.reason);
+check("认不出时**确实又问了模型一次**（换大框高倍）", eq.log.some((l) => /再让模型认一次/.test(l)), JSON.stringify(eq.log));
+check("补认按 idRetryCap 封顶（4 个认不出，只补 3 个）", eq.modelReviews >= 3, String(eq.modelReviews));
+check("补认失败也如实记账（0/3）", /0\/3 个认出来了/.test(eq.log.join("\n")), JSON.stringify(eq.log));
+
+// ③b 补认**成功**的另一半 —— 这才是这层复核的价值所在。
+//     第一次认不出的槽位会被一律当成"不动"（见 allowFill 的注释），而这个"不动"是**永久**的：
+//     下一轮还是同一格、还是认不出，于是那格永远不参与决策，表现就是"装备一直不是最优解"。
+//     所以补认成功之后，那个槽位必须重新进入决策，把该换的换掉。
+seen.drags.length = 0;
+eq = await autoEquip(fakePage, DEF, fakeCore, {
+  key: "t",
+  vlm: smartVlm([
+    blind, curSlot("claw", "mythic"), curSlot("stinger", "legendary"),
+    curSlot("light", "epic"), curSlot("rose", "rare"),
+    curSlot("sand", "common"),                       // 补认：看清 1 号槽其实只是张普通「沙」
+    bagCard("faster", "legendary"), bagCard("peas", "unusual"), bagCard("sand", "common"),
+  ]),
+  provider: { model: "m" },
+});
+check("补认成功 → 那个槽位重新进入决策（不再被永久冻结）", eq.picks.some((p) => p.to === 0), JSON.stringify(eq.picks));
+check("补认成功 → 真的把普通「沙」换掉了", seen.drags.length > 0, JSON.stringify(seen.drags));
+check("补认成功 → 账上记了复核次数", eq.modelReviews >= 1, String(eq.modelReviews));
 
 // ④ 没有 VLM（比如没配 key）→ 连背包都不开
 seen.clicks.length = 0;

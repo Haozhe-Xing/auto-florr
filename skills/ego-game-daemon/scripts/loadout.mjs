@@ -575,6 +575,8 @@ export async function autoEquip(page, def, core, opts = {}) {
     attempted: false, scanned: false, applied: 0, issued: 0, unverified: [],
     plan: [], changes: [], picks: [], skipped: [], reason: "skipped", log: [],
     openSource: null, slotSource: null,
+    // 「像素提议 + 模型复核」的账（见 review.mjs）：复核几次、推翻像素结论几次。
+    modelReviews: 0, modelOverruled: 0,
   };
   const { vlm, provider } = opts;
   if (!vlm?.call || !provider) { out.reason = "没有可用的 VLM，认不出卡就不动（避免随机换卡）"; return out; }
@@ -605,6 +607,12 @@ export async function autoEquip(page, def, core, opts = {}) {
     // 好在下面按底色稀有度排序后再决定"认哪 maxScan 个"。截断只发生在认名字那一步。
     const bp = await tales.readBackpack(page, def, core, { ...opts, ctx, maxScan: Math.max(maxScan, opts.detectMax ?? 48) });   // 会点开背包并截图
     opened = bp.opened;
+    // 把 readBackpack 里那次「面板判据 vs 模型复核」的账带出来 —— 模型到底被用起来没有、
+    // 有没有推翻像素结论，必须落在日志里（见 review.mjs 的文件头）。
+    if (bp.reviewLog?.length) out.log.push(...bp.reviewLog);
+    out.modelReviews = (out.modelReviews || 0) + (bp.modelReviews || 0);
+    out.modelOverruled = (out.modelOverruled || 0) + (bp.modelOverruled || 0);
+    if (bp.modelReviews) out.log.push(`面板判据的模型复核 ${bp.modelReviews} 次（推翻像素结论 ${bp.modelOverruled || 0} 次）`);
     if (!bp.opened || !bp.slots.length) {
       out.reason = bp.reason || "背包没打开或没识别到花瓣格子";
       return out;
@@ -681,6 +689,29 @@ export async function autoEquip(page, def, core, opts = {}) {
 
     const idOpts = { scale: 4, rules, identifyPrompt: opts.identifyPrompt ?? L.identifyPrompt };
     const current = await identifyPetals(vlm, provider, img, boxLoadout, idOpts);
+    // ⚠️ **认不出的槽位再给模型一次机会**（"增加模型使用率提高鲁棒性"的第二处，见 review.mjs）。
+    // 理由：认不出的槽位会被一律当成"不动"（见上面 allowFill 的说明，那是**故意**的安全方向），
+    // 但这个"不动"是**永久**的 —— 下一轮还是同一个格子、还是认不出，于是那个槽位永远不参与决策，
+    // 表现就是"装备一直不是最优解"（而日志里只写一句"槽位识别 3/5"，看不出问题）。
+    // 做法：只对"有卡但认不出名字"的格子补一次，**换更大的框 + 更高放大倍数**再问一遍
+    // （第一次失败常是"图标偏在格子一角/格子被冷却暗罩压暗"这类局部问题，换个取景就可能认出来）。
+    // 预算：每次配装最多 `idRetryCap`（默认 3）次调用，且只针对当前卡组、不动背包。
+    const idRetryCap = opts.idRetryCap ?? L.idRetryCap ?? 3;
+    const unidIdx = current.map((c, i) => (c && !c.name && c.empty !== true ? i : -1)).filter((i) => i >= 0);
+    if (unidIdx.length && idRetryCap > 0) {
+      const retryIdx = unidIdx.slice(0, idRetryCap);
+      const bigBoxes = slotsToBoxes(retryIdx.map((i) => loSlots[i]), img, Math.round(boxSize * 1.35));
+      const retry = await identifyPetals(vlm, provider, img, bigBoxes, { ...idOpts, scale: 5 });
+      let fixed = 0;
+      retry.forEach((r2, k) => {
+        const i = retryIdx[k];
+        if (r2?.name) { current[i] = r2; fixed += 1; }
+      });
+      out.modelReviews = (out.modelReviews || 0) + retryIdx.length;
+      out.log.push(`槽位 ${retryIdx.map((i) => i + 1).join("、")} 第一次认不出 → 换大框高倍**再让模型认一次**：`
+        + `${fixed}/${retryIdx.length} 个认出来了${fixed ? `（${retryIdx.filter((i, k) => retry[k]?.name).map((i) => `#${i + 1}=${current[i].name}`).join(" ")}）` : ""}`
+        + (unidIdx.length > idRetryCap ? `；另有 ${unidIdx.length - idRetryCap} 个超出预算没补（下一轮再说）` : ""));
+    }
     const bagRaw = await identifyPetals(vlm, provider, img, boxBag, idOpts);
 
     // 默认**不接受"这个格子是空的"这个判断**（allowFill=false）。
@@ -822,6 +853,11 @@ export async function autoEquip(page, def, core, opts = {}) {
     } else if (!out.picks.length) {
       out.reason = "无需改动";
     }
+  }
+  // 模型复核的参与度 —— 这一层唯一该看的 KPI（见 review.mjs 的文件头）。
+  // 复核次数衡量"模型被用起来没有"，推翻次数衡量"它到底有没有用"。
+  if (out.modelReviews > 0) {
+    out.reason += ` ｜模型复核 ${out.modelReviews} 次（推翻像素 ${out.modelOverruled || 0} 次）`;
   }
   return out;
 }

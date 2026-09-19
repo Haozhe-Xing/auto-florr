@@ -27,6 +27,11 @@ LOADING_FIRST_RELOAD=""
 RELOAD_BACKOFF=""
 RELOAD_BACKOFF_MAX=""
 RELOAD_WAIT_TICK=""
+# 加载期"边等边看"（判据见 daemon.mjs 的 hudBarFrac）：空/0 = 用代码里的默认
+# （花瓣栏阈值 0.04 / 覆盖封顶 8 次 / 真加载页轮询 3000ms）
+HUD_BAR_MIN=""
+LOADING_OVERRIDE_CAP=""
+LOADING_POLL_MS=""
 TALENTS="on"
 TALENT_EVERY=""
 LOADOUT="off"
@@ -164,6 +169,11 @@ console.log(JSON.stringify(await runDaemon({
   // 主线程探活超时（ms）。0/缺省 = 用 daemon.mjs 的默认 3000。
   // 页面卡死时截图照常能拍、画面看着也正常，但 evaluate 不返回 —— 这个值就是判它的。
   hungProbeMs: ${HUNG_PROBE_MS:-0},
+  // 加载期"边等边看"。0/缺省 = 用 daemon.mjs 的默认（hudBarMin 0.04 / 封顶 8 次 / 轮询 3000ms）。
+  // 同样必须透传：shell 侧的 0 会把 daemon.mjs 的默认值整个盖掉（这个坑上面那条注释记过）。
+  hudBarMin: ${HUD_BAR_MIN:-0},
+  loadingOverrideCap: ${LOADING_OVERRIDE_CAP:-0},
+  loadingPollMs: ${LOADING_POLL_MS:-0},
   talents: $([ "$TALENTS" = "off" ] && echo false || echo true),
   // ⚠️ 这三个默认值必须和 daemon.mjs 里的保持一致（60000 / 180000 / 30000）。
   // 踩过的坑：这里写死旧值会把 daemon.mjs 的新默认值**整个盖掉**，
