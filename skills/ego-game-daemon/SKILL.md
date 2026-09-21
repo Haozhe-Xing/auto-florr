@@ -174,20 +174,31 @@ wrapper 把 key 注入 600 权限的临时脚本，**进程结束后自动删除
 
 ```bash
 N=~/.workbuddy/binaries/node/versions/22.22.2-3/bin/node
-$N ~/.workbuddy/skills/ego-browser-core/scripts/test-core.mjs      #  58（步骤执行器 + 挂死探测 + STEP_TYPES 不漂移）
-$N ~/.workbuddy/skills/ego-game-registry/scripts/test-registry.mjs #  44（games.json 数据校验 + 入口韧性护栏 + 挂死自愈端到端）
+$N ~/.workbuddy/skills/ego-browser-core/scripts/test-core.mjs      #  69（步骤执行器 + 挂死探测 + STEP_TYPES 不漂移）
+$N ~/.workbuddy/skills/ego-game-registry/scripts/test-registry.mjs #  55（games.json 数据校验 + 入口韧性护栏 + 挂死自愈端到端）
 $N ~/.workbuddy/skills/ego-ui-locate/scripts/test-locate.mjs      # 104
 $N ~/.workbuddy/skills/ego-ui-locate/scripts/test-targets.mjs     #  41（元素定位 + 点到禁区=定位错误要能自愈）
 $N ~/.workbuddy/skills/ego-game-daemon/scripts/test-knowledge.mjs #  49
 $N ~/.workbuddy/skills/ego-game-daemon/scripts/test-strategy.mjs  #  54
-$N ~/.workbuddy/skills/ego-game-daemon/scripts/test-loadout.mjs   # 145
-$N ~/.workbuddy/skills/ego-game-daemon/scripts/test-talents.mjs   #  51
+$N ~/.workbuddy/skills/ego-game-daemon/scripts/test-loadout.mjs   # 151
+$N ~/.workbuddy/skills/ego-game-daemon/scripts/test-talents.mjs   # 124
 $N ~/.workbuddy/skills/ego-vlm-decide/scripts/test-parse.mjs      #  12
 $N ~/.workbuddy/skills/ego-game-daemon/scripts/test-afk.mjs       #   合成 9 + 真图夹具 5；带真图参数时 +12
 $N ~/.workbuddy/skills/ego-game-daemon/scripts/test-afk-live.mjs <真面板.png>  #   8（端到端，假 page）
-$N ~/.workbuddy/skills/ego-game-daemon/scripts/test-monitor.mjs   #  52（HUD：经验条比例 + 卡组变化 + 认卡标注/外接框 + 稀有度归属 + 死亡页检测）
-$N ~/.workbuddy/skills/ego-game-daemon/scripts/test-daemon.mjs    # 106（stats 迁移 + 挂死自愈接线 + 重载闸门 + 花瓣栏判据/真图夹具）
+$N ~/.workbuddy/skills/ego-game-daemon/scripts/test-monitor.mjs   #  65（HUD：经验条比例 + 卡组变化 + 认卡标注/外接框 + 稀有度归属 + 死亡页检测 +**标题页「开始」按钮检测**）
+$N ~/.workbuddy/skills/ego-game-daemon/scripts/test-daemon.mjs    # 129（stats 迁移 + 挂死自愈接线 + 重载闸门 + 花瓣栏判据/真图夹具 +**menu 像素优先接线自检 + menu_misread 闸**）
+$N ~/.workbuddy/skills/ego-game-daemon/scripts/test-review.mjs    #  70（像素提议+模型复核的纯函数 + 真图裁剪 + daemon 接线自检）
 ```
+
+> 2026-09-20 起 `monitor.mjs` 多了一个 `detectMenuStart`：**标题页「开始」按钮的坐标必须由像素给**，
+> 不能信模型的 `startAt`（详见下文「标题页「开始」按钮」一节）。改 menu 分支前先看那一节。
+>
+> ⚠️ **三个 `*-live.mjs` 要"先停挂机再跑"才可信**：它们每一步都问真 VLM，而 VLM 走的是
+> 和挂机同一个本地网关（router `maxConcurrency: 2`）。挂机在跑时两边抢模型，断言会间歇性
+> 变红且**报错信息指向错误的方向**（实测 `test-loadout-live.mjs` 会报
+> `背包没打开（点击没生效）`，看着像流程坏了，其实是模型那一问没答对；
+> 同一份代码同一张截图连跑两次：一次 2 passed/2 failed、一次全绿）。
+> 结论：这仨红了先看 `stop-daemon.sh` 有没有停，别直接当回归处理。
 
 ⚠️ **要真截图的测试必须用 `assets/` 里钉死的基准图，不能 `pick()` 最新一张。**
 2026-09-17 踩到：`pick()` 取的是"最新截图"，而卡住那轮把最新截图刷成了「连接中……」画面，
@@ -315,6 +326,24 @@ done
       按下→松开≈960ms，距游戏 ~1.5s 的拿起超时还有 ~540ms 余量。**别再加 pumps/holdMs**。
     - **"落点坐标偏低 72px"是错的**：把 registry 坐标画到真截图上抠图标质心，实测只差 **3~5px**。
       注释已改正 —— 错的说法留在代码里会一直把排查带偏。
+  - **⑥ 主槽 / 副槽：最强的卡被放进了不参战的那一排（玩家报的 bug）**。
+    florr 底部**两排共 10 格**里，**只有上排 5 个大格子（主槽）会参战** —— 花瓣绕着角色转、会攻击会回血；
+    下排 5 个带数字键的小格子是**副槽/备用栏**，里面的花瓣**完全不参战**，只有按数字键换上来才生效
+    （Wiki：`a petal in a secondary slot can be switched with the petal in the primary slot directly above`）。
+    所以"最高等级的卡落在副槽"等于这一张白带。
+    - **机理（很隐蔽）**：决策把 10 个槽位当平铺列表。典型场景是**主槽 5 格都被"已经在位"的旧卡
+      按同名同阶对齐占住、副槽 5 格空着**，于是 leftover（背包里最强的那几张）按顺序填 spare，
+      而 spare 是从**下标 5** 开始的 —— 最强的卡全进了副槽，日志却写着"计划上场 10 张"，完全不报错。
+    - **修法**：`assignSlots` 里加了"主槽优先"的对调（落在副槽的高优先级卡 ↔ 占着主槽的低优先级卡）。
+      ⚠️ 对调只是**意图**：`changes` 仍然只放行"确实变好"的那一条，所以实际效果是**把强卡提到主槽**，
+      而"降级"那一半被安全闸静默挡下 —— 主槽多一份输出是净收益，而"把好卡换下去"是我们绝不做的。
+      （副作用：卡组里可能出现同一张卡的副本，在 florr 里完全正常，副槽本来就是放副本的地方。）
+    - **哪几张进主槽由模型定**（玩家要求"这个决策也交给大模型"）：
+      `reviewSlotPriority` 把卡组栏整块裁给模型，让它从"上场 N 张"里点出主槽名单。
+      **上场哪 N 张仍是纯代码**（保命卡保底、功能卡限流这些硬规则不交给模型）；
+      模型只决定"这 N 张里谁参战"。它的名单必须过 `normalizePriority`（个数/去重/越界）+ 
+      `enforceGuardInPrimary`（**至少一张回血/防御留在主槽** —— 副槽里的回血不生效）才生效；
+      答不出来/给垃圾一律退回纯代码排序（**不把"没答"当成反对**）。
   - **⑤ 分辨率换档会静默毁掉一切绝对像素判据**：花瓣块 38~95px、连通块面积 500~9000、
     UI 排除半径 88px、背包面板 minPx 3 万 —— 全按 1910×842 标定。
     截图出现过 955×421 / 1910×842 两档，换档这些数就整体失效。
@@ -341,7 +370,10 @@ florr 专属的规则（稀有度叫法、花瓣名、格子底色、拖拽时�
   "panel":  { "color": [...], "tol": ..., "box": [...] }   // 判断"面板开了没"
 },
 "ui": { "loadoutSlots": [[...], ...] },                    // 上场槽位（没有就现找）
-"loadout": { "slots": 5 }                                  // ⚠️ 必须等于 loadoutSlots 的条数！
+"loadout": { "slots": 5, "primary": 5 }                    // ⚠️ slots 必须等于 loadoutSlots 的条数！
+                                                           // primary = 下标 0..primary-1 是**会参战**的那排
+                                                           // （florr：上排 5 主槽 / 下排 5 副槽不参战）
+                                                           // 不分主副的游戏 → primary 设成等于 slots
 ```
 
 > **⚠️ 这两个数必须相等，而且很容易只标一半。** florr.io 就踩了这个坑：卡组是**两排共 10 格**
@@ -1469,6 +1501,102 @@ loading / dead / menu 三个分支都要置 `inLife = false`，恢复对局时�
 > 游戏内绿色花瓣（无灰）不命中、真实死亡/进行中截图各命中/不命中。dsh 视觉复核给的坐标
 > （绿「继续」在 (0.500,0.595)）与像素检测 (0.4995,0.6105)、注册表 (0.493,0.601) 三处吻合。
 
+### 标题页「开始」按钮：位置**也必须**交给像素，不能信模型（**2026-09-20 实测，整轮 0% 在局内**）
+
+现象：进程活着、日志一直在滚，但整轮 0% 在局内。日志长这样 ——
+
+```
+{"screen":"menu","startAt":[0.6,0.4],"clickAt":[0.6,0.4],...}
+{"event":"menu_click","at":[0.6,0.4],"source":"model","streak":3}
+{"event":"reload","why":"menu_restart",...}
+```
+
+`source:"model"` 是关键指纹：**说明像素校正没成功，用的是模型那个原始点**。
+
+根因（一条"设计假设过期"引发的自强化循环）：
+
+1. 原设计假定"模型对这颗按钮的坐标是准的（~[0.555,0.54]），只拿它做一次 `snapPoint` 精修"。
+   该假设**只在某一段时间成立** —— 实测同一模型先后给出 `[0.6,0.4]` 与 `[0.8,0.2]`，纵向偏 100px 以上。
+2. `correctPoint(..., {expectSize:90})` 只开 **90×90** 搜索窗，够不着 100px 外的真按钮 →
+   `fix.ok === false`；代码按"校正失败也保留模型原坐标"落地（那一处本身没错，
+   是为了**不退回被污染的缓存**），于是点在按钮上方的**空白草地**上。
+3. 连点不中 → `menuStreak` 涨到 4 → 整页 `reload`。这游戏加载极慢（`登录中……`），
+   一次白等好几分钟 → 回到标题页 → 再点空 …… 看起来"一直在工作"，实际一步没进游戏。
+
+修法：**位置这类事实不该让模型猜**。`monitor.mjs` 加纯像素 `detectMenuStart(img)`，
+在 menu 分支里排在 `correctPoint` **之前**（和 `detectDeathRespawn` 的分工完全一致：
+像素给位置，模型只判"这是哪一页"）。
+
+判据（真机 1910×842 定标）：
+
+| 条件 | 值 | 为什么 |
+|---|---|---|
+| 颜色 | `G > 130 且 G − B > 70` | 按钮绿 (67,156,49) 的 G−B=107；草绿 (69,154,92) 的 G−B=62。**两者 R/G 几乎相同，只在蓝通道分开** —— 这就是"肉眼都看得出是绿按钮、朴素绿色检测却失败"的原因 |
+| 形状 | 宽高比 1.6~4.5、实心度 > 0.6 | 宽矩形按钮（实测 2.2:1，白字把实心度挖到 ≈0.82）；花瓣是散点、logo 是白字，都过不了 |
+| **宽度下限** | `w ≥ 0.055·W`（1910 下 = 105px） | **排除死亡页绿「继续」的关键**，见下 |
+| 位置带 | `cx∈(0.45,0.70)`、`cy∈(0.46,0.62)` | 再一道保险边 |
+
+⚠️ **宽度下限不能删**：死亡页那颗「继续」按钮的颜色签名和「开始」**几乎一样**（同样满足
+`G−B > 70`）。实测 60 张死亡帧里有 **28 张**会被"只按颜色+形状"的判据误命中。
+两者真正的区别是**尺寸**：标题页「开始」bbox≈122×55（`w/W≈0.064`），
+死亡页「继续」bbox≈79~90×46（`w/W≈0.041~0.047`）。阈值 0.055 落在中间（122 > 105 > 90），
+两边都留余量，且是**比例**、换视口自动跟着缩。
+
+验证：全量历史日志（41130 行）里抽测 **474 张**被模型标成 `ingame/dead/panel` 的真机帧，
+命中 **17 张、且 17 张的 box 全部恰好是 `[1004,429,1126,484]`** —— 逐张看图确认
+**画面就是标题页**，是**模型把标签打错了**，不是检测器误报。即真实误报 **0**。
+
+顺带修正的坐标源（都只是提示/兜底，真正定位靠上面的像素）：
+`games.json` 的 `menuStartAt` 与 `entry` 里的「开始」click 从 `[0.5305,0.511]`（按钮**左上角**，
+勉强擦到边）改成实测中心 `[0.5576,0.5422]`；`ui-cache.json` 的 `menuStart` 从
+`[0.5565,0.4691]`（**在按钮上方 34px 的空白草地上**，且 `hits:511 / misses:0` —— 它永远不会
+自我修正，因为失败路径根本不走 `locateButton`、也就不会记 miss）改成实测值并清零计数。
+
+> 回归写在 `test-monitor.mjs` 第「标题页「开始」按钮检测」节（14 条）：合成标题页命中且点落在框内、
+> 纯草地不命中、**同色但更窄的死亡页「继续」不命中**、把「开始」缩到 84px 也不命中（证明宽度判据
+> 真的在起作用而不是碰巧）、圆形花瓣/稀疏绿点/位置出界都不命中、真实标题页命中 (0.5592,0.5416)、
+> 真实死亡页不命中。
+
+### 兄弟问题：模型把**局内帧**报成 menu → 整页 reload 白丢一局（同日晚实测）
+
+上一节修的是"真标题页点不中"；同一轮日志里还并存另一个方向的误判：模型把**局内帧**
+叫成 `menu`（实测 7 个决策里 2 次，画面分别是"背包开着"和"设置面板开着"）。
+那种帧上没有「开始」按钮 → `startAt` 定位不到 → `wantRestart = !startAt || …` 直接为真
+→ **整页 reload**。代价和上一节一个量级：丢掉这一局的位置/进度 + 等这游戏极慢的加载。
+
+修法：在 menu 分支的 `wantRestart` 前加一道**像素反证闸**（`menu_misread`）——
+
+```js
+if (source !== "pixel-menu") {          // 没被像素确证是标题页 → 才需要反证
+  const mhud = hudBarFrac((await shotPix()).img);   // 底部花瓣栏黄框占比
+  menuLooksInGame = mhud >= hudBarMin;             // 沿用 loading 分支同一个阈值 0.04
+  if (menuLooksInGame) { menuStreak = 0; await emit({ event: "menu_misread", … }); }
+}
+const wantRestart = (!startAt || menuStreak >= 4) && !menuLooksInGame;
+```
+
+⚠️ **触发条件必须是 `source !== "pixel-menu"`，不能写成 `!startAt`** —— 这是第一版踩的坑：
+只挡 `!startAt` 会留一个洞，模型只要**每次随手给个坐标**（实测给过 `[0.6,0.4]`、`[0.1,0.5]`）
+就能绕过闸，`menuStreak` 照旧攒到 4 触发 reload。判据的正确读法是
+"**像素有没有确证这是标题页**"，而不是"模型有没有给坐标"。
+同理，点击那一档也挂了 `!menuLooksInGame`：模型给的 `startAt` 本来是给标题页用的，
+在局内帧上照它点一下只是白费一步（还可能碰到 UI）。
+
+判据的分离度（2026-09-20 真机实测，比预想的还干净）：
+
+| 帧 | hudFrac | detectMenuStart |
+|---|---|---|
+| 真标题页 ×3（d52/d53/d54）+ 旧布局 entry 帧 | **0.0000** | **命中** [0.5592,0.5416] |
+| 局内 ×7（含背包/设置面板开着） | **0.085 ~ 0.111** | 不命中 |
+
+两个判据在 `fixtures/hud` 上**完全互补**：`nobar-*`（3 张）全部命中「开始」按钮，
+`hudbar-*`（6 张）全部不命中。这条不变量直接写成了回归（`test-daemon.mjs`），
+所以以后往 `fixtures/hud` 丢图不用改代码，同时盯住"防线没漏、两个判据都还在干活"。
+
+⚠️ **闸只挡 reload 这一个破坏性动作，不改判 `screen`** —— 和 loading 分支那条
+`hudFrac >= hudBarMin` 覆盖同一个分工：像素只回答"要不要下这一刀"，不替模型改页面类型。
+（`test-daemon.mjs` 有一条断言专门盯这点：闸内不许出现 `action.screen = "ingame"`。）
+
 ### 事件与产物
 
 `xp`（心跳，默认 30s）、`level_up`（带 `xpPct`）、`hud_deck`（首次读出）、
@@ -1489,6 +1617,49 @@ loading / dead / menu 三个分支都要置 `inLife = false`，恢复对局时�
 
 步数上限 / 墙钟上限 / `stop-daemon.sh` 放的 STOP 标记 / VLM 连续失败 5 次。
 
+## 判活：**只看日志推进，别信 pid**（2026-09-20 踩过的坑）
+
+**pid 文件里存的是那层 `bash` 包装壳，真正跑 daemon 的进程由 ego-browser broker 另起、
+不在同一个进程组。** 后果有两个，都很坑：
+
+1. `kill`/`killpg` 掉 pid 文件里的号，**包装壳死了、daemon 还活着**（`kill -0` 报"已死"，
+   看着像停干净了，其实它还在玩）。
+2. 于是很容易变成**两个 daemon 同时驱动同一个浏览器页面互踩**。症状非常有辨识度：
+   页面在 `menu / loading / ingame` 之间乱跳、模型的误判率暴涨、
+   日志里 `menu_click` 与 `reload` 交替刷 —— 看着像"模型坏了"，其实是**两个实例在抢鼠标**。
+
+**权威判据：看 `daemon-*.log` 里的 `ms` 有没有在推进。**
+
+```bash
+# 隔 30 秒各读一次，在推进的就是活着的实例。>1 个 = 互踩，必须处理。
+python3 - <<'PY'
+import json, os, time
+R = os.path.expanduser("~/.workbuddy/ego-game-runs")
+logs = [f for f in os.listdir(R) if f.startswith("daemon-") and f.endswith(".log")]
+def ms(f):
+    L = [l for l in open(os.path.join(R, f), errors="replace").read().split("\n") if l.strip()]
+    for l in reversed(L):
+        try: return json.loads(l)["ms"]
+        except Exception: pass
+a = {f: ms(f) for f in logs}; time.sleep(30); b = {f: ms(f) for f in logs}
+print([f for f in logs if a[f] and b[f] and b[f] > a[f]])
+PY
+```
+
+**正确停法：放 STOP 标记，让它自己收尾**（`daemon.mjs` 主循环每步读 `cfg.stopFile`，
+`autopilot.sh` 每轮开头也读）。实测两个实例都在 ~90 秒内自己退出：
+
+```bash
+touch ~/.workbuddy/ego-game-runs/STOP     # 等 1~2 分钟确认所有 daemon-*.log 都停了
+rm -f ~/.workbuddy/ego-game-runs/STOP     # ⚠️ 必须删！否则新起的 autopilot 第一轮就被劝退
+```
+
+⚠️ 不要用"杀 pid"代替 STOP —— 见上面第 1 条，它杀不干净。
+`stop-daemon.sh` 也是先 `touch STOP` 再顺手 kill，所以它同样需要等那一两分钟。
+
+> 顺带：`ps` 被沙箱禁了，`pgrep` 会被「系统级工具」策略拦下 —— 所以"看进程列表"
+> 这条路本来就不通畅，**用日志推进判活反而更可靠**。
+
 ## 自愈
 
 - **死亡**：点注册表 `deadRespawnAt`（绿色「继续」＝复活）原地复活，**不刷新页面**。
@@ -1497,6 +1668,8 @@ loading / dead / menu 三个分支都要置 `inLife = false`，恢复对局时�
   ⚠️ 死亡页还有灰色「关闭」按钮，它只关弹窗不复活，点了会卡死在死亡页 ——
   所以命中坐标必须是绿色那个（florr.io 实测在 `[0.493,0.601]`）。
 - **菜单/掉线**：点一下「开始」轻量重进，连续 4 次无效才整页刷新 + 重走 `entry`。
+  坐标**先用纯像素 `detectMenuStart` 自己找**（不让模型猜位置，见上文「标题页「开始」按钮」一节），
+  找不到才退到"模型坐标 + 像素精修"，最后才是 `locateButton` 阶梯。
   ⚠️ 但"菜单"里还有一个**没有「开始」按钮的变体**，见下一条。
 - **起名页（"这朵美丽的小花叫做……"）**（**2026-09-18 实测，整轮 0% 在局内**）：
   点完「以游客身份游玩」后，若本地游客账号失效，到的**不是**标题页，而是一条输入框 + 一个「确定」。

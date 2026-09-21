@@ -409,5 +409,83 @@ console.log("== 卡组：开机图标晚一步收敛，不能算成换卡 ==");
   } else console.log("  - 跳过：真实进行中截图不存在");
 }
 
+// ---------------------------------------------------------------- 标题页「开始」按钮检测（detectMenuStart）
+//
+// 为什么值得测：这一个是"整轮 0% 在局内"的直接元凶 —— 模型给的 startAt 会漂到 [0.6,0.4]，
+// 而 correctPoint 的 90px 搜索窗够不着真按钮，于是连点空草地、反复整页 reload。
+// 修法是"位置交给像素，不让模型猜"，所以这里要把**像素判据的边界**钉死：
+//   正例：标题页「开始」必须命中，且中心落在按钮框内；
+//   反例：死亡页那颗**同色**的绿「继续」必须不命中（实测 28/60 会被"只按颜色"的判据误命中）；
+//         花瓣（圆/方）、稀疏点、位置出界、尺寸过小 —— 全都要挡住。
+{
+  console.log("\n=== 标题页「开始」按钮检测（detectMenuStart）===");
+  const W = 1910, H = 842;
+  const GRASS = [69, 154, 92];        // 草绿（真机实测）
+  const BTN = [67, 156, 49];          // 标题页「开始」按钮绿（真机实测）—— 与草绿只在蓝通道分开
+  const CONTINUE = [70, 210, 90];     // 死亡页「继续」亮绿
+  // 真机实测的按钮几何（1910×842）：bbox [1004,429,1126,484] → 122×55，中心 (0.5576,0.5422)
+  const MB = { x0: 1004, y0: 429, x1: 1126, y1: 484 };
+  const menuFrame = (withBtn = true, box = MB, color = BTN) => {
+    const img = makeImg(W, H, GRASS);
+    if (withBtn) {
+      rect(img, box.x0, box.y0, box.x1, box.y1, color);
+      // 按钮里的白字「开始」+ 白色 ▶ —— 真机会把实心度从 1.0 挖到 ~0.82
+      rect(img, box.x0 + 30, box.y0 + 20, box.x1 - 14, box.y1 - 20, [248, 248, 248]);
+    }
+    return img;
+  };
+  const r1 = mon.detectMenuStart(menuFrame());
+  ok(r1.found, "合成标题页 → 命中");
+  ok(r1.found && r1.at[0] > MB.x0 / W && r1.at[0] < MB.x1 / W
+    && r1.at[1] > MB.y0 / H && r1.at[1] < MB.y1 / H,
+    `命中点落在按钮框内 (at=${JSON.stringify(r1.at)}, 框 X[${(MB.x0 / W).toFixed(4)},${(MB.x1 / W).toFixed(4)}] Y[${(MB.y0 / H).toFixed(4)},${(MB.y1 / H).toFixed(4)}])`);
+  ok(r1.found && r1.box.join(",") === [MB.x0, MB.y0, MB.x1, MB.y1].join(","),
+    `bbox 与真机一致 (box=${JSON.stringify(r1.box)})`);
+  ok(r1.source === "pixel-menu", `source 标成 pixel-menu（好让日志能区分是谁给的坐标）`);
+
+  ok(!mon.detectMenuStart(menuFrame(false)).found, "标题页还没渲染出按钮（纯草地）→ 不命中");
+
+  // ⚠️ 最重要的一条：死亡页那颗**同色**绿「继续」（bbox 913,492,996,537 → 84×46）必须挡住。
+  //    唯一可靠的区分是**宽度**：它 84px < 105px(0.055W)，而「开始」122px > 105px。
+  ok(!mon.detectMenuStart(menuFrame(true, { x0: 913, y0: 492, x1: 996, y1: 537 }, CONTINUE)).found,
+    "死亡页绿「继续」（同色但更窄 84px）→ 不命中（靠 0.055W 宽度下限挡住）");
+  // 反过来：把「开始」缩到死亡按钮的宽度，也应当被挡住 —— 证明这条判据真的在起作用
+  ok(!mon.detectMenuStart(menuFrame(true, { x0: 1004, y0: 429, x1: 1088, y1: 475 }, BTN)).found,
+    "把「开始」缩窄到 84px → 同样不命中（尺寸判据真的在起作用，不是碰巧）");
+
+  // 形状：圆形花瓣（即使够宽）→ 长宽比 1 左右，过不了 1.6 的下限
+  const petal = makeImg(W, H, GRASS);
+  disc(petal, 1065, 456, 61, BTN);
+  ok(!mon.detectMenuStart(petal).found, "游戏内圆形绿花瓣（宽但非宽矩形）→ 不命中");
+
+  // 实心度：稀疏绿点（有噪声/粒子）→ bbox 够大但 fill 低
+  const speckle = makeImg(W, H, GRASS);
+  for (let y = MB.y0; y <= MB.y1; y += 6) for (let x = MB.x0; x <= MB.x1; x += 6) px(speckle, x, y, BTN);
+  ok(!mon.detectMenuStart(speckle).found, "稀疏绿点（bbox 够大但实心度低）→ 不命中");
+
+  // 位置：同样大小的按钮，挪到左上角（顶栏/HUD 区）→ 出界不命中
+  ok(!mon.detectMenuStart(menuFrame(true, { x0: 130, y0: 430, x1: 252, y1: 485 }, BTN)).found,
+    "同尺寸按钮挪到左上角（出位置带）→ 不命中");
+
+  // 真实截图（若存在）：标题页命中、死亡页不命中 —— 锁定真机行为
+  {
+    const fsa2 = await import("node:fs");
+    const RR2 = "/Users/claw/.workbuddy/ego-game-runs/florr.io/";
+    const realT = `${RR2}1789909176960-d54.png`;      // 2026-09-20 实测标题页（就是卡住那一轮）
+    const realD2 = `${RR2}1789407872986-d7.png`;      // 2026-09-15 实测死亡结算页
+    if (fsa2.existsSync(realT)) {
+      const rt = mon.detectMenuStart(pixels.decodePng(fsa2.readFileSync(realT)));
+      ok(rt.found && near(rt.at[0], 0.5592, 0.01) && near(rt.at[1], 0.5416, 0.01),
+        `真实标题页截图 → 命中且中心 ≈[0.5592,0.5416] (at=${JSON.stringify(rt.at)})`);
+      ok(rt.found && rt.at[1] > 0.51,
+        `真实标题页 → 命中点 y=${rt.found ? rt.at[1] : "?"} 在按钮上（旧缓存 0.4691 是在草地上方，正是点空的原因）`);
+    } else console.log("  - 跳过：真实标题页截图不存在");
+    if (fsa2.existsSync(realD2)) {
+      const rd2 = mon.detectMenuStart(pixels.decodePng(fsa2.readFileSync(realD2)));
+      ok(!rd2.found, "真实死亡结算页截图 → 不命中（与 detectDeathRespawn 互不串台）");
+    } else console.log("  - 跳过：真实死亡截图不存在");
+  }
+}
+
 console.log(`\n${fail === 0 ? "全部通过" : "有失败"}：${pass} 通过 / ${fail} 失败`);
 process.exit(fail === 0 ? 0 : 1);

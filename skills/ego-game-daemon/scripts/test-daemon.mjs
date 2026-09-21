@@ -335,6 +335,40 @@ console.log("\n== 花瓣栏判据 hudBarFrac ==");
   ok(maxNo < 0.04 && minYes >= 0.04,
     "阈值 0.04 落在两簇之间的空谷（不是贴着某一簇拍的）",
     `nobar 最高 ${maxNo.toFixed(4)} < 0.04 ≤ hudbar 最低 ${minYes.toFixed(4)}`);
+
+  // ---- menu 误报防线：两个像素判据必须**互补** ----
+  //
+  // 这条不变量是 `menu_misread` 闸（以及"menu 分支像素优先找「开始」"）的立身之本：
+  //   · nobar-*（标题页/加载页）→ detectMenuStart **必须命中**（那页上真有「开始 ▶」）
+  //   · hudbar-*（局内，含背包/设置面板开着）→ detectMenuStart **必须不命中**
+  //     （那页上没有「开始」；这正是模型把它们报成 menu 时、startAt 会是 null 的原因）
+  // 两边合起来才能同时做到：真标题页点得中「开始」、局内误报不会触发整页 reload。
+  // 用现成的 fixtures/hud 就行 —— 命名契约（hudbar-/nobar-）已经和这里的需求完全对齐，
+  // 不需要再单独维护一套菜单夹具。
+  const mon2 = await import(`${S}/ego-game-daemon/scripts/monitor.mjs`);
+  let hitNo = 0, hitYes = 0;
+  for (const n of names) {
+    const img = pixels.decodePng(await fs2.readFile(`${dir}/${n}`));
+    const v = mon2.detectMenuStart(img);
+    if (n.startsWith("hudbar-")) { if (v.found) hitYes++; }
+    else if (v.found) hitNo++;
+  }
+  const nNo = names.filter((n) => n.startsWith("nobar-")).length;
+  const nYes = names.filter((n) => n.startsWith("hudbar-")).length;
+  ok(hitNo === nNo, `nobar-*（标题/加载页）全部命中「开始」按钮（${hitNo}/${nNo}）`);
+  ok(hitYes === 0, `hudbar-*（局内）全部不命中「开始」按钮（${hitYes}/${nYes}）`);
+  // 真标题页那一张的坐标必须落在按钮上（≈0.558,0.542），不能是左上的花瓣栏附近
+  const tImg = pixels.decodePng(await fs2.readFile(`${dir}/nobar-title-0000.png`));
+  const tv = mon2.detectMenuStart(tImg);
+  ok(tv.found && Math.abs(tv.at[0] - 0.5592) < 0.01 && Math.abs(tv.at[1] - 0.5416) < 0.01,
+    `真标题页固件命中中心 ≈[0.5592,0.5416] (at=${JSON.stringify(tv.at)})`);
+  // 互补性的**量化**版本：标题页 hudFrac=0 且有按钮；局内 hudFrac≥0.04 且没按钮。
+  // 任一帧同时满足两侧 = 防线漏了；两侧都不满足 = 两个判据都没在干活。
+  for (const n of ["nobar-title-0000.png", "hudbar-ingame-typical-1122.png"]) {
+    const img = pixels.decodePng(await fs2.readFile(`${dir}/${n}`));
+    const hf = hudBarFrac(img), ms = mon2.detectMenuStart(img).found;
+    ok(hf >= 0.04 !== ms, `${n}：花瓣栏与「开始」按钮恰有一个存在（hudFrac=${hf.toFixed(4)}, 按钮=${ms}）`);
+  }
 }
 
 console.log("== 加载期覆盖的接线 ==");
@@ -367,6 +401,73 @@ console.log("== 加载期覆盖的接线 ==");
     "start 事件里汇报了新参数（排障时不用去猜生产上用的是哪套值）");
   const th = Number((dm.match(/Number\(cfg\.hudBarMin\)\s*>\s*0\s*\?\s*Number\(cfg\.hudBarMin\)\s*:\s*([\d.]+)/) || [])[1]);
   ok(th === 0.04, "阈值默认 0.04（实测空谷正中）", String(th));
+}
+
+// ---------------------------------------------------------------- 接线自检：标题页「开始」按钮必须"像素优先"
+//
+// 为什么用源码文本断言而不是行为断言：这个 bug 是**顺序**造成的，不是逻辑造成的 ——
+// 每一段单独看都对（像素检测对、correctPoint 对、"失败保留模型坐标"也对），
+// 唯独"先问模型再校正"这个排列，会在模型坐标漂 100px 时整轮 0% 在局内。
+// 所以必须把顺序钉死：以后有人把 `detectMenuStart` 挪到 `correctPoint` 后面（或删掉），
+// 这里要立刻红。
+{
+  console.log("\n=== 接线自检：menu 分支「开始」按钮像素优先 ===");
+  const { readFileSync } = await import("node:fs");
+  const dm2 = readFileSync(`${S}/ego-game-daemon/scripts/daemon.mjs`, "utf8");
+
+  const iPixel = dm2.indexOf("mon.detectMenuStart(");
+  const iCorrect = dm2.indexOf("uiLoc.correctPoint((await shotPix()).img, action.startAt");
+  const iLookup = dm2.indexOf('locateButton("menuStart"');
+  ok(iPixel > 0, "daemon.mjs 调用了 mon.detectMenuStart");
+  ok(iCorrect > 0, "menu 分支仍保留\"模型坐标 + 像素精修\"这一档");
+  ok(iPixel > 0 && iCorrect > 0 && iPixel < iCorrect,
+    `像素检测排在 correctPoint 之前（${iPixel} < ${iCorrect}）—— 反过来就会重演"点空草地"`);
+  ok(iCorrect < iLookup,
+    `correctPoint 排在 locateButton("menuStart") 之前（${iCorrect} < ${iLookup}）—— 定位阶梯是最末兜底`);
+
+  // 命中就直接采用像素给的坐标与来源（不能只探测不赋值 → 白算一遍还点模型那个坏坐标）
+  ok(/if\s*\(\s*pm\.found\s*\)\s*\{\s*startAt\s*=\s*pm\.at;\s*source\s*=\s*pm\.source;\s*\}/.test(dm2),
+    "命中时把 pm.at / pm.source 直接赋给 startAt / source");
+  ok(/if\s*\(\s*!startAt\s*&&\s*action\.startAt\s*\)/.test(dm2),
+    "correctPoint 那一档有条件守卫（!startAt && action.startAt），不会覆盖像素结果");
+
+  // 起名页必须仍然排在前面：那一页是"长得像菜单但没有「开始」"，
+  // 若先点「开始」就会在输入框以外的地方乱点（老 bug）。
+  const iLogin = dm2.indexOf("core.loginIfAsked(page, def.login || {}, { key })");
+  ok(iLogin > 0 && iLogin < iPixel,
+    `loginIfAsked（起名页自检）仍排在像素找「开始」之前（${iLogin} < ${iPixel}）`);
+
+  // 镜像/打包的一致性：monitor.mjs 里必须真有这个导出
+  const mo = readFileSync(`${S}/ego-game-daemon/scripts/monitor.mjs`, "utf8");
+  ok(/export function detectMenuStart\(img\)/.test(mo), "monitor.mjs 导出了 detectMenuStart");
+  ok(/export function detectDeathRespawn\(img\)/.test(mo), "detectDeathRespawn 仍在（两个绿按钮检测并存，互不替代）");
+
+  // ---- menu_misread 闸：模型把局内帧报成 menu 时不许整页 reload ----
+  //
+  // 这一步的代价最容易被人忽略：reload 会**白丢一局**（位置/进度全没）再等这游戏极慢的加载。
+  // 实测同一轮 7 个决策里模型报了 2 次假 menu（画面是"背包开着"和"设置面板开着"的局内帧）。
+  ok(/menu_misread/.test(dm2), "daemon.mjs 里有 menu_misread 事件（日志能自证挡下了哪一帧）");
+  ok(/menuLooksInGame\s*=\s*mhud\s*>=\s*hudBarMin/.test(dm2),
+    "判据用的是 hudBarMin（与 loading 分支同一套阈值，不另立一套）");
+  ok(/wantRestart\s*=\s*\(!startAt\s*\|\|\s*menuStreak\s*>=\s*4\)\s*&&\s*!menuLooksInGame/.test(dm2),
+    "wantRestart 上挂了 !menuLooksInGame —— 这是唯一真正阻止 reload 的地方");
+  ok(/if\s*\(menuLooksInGame\)\s*\{[\s\S]{0,200}?menuStreak\s*=\s*0/.test(dm2),
+    "判为局内时把 menuStreak 归零（否则误读会在计数器上累积到 4，把 reload 放出来）");
+  // ⚠️ 触发条件是 `source !== "pixel-menu"` 而不是 `!startAt`：
+  //    写成 `!startAt` 会留下一个洞 —— 模型每次随便给个坐标（实测给过 [0.6,0.4]/[0.1,0.5]）
+  //    就能绕过闸，streak 攒到 4 照样 reload。这里钉住"必须由像素确证才算数"。
+  ok(/if\s*\(\s*source\s*!==\s*"pixel-menu"\s*\)/.test(dm2),
+    "闸的触发条件是 source !== pixel-menu（不是 !startAt）—— 堵住「模型随手给个坐标就绕过」的洞");
+  // 判为局内时连"照模型坐标点一下"也不做：那个坐标是给标题页用的
+  ok(/else\s+if\s*\(\s*startAt\s*&&\s*!menuLooksInGame\s*\)/.test(dm2),
+    "点击那一档也挂了 !menuLooksInGame（局内帧不照标题页的坐标乱点）");
+  // 闸只管"重载 + 乱点"两个动作，**不改判 screen** —— 别用像素抢模型的方向盘
+  ok(!/action\.screen\s*=\s*"ingame"/.test(dm2.slice(dm2.indexOf("menuLooksInGame"), dm2.indexOf("const wantRestart"))),
+    "闸内没有改写 action.screen（只挡动作，不替模型改判页面类型）");
+  // 必须排在 startAt 定完之后（它本来就只在 !startAt 时才需要算）
+  ok(dm2.indexOf("menuLooksInGame") > dm2.indexOf('locateButton("menuStart"'),
+    "闸排在 startAt 定位之后（先设法把「开始」找到，找不到才用花瓣栏反证）");
+  ok(/menu_misread[\s\S]{0,400}?花瓣栏/.test(dm2), "日志文案里写清了为什么判成局内（花瓣栏）");
 }
 
 console.log(`\n${fail === 0 ? "全部通过" : "有失败"}：${pass} 通过 / ${fail} 失败`);

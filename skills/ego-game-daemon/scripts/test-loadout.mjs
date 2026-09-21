@@ -5,7 +5,11 @@
 //
 // 跑法：node test-loadout.mjs
 
-import { rarityRank, roleOf, chooseLoadout, slotsToBoxes, planToPicks, identifyPetals, loadoutRules, rarityFromColor } from "./loadout.mjs";
+import {
+  rarityRank, roleOf, chooseLoadout, assignSlots, slotsToBoxes, slotsBBox, planToPicks,
+  identifyPetals, loadoutRules, rarityFromColor,
+  normalizePriority, orderPicks, enforceGuardInPrimary, reviewSlotPriority,
+} from "./loadout.mjs";
 
 let pass = 0, fail = 0;
 function check(name, cond, extra = "") {
@@ -347,6 +351,8 @@ function smartVlm(answers) {
         return JSON.stringify({ found: true, box: [0, 590, 60, 650], see: "左下角有个背包图标" });
       }
       if (/面板\/弹窗/.test(t)) return JSON.stringify({ open: true, what: "背包面板" });
+      // 「哪几张进主槽」—— 这里答 null，让链路走"退回纯代码排序"那条兜底路径
+      if (t.includes('"primary"')) return JSON.stringify({ primary: null });
       return JSON.stringify(answers[i++] ?? { name: null, rarity: null });
     },
     extractJson: (t) => t,
@@ -729,6 +735,82 @@ try {
 } catch (err) {
   check("能读到注册表里的 florr 定义", false, String(err.message || err));
 }
+
+// ---------------------------------------------------------------------------
+console.log("\n[19] 主槽 / 副槽：最强的卡必须落在主槽");
+// 为什么专门钉这一条（玩家报的 bug）：florr 底部是**两排共 10 格**，上面一排 5 个大格子
+// 才是主槽（会参战），下面一排 5 个带数字的小格子是副槽/备用栏（**完全不参战**）。
+// 旧代码把 10 个槽位当成平铺列表，于是典型场景下最强的卡全被填进副槽：
+//   主槽 5 格都被"已经在位"的旧卡按同名同阶对齐占住 → 副槽 5 格空着 →
+//   leftover（背包里最强的那几张）按顺序填 spare，而 spare 是从下标 5 开始的。
+const weak5 = ["basic", "rose", "peas", "rice", "sand"].map((n) => ({ name: n, rarity: "common" }));
+const strong5 = [
+  { id: "s1", name: "claw", rarity: "mythic" },
+  { id: "s2", name: "stinger", rarity: "legendary" },
+  { id: "s3", name: "light", rarity: "epic" },
+  { id: "s4", name: "lightning", rarity: "rare" },
+  { id: "s5", name: "dahlia", rarity: "rare" },
+];
+// 主槽 5 格装着旧卡，副槽 5 格空着
+const deck10 = [...weak5.map((w) => ({ name: w.name, rarity: w.rarity })), null, null, null, null, null];
+const r19 = chooseLoadout(strong5, deck10, { slots: 10, primary: 5 });
+const a19 = assignSlots(r19.plan, deck10, { primary: 5 });
+const inPrimary = a19.placed.slice(0, 5).map((p) => p && p.name);
+const inSecondary = a19.placed.slice(5).map((p) => p && p.name);
+check("最强的两张（mythic claw / legendary stinger）进了主槽",
+  inPrimary.includes("claw") && inPrimary.includes("stinger"), JSON.stringify(inPrimary));
+check("5 张高阶卡全部进了主槽", strong5.every((s) => inPrimary.includes(s.name)), JSON.stringify(inPrimary));
+check("副槽一张高阶卡都没有", !strong5.some((s) => inSecondary.includes(s.name)), JSON.stringify(inSecondary));
+check("主槽优先确实发生了对调", a19.primarySwaps === 5, String(a19.primarySwaps));
+check("提出的改动覆盖全部 5 个主槽",
+  a19.changes.filter((c) => c.slot < 5).length === 5, JSON.stringify(a19.changes.map((c) => c.slot)));
+check("改动理由说清了是升级/补保命卡/主槽优先",
+  a19.changes.slice(0, 5).every((c) => /稀有度提升|补保命卡/.test(c.reason)), JSON.stringify(a19.changes.map((c) => c.reason)));
+// 幂等：把落位结果当成"已经装好"再算一遍，必须零改动（否则每轮都在搬卡）
+const a19b = assignSlots(r19.plan, a19.placed.map((p) => ({ name: p.name, rarity: p.rarity })), { primary: 5 });
+check("幂等：落位后再算一遍零改动", a19b.changes.length === 0, JSON.stringify(a19b.changes));
+// primary >= 槽位数 = 不分主副 → 必须**完全**是老行为（这就是回归的对照面）
+const a19c = assignSlots(r19.plan, deck10, { primary: 10 });
+check("primary >= 槽位数时不生效（老行为：claw 落在下标 6）",
+  a19c.primarySwaps === 0 && a19c.placed[6]?.name === "claw", JSON.stringify(a19c.placed.map((p) => p && p.name)));
+
+// ---------------------------------------------------------------------------
+console.log("\n[20] 主槽归属交给大模型（含校验与兜底）");
+const plan20 = r19.plan;
+check("编号合法 → 采纳", JSON.stringify(normalizePriority([0, 1, 2, 3, 4], plan20, { primary: 5 })) === "[0,1,2,3,4]");
+check("个数不对 → 拒绝（绝不部分采纳）", normalizePriority([0, 1, 2], plan20, { primary: 5 }) === null);
+check("有重复 → 拒绝", normalizePriority([0, 0, 1, 2, 3], plan20, { primary: 5 }) === null);
+check("越界 → 拒绝", normalizePriority([0, 1, 2, 3, 99], plan20, { primary: 5 }) === null);
+check("不是数组 / null → 拒绝", normalizePriority(null, plan20, { primary: 5 }) === null);
+check("给名字也能认（模型有时会写花瓣名）",
+  JSON.stringify(normalizePriority(["claw", "stinger", "light", "lightning", "dahlia"], plan20, { primary: 5 })) === "[1,2,3,4,0]",
+  JSON.stringify(normalizePriority(["claw", "stinger", "light", "lightning", "dahlia"], plan20, { primary: 5 })));
+const ord20 = orderPicks(plan20, [5, 6, 7, 8, 9]);
+check("orderPicks：点名的排到最前（= 进主槽）", ord20.slice(0, 5).every((p, i) => p === plan20[5 + i]));
+check("orderPicks：其余保持原顺序跟在后面", ord20.slice(5).every((p, i) => p === plan20[i]));
+// 硬规则兜底：副槽里的回血**不生效**，所以"模型把唯一的治疗卡放副槽"必须被强制纠正
+const guardLess = enforceGuardInPrimary(orderPicks(plan20, [1, 2, 3, 7, 8]), { primary: 5 });
+check("模型把保命卡全放副槽 → 强制留一张在主槽", guardLess.forced === true);
+check("强制后主槽里确实有回血/防御",
+  guardLess.plan.slice(0, 5).some((p) => p.role === "heal" || p.role === "defense"),
+  JSON.stringify(guardLess.plan.slice(0, 5).map((p) => `${p.name}/${p.role}`)));
+check("模型本来就留了保命卡 → 不干预",
+  enforceGuardInPrimary(orderPicks(plan20, [0, 1, 2, 3, 4]), { primary: 5 }).forced === false);
+
+// 真调一次模型（用假 VLM）：① 给合法名单 → 采纳；② 给垃圾 → 退回纯代码
+const fakeVlm20 = (reply) => ({ call: async () => JSON.stringify(reply), extractJson: (t) => t });
+const box20 = slotsBBox(LOADOUT, shot, 80, 48);
+check("slotsBBox 框住了整排槽位（含留白）", box20 && box20[2] > box20[0] && box20[3] > box20[1], JSON.stringify(box20));
+const sp20 = await reviewSlotPriority(fakeVlm20({ primary: [5, 6, 7, 8, 9] }), { model: "x" }, shot, box20, plan20, { primary: 5 });
+check("模型给了合法名单 → source=model", sp20.source === "model" && JSON.stringify(sp20.order) === "[5,6,7,8,9]", JSON.stringify(sp20));
+const sp20b = await reviewSlotPriority(fakeVlm20({ primary: [0, 0, 1, 2, 3] }), { model: "x" }, shot, box20, plan20, { primary: 5 });
+check("模型给了重复编号 → 退回纯代码", sp20b.source === "code" && sp20b.order === null, JSON.stringify(sp20b));
+const sp20c = await reviewSlotPriority(fakeVlm20({ primary: null }), { model: "x" }, shot, box20, plan20, { primary: 5 });
+check("模型答 null → 退回纯代码（不把『没答』当成反对）", sp20c.source === "code" && sp20c.order === null);
+const sp20d = await reviewSlotPriority({ call: async () => { throw new Error("network"); }, extractJson: (t) => t }, { model: "x" }, shot, box20, plan20, { primary: 5 });
+check("模型超时/抛异常 → 退回纯代码", sp20d.source === "code" && sp20d.order === null);
+check("没有主副之分（primary >= 张数）→ 根本不问模型",
+  (await reviewSlotPriority(fakeVlm20({ primary: [0, 1] }), { model: "x" }, shot, box20, plan20, { primary: 10 })).order === null);
 
 console.log(`\n${fail === 0 ? "全部通过" : "有失败"}：${pass} passed, ${fail} failed`);
 process.exit(fail === 0 ? 0 : 1);

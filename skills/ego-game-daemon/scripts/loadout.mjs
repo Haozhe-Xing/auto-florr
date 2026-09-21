@@ -18,6 +18,7 @@
 
 import { cropToBase64, decodePng, countColor } from "../../ego-browser-core/scripts/pixels.mjs";
 import { makeContext } from "../../ego-ui-locate/scripts/targets.mjs";
+import { askCrop } from "./review.mjs";
 
 const hex = (c) => (c ? "#" + c.map((v) => v.toString(16).padStart(2, "0")).join("") : "-");
 
@@ -59,6 +60,10 @@ export function loadoutRules(opts = {}, def = null) {
     roleWords: pick("roleWords", ROLE_WORDS),
     minHeal: pick("minHeal", 1),
     maxUtility: pick("maxUtility", 1),
+    // 主槽数量：下标 `0..primary-1` 是会参战的那一排，之后的是"备用栏"。
+    // florr.io 是两排共 10 格、上排 5 个大槽参战，所以默认 5。
+    // 没有主/副之分的游戏把它设成与 slots 相等（≥ slots 时这套逻辑整体不生效）。
+    primary: pick("primary", 5),
   };
 }
 
@@ -201,7 +206,268 @@ export function roleOf(name, rules = null) {
   return "offense";
 }
 
+// ---------------------------------------------------------------- 主槽 / 副槽
+//
+// florr.io 底部卡组栏是**两排共 10 格**：
+//   · 上排 5 个大格子 = **主槽**（primary）—— 花瓣绕着角色转，**会攻击、会回血**；
+//   · 下排 5 个小格子 = **副槽**（secondary / 备用栏）—— **完全不参战**，
+//     只有按数字键把它跟正上方的主槽交换时才生效。
+// （Wiki 口径："a petal in a secondary slot can be switched with the petal in the primary
+//   slot directly above"；中文攻略："只有拖到上方装备槽的花瓣才会参与战斗"。）
+//
+// 所以"最强的卡落在副槽"等于这一张白带 —— 玩家报的就是这个：最高等级的卡被放进了副槽。
+//
+// 槽位下标的口径：`ui.loadoutSlots` 是 row-major，**上排在前**（y 更小），
+// 所以主槽就是下标 `0..primary-1`（`[18] 注册表不变量` 这条单测钉住了这个顺序）。
+// 换一个应用只要在 `def.loadout.primary` 里给出主槽个数即可；≥ 槽位数 = 不分主副（行为不变）。
+
+const ROLE_CN = { heal: "回血", defense: "防御", offense: "输出", utility: "功能" };
+
+/** 归一化"身上这张卡"的三种状态：看不见的空位 / 有卡但认不出 / 认出来了 */
+const norm = (c) => {
+  if (!c) return null;
+  if (c.empty === true) return null;              // 明确是空槽位 → 当空位处理
+  if (!c.name) return { unreadable: true };       // 有卡但认不出 → 什么都不做
+  return { name: c.name, rarity: c.rarity ?? null };
+};
+
+/**
+ * 校验模型给的「哪几张进主槽」。
+ *
+ * 模型返回的东西**一律当不可信输入**处理：编号越界、重复、个数不对、给了没见过的名字，
+ * 全部返回 null（= 没答），调用方退回纯代码排序。**绝不部分采纳** ——
+ * 半套方案比没有方案危险（会把"主槽第 5 格该放谁"变成随机）。
+ *
+ * 元素可以是**编号**（推荐）也可以是**花瓣名**（模型有时会写名字）；名字按
+ * `name(rarity)` 里的 name 匹配，同名多张时按出现顺序依次占用。
+ *
+ * @returns {number[]|null} 长度正好 primary 的下标数组；不合格 → null
+ */
+export function normalizePriority(order, plan = [], { primary = 5 } = {}) {
+  if (!Array.isArray(order) || !plan.length || primary <= 0) return null;
+  const usedIdx = new Set();
+  const nameCursor = new Map();
+  const out = [];
+  for (const v of order) {
+    let i = -1;
+    const n = Number(v);
+    if (Number.isInteger(n) && String(v).trim() !== "") {
+      if (n >= 0 && n < plan.length) i = n;
+    } else if (v != null) {
+      // 按名字匹配：同名可能有好几张（玩家确实会带重复的花瓣），用游标依次占用
+      const want = String(v).trim().toLowerCase();
+      const seen = nameCursor.get(want) ?? 0;
+      for (let k = seen; k < plan.length; k++) {
+        if (String(plan[k]?.name || "").toLowerCase() === want) { i = k; nameCursor.set(want, k + 1); break; }
+      }
+    }
+    if (i < 0 || usedIdx.has(i)) return null;
+    usedIdx.add(i);
+    out.push(i);
+  }
+  return out.length === primary ? out : null;
+}
+
+/**
+ * 按优先级顺序重排 plan：order 里点名的排到最前（= 该进主槽），其余保持原顺序跟在后面。
+ * order 非法就原样返回（调用方已经用 normalizePriority 先验过了，这里是双保险）。
+ */
+export function orderPicks(plan = [], order = null) {
+  if (!Array.isArray(order) || !order.length) return plan.slice();
+  const head = order.filter((i) => Number.isInteger(i) && i >= 0 && i < plan.length);
+  const tail = plan.map((_, i) => i).filter((i) => !head.includes(i));
+  return [...head.map((i) => plan[i]), ...tail.map((i) => plan[i])];
+}
+
+/**
+ * 硬规则兜底：**主槽里必须至少有一张回血/防御**。
+ *
+ * 为什么模型说了还敢改：副槽里的回血**不生效**（见上面主/副槽的说明），
+ * 所以"模型把唯一的治疗卡放到副槽"不是风格差异，是**把唯一的硬规则关掉**。
+ * 触发时只换掉模型主槽名单里的最后一名（改动最小），并把 forced=true 交给调用方记账。
+ */
+export function enforceGuardInPrimary(plan = [], { primary = 5 } = {}) {
+  const isGuard = (p) => p?.role === "heal" || p?.role === "defense";
+  if (primary <= 0 || primary > plan.length) return { plan: plan.slice(), forced: false };
+  if (plan.slice(0, primary).some(isGuard)) return { plan: plan.slice(), forced: false };
+  const gi = plan.findIndex(isGuard);
+  if (gi < 0) return { plan: plan.slice(), forced: false };   // 压根没有保命卡，无从强制
+  const out = plan.slice();
+  const last = primary - 1;
+  const tmp = out[gi]; out[gi] = out[last]; out[last] = tmp;
+  return { plan: out, forced: true };
+}
+
+/**
+ * 让模型决定「哪几张进主槽」—— **主槽/副槽这一层决策交给大模型**。
+ *
+ * 为什么这一层值得问模型：纯代码只会按稀有度排队，但"该不该参战"不只看稀有度 ——
+ * 转速/磁铁这类功能卡放副槽也不亏，而回血/防御**必须**留在主槽（副槽不回血），
+ * 这些是语义判断，模型比"稀有度降序"可靠。
+ *
+ * 分工（与整条链一致：**像素/代码提议，模型复核，纯函数把关**）：
+ *   · 上场哪 10 张 = chooseLoadout（纯代码，硬规则在这：保命卡保底、功能卡限流）
+ *   · **这 10 张谁进主槽 = 模型**（这里）
+ *   · 模型给的名单必须过 normalizePriority + enforceGuardInPrimary 才生效
+ *
+ * ⚠️ 答不出来（超时 / JSON 坏 / 编号不合法）一律返回 `order: null`，
+ *    调用方退回纯代码排序。**不把"没答"当成"模型反对"**。
+ *
+ * @returns {{order:number[]|null, source:string, why:string, raw:any, forced:boolean}}
+ */
+export async function reviewSlotPriority(vlm, provider, img, box, plan = [], opts = {}) {
+  const n = plan.length;
+  const primary = Math.max(0, Math.min(opts.primary ?? 5, n));
+  if (!vlm?.call || !provider || !img?.width || !n) return { order: null, source: "code", why: "没有可用的 VLM 或没有方案", raw: null, forced: false };
+  if (primary <= 0 || primary >= n) return { order: null, source: "code", why: "没有主/副槽之分，不需要模型决策", raw: null, forced: false };
+  if (!box) return { order: null, source: "code", why: "没有卡组栏的裁剪范围", raw: null, forced: false };
+
+  const list = plan.map((p, i) => `${i}=${p.name}${p.rarity ? `(${p.rarity})` : ""}${ROLE_CN[p.role] ? `／${ROLE_CN[p.role]}` : ""}`).join("、");
+  const prompt = (opts.slotPriorityPrompt ?? DEFAULT_SLOT_PRIORITY_PROMPT)
+    .replaceAll("{n}", String(n))
+    .replaceAll("{primary}", String(primary))
+    .replaceAll("{list}", list);
+  const o = await askCrop(vlm, provider, img, box, prompt, { scale: opts.scale ?? 2 });
+  const raw = Array.isArray(o?.primary) ? o.primary : null;
+  if (!raw) return { order: null, source: "code", why: "模型没给出主槽名单（答 null / 超时 / JSON 坏）", raw: o, forced: false };
+  const order = normalizePriority(raw, plan, { primary });
+  if (!order) return { order: null, source: "code", why: `模型给的名单不合格（要 ${primary} 个互不相同的编号）：${JSON.stringify(raw)}`, raw, forced: false };
+  return { order, source: "model", why: "", raw, forced: false };
+}
+
+const DEFAULT_SLOT_PRIORITY_PROMPT =
+  '这是游戏《florr.io》底部卡组栏的截图（已放大）。它有两排格子：'
+  + '**上面一排 5 个大格子 = 主槽**（里面的花瓣会绕着角色转，会攻击、会回血）；'
+  + '**下面一排 5 个带数字的小格子 = 副槽／备用栏**（里面的花瓣**不攻击也不回血**，'
+  + '只有按数字键把它换到主槽才生效）。所以把最强的花瓣放进副槽 = 这一张白带了。\n'
+  + '我准备上场这 {n} 张花瓣（编号从 0 开始）：{list}\n'
+  + '请决定**哪 {primary} 张应该放进主槽**（直接参战），其余的进副槽。'
+  + '考虑：稀有度/伤害越高的越该参战；**治疗和防御类必须至少留 1 张在主槽**（副槽里的回血不生效）；'
+  + '转速、磁铁这类功能卡放副槽也不亏。\n'
+  + '只输出 JSON，不要解释：{"primary": [<编号>, ...]}。'
+  + '要求：正好 {primary} 个编号，互不相同，都在 0..{n} 之间；不确定就输出 {"primary": null}。';
+
 // ---------------------------------------------------------------- 纯决策
+
+/**
+ * 把"已选好的 N 张"落到 N 个槽位上，并算出"需要改哪几格"。
+ *
+ * 单独抽出来（而不是埋在 chooseLoadout 里）是因为**这一步要能重跑**：
+ * 主槽/副槽的顺序由模型定（reviewSlotPriority），模型给完名单之后要用**新的顺序**
+ * 再算一遍落位和改动，而"上场哪 N 张"不用重算。所以落位必须是一个纯函数、可重复调用。
+ *
+ * 落位规则：
+ *   ① **按「同名同稀有度」对齐**（不是按下标）—— 玩家槽位顺序和我们 plan 的顺序不一定一样，
+ *      按下标比会把"位置不同"误报成"卡变了"，于是每轮都拖动一遍。对齐后是幂等的：跑第二遍零改动。
+ *   ② **主槽优先**（见上面"主槽 / 副槽"）：下标 0..primary-1 那几格必须站最强的卡。
+ *      对齐会把"已经在位的卡"留在原格，于是典型事故是——主槽 5 格被旧卡占住、
+ *      副槽空着，结果背包里最强的卡全被填进副槽。所以对调一轮修回来。
+ *   ③ **只放行"确实变好"的改动**（升级 / 补保命卡）。
+ *
+ * @param picked  plan（已按优先级排好：前 primary 张 = 想放进主槽的）
+ * @param current 槽位上现役的识别结果（identifyPetals 的输出，长度 ≥ picked.length）
+ * @param opts { primary, rules }
+ */
+export function assignSlots(picked = [], current = [], opts = {}) {
+  const slotN = picked.length;
+  const rules = opts.rules || null;
+  // 主槽数量。≥ 槽位数 = 不分主副 → 下面那段对调整体不生效，行为与老代码完全一致。
+  const primaryN = Math.max(0, Math.min(opts.primary ?? 5, slotN));
+  const keyOf = (p) => `${String(p?.name || "").toLowerCase()}|${String(p?.rarity || "").toLowerCase()}`;
+  const curSlots = (current || []).slice(0, slotN).map(norm);   // 只看我们计划用到的槽位数
+
+  const placed = new Array(slotN).fill(null);    // placed[i] = 该槽位最终应该是什么
+  const taken = new Set();                       // 已被用掉的 picked 下标
+  const spare = [];                              // 玩家槽位上"用不上"的位置，留给剩下的卡
+  for (let i = 0; i < slotN; i++) {
+    const have = curSlots[i];
+    if (!have || have.unreadable) { spare.push(i); continue; }
+    const j = picked.findIndex((p, k) => !taken.has(k) && keyOf(p) === keyOf(have));
+    if (j >= 0) { placed[i] = picked[j]; taken.add(j); } else { spare.push(i); }
+  }
+  const leftover = picked.map((_, k) => k).filter((k) => !taken.has(k));
+  spare.forEach((slot, k) => { if (leftover[k] !== undefined) placed[slot] = picked[leftover[k]]; });
+
+  // ② 主槽优先：把"落在副槽的高优先级卡"和"占着主槽的低优先级卡"对调。
+  //
+  // ⚠️ 对调只是**意图**，不是"把卡搬下来"：下面的 changes 仍然只放行"确实变好"的那一条
+  // （升级 / 补保命卡），所以实际效果是**最强的卡被提到主槽**，而"降级"那一半会被安全闸
+  // 静默挡下（原格那张好卡留在副槽）。这是刻意的：主槽多一份输出是净收益，
+  // 而"把好卡换下去"是我们绝不会做的事。于是这一轮之后卡组里可能出现同一张卡的副本 ——
+  // 在 florr 里完全正常（背包本来就允许重复花瓣），而且副槽留副本本来就是它的用途。
+  let primarySwaps = 0;
+  if (primaryN > 0 && primaryN < slotN) {
+    for (let guard = 0; guard < slotN * 2; guard++) {
+      // 副槽里"最该进主槽"的那一张（优先级数字最小 = 最重要）
+      let secSlot = -1, secPri = Infinity;
+      for (let i = primaryN; i < slotN; i++) {
+        const p = placed[i];
+        if (!p) continue;
+        const pri = picked.indexOf(p);
+        if (pri >= 0 && pri < primaryN && pri < secPri) { secPri = pri; secSlot = i; }
+      }
+      if (secSlot < 0) break;
+      // 主槽里"最该让位"的那一张（优先级数字最大 = 最不重要，且它本该待在副槽）
+      let priSlot = -1, priPri = -1;
+      for (let i = 0; i < primaryN; i++) {
+        const p = placed[i];
+        if (!p) continue;
+        const pri = picked.indexOf(p);
+        if (pri >= primaryN && pri > priPri) { priPri = pri; priSlot = i; }
+      }
+      if (priSlot < 0) break;
+      const a = placed[secSlot]; placed[secSlot] = placed[priSlot]; placed[priSlot] = a;
+      primarySwaps += 1;
+    }
+  }
+
+  // ③ 只保留"确实变好"的改动
+  const changes = [];
+  const blocked = [];   // 本来可以改、但因为"认不出/缺稀有度"而不敢动的槽位
+  for (let i = 0; i < slotN; i++) {
+    const want = placed[i];
+    if (!want) continue;
+    const have = curSlots[i] || null;
+    if (!have) { changes.push({ slot: i, from: null, to: want, reason: "空位" }); continue; }
+    if (have.unreadable) { blocked.push({ slot: i, reason: "槽位上的卡认不出来，不动" }); continue; }
+    if (keyOf(have) === keyOf(want)) continue;   // 就是同一张卡，别动
+    // 只把 heal/defense 算"补保命卡"。原来写成 `want.role !== "offense"`，
+    // 于是功能卡（utility，比如蒲公英）也会被打上"补保命卡"的标签 —— 误导玩家也误导日志；
+    // 而它本来就是稀有度提升，走下面那条理由更准确。
+    const roleFix = (want.role === "heal" || want.role === "defense") && roleOf(have.name, rules) === "offense";
+    // 稀有度读不出来就当成"任何卡都比它强"是**最危险的误换**，所以必须有稀有度才算升级
+    const better = have.rarity != null && have.rarity !== "" && rarityRank(have.rarity, rules) < want.rank;
+    // 主槽优先的**例外通道**：这一格在主槽、而它现在装着的那张卡已经被安排到副槽了
+    // （= 上面那次对调刚把它换下去）。这是一次"把好卡提上来"，不是降级。
+    // 没有这条，"高优先级卡被提到主槽"这件事永远发不出去 —— 对主槽来说 want 未必比 have
+    // 稀有度高，对副槽来说 want 比 have 低又会被当成降级挡掉，主槽优先就成了空话。
+    const downSlot = primaryN > 0 && i < primaryN
+      ? placed.findIndex((p, k) => k >= primaryN && p && keyOf(p) === keyOf(have))
+      : -1;
+    if (roleFix) {
+      // 保命卡优先于"稀有度提升"当理由 —— 对玩家（和日志）来说这才是真正的原因
+      changes.push({ slot: i, from: have, to: want, reason: "补保命卡" });
+    } else if (better) {
+      changes.push({ slot: i, from: have, to: want, reason: `稀有度提升 ${have.rarity} → ${want.rarity}` });
+    } else if (downSlot >= 0) {
+      changes.push({
+        slot: i, from: have, to: want,
+        reason: `主槽优先：把「${want.name}」提到主槽（「${have.name}」让到副槽#${downSlot + 1}）`,
+      });
+    } else if (have.rarity == null || have.rarity === "") {
+      blocked.push({ slot: i, reason: `读不出「${have.name}」的稀有度，不敢换` });
+    }
+    // 既不是补保命卡、稀有度也没提升 → 不值得动玩家的搭配，跳过
+  }
+
+  const reason = changes.length
+    ? `计划上场 ${slotN} 张（治疗/防御 ${picked.filter((p) => p.role === "heal" || p.role === "defense").length} 张），需改动 ${changes.length} 个槽位`
+    : blocked.length
+      ? `有 ${blocked.length} 个槽位认不出来（没动它们），其余无需改动`
+      : "当前搭配已经是最优，无需改动";
+
+  return { placed, changes, blocked, reason, primary: primaryN, primarySwaps };
+}
 
 /**
  * 从"背包里可用的花瓣 + 身上已经装着的花瓣"里选出该上场的 N 张。
@@ -228,13 +494,7 @@ export function chooseLoadout(candidates = [], current = [], opts = {}) {
   // 稀有度阶梯 / 角色词表可被覆写（换应用时不必改代码）。opts.rules 一般是 loadoutRules() 的产物。
   const rules = opts.rules || null;
 
-  // 归一化"身上这张卡"的三种状态：看不见的空位 / 有卡但认不出 / 认出来了
-  const norm = (c) => {
-    if (!c) return null;
-    if (c.empty === true) return null;              // 明确是空槽位 → 当空位处理
-    if (!c.name) return { unreadable: true };       // 有卡但认不出 → 什么都不做
-    return { name: c.name, rarity: c.rarity ?? null };
-  };
+  // 归一化"身上这张卡"的三种状态：看不见的空位 / 有卡但认不出 / 认出来了（norm 见"主槽/副槽"一节）
   const equipped = (current || [])
     .map((c, i) => ({ i, c: norm(c) }))
     .filter(({ c }) => c && !c.unreadable)
@@ -304,61 +564,10 @@ export function chooseLoadout(candidates = [], current = [], opts = {}) {
     used.add(p.id);
   }
 
-  // ③ 与当前装备比较，只保留"确实变好"的改动。
-  //
-  // 关键点：**按「同名同稀有度」对齐**，不是按下标对齐。
-  // 玩家槽位上的顺序和我们的计划顺序不一定一样（治疗卡被我们提到第一位，但玩家可能摆在末尾），
-  // 按下标比会把"位置不同"误报成"卡变了"，于是每轮都拖动一遍，纯属打扰。
-  // 对齐之后每次只会改动真正需要换的那几个槽位，而且是幂等的：跑第二遍必然零改动。
-  const slotN = picked.length;
-  const keyOf = (p) => `${String(p?.name || "").toLowerCase()}|${String(p?.rarity || "").toLowerCase()}`;
-  const curSlots = (current || []).slice(0, slotN).map(norm);   // 只看我们计划用到的槽位数
-
-  const placed = new Array(slotN).fill(null);    // placed[i] = 该槽位最终应该是什么
-  const taken = new Set();                       // 已被用掉的 picked 下标
-  const spare = [];                              // 玩家槽位上"用不上"的位置，留给剩下的卡
-  for (let i = 0; i < slotN; i++) {
-    const have = curSlots[i];
-    if (!have || have.unreadable) { spare.push(i); continue; }
-    const j = picked.findIndex((p, k) => !taken.has(k) && keyOf(p) === keyOf(have));
-    if (j >= 0) { placed[i] = picked[j]; taken.add(j); } else { spare.push(i); }
-  }
-  const leftover = picked.map((_, k) => k).filter((k) => !taken.has(k));
-  spare.forEach((slot, k) => { if (leftover[k] !== undefined) placed[slot] = picked[leftover[k]]; });
-
-  const changes = [];
-  const blocked = [];   // 本来可以改、但因为"认不出/缺稀有度"而不敢动的槽位
-  for (let i = 0; i < slotN; i++) {
-    const want = placed[i];
-    if (!want) continue;
-    const have = curSlots[i] || null;
-    if (!have) { changes.push({ slot: i, from: null, to: want, reason: "空位" }); continue; }
-    if (have.unreadable) { blocked.push({ slot: i, reason: "槽位上的卡认不出来，不动" }); continue; }
-    if (keyOf(have) === keyOf(want)) continue;   // 就是同一张卡，别动
-    // 只把 heal/defense 算"补保命卡"。原来写成 `want.role !== "offense"`，
-    // 于是功能卡（utility，比如蒲公英）也会被打上"补保命卡"的标签 —— 误导玩家也误导日志；
-    // 而它本来就是稀有度提升，走下面那条理由更准确。
-    const roleFix = (want.role === "heal" || want.role === "defense") && roleOf(have.name, rules) === "offense";
-    // 稀有度读不出来就当成"任何卡都比它强"是**最危险的误换**，所以必须有稀有度才算升级
-    const better = have.rarity != null && have.rarity !== "" && rarityRank(have.rarity, rules) < want.rank;
-    if (roleFix) {
-      // 保命卡优先于"稀有度提升"当理由 —— 对玩家（和日志）来说这才是真正的原因
-      changes.push({ slot: i, from: have, to: want, reason: "补保命卡" });
-    } else if (better) {
-      changes.push({ slot: i, from: have, to: want, reason: `稀有度提升 ${have.rarity} → ${want.rarity}` });
-    } else if (have.rarity == null || have.rarity === "") {
-      blocked.push({ slot: i, reason: `读不出「${have.name}」的稀有度，不敢换` });
-    }
-    // 既不是补保命卡、稀有度也没提升 → 不值得动玩家的搭配，跳过
-  }
-
-  const reason = changes.length
-    ? `计划上场 ${picked.length} 张（治疗/防御 ${picked.filter((p) => p.role === "heal" || p.role === "defense").length} 张），需改动 ${changes.length} 个槽位`
-    : blocked.length
-      ? `有 ${blocked.length} 个槽位认不出来（没动它们），其余无需改动`
-      : "当前搭配已经是最优，无需改动";
-
-  return { plan: picked, changes, blocked, reason };
+  // ③ 落位 + 只保留"确实变好"的改动（含**主槽优先**，见 assignSlots）。
+  //    抽成独立纯函数是为了让"模型定完主槽顺序"之后能只重跑这一步。
+  const a = assignSlots(picked, current, { primary: opts.primary ?? rules?.primary ?? 5, rules });
+  return { plan: picked, changes: a.changes, blocked: a.blocked, reason: a.reason, primary: a.primary, primarySwaps: a.primarySwaps };
 }
 
 // ---------------------------------------------------------------- 带 IO
@@ -466,6 +675,24 @@ export function slotsToBoxes(slots, img, size = 64) {
       Math.round(cy + size / 2),
     ];
   });
+}
+
+/**
+ * 把若干槽位坐标并成一个外接框 —— 给模型看"整个卡组栏"时用。
+ *
+ * 为什么不能只裁一格：主/副槽的差别**只能靠两排的相对位置看出来**
+ * （上排大 = 主槽、下排小 = 副槽），只给一格模型根本无从判断。
+ */
+export function slotsBBox(slots, img, padX = 80, padY = 48) {
+  if (!img?.width || !img?.height || !slots?.length) return null;
+  const xs = slots.map((s) => s[0] * img.width);
+  const ys = slots.map((s) => s[1] * img.height);
+  return [
+    Math.max(0, Math.round(Math.min(...xs) - padX)),
+    Math.max(0, Math.round(Math.min(...ys) - padY)),
+    Math.min(img.width, Math.round(Math.max(...xs) + padX)),
+    Math.min(img.height, Math.round(Math.max(...ys) + padY)),
+  ];
 }
 
 const idKey = (p) => `${String(p?.name || "").toLowerCase()}|${String(p?.rarity || "").toLowerCase()}`;
@@ -742,12 +969,44 @@ export async function autoEquip(page, def, core, opts = {}) {
 
     // 直接把 identifyPetals 的输出交给决策层：它自带"空位 / 有卡但认不出 / 认出来了"三种状态，
     // 塌成一个 {name,rarity} 会把"认不出"错当成"空位"（= 敢往里拖卡，最危险的方向）。
-    const res = chooseLoadout(candidates, decisionCurrent, {
+    // 主槽/副槽：**只有上排 primary 格会参战**，下排是备用栏（见文件头"主槽 / 副槽"一节）。
+    // 上场哪 N 张由纯代码定（硬规则在这），**这 N 张里谁进主槽由模型定**。
+    const primaryN = Math.max(0, Math.min(opts.primary ?? L.primary ?? rules.primary ?? 5, slotN));
+    let res = chooseLoadout(candidates, decisionCurrent, {
       slots: slotN,
       minHeal: rules.minHeal,
       maxUtility: rules.maxUtility,
+      primary: primaryN,
       rules,
     });
+    out.slotPriority = { primary: primaryN, source: res.primarySwaps ? "code+主槽优先" : "code", order: null, why: "" };
+    if (primaryN > 0 && primaryN < res.plan.length) {
+      // 裁"卡组栏"那一块给模型看（两排格子都必须在画面里，否则它分不出哪排是主槽）
+      const deckBox = slotsBBox(loSlots, img, 80, 48);
+      const sp = await reviewSlotPriority(vlm, provider, img, deckBox, res.plan, {
+        primary: primaryN,
+        rules,
+        slotPriorityPrompt: opts.slotPriorityPrompt ?? L.slotPriorityPrompt,
+        scale: opts.slotPriorityScale ?? L.slotPriorityScale ?? 2,
+      });
+      out.modelReviews = (out.modelReviews || 0) + 1;
+      if (sp.order) {
+        const ordered = orderPicks(res.plan, sp.order);
+        const g = enforceGuardInPrimary(ordered, { primary: primaryN });
+        // 模型定完顺序后**重跑落位**：这一步必须复用同一个纯函数，否则"主槽优先"
+        // 的对调和改动计算会跟上一轮不一致（表现为同一套卡来回搬）。
+        const re = assignSlots(g.plan, decisionCurrent, { primary: primaryN, rules });
+        res = { ...res, plan: g.plan, changes: re.changes, blocked: re.blocked, reason: re.reason, primarySwaps: re.primarySwaps };
+        if (g.forced) out.modelOverruled = (out.modelOverruled || 0) + 1;
+        out.slotPriority = { primary: primaryN, source: g.forced ? "model(保命卡被强制留在主槽)" : "model", order: sp.order, why: sp.why };
+        out.log.push(`主槽归属由模型定：${sp.order.join("、")} → `
+          + `${g.plan.slice(0, primaryN).map((p) => `${p.name}${p.rarity ? `(${p.rarity})` : ""}`).join("、")}`
+          + `${g.forced ? "（模型把唯一保命卡放到了副槽 → 已强制留一张在主槽）" : ""}`);
+      } else {
+        out.slotPriority = { primary: primaryN, source: "code", order: null, why: sp.why };
+        out.log.push(`主槽归属没问到模型（${sp.why}）→ 退回纯代码排序（保命卡优先，其余按稀有度）`);
+      }
+    }
     out.plan = res.plan.map((p) => `${p.name}${p.rarity ? `(${p.rarity})` : ""}`);
     out.changes = res.changes;
     out.reason = res.reason;

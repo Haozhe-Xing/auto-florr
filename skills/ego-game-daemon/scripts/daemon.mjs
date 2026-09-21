@@ -1309,37 +1309,39 @@ export async function runDaemon(cfg) {
       } catch (err) {
         await emit({ event: "login_error", i, error: String((err && err.message) || err).slice(0, 120) });
       }
-      // 「开始」按钮的位置同样交给定位层：注册表实测值 / 上一轮学到的值 / 模型这一步给的坐标
-      // 都只是**提示**，最终由像素校正（并且验过就写进 ui-cache.json）。
+      // 「开始」按钮的位置：**先纯像素自己找**，再退到"模型坐标 + 像素校正"，最后才是定位阶梯。
+      //
+      // ⚠️ 顺序为什么改成"像素优先"（2026-09-20 实测）：
+      //   原设计假定"模型对这颗按钮的坐标是准的（~[0.555,0.54]）"，只拿它做一次 snapPoint 精修。
+      //   该假定只在某一段时间成立：同一模型先后给出 [0.6,0.4] 和 [0.8,0.2]，纵向偏 100px 以上，
+      //   而 correctPoint 只开 90×90 的搜索窗，够不着 100px 外的真按钮（fix.ok=false）；
+      //   代码按"失败也保留模型原坐标"设计落地 → 点在按钮上方的空白草地上 → 日志留下
+      //   `menu_click source="model"`、坐标纹丝不动 → streak 涨到 4 → 整页 reload（这游戏
+      //   加载极慢，一次白等好几分钟）→ 回标题页 → 再点空 …… **整轮 0% 在局内**。
+      //   而按钮的颜色签名极干净：真机 3 帧实测按钮绿 (67,156,49)、草地绿 (69,154,92)，
+      //   两者只在蓝通道分开（G-B：107 vs 62），`mon.detectMenuStart` 零模型调用就把中心
+      //   定到 [0.5592,0.5416]，每帧只命中一个块、bbox 稳定。**位置不该让模型猜** ——
+      //   模型只负责判"这是哪一页"（和 detectDeathRespawn 的分工完全一致）。
       const learnedAt = learned[key]?.menuStartAt || null;
       let startAt = null;
       let source = null;
       try {
-        // 「开始」按钮的**真坐标**来自模型这一步亲眼看到的 decision.startAt：
-        // 它每轮都稳定指在那颗绿色按钮上（~[0.555,0.54]），比上一轮缓存的、或缩放换算的
-        // 坐标可靠得多。缓存一旦偏了就连点不中、还会触发整页 reload（这游戏加载很慢，
-        // 一次 reload 白等好几分钟）。所以**优先用模型坐标做一次免费像素校正（snapPoint）**，
-        // 缓存/缩放只作为"模型没给坐标、或校正没 snap 上"的降级兜底。
-        // （原先的写法把 action.startAt 交给 locateButton 当 hint，但 locateButton 会优先返回
-        //  缓存/缩放坐标、只在那一步失败时才会回退到模型坐标 —— 结果缓存偏了就连点偏，
-        //  实测每轮开头都要空点 2~3 次 + 一次 reload 才进得去。）
-        if (action.startAt) {
-          const sp = await shotPix();
-          // ⚠️ 关键修复（实测 2026-09-19）：
-          // 模型对「开始」按钮的坐标 [0.55,0.54] 是**准的**（连续 48 轮都指在那颗按钮上），
-          // 但 correctPoint 用 110 的方块模板去 snap 这个**宽矩形大按钮**时，面积/长宽比打分
-          // 会判"不像目标"而失败（实测分 -2.20 < -2 门槛）。原代码一旦失败就把好坐标丢掉、
-          // 退回被污染的缓存 [0.5293,0.3955]，于是每轮都点偏、还把错误坐标反复写回缓存（自我强化）。
-          // 修法：① expectSize 降到 90（实测 90 能 snap 到 [0.5571,0.5439]，仅 14px 偏差，
-          //    做免费像素精修）；② **校正失败也保留模型原坐标**，绝不再退回那个毒缓存。
-          const fix = uiLoc.correctPoint(sp.img, action.startAt, { expectSize: 90 });
-          // fix.at 在校正失败时仍回传模型原坐标，所以这里无论成不成都用 fix.at；
-          // 但为稳妥显式区分：成功用精修点，失败用模型原始点（都不碰缓存）。
+        // ① 纯像素：标题页那颗绿「开始 ▶」。零成本（复用本步的 shotPix 缓存）、零模型调用。
+        const pm = mon.detectMenuStart((await shotPix()).img);
+        if (pm.found) { startAt = pm.at; source = pm.source; }
+        // ② 模型这一步亲眼看到的 decision.startAt → 用 90px 方块模板做一次免费像素精修。
+        //    ⚠️ 实测 2026-09-19 / 09-20 两条经验都保留：
+        //      · expectSize 必须降到 90：用 110 的方块模板去 snap 这个**宽矩形大按钮**时，
+        //        面积/长宽比打分判"不像目标"而失败（实测分 -2.20 < -2 门槛）；
+        //      · 校正失败也要**保留模型原坐标**，绝不退回可能已被污染的缓存 ——
+        //        退回毒缓存会让"点偏 → 写回错误坐标 → 下轮更偏"自我强化。
+        if (!startAt && action.startAt) {
+          const fix = uiLoc.correctPoint((await shotPix()).img, action.startAt, { expectSize: 90 });
           startAt = fix.ok ? fix.at : action.startAt;
           source = fix.ok ? "model+pixel" : "model";
         }
         if (!startAt) {
-          // 模型没给坐标、或像素校正没 snap 上 → 退回定位阶梯。连点不中时才短暂信任缓存，
+          // ③ 模型没给坐标、或像素校正没 snap 上 → 退回定位阶梯。连点不中时才短暂信任缓存，
           // 避免连点 3 次不中触发整页 reload。
           const trustCache = menuStreak < 2;
           const r = await locateButton("menuStart", null, 110, trustCache ? learnedAt : null);
@@ -1350,7 +1352,46 @@ export async function runDaemon(cfg) {
         source = "fallback";
       }
 
-      const wantRestart = !startAt || menuStreak >= 4;
+      // ---- 像素反证：**没被像素确证**是标题页时，不许整页重来、也不许乱点 ----
+      //
+      // 为什么必须有这道闸（2026-09-20 实测，代价是"白丢一局 + 几分钟"）：
+      //   模型会把**游戏内帧**叫成 menu（实测同一轮 7 个决策里报了 2 次，画面分别是
+      //   "背包开着"和"设置面板开着"的局内帧；另有一次是"角色站在草地上打蜜蜂"的普通局内帧）。
+      //   那种帧上根本没有「开始」按钮，于是：
+      //     · 若模型没给 startAt → `wantRestart = !startAt || …` 为真 → **整页 reload**；
+      //     · 若模型随手给了个坐标（实测给过 [0.6,0.4] / [0.1,0.5]）→ 点在局内某处，
+      //       而且 menuStreak 会一路涨到 4 再触发 reload。
+      //   两条路都会白丢一局 + 等这游戏极慢的加载。而"这一帧到底是不是局内"像素上有
+      //   **极干净**的判据：底部花瓣栏黄框占比 hudBarFrac（标题页/加载页上不存在）。
+      //   2026-09-20 真机实测：
+      //     真标题页 d52/d53/d54、旧布局 entry 帧 → hudFrac **0.0000**（且 detectMenuStart 都命中）
+      //     局内帧（含背包/设置面板打开）7 张 → hudFrac **0.085 ~ 0.111**
+      //   阈值 0.04（= hudBarMin，沿用 loading 分支同一套）落在 0.000~0.085 的空谷正中。
+      //
+      // ⚠️ 触发条件刻意写成 `source !== "pixel-menu"`（而不是原来的 `!startAt`）：
+      //    判据是"**像素有没有确证这是标题页**"。只写 `!startAt` 会留下一个洞 ——
+      //    模型只要每次随便给个坐标就能绕过闸，streak 攒到 4 照样 reload。
+      //    注意即使像素命中了按钮，也要先确认按钮**真的在**才算确证（pm 命中时 source 就是 pixel-menu）。
+      //
+      // ⚠️ 只挡"重载 + 照模型坐标乱点"这两个动作，**不改判 screen** ——
+      //    和 loading 分支那条 `hudFrac >= hudBarMin` 覆盖是同一个分工：像素只回答
+      //    "要不要下这一刀"，不替模型改页面类型。
+      let menuLooksInGame = false;
+      if (source !== "pixel-menu") {
+        const mhud = hudBarFrac((await shotPix()).img);
+        menuLooksInGame = mhud >= hudBarMin;
+        if (menuLooksInGame) {
+          // 归零 streak：一次误读不该在计数器上累积，攒到 4 就会把 reload 放出来。
+          menuStreak = 0;
+          await emit({
+            event: "menu_misread", i, hudFrac: +mhud.toFixed(4),
+            startAt, source, note: action.note,
+            why: "模型报 menu 但底部花瓣栏在画面里 → 这是局内帧，既不整页重载也不照它的坐标点",
+          });
+        }
+      }
+
+      const wantRestart = (!startAt || menuStreak >= 4) && !menuLooksInGame;
       const didRestart = wantRestart ? await reloadIfAllowed("menu_restart", i) : false;
 
       if (didRestart) {
@@ -1359,7 +1400,7 @@ export async function runDaemon(cfg) {
         menuStreak = 0;
         await know.recordRestart(key, { screen: "menu", reason: "menu", runId });
         await emit({ event: "restart", i, screen: action.screen, restarts, startAt, source });
-      } else if (startAt) {
+      } else if (startAt && !menuLooksInGame) {
         // 闸门不放行 → 宁可再点一次「开始」，也别空等。menuStreak>=4 的语义是
         // "点了 4 次都没进去"，既然不许刷新就把它归零，让点击继续试。
         if (menuStreak >= 4) menuStreak = 0;
@@ -1369,8 +1410,17 @@ export async function runDaemon(cfg) {
         await page.waitForTimeout(afterStartMs);
         await emit({ event: "menu_click", i, at: startAt, source, streak: menuStreak });
       } else {
-        // 连「开始」按钮都没定位到、闸门又不放行 → 静候下一轮（loading 出不来时就是这种情况）
-        await emit({ event: "menu_wait", i, streak: menuStreak, note: "重载在退避中，静候下一轮再试" });
+        // 三种"什么都不做"的静候，日志要能分开（排障时一眼看出是等渲染还是等模型改口）：
+        //   · 花瓣栏在画面里 → 模型误读，**同时也不照它的坐标点**（那坐标是给标题页用的，
+        //     在局内点到哪儿都只是白费一步，还可能碰到 UI）
+        //   · 真标题页但按钮还没定位到 → 等它渲染
+        //   · 闸门在退避 → 等闸门
+        await emit({
+          event: "menu_wait", i, streak: menuStreak, source,
+          note: menuLooksInGame
+            ? "模型报 menu 但画面是局内（花瓣栏在）→ 不点也不刷，下一步重新判"
+            : "重载在退避中，静候下一轮再试",
+        });
       }
       continue;
     }

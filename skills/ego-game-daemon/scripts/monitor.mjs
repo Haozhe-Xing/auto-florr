@@ -533,6 +533,73 @@ export function detectDeathRespawn(img) {
   };
 }
 
+// ---------------------------------------------------------------- 标题页「开始」按钮检测
+//
+// 真机踩过的坑（2026-09-20 实测，整轮 0% 在局内、无限 menu→reload）：
+//   标题页那颗绿「开始 ▶」按钮，**模型给的坐标会漂**。设计时假设它"每轮都稳定指在
+//   ~[0.555,0.54]"，但那只是在某一段时间成立；实测同一模型先后给出 [0.6,0.4] 和
+//   [0.8,0.2]，纵向偏 100px 以上 —— 点在按钮上方的空白草地上。
+//   更糟的是 `correctPoint(..., { expectSize: 90 })` 只开 90×90 的搜索窗，
+//   够不着 100px 外的真按钮，于是 `fix.ok === false`，代码按设计"保留模型原坐标"
+//   （那一处是为了**不退回被污染的缓存**，本身没错），结果就是连点不中 →
+//   `menu_click source="model"` → streak 涨到 4 → 整页 reload（这游戏加载极慢，
+//   一次 reload 白等好几分钟）→ 回到标题页 → 再点空 …… 死循环。
+//
+// 为什么值得单独做一个纯像素检测（而不是把搜索窗开大）：
+//   ① 「开始」按钮的颜色签名**极其干净**：真机 3 帧实测，按钮绿 ≈ (67,156,49)、
+//      草地绿 ≈ (69,154,92)，两者 R/G 几乎相同、**只在蓝通道分开**（G-B：107 vs 62）。
+//      用 `G-B > 70 && G > 130` 做掩膜，在 [0.35W..0.75W]×[0.40H..0.68H] 这条带里
+//      **每帧都恰好只命中一个连通块**，且 bbox 稳定在 [1004,429,1126,484]（1910×842）。
+//   ② 零模型调用、零额外截图（复用本步已有的 shotPix 缓存），比"问模型再校正"便宜得多。
+//   ③ 和死亡页的绿「继续」按钮是同一套思路（见 detectDeathRespawn）：**像素给位置**，
+//      模型只负责判"这是哪一页"。位置这种事本来就不该让模型猜。
+//
+// 安全边界：只在模型判出 `screen === "menu"` 的分支里调用，和 detectDeathRespawn 一样，
+// 不参与"当前是什么页面"的判断，所以不会因为游戏内出现绿色花瓣而误触发主流程。
+//
+// @returns {found, at?, box?, source}  at 是归一化 [x,y]（按钮中心），可直接当点击坐标用。
+
+// 标题页「开始」按钮的绿：比草地绿更"纯"（蓝通道低得多）。阈值 70 落在按钮(107)与草地(62)中间。
+const isStartButtonGreen = (p) => p && p[1] > 130 && (p[1] - p[2]) > 70;
+
+export function detectMenuStart(img) {
+  const W = img.width, H = img.height;
+  // 中带：logo 在 ~0.24H，按钮在 ~0.54H；上界切掉 logo 文字，下界切掉底部 HUD/版权行。
+  const box = [
+    Math.round(0.35 * W), Math.round(0.40 * H),
+    Math.round(0.75 * W), Math.round(0.68 * H),
+  ];
+  const bw = box[2] - box[0], bh = box[3] - box[1];
+  // 注意：labelComponents 返回的坐标是**相对 box** 的，下面统一换算成全图坐标再判。
+  const { mask } = pixels.toMask(img, isStartButtonGreen, box);
+  const blobs = pixels.labelComponents(mask, bw, bh, { minSize: 1200 }).filter((c) => {
+    const x0 = c.x0 + box[0], x1 = c.x1 + box[0];
+    const y0 = c.y0 + box[1], y1 = c.y1 + box[1];
+    const w = x1 - x0 + 1, h = y1 - y0 + 1;
+    const fill = c.n / (w * h);
+    const cx = (c.cx + box[0]) / W, cy = (c.cy + box[1]) / H;
+    // ⚠️ 下面第二条（宽度下限）是**排除死亡页绿「继续」的关键**，不能删：
+    //    死亡页那颗按钮的颜色签名和「开始」几乎一样（同样满足 G-B>70），实测 60 张死亡帧里
+    //    有 28 张会被"只按颜色+形状"的判据误命中。两者真正的区别是**尺寸**：
+    //      标题页「开始」 bbox ≈ 122×55（w/W ≈ 0.064，1910 宽下）
+    //      死亡页「继续」 bbox ≈ 79~90×46（w/W ≈ 0.041~0.047）
+    //    阈值取 0.055 落在两者中间（122 > 105 > 90），两边都留了余量，且是**比例**，
+    //    换视口会自动跟着缩。位置带只是再加一道保险边（死亡页按钮在 cy≈0.61，本就出界）。
+    return fill > 0.6 && (w / h) > 1.6 && (w / h) < 4.5
+      && w >= 0.055 * W
+      && cx > 0.45 && cx < 0.70 && cy > 0.46 && cy < 0.62;
+  });
+  if (!blobs.length) return { found: false, source: "pixel-menu" };
+  const b = blobs.reduce((a, c) => (c.n > a.n ? c : a));   // 面积最大 = 按钮本体
+  const x0 = b.x0 + box[0], x1 = b.x1 + box[0], y0 = b.y0 + box[1], y1 = b.y1 + box[1];
+  return {
+    found: true,
+    at: [+((b.cx + box[0]) / W).toFixed(4), +((b.cy + box[1]) / H).toFixed(4)],
+    box: [x0, y0, x1, y1],
+    source: "pixel-menu",
+  };
+}
+
 /**
  * 裁出卡组区域、并在图上**把算好的 10 个格子逐个描出来**。
  *

@@ -12,6 +12,14 @@
 //
 // 注意：cachePath 指向临时目录。真机学到的坐标缓存是**共享**的，
 // 若拿历史截图去跑还写进真缓存，会把过时的坐标灌给正在挂机的 daemon。
+//
+// ⚠️ 判定会抖：它每一步都问**真 VLM**，而 VLM 走的是和挂机同一个本地网关
+//    （router 的 maxConcurrency 只有 2）。挂机在跑的时候两边抢模型，第一条断言
+//    「扫到了背包画面」会间歇性变红，报的却是 `背包没打开（点击没生效，重试一次仍未开）`
+//    —— 看着像流程坏了，其实是**模型这一问没答对/被挤掉**。
+//    实测（2026-09-20，同一份代码、同一张截图连跑两次）：第 1 次 2 passed / 2 failed，
+//    第 2 次全绿。所以**要一个可信的结论就先 stop-daemon.sh 再跑**；
+//    挂了挂机时它红不代表回归。
 
 const SELF = decodeURIComponent(import.meta.url.replace(/^file:\/\//, ""));
 const SCRIPTS_DIR = SELF.slice(0, SELF.lastIndexOf("/"));
