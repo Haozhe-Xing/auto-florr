@@ -9,7 +9,7 @@
 
 import zlib from "node:zlib";
 import { decodePng, findBlobs, pickTiles, countColor } from "../../ego-browser-core/scripts/pixels.mjs";
-import { judgeTalentPress, nodeFill, pressOutcome, bagOpenCoord, noClickZones, installUiClickGuard, planTalentRetry, talentFailBackoffMs } from "./talents.mjs";
+import { judgeTalentPress, nodeFill, pressOutcome, bagOpenCoord, noClickZones, installUiClickGuard, planTalentRetry, talentFailBackoffMs, findNodeBlobs, readTalentPoints } from "./talents.mjs";
 import * as core from "../../ego-browser-core/scripts/core.mjs";
 
 // ---------------------------------------------------------------- 迷你 PNG 编码器
@@ -310,37 +310,56 @@ console.log("\n== 背包面板判据：海水不能骗过它 ==");
     /hasPred && r\.ok && !panelSeen/.test(tsrc) && /误检到/.test(tsrc));
 }
 
-// ---------------------------------------------------------------- 未投资 vs 已投资
-// 由来（2026-09-19，玩家原话：「点天赋的逻辑不对，总是在反复升级取消」）。
+// ---------------------------------------------------------------- 天赋节点：**三档**（锁定 / 可投 / 已投资）
+// ⚠️⚠️ 2026-09-21 定论：**这是三档，不是两档**。玩家原话「**发亮的才是已投资节点**」先纠正了
+// 「鲜艳=未投资」这个反了的说法；但据此改成"只按灰色"仍然错 —— 灰度那一档是**锁定**，
+// 按了什么都不发生。最后靠**真帧差分**（不是推理）钉死三档：
+//   · 铁证：`1789869373693-talent-open` → `1789869377145-talent-after`，节点 (417,566) 填充色由
+//     `[142,233,112]`(chroma 121 亮绿) **→** `[116,143,108]`(chroma 35 暗绿)，且同事件里点数
+//     15→18→20 **上涨** ⇒ **按发亮的节点 = 退点 + 变暗** ⇒ **发亮 = 已投资**。
+//   · 另一条：全历史 **944 次 `按了没反应`** 全落在 chroma=0 的中性灰 `[108,108,108]` 上
+//     （实测按完跨 20 帧 2 分钟 chroma 一字未变）⇒ **灰 = 锁定**。
+//   · 于是**唯一该按的是中间那一档：暗彩色**（已解锁、还没投资）。
 //
-// 病根是**节点判据分不清两类节点**。注册表里 `talents.node.color=[125,170,120] tol=45`
-// 的接受域是个 90³ 的立方体，实测：
-//   · 容不下**未投资**的鲜绿填充 [148,234,120]（G 差 64 > 45）→ 它认不出"还能升级"那一类；
-//   · 反而容得下**已投资**的橄榄色 [150,145,108]（差 25 ≤ 45）→ 两类在它眼里混在一起。
-// 于是长按老是落在已分配过的节点上 → judgeTalentPress 判 revoked → 再花最多 3 次长按"装回"。
-// 四轮统计 revoked/allocated ≈ 26%，runs 目录里堆了 1714 张 `talent-revoke` 截图。
+// 真面板整帧逐节点测量（阈值就照这两张定）：
+//   · fixture 09-19：19 个候选 = 锁定 12（chroma 全 0）/ 可投 4（41/41/43/52）/ 已投资 3（121/121/121）
+//   · 线上帧 1789992773020：18 个 = 锁定 7 / 可投 10（35~52）/ 已投资 1（121）
+//   · 线上帧 1790006474457（最新）：18 个 = 锁定 7 / 可投 11（35~52）/ 已投资 0
+//   · 两段干净空谷：**0 ↔ 35**（下限 20 落正中）与 **52 ↔ 121**（上限 80 落正中）。
+//
+// 由来（2026-09-19，玩家原话：「点天赋的逻辑不对，总是在反复升级取消」）：
+// 老判据 `chroma ≥ 80 = 鲜艳 = 未投资` 方向写反 → 专挑**已投资**的亮节点按（按下去就是撤销，
+// 283 次「已撤回并装回」，正是「反复升级取消」）；而真正可投的暗彩节点被当成"已投资"永不碰
+// → 天赋点一个都花不出去。两条症状是同一个错误的两面。
 //
 // 修法（nodeFill）：取节点中心外侧一圈（半径 0.30×尺寸，**避开中间那个白色图标**）的
-// **逐通道中位数**，算 chroma = max−min。实测 16 个真节点：未投资的鲜绿 114／明黄 147，
-// 已投资的橄榄 42／蓝 40／灰 0 —— **中间是空谷**，阈值取 80。
-console.log("\n== 天赋节点：未投资(鲜绿，可升级) vs 已投资(灰，按了会撤销) ==");
+// **逐通道中位数**，算 chroma = max−min，然后判三档：
+//   chroma < vividMin(20) → "locked"；   20…79 → "fresh"（**只有这一档该按**）；
+//   chroma ≥ vividMax(80) → "invested"（按下去是撤销）。
+console.log("\n== 天赋节点三档：锁定(灰,chroma 0) / 可投(暗彩,20~79,唯一该按) / 已投资(亮彩,≥80) ==");
 {
   const { readFileSync, existsSync } = await import("node:fs");
   const REG = JSON.parse(readFileSync(new URL("../../ego-game-registry/games.json", import.meta.url), "utf8"));
   const T = REG.games["florr.io"].talents, N = T.node;
-  const VMIN = T.nodeVividMin ?? 80;
+  const VMIN = T.nodeVividMin ?? 20;
+  const VMAX = T.nodeVividMax ?? 80;
   const perMax = (a, b) => Math.max(Math.abs(a[0] - b[0]), Math.abs(a[1] - b[1]), Math.abs(a[2] - b[2]));
 
-  // 实测的四种填充色（前两类是"未投资"，后两类是"已投资"）
-  const VGREEN = [148, 234, 120], YELLOW = [248, 228, 101];
-  const OLIVE = [150, 145, 108], GREY = [108, 108, 108];
+  // 真帧实测的填充色（不是编的）：
+  const LOCKED = [108, 108, 108];       // 锁定：中性灰，chroma 0
+  const FRESH_GREEN = [116, 143, 108];  // 可投：暗绿，chroma 35（最贴近下限的一档）
+  const FRESH_OLIVE = [147, 142, 104];  // 可投：暗橄榄，chroma 43（真帧里最常见的可投色）
+  const INVEST = [142, 233, 112];       // 已投资：亮绿，chroma 121（真帧里实测到的亮色）
+  const RED = [216, 72, 72];            // 面板红底
 
-  // ① 自己造一张已知答案的图：四块圆饼 = 四种填充（中心再挖一块白方块，模拟节点图标）
+  // ① 自己造一张已知答案的图：六块圆饼（中心挖白方块模拟节点图标）
   const disks = [
-    { cx: 70, cy: 70, r: 32, fill: VGREEN },
-    { cx: 180, cy: 70, r: 32, fill: GREY },
-    { cx: 290, cy: 70, r: 32, fill: OLIVE },
-    { cx: 180, cy: 175, r: 32, fill: YELLOW },
+    { cx: 70, cy: 70, r: 32, fill: LOCKED },        // 锁定
+    { cx: 180, cy: 70, r: 32, fill: FRESH_GREEN },  // 可投
+    { cx: 290, cy: 70, r: 32, fill: INVEST },       // 已投资
+    { cx: 70, cy: 175, r: 32, fill: [19, 0, 0] },   // 边界：chroma 19 = VMIN−1 → 仍锁定
+    { cx: 180, cy: 175, r: 32, fill: [20, 0, 0] },  // 边界：chroma 20 = VMIN   → 可投（下限含等号）
+    { cx: 290, cy: 175, r: 32, fill: [80, 0, 0] },  // 边界：chroma 80 = VMAX   → 已投资（上限含等号）
   ];
   const W2 = 360, H2 = 250, ICON = 10;   // ICON = 中心白色图标的半边长
   const png2 = encodePng(W2, H2, (x, y) => {
@@ -354,83 +373,138 @@ console.log("\n== 天赋节点：未投资(鲜绿，可升级) vs 已投资(灰�
     return RED;
   });
   const img2 = decodePng(png2);
-  const measure = (d) => nodeFill(img2, { cx: d.cx, cy: d.cy, w: d.r * 2, h: d.r * 2 }, { vividMin: VMIN });
+  const measure = (d) => nodeFill(img2, { cx: d.cx, cy: d.cy, w: d.r * 2, h: d.r * 2 }, { vividMin: VMIN, investedMax: VMAX });
 
-  const g = measure(disks[0]), gr = measure(disks[1]), ol = measure(disks[2]), ye = measure(disks[3]);
+  const lk = measure(disks[0]), fg = measure(disks[1]), iv = measure(disks[2]);
+  const e19 = measure(disks[3]), e20 = measure(disks[4]), e80 = measure(disks[5]);
 
-  check("鲜绿(未投资) → vivid=true", g.vivid === true, JSON.stringify(g));
-  check("灰(已投资) → vivid=false", gr.vivid === false, JSON.stringify(gr));
-  check("橄榄+等级徽章(已投资) → vivid=false（这是最容易被误判成可点的一类）", ol.vivid === false, JSON.stringify(ol));
-  check("明黄(未投资，另一个真实色) → vivid=true", ye.vivid === true, JSON.stringify(ye));
+  check("锁定(中性灰) → state=locked（按了什么都不发生，老两档模型把它当成「该按的」）",
+    lk.state === "locked", JSON.stringify(lk));
+  check("可投(暗绿 chroma 35) → state=fresh（**这才是唯一该按的一档**）",
+    fg.state === "fresh", JSON.stringify(fg));
+  check("已投资(亮绿 chroma 121) → state=invested（按下去 = 撤销）",
+    iv.state === "invested", JSON.stringify(iv));
+  check("vivid 只表示「非锁定」：locked=false，fresh/invested=true（兼容位，不该再当判据）",
+    lk.vivid === false && fg.vivid === true && iv.vivid === true);
+  check("invested 布尔位只在 invested 档为真", lk.invested === false && fg.invested === false && iv.invested === true);
 
-  check(`chroma 算得对：鲜绿 ${g.chroma} = 234−120`, g.chroma === VGREEN[1] - VGREEN[2], `got ${g.chroma}`);
-  check(`chroma 算得对：灰 ${gr.chroma} = 0`, gr.chroma === 0, `got ${gr.chroma}`);
-  check(`chroma 算得对：橄榄 ${ol.chroma} = 150−108`, ol.chroma === OLIVE[0] - OLIVE[2], `got ${ol.chroma}`);
+  check(`chroma 算得对：亮绿 ${iv.chroma} = 233−112`, iv.chroma === INVEST[1] - INVEST[2], `got ${iv.chroma}`);
+  check(`chroma 算得对：中性灰 ${lk.chroma} = 0`, lk.chroma === 0, `got ${lk.chroma}`);
+  check(`chroma 算得对：暗绿 ${fg.chroma} = 143−108`, fg.chroma === FRESH_GREEN[1] - FRESH_GREEN[2], `got ${fg.chroma}`);
 
   // ② 采样圈真的躲开了中心白色图标（否则 chroma 会被白色高光拉平）
   check("采样圈躲开了中心白色图标（fill 仍是填充色，没被白色污染）",
-    JSON.stringify(g.fill) === JSON.stringify(VGREEN), JSON.stringify(g.fill));
+    JSON.stringify(iv.fill) === JSON.stringify(INVEST), JSON.stringify(iv.fill));
 
-  // ③ 空谷：两类之间必须有干净间隔，阈值落在里面 —— 这条断言的是**注册表配置**本身
-  const vivMin = Math.min(g.chroma, ye.chroma), invMax = Math.max(gr.chroma, ol.chroma);
-  check(`两类之间是空谷（已投资最高 ${invMax} < 未投资最低 ${vivMin}，间隔 ${vivMin - invMax}）`, invMax < vivMin);
-  check(`注册表阈值 vividMin=${VMIN} 落在空谷内（${invMax} < ${VMIN} ≤ ${vivMin}）`, invMax < VMIN && VMIN <= vivMin);
+  // ③ 两个阈值都必须**含等号**，否则调参时会在边界上翻面
+  check(`下限含等号：chroma ${e19.chroma} = VMIN−1 → 仍 locked`, e19.state === "locked", JSON.stringify(e19));
+  check(`下限含等号：chroma ${e20.chroma} = VMIN → fresh`, e20.state === "fresh", JSON.stringify(e20));
+  check(`上限含等号：chroma ${e80.chroma} = VMAX → invested`, e80.state === "invested", JSON.stringify(e80));
 
-  // ④ 阈值语义：≥ 才算 vivid（边界必须含等号，否则橄榄 42 在某些调参下会翻面）
-  check("阈值含等号：chroma == vividMin → vivid", nodeFill(img2, { cx: 290, cy: 70, w: 64, h: 64 }, { vividMin: ol.chroma }).vivid === true);
-  check("阈值含等号：chroma == vividMin−1 → 不 vivid", nodeFill(img2, { cx: 290, cy: 70, w: 64, h: 64 }, { vividMin: ol.chroma + 1 }).vivid === false);
-
-  // ⑤ 脏入参一律返回 null（= "不作判断"），绝不能默认成"可点"
-  check("img=null → vivid=null", nodeFill(null, { cx: 0, cy: 0, w: 10, h: 10 }).vivid === null);
-  check("node=null → vivid=null", nodeFill(img2, null).vivid === null);
+  // ④ 脏入参一律返回 null（= "不作判断"），绝不能默认成"可点"
+  check("img=null → state/vivid 全 null", nodeFill(null, { cx: 0, cy: 0, w: 10, h: 10 }).state === null
+    && nodeFill(null, { cx: 0, cy: 0, w: 10, h: 10 }).vivid === null);
+  check("node=null → state=null", nodeFill(img2, null).state === null);
   const tiny = decodePng(encodePng(1, 1, () => RED));
-  check("采样点全在图外 → vivid=null（样本不足 8 个就不猜）",
-    nodeFill(tiny, { cx: 0, cy: 0, w: 10, h: 10 }).vivid === null);
+  check("采样点全在图外 → state=null（样本不足 8 个就不猜）",
+    nodeFill(tiny, { cx: 0, cy: 0, w: 10, h: 10 }).state === null);
   check("nodeFill 不改入参（不给调用方埋雷）",
-    (() => { const t = { cx: 70, cy: 70, w: 64, h: 64 }; nodeFill(img2, t); return !("vivid" in t) && !("chroma" in t); })());
+    (() => { const t = { cx: 70, cy: 70, w: 64, h: 64 }; nodeFill(img2, t); return !("vivid" in t) && !("chroma" in t) && !("state" in t); })());
 
-  // ⑥ 老判据为什么不行 —— 把"病因"本身钉成断言，后人调参时能立刻看出踩了什么
-  check(`老判据认不出未投资那一类：鲜绿到 node.color 的距差 ${perMax(VGREEN, N.color)} > tol ${N.tol}`,
-    perMax(VGREEN, N.color) > N.tol);
-  check(`老判据却容得下已投资那一类：橄榄距差 ${perMax(OLIVE, N.color)} ≤ tol ${N.tol}（两类混在一起）`,
-    perMax(OLIVE, N.color) <= N.tol);
-  check("nodeFill 与老判据无关：就算把 node.color 改成任意值，chroma 结论不变",
-    nodeFill(img2, { cx: 70, cy: 70, w: 64, h: 64 }).chroma === g.chroma);
+  // ⑤ 单一 node.color 种子为什么不够 —— 把"病因"本身钉成断言，后人调参时能立刻看出踩了什么
+  check(`色板里含灰种子 [108,108,108]（缺了它**锁定节点进不了候选**，日志会假装"树里只有几个节点"）`,
+    (N.colors || []).some((c) => c[0] === 108 && c[1] === 108 && c[2] === 108));
+  check(`单一种子认不出**锁定节点**：灰到 node.color 的距差 ${perMax(LOCKED, N.color)} > tol ${N.tol}`,
+    perMax(LOCKED, N.color) > N.tol);
+  check(`单一种子也认不出**蓝紫系的可投节点** [96,96,137]（距差 ${perMax([96, 96, 137], N.color)} > tol ${N.tol}）—— 漏了它就有节点永远点不到`,
+    perMax([96, 96, 137], N.color) > N.tol);
+  check(`单一种子却容得下暗绿可投节点 [116,143,108]（距差 ${perMax(FRESH_GREEN, N.color)} ≤ tol ${N.tol}）`,
+    perMax(FRESH_GREEN, N.color) <= N.tol);
+  check("nodeFill 与连通块判据无关：就算把 node.color 改成任意值，chroma 结论不变",
+    nodeFill(img2, { cx: 70, cy: 70, w: 64, h: 64 }).chroma === lk.chroma);
 
-  // ⑦ 真帧验收：2026-09-19 的真天赋面板（1910×842，10 天赋点，16 个节点里 3 个未投资）
+  // ⑥ 真帧验收：2026-09-19 的真天赋面板（1910×842）。
+  // 实测三档：19 个候选 = 锁定 12 / 可投 4 / 已投资 3（阈值 20/80 就把它们分开）
   const real = new URL("../fixtures/talents/panel-florr-2026-09-19.png", import.meta.url);
   if (existsSync(real)) {
-    const { findBlobs, pickTiles: pick } = await import("../../ego-browser-core/scripts/pixels.mjs");
     const rimg = decodePng(readFileSync(real));
-    const items = pick(findBlobs(rimg, N.color, N.tol, N.box, N.minSize), { minW: N.minW, maxW: N.maxW, squareTol: 0.5 })
-      .map((t) => ({ ...t, ...nodeFill(rimg, t, { vividMin: VMIN }) }));
+    // ⚠️ 必须用生产函数 findNodeBlobs（多色板），不能用裸 `findBlobs(rimg, N.color)`：
+    // 单色种子同时漏掉锁定灰与蓝紫可投节点，只剩多色板（含灰种子）三档都找得到。
+    const items = findNodeBlobs(rimg, N)
+      .map((t) => ({ ...t, ...nodeFill(rimg, t, { vividMin: VMIN, investedMax: VMAX }) }));
 
-    const rv = items.filter((x) => x.vivid), rn = items.filter((x) => !x.vivid);
-    check(`真帧：颜色判据抓到 ${items.length} 个候选（>0）`, items.length > 0, `got ${items.length}`);
-    check(`真帧：其中**两类都有**（未投资 ${rv.length} 个、已投资 ${rn.length} 个）—— 只抓到一类就说明判据退化`,
-      rv.length > 0 && rn.length > 0, `未投资 ${rv.length} / 已投资 ${rn.length}`);
-    if (rv.length && rn.length) {
-      const hi = Math.max(...rn.map((x) => x.chroma)), lo = Math.min(...rv.map((x) => x.chroma));
-      check(`真帧：空谷仍然存在（已投资最高 ${hi} < 未投资最低 ${lo}）`, hi < lo, `hi=${hi} lo=${lo}`);
-      check(`真帧：注册表阈值 ${VMIN} 在这张真图上也分得开`, hi < VMIN && VMIN <= lo);
-      check("真帧：未投资的三个都是绿色系（G 是最大通道）",
-        rv.every((x) => x.fill[1] === Math.max(...x.fill)), JSON.stringify(rv.map((x) => x.fill)));
-      check("真帧：已投资的带徽章节点 (416,438) 被判为**不可点**（它就是老逻辑反复按的那类）",
-        items.some((x) => x.cx === 416 && x.cy === 438 && x.vivid === false),
-        JSON.stringify(items.filter((x) => x.cx === 416).map((x) => x.vivid)));
+    const locked = items.filter((x) => x.state === "locked");
+    const fresh = items.filter((x) => x.state === "fresh");
+    const inv = items.filter((x) => x.state === "invested");
+    check(`真帧：候选 ${items.length} 个（>0）`, items.length > 0, `got ${items.length}`);
+    check(`真帧：**三档都有**（锁定 ${locked.length} / 可投 ${fresh.length} / 已投资 ${inv.length}）—— 缺一档说明判据退化成两档`,
+      locked.length > 0 && fresh.length > 0 && inv.length > 0,
+      `锁定 ${locked.length} / 可投 ${fresh.length} / 已投资 ${inv.length}`);
+    if (locked.length && fresh.length && inv.length) {
+      const lockedHi = Math.max(...locked.map((x) => x.chroma));
+      const freshLo = Math.min(...fresh.map((x) => x.chroma)), freshHi = Math.max(...fresh.map((x) => x.chroma));
+      const invLo = Math.min(...inv.map((x) => x.chroma));
+      check(`真帧：**两段空谷都成立**（锁定最高 ${lockedHi} < 下限 ${VMIN} ≤ 可投最低 ${freshLo}；可投最高 ${freshHi} < 上限 ${VMAX} ≤ 已投资最低 ${invLo}）`,
+        lockedHi < VMIN && VMIN <= freshLo && freshHi < VMAX && VMAX <= invLo,
+        `lockedHi=${lockedHi} fresh=[${freshLo},${freshHi}] invLo=${invLo}`);
+      check("真帧：锁定节点 chroma 恒为 0（中性灰，一点彩度都没有）", locked.every((x) => x.chroma === 0));
+      check("真帧：可投节点（fresh）**是彩色的**（chroma ≥ 下限）—— 这一条与「灰才该按」的旧说法直接冲突，是实测结论",
+        fresh.every((x) => x.chroma >= VMIN && x.chroma < VMAX),
+        JSON.stringify(fresh.map((x) => [x.cx, x.cy, x.chroma])));
+      // (418,435) 是 fixture 里那颗暗橄榄 [147,142,104] chroma 43 —— 旧断言把它当"已投资不可点"，
+      // 而它其实是**可投**的（正是老代码 283 次空按/撤销里漏掉的那一类）。
+      check("真帧：暗橄榄节点 (418,435) 被判为**可投**（旧两档模型把它错判成已投资 → 永不按）",
+        items.some((x) => Math.abs(x.cx - 418) < 20 && Math.abs(x.cy - 435) < 20 && x.state === "fresh"),
+        JSON.stringify(items.filter((x) => Math.abs(x.cx - 418) < 20).map((x) => [x.cx, x.cy, x.state, x.chroma])));
     }
-    // 真帧上，chroma 判据与"画面里那块颜色"无关：把它当纯像素函数验一遍可复现性
-    const again = items.map((t) => nodeFill(rimg, t, { vividMin: VMIN }).chroma);
+    // 真帧上可复现：同一张图重复测量结果一致
+    const again = items.map((t) => nodeFill(rimg, t, { vividMin: VMIN, investedMax: VMAX }).chroma);
     check("真帧：同一张图重复测量结果一致（可复现，不抖）",
       JSON.stringify(again) === JSON.stringify(items.map((t) => t.chroma)));
   } else console.log("  - 跳过真帧断言：fixtures/talents/panel-florr-2026-09-19.png 不在");
 
+  // ⑥b 线上回归：2026-09-21 实拍的天赋面板（背景是彩虹渐变，不是白底）。
+  // 实测三档：18 个候选 = 锁定 7 / 可投 10 / 已投资 1 —— **可投有 10 个**，
+  // 而两档模型会把这 10 个全当"已投资"跳过，于是 23 点一个都花不出去（这就是 bug 本身）。
+  // ⚠️ 路径必须是 ../../../ego-game-runs：ego-game-runs 在 ~/.workbuddy/ 下，**不在 skills/ 里**；
+  //    写成 ../../ 时 existsSync 为假 → 这里会**静默跳过**，整块线上回归等于不存在（踩过一次）。
+  const live = new URL("../../../ego-game-runs/florr.io/1789992773020-talent-open.png", import.meta.url);
+  if (existsSync(live)) {
+    const limg = decodePng(readFileSync(live));
+    const liveItems = findNodeBlobs(limg, N).map((t) => ({ ...t, ...nodeFill(limg, t, { vividMin: VMIN, investedMax: VMAX }) }));
+    const locked = liveItems.filter((t) => t.state === "locked");
+    const fresh = liveItems.filter((t) => t.state === "fresh");
+    const inv = liveItems.filter((t) => t.state === "invested");
+    check(`线上真帧：候选数量合理（10~24 个，实测 18）`, liveItems.length >= 10 && liveItems.length <= 24,
+      `got ${liveItems.length}`);
+    check(`线上真帧：**可投（fresh）节点有 ${fresh.length} 个**（≥5）—— 两档模型会把这批全跳过，这就是点数花不出去的直接原因`,
+      fresh.length >= 5, `锁定 ${locked.length} / 可投 ${fresh.length} / 已投资 ${inv.length}`);
+    check(`线上真帧：锁定节点是中性灰 [108,108,108]（chroma 0，实测 ${locked.length} 个）`,
+      locked.length >= 3 && locked.every((t) => t.chroma === 0 && t.fill[0] === 108 && t.fill[1] === 108 && t.fill[2] === 108),
+      JSON.stringify(locked.map((t) => [t.cx, t.cy, t.fill])));
+    check(`线上真帧：可投节点全部落在 [${VMIN}, ${VMAX}) 区间（实测 chroma 35~52）`,
+      fresh.length >= 5 && fresh.every((t) => t.chroma >= VMIN && t.chroma < VMAX),
+      JSON.stringify(fresh.map((t) => t.chroma)));
+    check(`线上真帧：已投资（亮彩）节点 chroma ≥ ${VMAX}（实测 121）`,
+      inv.every((t) => t.chroma >= VMAX), JSON.stringify(inv.map((t) => t.chroma)));
+    // 老代码反复按的那两个坐标都**不是节点**：花朵图形、面板红底 —— 必须已被 excludeFill 剔掉。
+    const flower = liveItems.find((t) => Math.abs(t.cx - 417) < 35 && Math.abs(t.cy - 750) < 35);
+    check("线上真帧：花朵/头像图形 (417,750)[248,229,106] 已被剔除（它压根不是节点，老代码按了 48 次毫无反应）",
+      !flower, JSON.stringify(flower || null));
+    const bgHit = liveItems.filter((t) => Math.abs(t.fill[0] - 196) < 40 && Math.abs(t.fill[1] - 89) < 40 && Math.abs(t.fill[2] - 83) < 40);
+    check("线上真帧：面板红底 [196,89,83] 没混进候选（老代码在这上面空按了 223 次）", bgHit.length === 0,
+      JSON.stringify(bgHit.map((t) => [t.cx, t.cy])));
+  } else console.log("  - 跳过线上回归：ego-game-runs/florr.io/1789992773020-talent-open.png 不在");
+
+
   // ⑧ 源码级断言：这些代码要真页面才跑得起来，离线只能钉结构
   const tsrc2 = readFileSync(new URL("./talents.mjs", import.meta.url), "utf8");
-  check("节点候选按「未投资优先」排序（vivid 排前面）", /a\.vivid === b\.vivid \? 0 : a\.vivid \? -1 : 1/.test(tsrc2));
-  check("日志里能看到「其中未投资 N 个」（否则分不清「树上没有」和「判据没抓到」）", /其中未投资 \$\{vividN\} 个/.test(tsrc2));
-  check("模板里记着实测的 114 / 147 / 42 与阈值 80（教训别被删）",
-    /114/.test(tsrc2) && /147/.test(tsrc2) && /42/.test(tsrc2) && /80/.test(tsrc2));
+  check("节点候选按「可投(fresh)优先」排序（fresh 排前面，同档再按上→左）",
+    /a\.state === b\.state \? 0 : a\.state === "fresh" \? -1 : 1/.test(tsrc2));
+  check("日志里能看到三档计数「锁定 N / 可投 N / 已投资 N」（否则分不清「树上没有」和「判据没抓到」）",
+    /锁定\(灰\) \$\{lockedN\}[\s\S]{0,140}可投\(暗彩\) \$\{freshN\}[\s\S]{0,140}已投资\(亮彩\) \$\{investedN\}/.test(tsrc2));
+  check("模板里记着帧对差分铁证（1789869373693 / 142,233,112 / 116,143,108）与 944 次空按（教训别被删）",
+    /1789869373693/.test(tsrc2) && /142,233,112/.test(tsrc2) && /116,143,108/.test(tsrc2) && /944/.test(tsrc2));
 
   // ---------------------------------------------------------------- 复读确认（防"反复升级取消"的放大器）
   // 为什么必须复读：点数读数会抖。同一轮实测 13 → 10 → 12 → **17**（比开局还高，物理上不可能），
@@ -453,7 +527,13 @@ console.log("\n== 天赋节点：未投资(鲜绿，可升级) vs 已投资(灰�
   // 来说明它错在哪，直接对整个文件做否定断言会被自己的注释绊倒（这里踩过一次）。
   const code = tsrc2.split("\n").filter((l) => !/^\s*(\/\/|\*|\/\*)/.test(l)).join("\n");
   check("分配日志打的是**真实差值**，不再是写死的 +1",
-    /out\.log\.push\(`分配 \+\$\{pointsBefore - next\}/.test(code) && !/分配 \+\$\{1\}/.test(code));
+    /out\.log\.push\(`分配 \+\$\{drop\}/.test(code) && !/分配 \+\$\{1\}/.test(code));
+  // 2026-09-21：`开局 23 → 按一下读到 0` 曾被记成 `分配 +23`（而同一行的像素见证明说该格没变），
+  // 于是本轮立刻以"天赋点已用完"收场、剩下的点这一轮没机会花。这条闸专门拦这种塌陷读数。
+  check("读数塌陷闸：像素见证说该格没变 + 一按掉 >2 点 = 判误读，不计入分配",
+    /if \(pix === "still-fresh" && drop > 2\)/.test(code) && /out\.misreads \+= 1/.test(code));
+  check("塌陷闸走 continue（不更新 points、不退出循环），保留剩余点数继续试别的节点",
+    /判为读数误读，不计入分配[\s\S]{0,80}continue;/.test(code));
 }
 
 // ---------------------------------------------------------------- 按压的"像素见证"
@@ -465,55 +545,65 @@ console.log("\n== 天赋节点：未投资(鲜绿，可升级) vs 已投资(灰�
 // 可每一轮手里最多只有 13 个点 —— 物理上不可能；`revoked` 5~8 次，每次都去"装回"。
 // 这就是玩家说的「总是在反复升级取消」。
 //
-// 新增的见证是**节点自己的填充色**（nodeFill）：未投资=鲜绿(chroma 高)，投资后=灰橄榄(chroma 低)，
-// 按压会翻转它。这个信号不花 VLM 调用、与分辨率无关、也不会因为画面里的数字在跳而说谎。
+// 新增的见证是**节点自己的填充色**（nodeFill 的三档）：可投=暗彩，投资后=变亮，
+// 按压会把它从 fresh 翻成 invested。这个信号不花 VLM 调用、与分辨率无关、
+// 也不会因为画面里的数字在跳而说谎。
 console.log("\n== 按压的像素见证：节点自己变没变 ==");
 {
-  check("未投资 → 已投资 = 投进去了（invested）",
-    pressOutcome({ vivid: true }, { vivid: false }) === "invested");
-  check("已投资 → 未投资 = 撤销了（reverted，必须装回）",
-    pressOutcome({ vivid: false }, { vivid: true }) === "reverted");
-  check("仍是未投资 = 没生效（still-fresh）",
-    pressOutcome({ vivid: true }, { vivid: true }) === "still-fresh");
+  check("可投(fresh) → 已投资(invested) = 投进去了（invested）",
+    pressOutcome({ state: "fresh" }, { state: "invested" }) === "invested");
+  check("已投资 → 可投 = 撤销了（reverted，必须装回）",
+    pressOutcome({ state: "invested" }, { state: "fresh" }) === "reverted");
+  check("仍是可投 = 没生效（still-fresh）",
+    pressOutcome({ state: "fresh" }, { state: "fresh" }) === "still-fresh");
   check("仍是已投资 = 没生效（still-invested）",
-    pressOutcome({ vivid: false }, { vivid: false }) === "still-invested");
+    pressOutcome({ state: "invested" }, { state: "invested" }) === "still-invested");
+  check("**锁定档一律 null**（按了什么都不发生，这一档给不出见证，必须退回点数那条老路）",
+    pressOutcome({ state: "locked" }, { state: "invested" }) === null
+    && pressOutcome({ state: "fresh" }, { state: "locked" }) === null
+    && pressOutcome({ state: "locked" }, { state: "locked" }) === null);
   check("说不准一律 null（缺 before / 缺 after / chroma 读不出来）",
-    pressOutcome(null, { vivid: false }) === null
-    && pressOutcome({ vivid: true }, null) === null
-    && pressOutcome({ vivid: null }, { vivid: false }) === null
-    && pressOutcome({ vivid: true }, { vivid: null }) === null);
+    pressOutcome(null, { state: "fresh" }) === null
+    && pressOutcome({ state: "invested" }, null) === null
+    && pressOutcome({ state: null }, { state: "fresh" }) === null
+    && pressOutcome({ state: "invested" }, { state: null }) === null);
   check("null 必须让调用方退回别的判据，而不是当成任何一种确定结论", pressOutcome(null, null) === null);
 
-  // 真像素：造两张图 —— 同一格"按压前=鲜绿、按压后=灰橄榄"，走完整的 nodeFill → pressOutcome 链路
+  // 真像素：造两张图 —— 同一格"按压前=暗彩(可投)、按压后=亮彩(已投资)"，走完整 nodeFill → pressOutcome 链路。
+  // ⚠️ 用**暗彩 → 亮彩**（不是"灰 → 彩"）：灰是**锁定**那一档，按它不会变亮，
+  //    把它当"按压前"会得到 null（见上面那条断言），这正是两档模型踩的坑。
   const CELL = { cx: 100, cy: 100, r: 34 };
   const mk = (fill) => encodePng(200, 200, (x, y) =>
     ((x - CELL.cx) ** 2 + (y - CELL.cy) ** 2 <= CELL.r ** 2 ? fill : [216, 72, 72]));
   const node = { cx: CELL.cx, cy: CELL.cy, w: CELL.r * 2, h: CELL.r * 2 };
-  const beforeImg = decodePng(mk([148, 234, 120]));   // 未投资：鲜绿
-  const afterImg = decodePng(mk([150, 145, 108]));    // 按压后：已投资的橄榄色
+  const beforeImg = decodePng(mk([116, 143, 108]));   // 可投：暗绿，chroma 35（真帧实测值）
+  const afterImg = decodePng(mk([142, 233, 112]));    // 按压后：已投资亮绿，chroma 121（真帧实测值）
   const b = nodeFill(beforeImg, node), a = nodeFill(afterImg, node);
-  check("真像素链路：鲜绿 → 橄榄 判成 invested（即「这一下投进去了」）",
+  check("真像素链路：暗彩 → 亮彩 判成 invested（即「这一下投进去了」）",
     pressOutcome(b, a) === "invested", `before=${JSON.stringify(b)} after=${JSON.stringify(a)}`);
   check("真像素链路：反过来判成 reverted（这一格被撤销了，要装回）",
     pressOutcome(nodeFill(afterImg, node), nodeFill(beforeImg, node)) === "reverted");
-  check("真像素链路：同一张图上连量两次判成 still-*（不会自己变）",
+  check("真像素链路：同一张图上连量两次判成 still-fresh（不会自己变）",
     pressOutcome(b, nodeFill(beforeImg, node)) === "still-fresh");
+  check("真像素链路：**锁定(中位灰) 那一档给不出见证** —— 灰当按压前 + 亮彩当按压后 = null（交回点数老路）",
+    pressOutcome(nodeFill(decodePng(mk([108, 108, 108])), node), a) === null);
 
   // 真帧上验一遍语义：同一张面板图前后对比 = "什么都没发生"
   const { readFileSync: rf, existsSync: ex } = await import("node:fs");
   const real2 = new URL("../fixtures/talents/panel-florr-2026-09-19.png", import.meta.url);
   if (ex(real2)) {
-    const { findBlobs: fb, pickTiles: pt } = await import("../../ego-browser-core/scripts/pixels.mjs");
     const REG2 = JSON.parse(rf(new URL("../../ego-game-registry/games.json", import.meta.url), "utf8"));
     const T2 = REG2.games["florr.io"].talents, N2 = T2.node;
     const rimg2 = decodePng(rf(real2));
-    const cells = pt(fb(rimg2, N2.color, N2.tol, N2.box, N2.minSize), { minW: N2.minW, maxW: N2.maxW, squareTol: 0.5 })
-      .map((x) => ({ ...x, ...nodeFill(rimg2, x, { vividMin: T2.nodeVividMin }) }));
-    const fresh = cells.filter((c) => c.vivid), used = cells.filter((c) => !c.vivid);
-    check("真帧：未投资的格子 前后对比 = still-fresh（没动过就不该冒出变化）",
-      fresh.length > 0 && fresh.every((c) => pressOutcome(c, nodeFill(rimg2, c, { vividMin: T2.nodeVividMin })) === "still-fresh"));
+    // 必须走生产函数 findNodeBlobs（含灰种子）。裸单色种子抓不到任何灰节点 → fresh 会是空的，
+    // 断言就退化成"空集合上恒真"，看着绿其实什么都没验。
+    const cells = findNodeBlobs(rimg2, N2)
+      .map((x) => ({ ...x, ...nodeFill(rimg2, x, { vividMin: T2.nodeVividMin, investedMax: T2.nodeVividMax }) }));
+    const fresh = cells.filter((c) => c.state === "fresh"), used = cells.filter((c) => c.state === "invested");
+    check("真帧：可投的格子 前后对比 = still-fresh（没动过就不该冒出变化）",
+      fresh.length > 0 && fresh.every((c) => pressOutcome(c, nodeFill(rimg2, c, { vividMin: T2.nodeVividMin, investedMax: T2.nodeVividMax })) === "still-fresh"));
     check("真帧：已投资的格子 前后对比 = still-invested",
-      used.length > 0 && used.every((c) => pressOutcome(c, nodeFill(rimg2, c, { vividMin: T2.nodeVividMin })) === "still-invested"));
+      used.length > 0 && used.every((c) => pressOutcome(c, nodeFill(rimg2, c, { vividMin: T2.nodeVividMin, investedMax: T2.nodeVividMax })) === "still-invested"));
     check("真帧：把已投资格的量值当成「按压后」喂进去，就能识破「其实投进去了」",
       fresh.length > 0 && used.length > 0 && pressOutcome(fresh[0], used[0]) === "invested");
   } else console.log("  - 跳过真帧语义断言：fixture 不在");
@@ -526,19 +616,106 @@ console.log("\n== 按压的像素见证：节点自己变没变 ==");
   check("像素见证为 invested 时**直接判成功、不做装回**（这是最省事也最安全的一步）",
     iVeto > 0 && iRestore3 > 0 && iVeto < iRestore3, `veto@${iVeto} restore@${iRestore3}`);
   check("像素见证为 reverted 时跳过 VLM 复读（像素比点数更硬，省一次调用）",
-    /if \(pix === "reverted"\)/.test(src3) && /像素见证：该格已由已投资变回未投资/.test(src3));
+    /if \(pix === "reverted"\)/.test(src3) && /像素见证：该格已由已投资\(亮彩\)变回可投\(暗彩\)/.test(src3));
   check("两条都不是时才走点数复读（旧判据仍然兜底）", /点数跳升未被复读确认/.test(src3));
   check("像素见证的次数要计数（out.pixVeto）并进 reason", /out\.pixVeto \+= 1/.test(src3) && /像素见证拦下 \$\{out\.pixVeto\} 次假撤销/.test(src3));
   check("out 里初始化了 pixVeto: 0", /pixVeto: 0/.test(src3));
   check("分辨率变了就放弃像素见证（坐标对不上时不许瞎猜）", /preW === img\.width/.test(src3));
-  check("硬过滤：颜色判据里「已投资」和「量不出来」的节点都进不了候选",
-    /n\.vivid !== false && n\.vivid !== null/.test(src3));
+  check("硬过滤：颜色判据里**只有「可投(fresh)」进得了候选**（锁定与已投资都被挡在外面）",
+    /n\.state === "fresh" \|\| n\.state === undefined/.test(src3));
   check("按压前的最后一道闸：量出「已投资」就直接跳过、不按（按了只会撤销）",
     /填充色显示它\*\*已经投资过\*\*/.test(src3) && /按下去只会撤销`\);\s*continue;/.test(src3));
+  check("**锁定(中性灰)也要在按压前挡掉**（按了什么都不发生，白费一次按压 + 挂机风险时间）",
+    /填充色显示它是\*\*锁定的\*\*/.test(src3) && /按了不会有事发生`\);\s*continue;/.test(src3));
   check("模型判据的节点也会被现量一次（beforeFill 由坐标现算，不依赖连通块判据先认出来）",
-    /const beforeFill = t\.vivid == null/.test(src3));
+    /const beforeFill = t\.state == null/.test(src3));
+  check("判定「量不出来」看 state==null（三档模型里的「不作判断」），不是看 vivid",
+    /beforeFill\.state == null && out\.modelReviews < revBudget/.test(src3));
   check("跳过节点用 continue 而不是 break（一格搞不定不能把整轮天赋作废）",
     /按下去只会撤销`\);\s*continue;/.test(src3) && !/按下去只会撤销`\);\s*break;/.test(src3));
+}
+
+// ---- 点数读数：多票口径 + **只对开局读数**放宽一次单读（2026-09-22） ----
+// 起因（线上真事故）：挂机走 router 的**小模型** qwen2.5vl:3b，而 `test-*-live` 用的是大模型 ——
+// 所以"读数靠不靠得住"离线一直测不出来。用真帧连读 4 次：3 次答 `{"points": 3}`、
+// 1 次答 `{"points": 7}`（同一张裁剪图，人眼核对过数字清清楚楚）。
+// 于是"两次全票"这种严格口径会把**偶发胡说放大成整轮放弃**：线上连续 5 轮读到 null、
+// 面板白开 5 次、3 点一分没花。这里把"放宽的边界"钉死：**只放宽开局读数、且只多读一次**。
+console.log("\n== 点数读数：多票口径 + 只对开局读数放宽一次单读 ==");
+{
+  const img = decodePng(encodePng(200, 60, () => [216, 72, 72]));
+  const BOX = [0, 0, 200, 60];
+  const provider = { api: "http://fake.invalid/v1", model: "fake", key: "k" };
+  // 假模型（不联网）：按脚本吐回复，并把"被调用了几次"记下来。
+  const mk = (script) => {
+    const calls = [];
+    const mod = {
+      extractJson: (t) => {
+        const s = String(t || "");
+        const i = s.indexOf("{");
+        if (i < 0) throw new Error("回复里没有 JSON");
+        return s.slice(i, s.lastIndexOf("}") + 1);
+      },
+      call: async () => { calls.push(1); return script[Math.min(calls.length - 1, script.length - 1)]; },
+    };
+    return { calls, mod };
+  };
+  const P3 = '{"points": 3}', P7 = '{"points": 7}', W3 = '```json\n{"points": 3}\n```', NUL = "我看不清";
+
+  // ① 常规：两票一致 → 认
+  {
+    const a = mk([P3, W3]);
+    check("两票一致就认（`{...}` 与 ```json 包裹都算）",
+      (await readTalentPoints(a.mod, provider, img, BOX, { votes: 2 })) === 3);
+    check("读得出时**不多花调用**（正好 2 次）", a.calls.length === 2, `calls=${a.calls.length}`);
+  }
+  // ② 有歧义 → 不猜（3 与 7 各一票 = 并列，返回 null）
+  {
+    const a = mk([P3, P7]);
+    check("两票不同（3 vs 7）→ null，绝不猜（并列最高票不认）",
+      (await readTalentPoints(a.mod, provider, img, BOX, { votes: 2 })) === null);
+  }
+  // ③ 开局读数：多票失败时**再读一次**兜底
+  {
+    const a = mk([P3, P7, P7]);
+    check("开局读数（fallbackSingle）多票并列时再读一次，读出来就认",
+      (await readTalentPoints(a.mod, provider, img, BOX, { votes: 2, fallbackSingle: true })) === 7);
+    check("兜底只多读**一次**（共 3 次，不是无限重试）", a.calls.length === 3, `calls=${a.calls.length}`);
+  }
+  // ④ 没标注的调用点（= 按完之后的确认读数）：**不许**放宽 —— 那边错了会被判成"撤销"、真去按回来
+  {
+    const a = mk([P3, P7, P7]);
+    check("未标注 fallbackSingle 的调用点一律不放宽（按后确认读数必须严格）",
+      (await readTalentPoints(a.mod, provider, img, BOX, { votes: 2 })) === null);
+    check("不放宽时连兜底那次都不发生（只 2 次调用）", a.calls.length === 2, `calls=${a.calls.length}`);
+  }
+  // ⑤ 全都读不出 → 老实返回 null（调用方必须当"收手"，绝不当 0）
+  {
+    const a = mk([NUL, NUL, NUL]);
+    check("三次都读不出 → null（兜底也不是无限重试）",
+      (await readTalentPoints(a.mod, provider, img, BOX, { votes: 2, fallbackSingle: true })) === null);
+    check("读不出时的调用次数也钉住（1+1+1=3）", a.calls.length === 3, `calls=${a.calls.length}`);
+  }
+  // ⑥ 模型抛异常（网关断了）也必须退成 null，而不是把异常抛穿到主循环
+  {
+    const boom = { extractJson: () => { throw new Error("x"); }, call: async () => { throw new Error("HTTP 502"); } };
+    check("模型调用抛异常 → null（网关断了不该把主循环打挂）",
+      (await readTalentPoints(boom, provider, img, BOX, { votes: 2, fallbackSingle: true })) === null);
+  }
+
+  // ---- 源码级：把上面两条口径钉在代码里，防止以后重构悄悄丢掉 ----
+  const { readFileSync } = await import("node:fs");
+  const srcT = readFileSync(new URL("./talents.mjs", import.meta.url), "utf8");
+  const iFirst = srcT.indexOf("const first = await nodesOf(");
+  const iBranch = srcT.indexOf("if (points == null) {");
+  check("**节点检测在点数分支之外**（点数读不出时也要测一遍，否则 nodesSeen 是「没测」而不是「没有」）",
+    iFirst > 0 && iBranch > 0 && iFirst < iBranch, `first@${iFirst} branch@${iBranch}`);
+  check("点数读不出的分支里**不再记 miss**（读数抖动不是按钮的错）",
+    /面板已打开但点数读不出/.test(srcT) && !/既读不到点数、也没看到任何节点/.test(srcT));
+  check("记 miss 那条自愈判据必须带「判据跑过」的前提（nodesHow != null）",
+    /out\.opened && out\.allocated === 0 && out\.nodesHow != null && \(out\.nodesSeen \|\| 0\) === 0 && points == null/.test(srcT));
+  check("fallbackSingle 只挂在开局那一处读点上（用 count 钉住只出现一次）",
+    (srcT.match(/fallbackSingle: true/g) || []).length === 1, `出现 ${(srcT.match(/fallbackSingle: true/g) || []).length} 次`);
 }
 
 console.log(`\n${fail === 0 ? "全部通过" : "有失败"}：${pass} passed, ${fail} failed`);

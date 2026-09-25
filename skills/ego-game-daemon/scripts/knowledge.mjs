@@ -551,6 +551,126 @@ export async function loadDeadSpots(game, opts = {}) {
   return sm.deadSpots.map((s) => [s.fx, s.fy]);
 }
 
+// ---------------------------------------------------------------- 模型经验：让"大模型自己积累经验"
+//
+// 和上面两层的区别（玩家 2026-09-22 明确要的「让大模型积累经验」）：
+//   · experience.jsonl 是**引擎**算出来的战果（活多久 / 死于谁 / 升级快不快）—— 数据，不是教训；
+//   · mistakes.jsonl   是**引擎**观察到的"动作没生效"（死按钮 / 原地 / 误判重开）—— 现象，不是因果；
+//   · lessons.jsonl    是**模型自己写的**经验（本局学到了什么、下次该怎么做）—— 因果 + 可执行。
+// 三者互补：引擎给"是什么"，模型给"为什么 / 怎么办"。模型写的经验会被重新注入后续每一步决策，
+// 于是它**跨轮、跨天**地积累 —— 这正是"让大模型积累经验"。
+//
+// 为什么单独一个文件 + 必须防噪声：
+//   · 模型爱写废话 / 重复话 / 大而空的"要小心别死" → 结构化输出 + 长度约束 + 相似度去重 + 条数上限；
+//   · 不混进 experience.jsonl：那份是"按命计"的战果口径（summarize/prune 都按命算），混进去污染统计。
+
+export const lessonPath = (game) => path.join(gameDir(game), "lessons.jsonl");
+
+/** 字符二元组集合（中文没空格，按词切会全军覆没 —— 与 scoreGuides 同思路）。 */
+export function bigrams(s) {
+  const t = String(s || "").replace(/[\s\p{P}\p{S}]/gu, "");
+  const out = new Set();
+  for (let k = 0; k + 1 < t.length; k++) out.add(t.slice(k, k + 2));
+  return out;
+}
+
+/**
+ * 两条经验是不是"在说同一件事"。纯函数、可单测。
+ *
+ * 用**重叠系数**（inter / min(|A|,|B|)）而不是 Jaccard：中文经验句很短，多写一个"不要/别"
+ * 会让 Jaccard 掉到 0.55 以下（被误判成两条不同的），而重叠系数对这种"一句话是多写词的超集"
+ * 更宽容 —— 这正是我们想折叠的情况。代价是"短句是长句子集"时也会判相似（可接受：
+ * 那句短的本就被长的涵盖）。阈值默认 0.7。
+ */
+export function lessonSimilar(a, b, thr = 0.7) {
+  const A = bigrams(a), B = bigrams(b);
+  if (!A.size || !B.size) return false;
+  let inter = 0;
+  for (const g of A) if (B.has(g)) inter += 1;
+  const denom = Math.min(A.size, B.size);
+  return denom > 0 && inter / denom >= thr;
+}
+
+async function appendLesson(game, rec) {
+  try {
+    await ensureDir(gameDir(game));
+    await fsp.appendFile(lessonPath(game), JSON.stringify(rec) + "\n");
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** 写一条"模型自己写的经验"。text 空/太短直接不记（防噪声）。 */
+export function recordLesson(game, { text, tag = "other", level = null, zone = null, cause = null, strategy = null, runId = null } = {}) {
+  const t = String(text || "").trim().slice(0, 200);
+  if (t.length < 4) return Promise.resolve(false);   // "记不住"比"记一堆垃圾"好
+  return appendLesson(game, {
+    kind: "lesson", ts: new Date().toISOString(), runId,
+    text: t, tag: String(tag || "other").slice(0, 20),
+    level: Number.isFinite(level) ? level : null,
+    zone: zone || null, cause: cause || null, strategy: strategy || null,
+  });
+}
+
+export async function loadLessons(game, { max = 400 } = {}) {
+  try {
+    const txt = await fsp.readFile(lessonPath(game), "utf8");
+    const out = [];
+    for (const line of txt.split("\n")) {
+      const s = line.trim();
+      if (!s) continue;
+      try { out.push(JSON.parse(s)); } catch { /* 坏行跳过，不能因一行坏掉丢全部 */ }
+    }
+    return out.slice(-max);
+  } catch {
+    return [];
+  }
+}
+
+/** 只保留最近 max 条（同 prune / pruneMistakes）。 */
+export async function pruneLessons(game, max = 400) {
+  try {
+    const rows = await loadLessons(game, { max: Infinity });
+    if (rows.length <= max) return 0;
+    const keep = rows.slice(-max);
+    await fsp.writeFile(lessonPath(game), keep.map((r) => JSON.stringify(r)).join("\n") + "\n");
+    return rows.length - keep.length;
+  } catch {
+    return 0;
+  }
+}
+
+/**
+ * 从全部经验里挑要注入的那几条。**纯函数**。
+ * 口径：**取最近的，把重复的说法折叠掉**（同一条教训模型常写好几遍），默认最多 6 条。
+ * 折叠顺序 = 从新到旧，先到先得 —— 保留的是"最近一次这么说"的版本。
+ */
+export function selectLessons(rows = [], { max = 6, simThr = 0.7 } = {}) {
+  const out = [];
+  for (const r of [...rows].reverse()) {          // 新的在前
+    const text = String(r?.text || "").trim();
+    if (!text) continue;
+    if (out.some((o) => lessonSimilar(o.text, text, simThr))) continue;   // 跟已选的重复 → 跳过
+    out.push({ text, tag: r.tag || "other", ts: r.ts || null, zone: r.zone || null });
+    if (out.length >= max) break;
+  }
+  return out;
+}
+
+/** 生成"模型自己总结的经验"块；没有就返回 ""（不要把空块塞进提示词）。 */
+export async function buildLessonBlock(game, opts = {}) {
+  const rows = await loadLessons(game, { max: opts.lessonMax ?? 400 });
+  const picked = selectLessons(rows, { max: opts.maxLessons ?? 6, simThr: opts.simThr ?? 0.7 });
+  if (!picked.length) return "";
+  const L = ["【你自己总结的经验（大模型积累，跨轮有效）】"];
+  for (const p of picked) {
+    const where = p.zone ? `（${p.zone}）` : "";
+    L.push(`- [${p.tag}] ${p.text}${where}`);
+  }
+  return L.join("\n");
+}
+
 // ---------------------------------------------------------------- 组装提示词块
 
 /** 只取聚合结果（策略层要用它算"停滞基线"，但不需要拼提示词文本）。 */
@@ -578,8 +698,10 @@ export async function buildKnowledgeBlock(game, opts = {}) {
   const effLine = describeEffectiveness(strategyEffectiveness(records));
   // 避坑记忆：独立于"战果"，记的是"我试过什么、失败了"（死按钮 / 误判重开 / 原地不动）
   const avoid = await buildAvoidBlock(game, opts);
+  // 模型自己写的经验（反思循环）：跨轮累积，直接指导"下次怎么做"
+  const modelLessons = await buildLessonBlock(game, opts);
 
-  if (!lessons.length && !guides.length && !notes.length && !effLine && !avoid) return "";
+  if (!lessons.length && !guides.length && !notes.length && !effLine && !avoid && !modelLessons) return "";
 
   const L = [];
   L.push("【你自己的实战经验（优先）】");
@@ -595,6 +717,12 @@ export async function buildKnowledgeBlock(game, opts = {}) {
   if (avoid) {
     L.push("");
     L.push(avoid);
+  }
+
+  // 模型自己写的经验也带小标题，单独一段 —— 它是"因果+做法"，比引擎统计更贴近"为什么/怎么办"
+  if (modelLessons) {
+    L.push("");
+    L.push(modelLessons);
   }
 
   if (guides.length) {

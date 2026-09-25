@@ -8,7 +8,7 @@
 import {
   rarityRank, roleOf, chooseLoadout, assignSlots, slotsToBoxes, slotsBBox, planToPicks,
   identifyPetals, loadoutRules, rarityFromColor,
-  normalizePriority, orderPicks, enforceGuardInPrimary, reviewSlotPriority,
+  normalizePriority, orderPicks, enforceGuardInPrimary, enforceRarityMonotonic, reviewSlotPriority,
 } from "./loadout.mjs";
 
 let pass = 0, fail = 0;
@@ -280,7 +280,8 @@ check("没有 VLM → 全部 null", (await identifyPetals(null, { model: "x" }, 
 console.log("[12] 端到端：真截图 + 假鼠标，验证拖的确实是该拖的那一格");
 
 const { encodePng, decodePng } = await import("../../ego-browser-core/scripts/pixels.mjs");
-const { autoEquip, RARITY_COLORS } = await import("./loadout.mjs");
+const { autoEquip, RARITY_COLORS, hoverWindow, hoverNameToEn, readHoverTooltip, hoverReadSlots } =
+  await import("./loadout.mjs");
 const fs = await import("node:fs/promises");
 const os = await import("node:os");
 const path = await import("node:path");
@@ -727,11 +728,24 @@ try {
   const nSlots = def?.loadout?.slots ?? coords.length;
   check(`loadout.slots(${nSlots}) === ui.loadoutSlots 坐标数(${coords.length})`, nSlots === coords.length,
     "两者不一致 → 配装只会管理前 N 格，其余格子无声无息地不被优化");
-  check("florr 卡组是两排共 10 格（上排 5 大槽 + 下排 5 小槽）", coords.length === 10, `实际 ${coords.length}`);
+  // ⚠️ 槽位数**不是**写死的 10：florr 会随等级解锁加槽（2026-09-22 实测 16 级时 10→12，
+  // 两排同时 +1），那天就是因为三处还停在 10 而漏掉了新解锁的第 6 格。
+  // 所以这里改成用 primary（= 上排格数）**推**出来，而不是再埋一个常数。
+  const primary = def?.loadout?.primary ?? 0;
+  check(`florr 卡组是两排共 ${nSlots} 格（上排 ${primary} 大槽 + 下排 ${nSlots - primary} 小槽）`,
+    coords.length === primary * 2 && primary > 0, `实际 ${coords.length}，primary=${primary}`);
   const ys = coords.map(([, y]) => y);
-  check("槽位顺序是 row-major（上排 5 个在前、y 更小），与 readDeck 的下标一致",
-    ys.length === 10 && ys.slice(0, 5).every((y) => y < ys[5]) && ys.slice(5).every((y) => y > ys[4]),
+  check(`槽位顺序是 row-major（上排 ${primary} 个在前、y 更小），与 readDeck 的下标一致`,
+    ys.length === primary * 2 &&
+    ys.slice(0, primary).every((y) => y < ys[primary]) &&
+    ys.slice(primary).every((y) => y > ys[primary - 1]),
     JSON.stringify(ys));
+  // 上排坐标的**间距**必须等于 monitor.mjs 里那套实测 pitch，否则"新增的那一格"多半是拍脑袋补的
+  const xs = coords.slice(0, primary).map(([x]) => x);
+  const pitches = xs.slice(1).map((x, i) => +(x - xs[i]).toFixed(4));
+  check("上排各格等距（新增槽位也落在同一条 pitch 上）",
+    pitches.length > 0 && pitches.every((p) => Math.abs(p - pitches[0]) < 0.002),
+    JSON.stringify(pitches));
 } catch (err) {
   check("能读到注册表里的 florr 定义", false, String(err.message || err));
 }
@@ -811,6 +825,326 @@ const sp20d = await reviewSlotPriority({ call: async () => { throw new Error("ne
 check("模型超时/抛异常 → 退回纯代码", sp20d.source === "code" && sp20d.order === null);
 check("没有主副之分（primary >= 张数）→ 根本不问模型",
   (await reviewSlotPriority(fakeVlm20({ primary: [0, 1] }), { model: "x" }, shot, box20, plan20, { primary: 10 })).order === null);
+
+// ---------------------------------------------------------------------------
+console.log("\n[21] 主槽不许比副槽弱（2026-09-23：玩家报的『卡组不是最优』）");
+//
+// 起因是**线上真实日志**：3b 模型定的主槽名单两次都把史诗挤到副槽（副槽不参战），
+// 主槽却装着稀有卡 —— 白少几份史诗输出，而日志里一切"正常"、不报错。
+// 用例直接照抄线上那一轮：5 张 epic + 7 张 rare、primary=6、模型 order=[0,1,5,9,10,11]。
+const ranked12 = (() => {
+  const mk = (name, rarity) => ({ id: `p-${name}`, name, rarity, rank: rarityRank(rarity), role: roleOf(name) });
+  return [
+    mk("rose", "epic"), mk("stinger", "epic"), mk("leaf", "epic"), mk("light", "epic"), mk("dahlia", "epic"),
+    mk("corn", "rare"), mk("basic", "rare"), mk("peanut", "rare"), mk("pea", "rare"),
+    mk("cactus", "rare"), mk(" faster", "rare"), mk("salt", "rare"),
+  ];
+})();
+const ordered21 = orderPicks(ranked12, [0, 1, 5, 9, 10, 11]);
+const mono21 = enforceRarityMonotonic(ordered21, { primary: 6 });
+const head21 = mono21.plan.slice(0, 6);
+const tail21 = mono21.plan.slice(6);
+const rk = (p) => rarityRank(p && p.rarity);
+check("模型确实把史诗留在了副槽（这是要修的病，先证明它存在）",
+  tail21.length && ordered21.slice(6).some((p) => rarityRank(p.rarity) > Math.min(...ordered21.slice(0, 6).map((p) => rarityRank(p.rarity)))));
+check("纠正：确实推翻了模型的排序（forced=true 要记账）", mono21.forced === true, JSON.stringify(mono21.why));
+check("纠正：主槽里最低稀有度 >= 副槽里最高稀有度",
+  Math.min(...head21.map(rk)) >= Math.max(...tail21.map(rk)),
+  `head=${head21.map((p) => p.rarity)} tail=${tail21.map((p) => p.rarity)}`);
+check("纠正：5 张史诗全部进了主槽（不再窝在副槽不参战）",
+  ranked12.slice(0, 5).every((p) => head21.some((q) => q.name === p.name)),
+  JSON.stringify(head21.map((p) => `${p.name}(${p.rarity})`)));
+check("纠正：只做最小对调 —— 卡的总数不变、没有凭空多出卡",
+  mono21.plan.length === ranked12.length
+  && new Set(mono21.plan.map((p) => p.id)).size === ranked12.length);
+check("纠正：日志说清了谁上谁下（排障时能一眼看懂）",
+  /提到主槽/.test(mono21.why) && /让到副槽/.test(mono21.why), mono21.why);
+// 为什么断言"次数"而不是"顺序"：最小对调必然会把**留在主槽的那张同阶卡**提前，
+// 所以同稀有度内的绝对顺序不可能原样保留。能证明"没有全盘重排"的是**次数**：
+// 5 张 epic + 7 张 rare、主槽 6 格 ⇒ 主槽该是 5 epic + 1 rare ⇒ 恰好换出 3 张、换入 3 张。
+check("纠正：对调次数正好是必要的最小值 3 次（不是整个重排一遍）",
+  (mono21.why.match(/提到主槽/g) || []).length === 3, mono21.why);
+check("模型本来就单调 → 不干预（forced=false）",
+  enforceRarityMonotonic(ordered21.slice(0, 5).concat(ordered21.slice(5).reverse()).map((p, i) => ranked12[i]), { primary: 6 }).forced === false
+  || enforceRarityMonotonic(ranked12, { primary: 6 }).forced === false,
+  JSON.stringify(enforceRarityMonotonic(ranked12, { primary: 6 }).why));
+check("没有主副之分（primary >= 张数）→ 不生效",
+  enforceRarityMonotonic(ordered21, { primary: 12 }).forced === false);
+
+// 三条"不换"的保险，每条都对应一个踩过的坑
+const unreadable21 = [
+  { id: "u1", name: "rose", rarity: "epic", role: "heal" },
+  { id: "u2", name: "light", rarity: "epic", role: "offense" },
+  { id: "u3", name: "stinger", rarity: null, role: "offense" },   // 稀有度认不出
+  { id: "u4", name: "corn", rarity: "rare", role: "offense" },
+  { id: "u5", name: "basic", rarity: "rare", role: "offense" },
+  { id: "u6", name: "pea", rarity: "rare", role: "offense" },
+];
+check("稀有度读不出来（-1）**不换** —— 『任何卡都比它强』是最危险的误换",
+  enforceRarityMonotonic(orderPicks(unreadable21, [2, 3, 4, 5, 0, 1]), { primary: 3 }).forced === false);
+const onlyGuard21 = [
+  { id: "g1", name: "rose", rarity: "rare", role: "heal" },       // 主槽里唯一的保命卡
+  { id: "g2", name: "stinger", rarity: "rare", role: "offense" },
+  { id: "g3", name: "light", rarity: "rare", role: "offense" },
+  { id: "g4", name: "claw", rarity: "mythic", role: "offense" },  // 副槽里更强
+  { id: "g5", name: "dahlia", rarity: "epic", role: "offense" },
+];
+const guardKept = enforceRarityMonotonic(orderPicks(onlyGuard21, [0, 1, 2, 3, 4]), { primary: 3 });
+check("主槽里**最后一张保命卡**不会被换走（副槽不回血，这条不能破）",
+  guardKept.plan.slice(0, 3).some((p) => p.role === "heal" || p.role === "defense"),
+  JSON.stringify(guardKept.plan.slice(0, 3).map((p) => `${p.name}/${p.role}`)));
+check("副槽里没有更强的卡 → 什么都不做",
+  enforceRarityMonotonic(ranked12.slice(0, 6), { primary: 6 }).forced === false);
+
+console.log("\n[22] minHeal：要的是 N 张**不同的**保命卡");
+// 老写法 `for (i < minHeal) { if (!used.has(guardPick.id)) push(guardPick) }`：
+// 第一次 push 之后 used 里就有它了，第二次恒被跳过 → minHeal=2 实际只放 1 张。
+// 而 minHeal 是唯一的硬约束，这条静默失效了很久。
+const bag22 = [
+  { id: "h1", name: "rose", rarity: "common" },      // 治疗
+  { id: "h2", name: "yucca", rarity: "rare" },       // 治疗（更强）
+  { id: "h3", name: "cactus", rarity: "rare" },      // 防御
+  { id: "o1", name: "stinger", rarity: "epic" },
+  { id: "o2", name: "light", rarity: "epic" },
+  { id: "o3", name: "claw", rarity: "mythic" },
+];
+const r22 = chooseLoadout(bag22, [], { slots: 5, minHeal: 2 });
+const guards22 = r22.plan.filter((p) => p.role === "heal" || p.role === "defense");
+check("minHeal=2 → 计划里至少 2 张保命卡（老代码只有 1 张）",
+  guards22.length >= 2, JSON.stringify(r22.plan.map((p) => `${p.name}/${p.role}`)));
+check("保命卡取的是**不同的**两张（不是同一张占两格）",
+  new Set(guards22.map((p) => p.id)).size >= 2, JSON.stringify(guards22.map((p) => p.id)));
+check("保命卡优先取稀有度高的（yucca/rare 在 rose/common 之前）",
+  guards22.some((p) => p.name === "yucca"), JSON.stringify(guards22.map((p) => `${p.name}(${p.rarity})`)));
+const r22b = chooseLoadout(bag22, [], { slots: 5, minHeal: 1 });
+check("minHeal=1 → 只占 1 张保命卡，其余给最强的",
+  r22b.plan.filter((p) => p.role === "heal" || p.role === "defense").length >= 1
+  && r22b.plan.some((p) => p.name === "claw"), JSON.stringify(r22b.plan.map((p) => `${p.name}/${p.role}`)));
+const r22c = chooseLoadout([{ id: "o1", name: "stinger", rarity: "epic" }], [], { slots: 5, minHeal: 2 });
+check("背包里压根没有保命卡 → 不硬凑（有几张上几张，不崩）",
+  r22c.plan.length === 1 && r22c.plan[0].name === "stinger", JSON.stringify(r22c.plan.map((p) => p.name)));
+
+// ---------------------------------------------------------------------------
+console.log("\n[23] 副槽不参战：别为『副槽保命卡』降级");
+//
+// 线上真出现过：`slot6 bee(epic) → 叶子(rare)，理由=补保命卡`。slot6 是**副槽**，
+// 副槽不参战、回血不生效 —— 为了一张副槽保命卡把史诗降成稀有是**净损失**。
+// 而 `roleFix` 的优先级高于"稀有度提升"，所以这类降级会被一路放行。
+const epicOff = ["stinger", "light", "claw", "dahlia", "pea", "corn"];
+const cur23 = [
+  { name: "stinger", rarity: "epic" }, { name: "light", rarity: "epic" }, { name: "claw", rarity: "epic" },
+  { name: "dahlia", rarity: "epic" }, { name: "pea", rarity: "epic" }, { name: "corn", rarity: "epic" },
+  { name: "bee", rarity: "epic" }, { name: "salt", rarity: "epic" }, { name: "peanut", rarity: "epic" },
+  { name: "wing", rarity: "epic" }, { name: "bone", rarity: "epic" }, { name: "sand", rarity: "epic" },
+];
+// 主槽 6 格原样不动（同 name 同阶 → 不算改动），副槽全部想换成 rare（其中一张是 heal）
+const mk23 = (name, rarity, i) => ({ id: `q${i}`, name, rarity, rank: rarityRank(rarity), role: roleOf(name) });
+const plan23 = [
+  ...epicOff.map((n, i) => mk23(n, "epic", i)),
+  mk23("leaf", "rare", 6),        // 副槽首格：rare 的**回血**卡（线上那张 叶子）
+  mk23("basic", "rare", 7), mk23("peanut", "rare", 8), mk23(" faster", "rare", 9),
+  mk23("magnet", "rare", 10), mk23("salt", "rare", 11),
+];
+const a23 = assignSlots(plan23, cur23, { primary: 6 });
+check("副槽：不为『补保命卡』把 epic 降成 rare（线上是 bee(epic)→叶子(rare)）",
+  !a23.changes.some((c) => c.slot >= 6 && /补保命卡/.test(c.reason)),
+  JSON.stringify(a23.changes.map((c) => `${c.slot}:${c.reason}`)));
+check("副槽：主槽那 6 张同名同阶卡原样不动", a23.changes.length === 0, JSON.stringify(a23.changes.map((c) => `${c.slot}:${c.reason}`)));
+// 对照组：同样的"epic → rare 回血卡"，发生在**主槽**就必须放行（副槽不回血是硬约束）
+const plan23b = [mk23("leaf", "rare", 0), ...epicOff.slice(1).map((n, i) => mk23(n, "epic", i + 1)),
+  mk23("basic", "rare", 6), mk23("peanut", "rare", 7), mk23(" faster", "rare", 8),
+  mk23("magnet", "rare", 9), mk23("salt", "rare", 10), mk23("wing", "rare", 11)];
+const a23b = assignSlots(plan23b, cur23, { primary: 6 });
+check("主槽：保命卡优先于稀有度 —— 这一条**仍然**要放行（对照组）",
+  a23b.changes.some((c) => c.slot === 0 && /补保命卡/.test(c.reason)),
+  JSON.stringify(a23b.changes.map((c) => `${c.slot}:${c.reason}`)));
+check("primary 不生效时（>= 槽位数 = 不分主副）保持老行为",
+  assignSlots(plan23, cur23, { primary: 12 }).changes.some((c) => /补保命卡/.test(c.reason)),
+  JSON.stringify(assignSlots(plan23, cur23, { primary: 12 }).changes.map((c) => `${c.slot}:${c.reason}`)));
+
+// --------------------------------------------------------------------------------
+console.log("\n[24] 槽位表：像素现算优先（别再信注册表那个写死的数）");
+// 为什么单列这一段（2026-09-24 真事故）：注册表 `loadout.slots=12 / primary=6`、
+// `ui.loadoutSlots` 只有 12 个坐标、而且**下排整体右移了一格**（从 0.4403 起，真值
+// 下排左起在 0.4103）。真机卡组是 **14 格（上排 7 + 下排 7）**，于是 `slotN=12` 把
+// 主槽第 7 格当成副槽、`primary=6` 让那一格永远不参与"谁进主槽"的比较。
+// 表现：那一格被 identifyPetals 认不出 → planToPicks 的安全闸**永久跳过**它 →
+// 「主槽一号位装的还是黄色石头」，而日志上只写"槽位识别 6/12"（分母还是错的）。
+{
+  const { registry, resolveGame } = await import("../../ego-game-registry/scripts/registry.mjs");
+  const reg = await registry();
+  const { def } = resolveGame(reg, "florr.io");
+  const coords = def?.ui?.loadoutSlots || [];
+  check("注册表 loadoutSlots 补到了 14 格（上排 7 + 下排 7）", coords.length === 14, `实际 ${coords.length}`);
+  check("注册表 slots === loadoutSlots 长度", (def?.loadout?.slots ?? coords.length) === coords.length,
+    `slots=${def?.loadout?.slots} coords=${coords.length}`);
+  const prim = def?.loadout?.primary ?? 0;
+  check("注册表 primary === 上排格数（14 = 7 × 2）", coords.length === prim * 2 && prim === 7,
+    `primary=${prim} coords=${coords.length}`);
+  // ⚠️ 下排左起是不是真的对齐了：以前 0.4403 那一格其实是下排第 2 格，
+  //    真值下排左起 ≈ 0.4103（像素探测 1910 宽下 = 784px）。这条就是专门防它复发的。
+  const lower = coords.slice(prim);
+  check("下排左起对齐真值（≈0.4103，不是 0.4403）", Math.abs(lower[0][0] - 0.4103) < 0.006,
+    `实际 ${lower[0][0]}`);
+  const dPitch = lower[1][0] - lower[0][0];
+  check("下排 pitch 自洽（≈0.0296，不是上排的 0.0416）", Math.abs(dPitch - 0.0296) < 0.006, `实际 ${dPitch}`);
+  // ⚠️⚠️ 上排那串同样栽过：2026-09-24 的 0.4162…0.6661 其实是"第 2~8 格"（整排右移一格，
+  //    第 8 个 1272px 还是屏外幻影），等价于 registry[i] = 真值[i+1]。后果：上排最左那张
+  //    **黄框石头**根本不在任何采样框里 → petal-census 的 equipped 少一张、resolveLoadoutSlots
+  //    的拖拽落点错一格。2026-09-25 已按 1px 实测（716/795.75…）改回真值，下面四条是防复发。
+  const upper = coords.slice(0, prim);
+  const upX0 = upper[0][0] * 1910;
+  check("上排首格落回真机 716px（不是被右移一格后的 795.5）", Math.abs(upX0 - 716) < 6,
+    `实际 ${(upper[0][0]).toFixed(4)}（×1910 = ${upX0.toFixed(1)}px）`);
+  const uPitch = upper[1][0] - upper[0][0];
+  check("上排 pitch 自洽（≈0.0416，不是下排的 0.0296）", Math.abs(uPitch - 0.0416) < 0.006, `实际 ${uPitch}`);
+  check("上排 7 格全部在屏内（没有 1272px 那个幻影格）",
+    upper.every((c) => c[0] * 1910 < 1200) && upper.length === prim,
+    `末格 ${(upper[prim - 1][0] * 1910).toFixed(1)}px`);
+  check("上排 y 对齐真机（≈723.8px，不是 723.0）", Math.abs(upper[0][1] * 842 - 723.8) < 5,
+    `实际 ${(upper[0][1] * 842).toFixed(1)}px`);
+}
+
+console.log("\n[25] HUD 认名回填：把认不出名字的槽位救回来");
+// 2026-09-24 的直接修复：换装侧 `identifyPetals` 认不出某格 → 安全闸**永久跳过**，
+// 可 HUD 侧（petalnames 投票表）对同一格早就 stable 读出来了。
+{
+  const { fillFromHudNames, CN2EN } = await import("./loadout.mjs");
+  const { canonName } = await import("./petalnames.mjs");
+  const cur = [
+    { empty: false, name: null, rarity: "common", role: "offense" },   // 0 号：模型认不出
+    { empty: false, name: "sand", rarity: "common", role: "offense" }, // 1 号：模型认出来了
+    { empty: false, name: null, rarity: null, role: "offense" },       // 2 号：HUD 也没认出
+    { empty: false, name: null, rarity: "common", role: "offense" },   // 3 号：HUD 认出「大米」→ rice
+  ];
+  const hud = [
+    { row: 0, i: 0, name: "豌豆", rarity: "common", stable: true },
+    { row: 0, i: 3, name: "大米", rarity: "common", stable: true },   // 「大米」= rice
+    { row: 0, i: 1, name: "沙子", rarity: "common", stable: false },
+  ];
+  const r = await fillFromHudNames(cur, hud, { primaryCount: 7, slots: 14 });
+  check("认不出的格子被 HUD 名字补上", cur[0].name === "peas", `实际 ${cur[0].name}`);
+  check("补进去的是**英文**（与背包候选同一个命名空间，否则会每轮抖着换）",
+    cur[0].name === "peas" && cur[0].role === roleOf("peas"), JSON.stringify(cur[0]));
+  check("模型已经认出来的格子不被覆盖", cur[1].name === "sand", `实际 ${cur[1].name}`);
+  check("HUD 也没认出的格子保持 null（不硬塞）", cur[2].name === null, `实际 ${cur[2].name}`);
+  check("记账带得回来（filled / names）", r.filled === 2 && r.names.includes("peas") && r.names.includes("rice"),
+    JSON.stringify(r));
+
+  // 没有像素现算（slots=0）时**绝不回填** —— 注册表坐标量旧了，填错一格比不填危险。
+  const cur2 = [{ empty: false, name: null, rarity: null, role: "offense" }];
+  const r2 = await fillFromHudNames(cur2, hud, { primaryCount: 0, slots: 0 });
+  check("没走像素现算 → 一律不回填（防止错位一格）", r2.filled === 0 && cur2[0].name === null);
+
+  // 中文反查表必须能覆盖 petalnames 的规范名，否则那一格永远填不回来。
+  const missing = ["豌豆", "玫瑰", "刺", "米", "石头", "玉米", "花粉", "蜜蜂", "仙人掌", "丝兰",
+    "海星", "大丽花", "更快", "磁铁", "蛛网", "沙", "叶子", "基本", "轻"];
+  const noEn = missing.filter((cn) => !CN2EN[cn]);
+  check("CN2EN 覆盖了 florr 常见花瓣的规范名", noEn.length === 0, `缺：${noEn.join("、")}`);
+  check("canonName 能把别名折回规范名（大米→米、尖刺→刺、岩石→石头）",
+    canonName("大米") === "米" && canonName("尖刺") === "刺" && canonName("岩石") === "石头");
+}
+
+// ---------------------------------------------------------------- hover 读卡
+//
+// 「认不出这一格」的第三层补救：把鼠标移到那格上，让**游戏自己把详情浮层弹出来**，
+// 再让模型读浮层。这条路的全部价值在**负样本不幻觉**（真机实测：画面里没浮层时模型
+// 老实给 null），所以下面把"没有浮层 / 有浮层 / VLM 崩"三种回应都钉住：
+// 模型只要开始编名字，这条链路就比"认不出来"更危险（认不出会被安全跳过）。
+console.log("[18] hover 读卡：弹出详情再读，读不到就是 null（不许编）");
+{
+  const vp = { w: 1910, h: 842 };
+  const w1 = hoverWindow(955, 724, vp);
+  check("窗口框在鼠标上方两侧（浮层在卡槽上边）",
+    w1 && w1[0] < 955 && w1[2] > 955 && w1[3] < 724 && w1[3] > 724 - 60, JSON.stringify(w1));
+  check("窗口够大（浮层位置每次都不同，必须给足区域）",
+    w1 && w1[2] - w1[0] >= 500 && w1[3] - w1[1] >= 400, JSON.stringify(w1));
+  check("贴左边界会被夹住而不是出界", hoverWindow(10, 724, vp)[0] === 0);
+  check("贴右边界会被夹住", hoverWindow(vp.w - 1, 724, vp)[2] === vp.w);
+  check("卡槽离屏幕顶太近、窗口放不下 → null（调用方跳过，不猜）", hoverWindow(955, 5, vp) === null,
+    JSON.stringify(hoverWindow(955, 5, vp)));
+  check("没有边界（视口取不到）→ null", hoverWindow(955, 724, null) === null);
+
+  check("中文规范名能折成英文名（玫瑰→rose）", await hoverNameToEn("玫瑰") === "rose");
+  check("模型直接回英文也认（Rose→rose）", await hoverNameToEn("Rose") === "rose");
+  check("别名也折（尖刺→stinger）", await hoverNameToEn("尖刺") === "stinger");
+  check("归不出英文的中文名 → null（宁可不填，不能塞个决策层不认识的词）",
+    await hoverNameToEn("玻璃") === null, String(await hoverNameToEn("玻璃")));
+  check("空值 → null", await hoverNameToEn(null) === null && await hoverNameToEn("  ") === null);
+
+  // 纯读取器：不碰鼠标，只负责"裁窗口 → 问模型 → 归一名字"。
+  const hv = (payload) => ({ call: async () => JSON.stringify(payload), extractJson: (t) => t });
+  let rr = await readHoverTooltip(hv({ name: null, rarity: null, damage: null }), { model: "x" }, tiny, [0, 0, 4, 4]);
+  check("**没有浮层 → name 必须是 null（不许猜）**", rr.name === null && rr.nameEn === null, JSON.stringify(rr));
+  check("没有浮层会写明原因（副槽不弹浮层就走这条）", rr.why === "模型没读到浮层（负样本应如此）", String(rr.why));
+  rr = await readHoverTooltip(hv({ name: "玫瑰", rarity: "史诗", damage: 2700 }), { model: "x" }, tiny, [0, 0, 4, 4]);
+  check("有浮层 → 名字/英文/稀有度/数值都在", rr.name === "玫瑰" && rr.nameEn === "rose" && rr.rarity === "史诗" && rr.damage === 2700, JSON.stringify(rr));
+  rr = await readHoverTooltip(hv({ name: "none" }), { model: "x" }, tiny, [0, 0, 4, 4]);
+  check("模型回 none 也当没读到（不是空卡，是没浮层）", rr.name === null && rr.why !== null, JSON.stringify(rr));
+  const boom2 = { call: async () => { throw new Error("gateway 500"); }, extractJson: (t) => t };
+  rr = await readHoverTooltip(boom2, { model: "x" }, tiny, [0, 0, 4, 4]);
+  check("VLM 崩 → 记 why 而不是抛异常", rr.name === null && /失败/.test(rr.why || ""), JSON.stringify(rr));
+  check("没有 VLM → null", (await readHoverTooltip(null, { model: "x" }, tiny, [0, 0, 4, 4])).name === null);
+
+  // 驱动层：真会动鼠标，所以把 page/core 全做成假的，只盯三件事 ——
+  // ① 图像素坐标有没有正确换算成 CSS 坐标（DPR 在 1×/2× 之间漂，换算错了浮层根本不会出现）；
+  // ② 取景窗口有没有按**当帧**的倍率缩放（拿上一帧的倍率会整体错位）；
+  // ③ 一次失败不能把后面的格子全带崩（每格都该有自己的结论）。
+  const imgOf = (w, h) => ({ width: w, height: h, bpp: 3, colorType: 2, data: Buffer.alloc(w * h * 3) });
+  const shotPath = "/tmp/test-hover-shot.png";
+  await fs.writeFile(shotPath, encodePng(imgOf(1910, 842)));
+  // 假 core 返回**指定尺寸**的假截图 —— 否则"当帧倍率缩放"这条测不出来（永远量到 1×）。
+  const mkCore = async (vpSize, shotSize) => {
+    const p = `/tmp/test-hover-shot-${shotSize[0]}x${shotSize[1]}.png`;
+    await fs.writeFile(p, encodePng(imgOf(shotSize[0], shotSize[1])));
+    return {
+      viewport: async () => ({ w: vpSize[0], h: vpSize[1] }),
+      shot: async () => ({ screenshot: p }),
+    };
+  };
+  const mkPage = () => { const mv = []; return { mouse: { move: async (x, y) => { mv.push([x, y]); } }, __moves: mv }; };
+
+  // ① 1× 截图 / 1× 视口：鼠标坐标与图像素坐标一致。
+  let pg = mkPage(), cr = await mkCore([1910, 842], [1910, 842]);
+  let res = await hoverReadSlots(pg, cr, hv({ name: "玫瑰" }), { model: "x" }, imgOf(1910, 842), [[955, 724]], [0], {});
+  check("1× 时鼠标坐标 = 图像素坐标", JSON.stringify(pg.__moves[0]) === JSON.stringify([955, 724]), JSON.stringify(pg.__moves));
+  check("1× 时取景窗口不缩放", JSON.stringify(res.get(0).win) === JSON.stringify(hoverWindow(955, 724, vp)), JSON.stringify(res.get(0).win));
+
+  // ① 2× 截图 / 1× 视口：坐标必须除以 2，否则鼠标跑到画面外，浮层压根不出现。
+  pg = mkPage();
+  res = await hoverReadSlots(pg, cr, hv({ name: "玫瑰" }), { model: "x" }, imgOf(3820, 1684), [[955, 724]], [0], {});
+  check("2× 截图 → 鼠标坐标减半（真机 DPR 会漂，换算错了 hover 静默失效）",
+    JSON.stringify(pg.__moves[0]) === JSON.stringify([477.5, 362]), JSON.stringify(pg.__moves));
+
+  // ② 同一帧截图是 2×（比视口大一倍）时，窗口必须乘回去再裁。
+  pg = mkPage(); cr = await mkCore([1910, 842], [3820, 1684]);
+  res = await hoverReadSlots(pg, cr, hv({ name: "玫瑰" }), { model: "x" }, imgOf(1910, 842), [[955, 724]], [0], {});
+  const expectWin = hoverWindow(955, 724, vp);
+  check("当帧是 2× → 取景窗口按当帧倍率缩放",
+    JSON.stringify(res.get(0).win) === JSON.stringify(expectWin.map((v) => Math.round(v * 2))),
+    JSON.stringify([res.get(0).win, expectWin]));
+  check("取景窗口不会超出发图", res.get(0).win.every((v, k) => v >= 0 && v <= [3820, 1684, 3820, 1684][k]));
+
+  // ③ 多格：一半成功一半没浮层，且 VLM 崩的那格也要单独记一条（不能连带把后面的格子跳过）。
+  pg = mkPage();
+  let n = 0;
+  const mult = { call: async () => JSON.stringify([{ name: "玫瑰", rarity: "史诗" }, { name: null }, { name: "刺", rarity: "rare" }][n++]), extractJson: (t) => t };
+  res = await hoverReadSlots(pg, cr, mult, { model: "x" }, imgOf(1910, 842),
+    [[955, 724], [1034, 724], [784, 795]], [0, 1, 2], {});
+  check("每格都有结论（不因某格失败就提前收工）", res.size === 3, String(res.size));
+  check("读出名的那一格带英文名", res.get(0).nameEn === "rose" && res.get(2).nameEn === "stinger", JSON.stringify([res.get(0), res.get(2)]));
+  check("没浮层的那格是 null", res.get(1).name === null && res.get(1).why !== null, JSON.stringify(res.get(1)));
+  const seqBoom = { call: async () => { throw new Error("gateway 500"); }, extractJson: (t) => t };
+  res = await hoverReadSlots(mkPage(), await mkCore([1910, 842], [1910, 842]), seqBoom, { model: "x" },
+    imgOf(1910, 842), [[955, 724], [1034, 724]], [0, 1], {});
+  check("VLM 全崩也不抛异常，且两格都记了 why", res.size === 2 && res.get(0).why && res.get(1).why);
+  // 取不到视口 → 直接不折腾鼠标（比"用错倍率把鼠标丢到奇怪的地方"安全）。
+  res = await hoverReadSlots(mkPage(), { viewport: async () => { throw new Error("no vp"); }, shot: async () => ({ screenshot: shotPath }) },
+    hv({ name: "玫瑰" }), { model: "x" }, { ...tiny, width: 1910, height: 842 }, [[955, 724]], [0], {});
+  check("取不到视口 → 空结果、不动鼠标", res.size === 0);
+  check("idx 为空 → 空结果",
+    (await hoverReadSlots(mkPage(), await mkCore([1910, 842], [1910, 842]), hv({ name: "玫瑰" }), { model: "x" }, tiny, [], [0, 1], {})).size === 0);
+}
 
 console.log(`\n${fail === 0 ? "全部通过" : "有失败"}：${pass} passed, ${fail} failed`);
 process.exit(fail === 0 ? 0 : 1);

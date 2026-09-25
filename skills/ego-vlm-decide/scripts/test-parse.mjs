@@ -1,5 +1,5 @@
 const { parseAction, extractJson } = await import(
-  "/Users/claw/.workbuddy/skills/ego-vlm-decide/scripts/decide.mjs"
+  (process.env.HOME || "") + "/.workbuddy/skills/ego-vlm-decide/scripts/decide.mjs"
 );
 
 let pass = 0;
@@ -96,6 +96,52 @@ try {
   const a = parseAction('{"screen":"ingame","hold":99999,"danger":0.9,"threat":"瓢虫群","note":""}');
   ok("危险时 hold 仍被夹到 3000", a.hold === 3000, String(a.hold));
 } catch (e) { ok("危险时 hold 仍被夹到 3000", false, String(e.message)); }
+
+// 13) 界面语言 `lang`（2026-09-23 事故后新增）
+//     背景：florr 的界面语言存在 localStorage.florrio_lang，被外部改成 pt_BR 后整副卡组成葡语名，
+//     而 loadout.mjs::ROLE_WORDS 只认中文+英文 → 所有卡退化成 offense → minHeal 被静默架空。
+//     所以给模型一个"要改语言"的出口，但**只收规范值**，认不出的写法一律 null（宁可不改）。
+const langCases = [
+  ['{"screen":"ingame","aim":[0.5,0.5],"hold":0,"lang":"zh_CN"}', "zh_CN", "规范值"],
+  ['{"screen":"ingame","aim":[0.5,0.5],"hold":0,"lang":"zh-CN"}', "zh_CN", "小模型写 zh-CN"],
+  ['{"screen":"ingame","aim":[0.5,0.5],"hold":0,"lang":"zh"}', "zh_CN", "小模型只写 zh"],
+  ['{"screen":"ingame","aim":[0.5,0.5],"hold":0,"lang":"中文"}', "zh_CN", "小模型写中文"],
+  ['{"screen":"ingame","aim":[0.5,0.5],"hold":0,"lang":"english"}', "en", "小模型写 english"],
+  ['{"screen":"ingame","aim":[0.5,0.5],"hold":0,"lang":"en-US"}', "en", "en-US"],
+  ['{"screen":"ingame","aim":[0.5,0.5],"hold":0,"lang":"de_DE"}', null, "不认识的语种必须丢"],
+  ['{"screen":"ingame","aim":[0.5,0.5],"hold":0,"lang":"null"}', null, "字符串 null 要当没填"],
+  ['{"screen":"ingame","aim":[0.5,0.5],"hold":0,"lang":null}', null, "显式 null"],
+  ['{"screen":"ingame","aim":[0.5,0.5],"hold":0}', null, "缺字段（老格式/兼容）"],
+];
+for (const [raw, want, why] of langCases) {
+  try {
+    const a = parseAction(raw);
+    ok(`lang ${why} → ${want === null ? "null" : want}`, a.lang === want, `得到 ${JSON.stringify(a.lang)}`);
+  } catch (e) { ok(`lang ${why}`, false, String(e.message)); }
+}
+
+// 14) 拾取目标 `pickup`（2026-09-23 玩家要求"拾取卡牌优先"后新增）
+//     本作是**走上去自动拾取**，所以 pickup 只是一个"这一步在捡什么"的**声明**，
+//     目前不改行为。于是它必须像坐标类字段一样：越界要夹、垃圾要丢、缺字段要 null，
+//     绝不能因为一个手抖的坐标把角色指挥到危险的方向上。
+const pickupCases = [
+  ['{"screen":"ingame","aim":[0.3,0.4],"hold":0,"pickup":[0.31,0.42]}', [0.31, 0.42], "正常坐标"],
+  ['{"screen":"ingame","aim":[0.3,0.4],"hold":0,"pickup":[1.9,-0.5]}', [1, 0], "越界要夹到 0..1"],
+  ['{"screen":"ingame","aim":[0.3,0.4],"hold":0,"pickup":null}', null, "显式 null（此刻不捡）"],
+  ['{"screen":"ingame","aim":[0.3,0.4],"hold":0}', null, "缺字段（老格式/兼容）"],
+  ['{"screen":"ingame","aim":[0.3,0.4],"hold":0,"pickup":"0.3,0.4"}', null, "字符串 → 丢"],
+  ['{"screen":"ingame","aim":[0.3,0.4],"hold":0,"pickup":[0.3]}', null, "只有一个数 → 丢"],
+  ['{"screen":"ingame","aim":[0.3,0.4],"hold":0,"pickup":{}}', null, "对象 → 丢"],
+  ['{"screen":"ingame","aim":[0.3,0.4],"hold":0,"pickup":["a","b"]}', [0, 0], "非数字 → 夹成 0（不崩）"],
+];
+for (const [raw, want, why] of pickupCases) {
+  try {
+    const a = parseAction(raw);
+    const got = a.pickup;
+    const same = want === null ? got === null : Array.isArray(got) && got[0] === want[0] && got[1] === want[1];
+    ok(`pickup ${why}`, same, `得到 ${JSON.stringify(got)}`);
+  } catch (e) { ok(`pickup ${why}`, false, String(e.message)); }
+}
 
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

@@ -11,7 +11,7 @@ CORE="$SKILLS_ROOT/ego-browser-core"
 CLI="${HOME}/.local/bin/ego-browser"
 RUNS="${HOME}/.workbuddy/ego-game-runs"
 NODE="$(command -v node || true)"
-[ -z "$NODE" ] && NODE=/Users/claw/.workbuddy/binaries/node/versions/22.22.2-3/bin/node
+[ -z "$NODE" ] && NODE=$HOME/.workbuddy/binaries/node/versions/22.22.2-3/bin/node
 
 GAME=""
 STEPS=100000
@@ -28,14 +28,37 @@ RELOAD_BACKOFF=""
 RELOAD_BACKOFF_MAX=""
 RELOAD_WAIT_TICK=""
 # 加载期"边等边看"（判据见 daemon.mjs 的 hudBarFrac）：空/0 = 用代码里的默认
-# （花瓣栏阈值 0.04 / 覆盖封顶 8 次 / 真加载页轮询 3000ms）
-HUD_BAR_MIN=""
+# （花瓣栏阈值 / 覆盖封顶 8 次 / 真加载页轮询 3000ms）
+#
+# 🔴 **这个数只能有一个主人：`daemon.mjs`**（2026-09-24 第三次踩到同一个坑）。
+#    历史上它同时写在**三处**：`autopilot.sh` 的 `export HUD_BAR_MIN=0.03`、这一行的
+#    `${HUD_BAR_MIN:-0.03}`、以及 `daemon.mjs` 的代码默认。**谁在后面谁赢**，而 shell 侧
+#    一直盖着代码默认 —— 于是那天"删掉 autopilot 那行 export"**完全没有任何效果**：
+#    代码默认已经是实测的 0.011 了，线上事件里照样打 `min:0.03`
+#    （实锤：`daemon-1790258536651.jsonl` 的 `petal_names_skipped`）。
+#    教训：**同一个数写在几处，改的时候必然只改一处**；所以这里只留"继承"，不留数字。
+#    ⚠️ 也别写成 `HUD_BAR_MIN=""`：那是**无条件赋值**，会把 `export HUD_BAR_MIN=…` 进来的
+#       值整个洗掉（同一个坑更早踩过一次，见下面那段历史注释）。`:-` 后面留空才是
+#       "没设就为空 → 走代码默认；设了就用你设的"。
+#    临时覆盖仍然有效：`export HUD_BAR_MIN=0.02`（第 196 行会透传）。
+#
+# 📌 历史注释（保留，仍有参考价值）：下面 `${HUD_BAR_MIN:-0}` 的 fallback 只有在这行为空时
+#    才起作用 —— 而它原本被写成 `HUD_BAR_MIN=""`，等于把 `autopilot.sh` 里 `export` 进来的值
+#    **整个洗掉**（和 PETAL_STATS 同一个坑，2026-09-24 踩到：export 写了、日志里仍是 0.04）。
+#
+# 🔴 当前实测（2026-09-24，卡组栏**再次下移**之后；取样窗已随之改成 y0.80-1.00）：
+#      局内且有卡组 0.0143~0.0393（中位 0.0254）/ 标题页 0.0000 / 卡组被遮/压暗 ≤0.0084
+#    → 谷底 0.0084~0.0143，阈值取 **0.011**（写在 daemon.mjs，不在这）。旧值 0.03 会把
+#    0.0143~0.03 这一整段真·局内帧判成"不在局内"，认名在局内**每一帧**都被跳过。
+HUD_BAR_MIN="${HUD_BAR_MIN:-}"
 LOADING_OVERRIDE_CAP=""
 LOADING_POLL_MS=""
 TALENTS="on"
 TALENT_EVERY=""
 LOADOUT="off"
 LOADOUT_EVERY=""
+PETAL_STATS="off"
+REFLECT="on"
 AFK="on"
 HUD="on"
 HUD_MS=""
@@ -64,6 +87,8 @@ while [ $# -gt 0 ]; do
     --talent-busy-cap) TALENT_BUSY_CAP="$2"; shift 2 ;;
     --loadout) LOADOUT="$2"; shift 2 ;;
     --loadout-every) LOADOUT_EVERY="$2"; shift 2 ;;
+    --petal-stats) PETAL_STATS="$2"; shift 2 ;;
+    --reflect) REFLECT="$2"; shift 2 ;;
     --afk) AFK="$2"; shift 2 ;;
     --hud) HUD="$2"; shift 2 ;;
     --hud-ms) HUD_MS="$2"; shift 2 ;;
@@ -75,7 +100,7 @@ while [ $# -gt 0 ]; do
       echo "                  [--reload-wait-tick MS]"
       echo "                  [--talents on|off] [--talent-every MS] [--talent-idle MS]"
       echo "                  [--talent-busy MS] [--talent-busy-cap N]"
-      echo "                  [--loadout on|off] [--loadout-every MS] [--force]"
+      echo "                  [--loadout on|off] [--loadout-every MS] [--petal-stats on|off] [--reflect on|off] [--force]"
       echo "                  [--afk on|off] [--hud on|off] [--hud-ms MS]"
       echo ""
       echo "  --afk on       自动解除游戏的挂机检测（AFK Check：把圆球沿灰色通道拖到圆环）。"
@@ -88,6 +113,12 @@ while [ $# -gt 0 ]; do
       echo "  --loadout on   允许自动换装（选哪几张花瓣上场）。默认 off："
       echo "                 换装会改掉你自己的搭配，而且拖错不可回滚，所以要显式开。"
       echo "                 **合成永远归你** —— 消耗材料赌成功率不是自动化该拍板的。"
+      echo "  --petal-stats on  只读地扫一遍背包里每朵花瓣的战斗数值（伤害/生命等），落盘到 petals.json，"
+      echo "                 供配装按\"真实强度\"排序。默认 off：只点击不拖拽、不动卡组，但会多一轮"
+      echo "                 开背包 + 每朵一次点击 + 一次 VLM 读数，先确认详情面板位置再长期开。"
+      echo "  --reflect on|off  反思循环：每次死亡让模型写一条可复用经验，存 lessons.jsonl 并注入后续决策"
+      echo "                 （\"让大模型积累经验\"）。默认 on：只读、不改游戏、低频（死亡时 + 节流 + 本轮预算）。"
+      echo "                 关闭用 --reflect off。"
       exit 0 ;;
     *) GAME="$1"; shift ;;
   esac
@@ -185,9 +216,20 @@ console.log(JSON.stringify(await runDaemon({
   talentBusyCap: ${TALENT_BUSY_CAP:-3},
   loadout: $([ "$LOADOUT" = "on" ] && echo true || echo false),
   loadoutEveryMs: ${LOADOUT_EVERY:-240000},
+  petalStats: $([ "$PETAL_STATS" = "on" ] && echo true || echo false),
+  petalStatsEveryMs: 600000,
+  reflect: $([ "$REFLECT" = "off" ] && echo false || echo true),
   afk: $([ "$AFK" = "off" ] && echo false || echo true),
   hud: $([ "$HUD" = "off" ] && echo false || echo true),
   hudEveryMs: ${HUD_MS:-4000},
+  // ---- 旁路任务队列（认名/区域命名与决策并行，见 sidetasks.mjs）----
+  // 0/缺省 = 用 daemon.mjs 的默认（并发 2 / 单任务 90s / 整批 45s）。
+  // ⚠️ sideLimit 的默认值**不是**"越大越好"：模型池里有视觉能力的目前只有一个
+  //    qwen2.5vl:3b（maxConcurrency=2），并发开过头只会让多余的请求在 router 里排队、
+  //    超过 queueTimeoutMs 被当成"没有可用模型"打回来。想调大先给 auto-model 加模型。
+  sideLimit: ${SIDE_LIMIT:-0},
+  sideBudgetMs: ${SIDE_BUDGET_MS:-0},
+  sideTotalMs: ${SIDE_TOTAL_MS:-0},
   stopFile: $(q "$RUNS/STOP"),
   logFile: $(q "$LOG"),
 }), null, 2));

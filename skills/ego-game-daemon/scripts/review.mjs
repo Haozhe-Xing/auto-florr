@@ -176,9 +176,12 @@ export async function reviewPanelOpen(vlm, provider, img, box, { pixelOpen = nul
  * 颜色判据（chroma）覆盖不到全部节点，模型路径给的节点事先更是没有任何状态判断。
  * 所以"颜色量不出来 / 模型路径给出的节点"这两处，花一次调用问模型，非常划算。
  *
- * 给模型的判据（要写清楚，否则小模型会乱答）：
- *   已投资 = 圆饼是**灰/橄榄色**，而且左下角有**红色数字等级徽章**；
- *   未投资 = 圆饼是**鲜绿或明黄**，没有数字徽章（只有中间一个白色图标）。
+ * 给模型的判据（要写清楚，否则小模型会乱答）—— 2026-09-21 三档定论，别照老印象改回去：
+ *   **中性灰**（[108,108,108]，一点彩度都没有）= **锁定**（前置天赋/等级没到）→ 按了**什么都不发生**；
+ *   **暗彩色**（暗绿 / 暗蓝紫 / 暗橄榄…，有颜色但发暗）= **已解锁、还没投资** → **这才是可以按的**；
+ *   **亮彩色**（鲜绿 / 明黄…，颜色很亮很饱和）= **已经投资过** → **按下去只会撤销**。
+ *   一句话：**"有颜色"才说明已解锁，但"太亮"说明已经买过了**；最该按的是介于两者之间的"暗彩色"。
+ *   ⚠️ **不要拿"角上有没有数字"当判据**：实测三种节点的角上**都**挂着红字数字徽章，它不区分状态。
  *
  * @param pixelInvested 像素结论 true/false，或 null（chroma 量不出来）
  * @returns {{invested:boolean|null, source:string, overruled:boolean, pixel:any, model:any}}
@@ -189,12 +192,69 @@ export async function reviewNodeInvested(vlm, provider, img, t, { pixelInvested 
   const half = Math.round((t.w || size) * 0.5) + 12;
   const box = [t.cx - half, t.cy - half, t.cx + half, t.cy + half];
   const prompt = "这是一个游戏天赋树上单个节点的截图（已放大）。只输出 JSON，不要解释："
-    + '{"invested": true|false} —— 判据：圆饼是**灰/橄榄色**、并且角上有**红色数字等级徽章**的 = true（已经点过了）；'
-    + "圆饼是**鲜绿或明黄**、没有数字徽章（只有中间一个白色小图标）的 = false（还没点过）。看不清就输出 null。";
+    + '{"invested": true|false} —— 判据以**圆饼的颜色是"灰 / 暗 / 亮"哪一档**为准（这套三档判据在两张真面板的全部候选上整帧量过）：'
+    + "**中性灰**（纯灰、一点颜色都没有，实测填充就是 [108,108,108]）= **锁定**，按了不会有事发生，算**未投资**；"
+    + "**暗彩色**（有颜色但发暗：暗绿 / 暗蓝紫 / 暗橄榄 / 暗青 / 暗棕）= **已解锁但还没投资**，这是**最该按的**，算**未投资**；"
+    + "**亮彩色**（颜色很亮很饱和：鲜绿 / 明黄…）= **已经投资过**，按下去只会把天赋**撤销**，算**已投资**。"
+    + "⚠️ **别只看「角上有没有数字徽章」**：实测三种节点的角上**都**挂着红字数字，它不区分状态；唯一可靠的区别是圆饼**灰 / 暗 / 亮**。"
+    + "看不出是哪一档就输出 null。";
   const o = await askCrop(vlm, provider, img, box, prompt, { scale });
   const model = o && typeof o.invested === "boolean" ? o.invested : null;
   const r = reconcile(pixelInvested, model);
   return { invested: r.value, source: r.source, overruled: r.overruled, pixel: pixelInvested, model };
+}
+
+/**
+ * 纯函数：把模型给的"选第几个"序号落回候选数组。
+ *
+ * 抽出来是为了能脱离 VLM 单测（见 test-review.mjs）。口径：
+ *   · 序号必须是 **1..N 的整数**（给模型看的是 1 基，比 0 基自然，模型更少数错）；
+ *   · 越界 / 非整数 / 没给 → 返回 {pick:null}，调用方必须**退回纯代码排序**，不能猜。
+ *
+ * @returns {{pick:object|null, index:number|null, why:string|null}}
+ */
+export function pickFromChoice(cands, o) {
+  const n = Array.isArray(cands) ? cands.length : 0;
+  const idx = Number.isInteger(o?.pick) ? o.pick : null;
+  if (idx == null) return { pick: null, index: null, why: "模型没给出序号（答不出/没看清）" };
+  if (idx < 1 || idx > n) return { pick: null, index: null, why: `模型给的序号 ${idx} 越界（候选只有 ${n} 个）` };
+  return { pick: cands[idx - 1], index: idx - 1, why: null };
+}
+
+/**
+ * 让模型在**已经过滤好的候选节点**里挑"下一步最该投资的"（build-aware 决策）。
+ *
+ * 玩家 2026-09-21 明确要求把"点哪个天赋节点"这个决策交给模型（默认实现是纯代码取的
+ * "最上最左"）。但**边界必须清楚**，否则会把已经踩过的坑再踩一遍：
+ *   · 候选集 `cands` 已经由纯代码过滤好（只含"未投资 + 本轮没试过"的安全节点），
+ *     模型**只能在安全集里挑** —— 选错也只是"挑了个次优的未投资节点"，不会撤销已有天赋；
+ *   · 模型答不出 / 给越界序号 → 返回 pick:null，调用方**退回纯代码排序**（fresh[0]），
+ *     绝不因为模型没答就让这一步空转；
+ *   · "已投资绝不按"这条硬规则**始终由调用方在按压前的最后一道闸把关**，不依赖模型。
+ *
+ * 输入用**整帧**（不裁剪）：要看到节点之间的相对位置/图标才谈得上"build 判断"。
+ * 候选按"画面相对位置"描述给模型 —— 它认位置比认绝对坐标稳（与 ego-ui-locate 同思路）。
+ *
+ * @param cands [{cx,cy,...}...]  像素定位好的候选节点
+ * @param opts.goal 培养目标描述（来自策略层：模式名 + 说明），越具体越好
+ * @returns {{pick:object|null, index:number|null, raw:any, source:string, why:string|null}}
+ */
+export async function chooseTalentNode(vlm, provider, img, cands, { goal = "", scale = 1, extra = "" } = {}) {
+  const base = { pick: null, index: null, raw: null, source: "none", why: null };
+  if (!vlm?.call || !provider || !img?.width || !cands?.length) return { ...base, why: "缺输入（VLM/图像/候选）" };
+  // 候选位置用**相对百分比**描述：模型对"左上 / 中下"这种定性位置远比绝对像素稳。
+  const lines = cands.map((c, i) =>
+    `候选${i + 1}: 位于画面 (${Math.round((c.cx / img.width) * 100)}%, ${Math.round((c.cy / img.height) * 100)}%)`);
+  const prompt = "这是一张 florr.io **天赋树整屏**截图（已放大）。"
+    + "玩家当前的培养目标是：" + (goal || "均衡发展（攻防并重，先补核心）") + "。\n"
+    + "下面是**已经确认还没投资过**的候选节点，你只能从这些里挑一个：\n" + lines.join("\n") + "\n"
+    + "只输出 JSON，不要解释：" + '{"pick": <序号>} —— '
+    + "挑一个**最符合上述培养目标**、现在最该投资的节点。"
+    + "（这些候选的位置**已经由像素判据确认过还没投资**，你只管按培养目标挑，不必再自己判断投没投资过。）"
+    + "只有当你根本看不清这些位置、或画面不是天赋树时，才输出 {\"pick\": null}，**不要随便挑一个**。" + extra;
+  const o = await askCrop(vlm, provider, img, [0, 0, img.width, img.height], prompt, { scale });
+  const r = pickFromChoice(cands, o);
+  return { pick: r.pick, index: r.index, raw: o, source: "model", why: r.why };
 }
 
 /**

@@ -8,7 +8,7 @@
 
 import { readFileSync, existsSync } from "node:fs";
 import { decodePng } from "../../ego-browser-core/scripts/pixels.mjs";
-import { voteReadings, reconcile, reviewTally, askCrop, readNumberByCrop, reviewPanelOpen, reviewNodeInvested, readWithVotes, reviewScreenKind, SCREEN_KINDS } from "./review.mjs";
+import { voteReadings, reconcile, reviewTally, askCrop, readNumberByCrop, reviewPanelOpen, reviewNodeInvested, readWithVotes, reviewScreenKind, SCREEN_KINDS, pickFromChoice, chooseTalentNode } from "./review.mjs";
 
 let pass = 0, fail = 0;
 function check(name, cond, extra = "") {
@@ -145,8 +145,25 @@ console.log("\n[5] reviewNodeInvested：天赋那格点过没有（按错=撤销
   const vInv = mkVlm(['{"invested": true}']);
   const r1 = await reviewNodeInvested(vInv, { model: "m" }, { width: 200, height: 200, bpp: 3, data: Buffer.alloc(200 * 200 * 3, 150) }, node, { pixelInvested: null });
   check("像素量不出、模型说已投资 → invested=true（这一格绝不能按）", r1.invested === true && r1.source === "model");
-  check("提示词给了模型可判的**视觉判据**（灰/橄榄色 + 红色数字徽章 vs 鲜绿/明黄）",
-    /徽章/.test(vInv.st.prompts[0]) && /鲜绿|明黄/.test(vInv.st.prompts[0]));
+  // 2026-09-21 四次修订（**三档**最终版，依据"整帧逐候选"量的 chroma + **帧对差分**实测）：
+  //   · **中性灰 [108,108,108]，chroma 恒为 0** = **锁定**（按了什么都不发生，944 次实测）；
+  //   · **暗彩色**（暗绿 [116,143,108]=35 / 暗蓝紫 [96,96,137]=41 / 暗橄榄 [147,142,104]=43 …）
+  //     = **已解锁、还没投资 = 最该按的那一档**（实测带 35~52）；
+  //   · **亮彩色**（亮绿 [142,233,112]=121）= **已投资**，按下去只会撤销（实测带 ≥121）。
+  // 决定性证据：`1789869373693-talent-open` → `1789869377145-talent-after`，节点 (417,566)
+  // 由 [142,233,112](121) 变 [116,143,108](35)，同事件点数 15→18→20 **上涨** ⇒ 发亮 = 已投资。
+  // ⚠️ 前三版都错：先是"鲜艳=未投资"（样本被面板红底(113)/花朵图形(142) 污染）；
+  //    再改成两档"灰=未投资可点"，又把**锁定**当成了**未投资** → 只按灰节点、一点没花出去。
+  //    而 reviewNodeInvested 的 `reconcile` 是**模型可推翻像素**（preferModel），
+  //    所以提示词写偏 = 模型把像素的正确结论也带偏。
+  // ⚠️ 也不要以"有没有数字徽章"为准：面板里**每个节点都挂着红字数字**，它不区分状态。
+  // ⚠️ 只断言"提到中性灰"不够（两档版也这么说）——必须同时钉住「暗彩色 = 最该按」这一档。
+  check("提示词里的方向是**三档**：中性灰=锁定 / 暗彩色=最该按 / 亮彩色=已投资别按（写偏就会推翻像素结论）",
+    /中性灰/.test(vInv.st.prompts[0]) && /锁定/.test(vInv.st.prompts[0])
+    && /暗彩色/.test(vInv.st.prompts[0]) && /最该按/.test(vInv.st.prompts[0])
+    && /亮彩色/.test(vInv.st.prompts[0]) && /已经投资过/.test(vInv.st.prompts[0]));
+  check("明确警告**别只看角上有没有数字**（实测三种节点的角上都挂着数字）",
+    /别只看/.test(vInv.st.prompts[0]) && /数字/.test(vInv.st.prompts[0]));
   const r2 = await reviewNodeInvested(mkVlm(['{"invested": false}']), { model: "m" }, { width: 200, height: 200, bpp: 3, data: Buffer.alloc(200 * 200 * 3, 150) }, node, { pixelInvested: null });
   check("模型说还没投资 → false（可以按）", r2.invested === false);
   const r3 = await reviewNodeInvested(mkVlm([new Error("boom")]), { model: "m" }, { width: 200, height: 200, bpp: 3, data: Buffer.alloc(200 * 200 * 3, 150) }, node, { pixelInvested: null });
@@ -179,7 +196,8 @@ console.log("\n[7] 接线自检：这层到底接进天赋/装备了没有");
 
   check("talents.mjs 引入了复核层", /from "\.\/review\.mjs"/.test(tsrc));
   check("开局点数读数**多读投票**（votes，默认 2）", /votes: T\.pointsVotes \?\? 2/.test(tsrc));
-  check("按压前：像素量不出状态时问模型（reviewNodeInvested）", /beforeFill\.vivid == null && out\.modelReviews < revBudget/.test(tsrc));
+  check("按压前：像素量不出状态时问模型（reviewNodeInvested）—— 判据是 state==null（三档里的「不作判断」）",
+    /beforeFill\.state == null && out\.modelReviews < revBudget/.test(tsrc));
   check("按压后：像素见证说不准时问模型（pix == null → 复核）", /if \(pix == null && out\.modelReviews < \(T\.maxReviews \?\? 4\)\)/.test(tsrc));
   check("复核有**预算封顶**（不能变成每步都问）", /T\.maxReviews \?\? 4/.test(tsrc));
   check("复核的账会进 reason（复核 N 次 / 推翻像素 M 次）",
@@ -251,6 +269,53 @@ console.log("\n[9] 接线自检：自愈链上留证据了没有（并且没有�
     && !/=\s*await diagnoseFrame/.test(dsrc));
   check("页面冻结（page_hung）时**故意不诊断** —— 那时模型也调不通，只会白等一个超时",
     !/diagnoseFrame\("page_hung"/.test(dsrc));
+}
+
+console.log("\n[?] chooseTalentNode / pickFromChoice：让模型挑「下一个该投资的天赋节点」");
+{
+  // 纯函数：序号 → 候选。1 基；越界/非整数/没给 → null（调用方必须退回纯代码排序，不能猜）。
+  const cands = [{ cx: 10, cy: 20, id: "a" }, { cx: 30, cy: 40, id: "b" }, { cx: 50, cy: 60, id: "c" }];
+  const g1 = pickFromChoice(cands, { pick: 2 });
+  check("序号 2 → 第 2 个候选（1 基，不是 0 基）", g1.pick === cands[1] && g1.index === 1);
+  check("序号 1 → 第 1 个候选", pickFromChoice(cands, { pick: 1 }).pick === cands[0]);
+  check("越界序号（0 / 4）→ null，不猜", pickFromChoice(cands, { pick: 0 }).pick === null && pickFromChoice(cands, { pick: 4 }).pick === null);
+  check("非整数序号（\"2\"/2.5）→ null", pickFromChoice(cands, { pick: "2" }).pick === null && pickFromChoice(cands, { pick: 2.5 }).pick === null);
+  check("没给序号（null / 空对象）→ null 并给出原因", pickFromChoice(cands, { pick: null }).pick === null && !!pickFromChoice(cands, {}).why);
+  check("候选为空 → 一律 null", pickFromChoice([], { pick: 1 }).pick === null);
+
+  const fimg = { width: 400, height: 400, bpp: 3, data: Buffer.alloc(400 * 400 * 3, 150) };
+  const provider = { model: "m" };
+  const nodes = [{ cx: 100, cy: 100 }, { cx: 200, cy: 200 }, { cx: 300, cy: 300 }];
+
+  // 正常：模型给有效序号 → 选中对应候选、source=model
+  const rA = await chooseTalentNode(mkVlm(['{"pick": 3}']), provider, fimg, nodes, { goal: "保守求生" });
+  check("模型挑第 3 个 → 命中第 3 个候选", rA.pick === nodes[2] && rA.index === 2 && rA.source === "model");
+
+  // 失败软着陆：模型答不出 / 超时 / 越界 → 一律 pick:null（调用方退回纯代码排序）
+  const rB = await chooseTalentNode(mkVlm(['{"pick": null}']), provider, fimg, nodes, {});
+  check("模型答不出 → pick:null（调用方退回 fresh[0]，绝不空转）", rB.pick === null && !!rB.why);
+  const rC = await chooseTalentNode(mkVlm([new Error("timeout")]), provider, fimg, nodes, {});
+  check("模型超时（抛异常）→ pick:null，不冒泡", rC.pick === null);
+  const rD = await chooseTalentNode(mkVlm(['{"pick": 9}']), provider, fimg, nodes, {});
+  check("模型给越界序号 → pick:null", rD.pick === null && !!rD.why);
+
+  // 输入不全 → 直接 null（不浪费一次调用）
+  const vNone = mkVlm(['{"pick": 1}']);
+  check("没有 VLM → 返回 null 且**不调用**模型", (await chooseTalentNode(null, provider, fimg, nodes, {})).pick === null && vNone.st.calls === 0);
+  check("候选为空 → 返回 null", (await chooseTalentNode(mkVlm(['{"pick": 1}']), provider, fimg, [], {})).pick === null);
+
+  // 培养目标要进 prompt（build-aware 的前提）
+  const vGoal = mkVlm(['{"pick": 1}']);
+  await chooseTalentNode(vGoal, provider, fimg, nodes, { goal: "正常刷怪，优先输出核心" });
+  check("培养目标写进了 prompt", /正常刷怪，优先输出核心/.test(vGoal.st.prompts[0] || ""));
+  check("prompt 里列出了每个候选的相对位置（供模型按位置对应）", /候选1/.test(vGoal.st.prompts[0] || "") && /%/.test(vGoal.st.prompts[0] || ""));
+
+  // 源码契约：talents.mjs 里"选哪个节点"必须走 chooseTalentNode，且失败退回 fresh[0]
+  const tsrc2 = readFileSync(new URL("./talents.mjs", import.meta.url), "utf8");
+  check("talents.mjs 调用了 chooseTalentNode（决策交给模型）", /chooseTalentNode\(/.test(tsrc2));
+  check("模型没选出时退回 fresh[0]（fail-soft，不空转）", /if\s*\(cp\.pick\)[\s\S]{0,120}?t\s*=\s*cp\.pick[\s\S]{0,400}?out\.modelPickFails\s*\+=\s*1/.test(tsrc2));
+  check("挑节点有**预算封顶**（不能退化成每步都问）", /pickBudget/.test(tsrc2) && /out\.modelPicks\s*<\s*pickBudget/.test(tsrc2));
+  check("模型只在**已过滤的安全候选**里挑（fresh.slice，不是全量节点）", /fresh\.slice\(\s*0\s*,\s*8\s*\)/.test(tsrc2));
 }
 
 console.log(`\n${fail === 0 ? "全部通过" : "有失败"}：${pass} passed, ${fail} failed`);

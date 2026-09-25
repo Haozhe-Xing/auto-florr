@@ -62,6 +62,14 @@ LABELS = {
     "click_ui": "点界面",
     "click_skipped": "跳过点击",
     "click_ineffective": "点了没用",
+    "zone_enter": "进入区域",
+    "zone_named": "区域命名",
+    "petal_stats": "读花瓣数值",
+    "petal_stats_fail": "读花瓣数值失败",
+    # 反思循环（让大模型积累经验）：模型自己写下的经验
+    "lesson": "新经验",
+    "lesson_none": "没反思出经验",
+    "lesson_fail": "反思失败",
 }
 # 这些算"不好的事"，面板上标红
 BAD = {"death", "restart", "vlm_fail", "step_error", "talents_fail",
@@ -141,6 +149,9 @@ def detail_of(e):
     if ev == "decision":
         act = e.get("type") or e.get("action") or ""
         return f"{act}" if act else ""
+    if ev == "lesson":
+        # 反思循环：模型自己写下的经验，直接显示原文（这是"积累经验"最该被看见的东西）
+        return f"〔{e.get('tag') or 'other'}〕{e.get('text') or ''}"[:120]
     return ""
 
 
@@ -165,6 +176,136 @@ def normalize_slots(slots):
             s["unknown"] = True
         out.append(s)
     return out
+
+
+def health_check(ev, decisions, rnd):
+    """扫一遍本轮事件，把"代码 bug 正在静默拖累效率"的模式挑出来报警。
+
+    设计目的（2026-09-21）：连续踩过"天赋点花不出去 / 强卡掉进副槽 / 卡菜单一整轮"——
+    都是代码错误、但面板上不显眼、要等好几天才被发现。这里把能离线从事件流里反推的
+    异常聚成 alerts，面板顶部直接红/黄条提示，几分钟就能发现。
+    阈值都带"数据量够才报警"的护栏，避免刚起步误报。
+    """
+    alerts = []
+    n_dec = len(decisions)
+    if n_dec < 10:
+        return alerts
+
+    # ── 天赋 ──
+    # ⚠️ 不能只看"推迟了几次"就报警：**每一轮都会推迟**（刚复活 / 有危险时本来就该推迟，
+    #    实测每轮 5~14 次属正常），按老口径会每轮都误报。真正该报的是"该花却花不出去"：
+    #      ① 推迟理由扎堆在 **"才活 0 秒"** —— 生命计时被反复清零（2026-09-21 确诊过的那种）；
+    #      ② 推迟很多次、却一次都没成功（allocated==0）。
+    talents_ev = [e for e in ev if e.get("event") == "talents"]
+    deferred = [e for e in ev if e.get("event") == "talents_deferred"]
+    allocated = (rnd.get("talents") or 0)
+    zero_life = sum(1 for e in deferred if "才活 0 秒" in str(e.get("reason") or ""))
+    #      ③ 面板**开过**、却一点都没花出去，而且账上确实还有点 ——
+    #         2026-09-21 实测定位于另一种根因：**候选节点集是错的**（把面板中央的花朵图形、
+    #         以及一堆已投资节点当成"可点节点"），于是每次长按都 noop。
+    #         它和①②是不同病，必须单独报：否则会被"推迟次数"类规则盖住，看着像正常波动。
+    #         ⚠️ 2026-09-21 二次修正：这条**不能靠 `allocated` 判断**，也别断言"按过了" ——
+    #         ① `allocated` 会被读数塌陷误读抬高（实测一轮里 3 次记 `allocated:23`，
+    #            掩盖了"0 点花出去"，这条规则因此**漏报**）；
+    #         ② `attempted && opened` 不等于"真按了"（也可能候选全被闸掉）。
+    #         所以：**等级用三档计数判**（有可投节点 = bad，真没得点 = warn），
+    #         "按了却没反应"这件事交给下面的 ⑤ 用逐次按压的 noops 判。
+    tried = [e for e in talents_ev if e.get("attempted") and e.get("opened")]
+    pts = max([e.get("points") or 0 for e in talents_ev] or [0])
+    freshN = max([(e.get("nodesStates") or {}).get("fresh") or 0 for e in talents_ev] or [0])
+    noops = sum((e.get("noops") or 0) for e in talents_ev)
+    pressed = sum((e.get("pressed") or 0) for e in talents_ev)
+    if allocated == 0 and len(tried) >= 3 and pts > 0:
+        alerts.append({"level": "bad" if freshN > 0 else "warn", "text":
+            f"天赋面板开了 {len(tried)} 次，一点都没花出去（账上还有 {pts} 点；"
+            f"可投(暗彩) {freshN} 个、真按了 {pressed} 次）"
+            f"→ 可投>0 却花不出去 = 判据/目标错了；可投=0 = 那一刻树上真没得点"})
+    elif allocated == 0 and zero_life >= 5:
+        alerts.append({"level": "bad", "text":
+            f"天赋被“刚复活还脆”卡住（{zero_life} 次“才活 0 秒”推迟）→ 疑似生命计时被 loading / 菜单反复清零"})
+    elif allocated == 0 and len(deferred) >= 12:
+        alerts.append({"level": "bad", "text":
+            f"天赋点一次都没投出去（{len(deferred)} 次推迟、{len(talents_ev)} 次尝试，累计 {allocated} 点）"})
+    elif len(deferred) >= 25:
+        alerts.append({"level": "warn", "text": f"天赋被反复推迟 {len(deferred)} 次"})
+    #      ⑤（2026-09-21 新增，**三档判据专属 + 不看 allocated**）**有可投节点、真按了，却次次毫无反应**。
+    #         为什么"不看 allocated"：见 ③ 的注释 —— 它会被读数误读抬高，把"没花出去"从账面上抹掉。
+    #         `noops`（真按了但点数没动）是**逐次按压**的事实，不受读数影响。
+    #         判据：识别到可投(暗彩)节点 > 0，且空按 >= 3 次 → 按压目标/坐标/可投判据有真问题。
+    if freshN > 0 and noops >= 3:
+        alerts.append({"level": "bad", "text":
+            f"识别到 **{freshN} 个可投(暗彩)节点**，按了 {pressed} 次里 {noops} 次毫无反应"
+            f"→ 按压目标选错了（可投的那一档被跳过 / 坐标打在锁定节点或空白上）"})
+    elif noops >= 5 and freshN == 0 and pressed >= 5:
+        alerts.append({"level": "warn", "text":
+            f"天赋按了 {pressed} 次、{noops} 次毫无反应，且**没识别到任何可投节点**"
+            f"→ 要么这一刻树上真没得点，要么节点判据（chroma 三档）量不出可投的那一档"})
+    #      ⑥（2026-09-22 新增）**面板开对了、但点数读不出来** —— 这种轮次只能整轮放弃。
+    #         实测（daemon-1790008008）：连续 5 轮读到 null、面板白开 5 次、那 3 点一分没花；
+    #         而同一张帧、同一个函数离线复读 3 次**全都能读出 3** → 是**小模型偶发胡说**
+    #         （挂机走 router 的 `qwen2.5vl:3b`，而 `test-*-live` 用大模型，所以离线一直测不出来）
+    #         撞上"两次全票"的严格口径。开局读数现在加了"单读兜底"，所以这条**还在报**就说明
+    #         抖动比兜底能救的更频繁 → 该去查网关，或者进一步降低对读数这个量的依赖。
+    #         判据：`opened=true 但 points=null` 的轮数 ≥3 —— 这是"白开面板"的直接计数。
+    unread = [e for e in talents_ev if e.get("opened") and e.get("points") is None]
+    if len(unread) >= 3:
+        alerts.append({"level": "warn", "text":
+            f"天赋面板开了 {len(tried)} 次、其中 {len(unread)} 轮**点数读不出**（VLM 读数不稳）"
+            f"→ 这些轮次整轮放弃、点数没花出去（开局已加单读兜底；还频繁出现就查 VLM 网关）"})
+    #      ④ 点数读数误读（2026-09-21 新增）：实测出现过「开局 23 → 按一下读到 0」被记成
+    #         「分配 +23」+「天赋点已用完」，于是**这一轮剩下的点就没机会花了**。
+    #         新代码把这种（像素见证该格没变 + 一按掉 >2 点）判成误读、不计账并继续，
+    #         计数落在 e.misreads 上。误读本身不致命，但连着冒头说明读数不稳、天赋这步在空转。
+    misreads = sum((e.get("misreads") or 0) for e in talents_ev)
+    if misreads >= 2:
+        alerts.append({"level": "warn", "text":
+            f"天赋点数读数误读 {misreads} 次（已拦下、未记账）→ 点数读数不稳，天赋这一步可能在空转"})
+
+    # ── 配装 ──
+    loadout_ev = [e for e in ev if e.get("event") == "loadout"]
+    applied = (rnd.get("loadout") or 0)
+    if applied == 0 and len(loadout_ev) >= 2:
+        alerts.append({"level": "bad", "text":
+            f"换装一直没生效（{len(loadout_ev)} 次换装事件、累计换上 {applied} 张）"})
+    deck_changes = (rnd.get("deckChanges") or 0)
+    if n_dec >= 60 and deck_changes == 0:
+        alerts.append({"level": "warn", "text": "卡组长时间无变化（配装可能没生效或被静默跳过）"})
+
+    # ── 局内占比 ──
+    ingame = sum(1 for e in decisions if (e.get("screen") or "") == "ingame")
+    if n_dec >= 20:
+        ratio = ingame / n_dec
+        if ratio < 0.15:
+            alerts.append({"level": "bad", "text":
+                f"几乎没在局内（仅 {ratio * 100:.0f}% 决策在 ingame，疑似卡菜单/加载）"})
+
+    # ── 模型/异常 ──
+    vlm = (rnd.get("vlmFails") or 0)
+    if vlm >= 5:
+        alerts.append({"level": "warn", "text": f"模型调用失败 {vlm} 次（VLM 网关可能不稳）"})
+    step_err = (rnd.get("stepErrors") or 0)
+    if step_err >= 5:
+        alerts.append({"level": "warn", "text": f"单步异常 {step_err} 次（已兜住，但偏高）"})
+
+    # ── 界面语言漂移（2026-09-23 事故）──
+    # 为什么值得单独盯：语言被外部改成第三种语言时，卡组里的名字**全变**（玫瑰→Rosa），
+    # 而 `roleOf` 只认中文+英文 → 全部退化成 offense、`minHeal`（唯一硬约束）**静默架空** ——
+    # 日志里没有任何"错误"，只是死亡率悄悄涨 4.8 倍。这是典型的"没有报错的功能失效"，
+    # 所以只能靠"语言被改过"这个信号提前发现。
+    # `lang_false_positive` 刻意列进来但**不触发任何告警**：它是"模型说界面语言不对、代码一查
+    # 发现本来就是对"的留痕。3b 常态会误报，且一轮至多记一次（`langActed`），说明不了故障 ——
+    # 列出来只是为了排障时能一眼区分"真改过"（lang_applied）和"只是模型看错"（lang_false_positive）。
+    lang_ev = [e for e in ev if e.get("event") in (
+        "lang_request", "lang_applied", "lang_apply_failed", "lang_pinned", "lang_pin_failed",
+        "lang_false_positive")]
+    if any(e.get("event") in ("lang_apply_failed", "lang_pin_failed") for e in lang_ev):
+        alerts.append({"level": "bad", "text":
+            "界面语言改回失败（读到界面语言不对，但写设置没成功）"})
+    elif any(e.get("event") in ("lang_applied", "lang_pinned") for e in lang_ev):
+        alerts.append({"level": "warn", "text":
+            "界面语言被外部改过（已改回）：卡组名会跟着变，保命卡分类可能**静默**失效"})
+
+    return alerts
 
 
 def snapshot(game):
@@ -304,6 +445,26 @@ def snapshot(game):
             pass
 
     state["ok"] = True
+    state["alerts"] = health_check(ev, decisions, state.get("round", {}))
+
+    # ── 区域地图：去过哪些区域、各待了多久 ──
+    # 两个来源：zones.json（daemon 每轮落盘，跨轮累计，**最权威**）和本轮 zone_summary 事件
+    # （正在跑的一轮时 zones.json 还是上一轮，靠它覆盖成实时数据）。
+    zones = []
+    zp = os.path.join(RUNS, game, "zones.json")
+    if os.path.exists(zp):
+        try:
+            zones = json.load(open(zp)).get("zones") or []
+        except Exception:
+            pass
+    summ = next((e for e in reversed(ev) if e.get("event") == "zone_summary"), None)
+    if summ and summ.get("zones"):
+        zones = summ["zones"]
+    state["zones"] = zones
+    state["zoneCalls"] = summ.get("calls") if summ else None
+    # 当前所在区域：取最近一次成功命名
+    nz = next((e for e in reversed(ev) if e.get("event") == "zone_named" and e.get("name")), None)
+    state["zoneCurrent"] = nz.get("name") if nz else None
     return state
 
 
@@ -345,6 +506,11 @@ HTML = r"""<!DOCTYPE html>
   @media (max-width: 900px) { .grid { grid-template-columns: 1fr; } }
   .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; }
   .card h2 { font-size: 12px; color: var(--dim); font-weight: 600; margin: 0 0 12px; letter-spacing: .04em; }
+  .ztb { width: 100%; border-collapse: collapse; font-size: 13px; font-variant-numeric: tabular-nums; }
+  .ztb th, .ztb td { text-align: left; padding: 5px 8px; border-bottom: 1px solid var(--line); }
+  .ztb th { color: var(--dim); font-weight: 600; font-size: 11px; letter-spacing: .03em; }
+  .ztb td.here { color: var(--accent); }
+  .ztb .cap { color: var(--dim); font-size: 11px; margin-top: 8px; }
   .stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
   .stat { background: var(--bg); border: 1px solid var(--line); border-radius: 9px; padding: 9px 11px; }
   .stat .k { font-size: 11px; color: var(--dim); }
@@ -366,6 +532,20 @@ HTML = r"""<!DOCTYPE html>
   .note { background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 9px 11px;
           font-size: 12.5px; margin-top: 12px; }
   .foot { margin-top: 14px; font-size: 11px; color: var(--dim); }
+
+  /* ── 自检告警条：health_check 扫出来的"代码 bug 静默拖累效率"模式 ── */
+  .alerts { display: flex; flex-direction: column; gap: 8px; margin-bottom: 16px; }
+  .alerts:empty { display: none; }   /* 没告警就不占地方 */
+  .alert { display: flex; gap: 9px; align-items: flex-start; border-radius: 9px; padding: 10px 13px;
+           font-size: 13px; line-height: 1.5; border: 1px solid; }
+  .alert .ico { flex: none; width: 16px; text-align: center; font-weight: 700; }
+  .alert.bad  { color: var(--bad);  background: color-mix(in srgb, var(--bad) 12%, var(--card));
+                border-color: color-mix(in srgb, var(--bad) 45%, var(--line)); }
+  .alert.warn { color: var(--warn); background: color-mix(in srgb, var(--warn) 12%, var(--card));
+                border-color: color-mix(in srgb, var(--warn) 45%, var(--line)); }
+  .alert .txt b { font-weight: 650; }
+  .embedded .alerts { margin-bottom: 10px; }
+  .embedded .alert { font-size: 12px; padding: 8px 10px; }
   .spark { width: 100%; height: 44px; display: block; }
 
   /* ── 花瓣卡组：照着游戏里那两排的位置画 ──
@@ -411,6 +591,8 @@ HTML = r"""<!DOCTYPE html>
   <h1><span class="dot" id="dot"></span><span id="title">挂机实时面板</span></h1>
   <div class="sub" id="sub">加载中…</div>
 
+  <div class="alerts" id="alerts"></div>
+
   <div class="grid">
     <div>
       <div class="card" style="margin-bottom:14px">
@@ -421,6 +603,10 @@ HTML = r"""<!DOCTYPE html>
       <div class="card">
         <h2>最近在干什么</h2>
         <div class="note" id="note"></div>
+      </div>
+      <div class="card">
+        <h2>区域地图 <span class="deckmeta" id="zoneMeta"></span></h2>
+        <div id="zones"></div>
       </div>
     </div>
 
@@ -528,8 +714,36 @@ function deckCard(deck, stale) {
   meta.textContent = bits.length ? "（" + bits.join(" · ") + "）" : "";
 }
 
+function zoneCard(zones, cur, calls) {
+  const el = $("zones"), meta = $("zoneMeta");
+  const esc = (t) => String(t).replace(/&/g, "&amp;").replace(/</g, "&lt;");
+  if (!zones || !zones.length) {
+    el.innerHTML = '<div class="empty" style="padding:12px 0">还没去过区域（开局几分钟、模型认出区域名后才出现）</div>';
+    meta.textContent = "";
+    return;
+  }
+  const rows = zones.slice(0, 12).map((z) => {
+    const here = z.name === cur ? ' class="here"' : "";
+    return `<tr><td${here}>${esc(z.name)}</td><td>${fmtMs(z.ms)}</td>` +
+      `<td>${z.levelUps || 0}</td><td>${z.deaths || 0}</td><td>${z.visits || 0}</td></tr>`;
+  }).join("");
+  const callMsg = (calls == null) ? "" : `　· 为认区域问模型 ${calls} 次`;
+  el.innerHTML =
+    `<table class="ztb"><thead><tr><th>区域</th><th>停留</th><th>↑级</th><th>死亡</th><th>趟</th></tr></thead>` +
+    `<tbody>${rows}</tbody></table>` +
+    `<div class="cap">区域名由模型读小地图文字（像素只判变没变）${callMsg}</div>`;
+  meta.textContent = cur ? `当前：${cur}` : "";
+}
+
 function render(s) {
   const st = s.status || {};
+  // 自检告警条：health_check 从事件流里反推出来的"代码 bug 正静默拖累效率"模式
+  const al = s.alerts || [];
+  $("alerts").innerHTML = al.length
+    ? al.map(a => `<div class="alert ${a.level}"><span class="ico">${a.level === "bad" ? "✕" : "!"}</span>` +
+        `<span class="txt">${String(a.text).replace(/</g, "&lt;")}</span></div>`).join("")
+    : "";
+
   $("dot").className = "dot " + (st.code || "");
   $("title").textContent = s.game + " · " + (st.label || "");
   $("sub").textContent = st.detail ? st.detail : "";
@@ -549,6 +763,7 @@ function render(s) {
   }
 
   deckCard(s.deck, s.deckStale);
+  zoneCard(s.zones, s.zoneCurrent, s.zoneCalls);
 
   if (s.shot) {
     if (s.shot.mtime !== lastShotMtime) {           // mtime 没变就不换图，省得闪

@@ -11,7 +11,7 @@
 import { readFile } from "node:fs/promises";
 import { existsSync as fsa, readFileSync } from "node:fs";
 
-const S = "/Users/claw/.workbuddy/skills";
+const S = (process.env.HOME || "") + "/.workbuddy/skills";
 const REG = `${S}/ego-game-registry`;
 const { STEP_TYPES } = await import(`${S}/ego-browser-core/scripts/core.mjs`);
 const core = await import(`${S}/ego-browser-core/scripts/core.mjs`);
@@ -229,10 +229,18 @@ console.log("\n== 端到端：入口在「主线程挂死」下能自愈（假 p
 {
   const core = await import(`${S}/ego-browser-core/scripts/core.mjs`);
 
-  /** 假 page：`hangTimes` 表示前几次点游客后主线程挂住（evaluate 永不 settle）。 */
-  const makePage = (hangTimes) => {
-    const st = { alive: true, guest: 0, reloads: 0 };
-    globalThis.localStorage = { getItem: () => null, setItem: () => {}, removeItem: () => {} };
+  /**
+   * 假 page：`hangTimes` 表示前几次点游客后主线程挂住（evaluate 永不 settle）。
+   * `store` = localStorage 的**预置内容**。默认已含语言键的目标值，即"稳态" ——
+   * ensureStorage 是幂等的，稳态下整步跳过、**不产生额外重载**（这是"每轮都跑也免费"的依据）。
+   */
+  const makePage = (hangTimes, store = { florrio_lang: "zh_CN" }) => {
+    const st = { alive: true, guest: 0, reloads: 0, store: { ...store } };
+    globalThis.localStorage = {
+      getItem: (k) => (k in st.store ? st.store[k] : null),
+      setItem: (k, v) => { st.store[k] = String(v); },
+      removeItem: (k) => { delete st.store[k]; },
+    };
     const page = {
       info: async () => ({ w: 1910, h: 842 }),
       waitForTimeout: async () => {},
@@ -272,6 +280,31 @@ console.log("\n== 端到端：入口在「主线程挂死」下能自愈（假 p
     try { await core.runSteps(page, reg.games["florr.io"].entry); } catch (e) { threw = e; }
     ok(!!threw && threw.hung === true, "一直挂死 → retry 用尽后抛 PageHungError（err.hung=true）");
     ok(st.reloads === 2, "retry times=3 → 只重载 2 次（最后那次失败不再重载）", String(st.reloads));
+  }
+
+  // ---- 界面语言钉死（2026-09-23 事故）----
+  // 事故：florr 的界面语言存在 localStorage.florrio_lang，被外部改成 pt_BR 后整副卡组都成葡语名，
+  // 而 loadout.mjs::ROLE_WORDS 只认中文+英文 → 所有卡退化成「输出」→ minHeal（唯一硬约束）
+  // **静默**架空，死亡率 0.64→3.05 次/小时。entry 里那步 ensureStorage 就是代码侧的兜底。
+  {
+    const { page, st } = makePage(0);
+    const log = await core.runSteps(page, reg.games["florr.io"].entry);
+    ok(st.reloads === 0, "语言已是目标值 → 整步跳过、零重载（幂等 ⇒ 每轮跑一次也是免费的）",
+      `reloads=${st.reloads}`);
+    ok((log || []).some((l) => /ensureStorage 已是目标值/.test(l)), "日志里写明「已是目标值，跳过」");
+  }
+  {
+    const { page, st } = makePage(0, { florrio_lang: "pt_BR" });
+    const log = await core.runSteps(page, reg.games["florr.io"].entry);
+    ok(st.store.florrio_lang === "zh_CN", "语言被改成 pt_BR → 写回 zh_CN", JSON.stringify(st.store));
+    ok(st.reloads === 1, "改完**自动重载一次**让设置生效（florr 的设置只在重载后生效）", String(st.reloads));
+    ok((log || []).some((l) => /ensureStorage \+\[florrio_lang=zh_CN\]/.test(l)),
+      "写语言这件事进日志（排障时能一眼看见「这轮是它改的」）");
+  }
+  {
+    const { page, st } = makePage(0, {});
+    await core.runSteps(page, reg.games["florr.io"].entry);
+    ok(st.store.florrio_lang === "zh_CN", "语言键整个缺失（首次/被清空）→ 补上 zh_CN");
   }
 }
 

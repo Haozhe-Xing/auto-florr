@@ -21,7 +21,10 @@ const vlm = await import(`${SKILLS_ROOT}/ego-vlm-decide/scripts/decide.mjs`);
 const uiLoc = await import(`${SKILLS_ROOT}/ego-ui-locate/scripts/targets.mjs`);
 const afk = await import(`${SCRIPTS_DIR}/afk.mjs`);
 const mon = await import(`${SCRIPTS_DIR}/monitor.mjs`);
+// 专用文字识别（macOS Vision）：读卡名用。装不上也不影响跑 —— ocrAvailable() 为假就整条跳过。
+const ocr = await import(`${SCRIPTS_DIR}/ocr.mjs`);
 const { ReloadGate, loadingKickoffMs } = await import(`${SCRIPTS_DIR}/reload-gate.mjs`);
+const { createSideQueue } = await import(`${SCRIPTS_DIR}/sidetasks.mjs`);
 
 const fs = await import("node:fs/promises");
 const os = await import("node:os");
@@ -71,6 +74,39 @@ export function normalizeGameStats(g) {
  *   · 跨三轮 502 帧实测分布：真·非局内帧（标题页 0.0000 / 连接中 / 黑屏）**最大 0.0259**，
  *     真·局内帧**最小 ~0.050** —— 0.030~0.050 是一段空谷，阈值落在谷底即可。
  *
+ * 🔴 **取样窗在 2026-09-24 被下移过（y 0.70-0.92 → 0.80-1.00），因为卡组栏又往下挪了**。
+ *    实锤过程：`petal_names` 在局内**每一帧都被跳过**，事件里 `hudFrac:0.0144 / min:0.03`
+ *    而且连着三次一模一样 —— 判据已经退化成常数了。把真帧逐行扫"黄框在哪"才看清：
+ *    黄框现在落在 y≈695..800（H=842，即 0.83H~0.95H），旧窗只盖到 0.92H 的上沿一点点，
+ *    于是 89 帧里只有 1 帧过得了 0.03 的闸。
+ *    下移后同一批真帧的分布（窗口 x0.34-0.68 / y0.80-1.00）：
+ *      局内且有卡组 **0.0143 ~ 0.0393**（中位 0.0254）；标题页 **0.0000**；
+ *      卡组被面板遮住 / 死亡页整页压暗（卡组还在但暗罩压低了黄）**≤ 0.0084**。
+ *    谷底 = 0.0084~0.0143 → 阈值当时取 **0.011**。原来是 0.04，
+ *    在新窗下 0.04 比**所有**真·局内帧都高 —— 那正是"局内也被判成不在局内"的根因。
+ *
+ * 🔴🔴 **2026-09-25 第二次失效，0.011 已作废 → 默认值改成 0.002。** 这是同一个坑的第三次。
+ *    实锤过程（跟上次一样是"先看事件里读数连着几次一模一样"）：
+ *      · 逐轮 `petal_names` 触发数 **13 → 12 → 8 → 3 → 1 → 0**，
+ *        `petal_names_skipped` 同期 **3 → 33**；
+ *      · 130 帧真帧按 `screen` 分组：ingame **0.0029~0.0079**（26 帧，全部低于 0.011）、
+ *        loading 0.0029 —— **一个局内帧都没过闸**；
+ *      · 交叉验证 `deckGeometry().probed`：ingame 里照样有 10 帧 `probed=false`，
+ *        且 hudFrac 在 probed 真/假两组之间**完全重叠** → 这个判据跟"卡组栏可见"无关了；
+ *      · 全屏扫暖色像素：黄框只剩屏幕左边缘和顶部，卡组栏窗内 22% 是史诗紫底色
+ *        (96,32,160)、主色是草地绿 —— **槽的边框颜色/样式在 florr 更新后变了**，
+ *        `c[0]>185 && c[1]>165 && c[2]<155` 这条判据在窗内几乎命中不到（0.29%）。
+ *    为什么改成 0.002 而不是重修颜色判据：① 重修需要知道 florr 现在的框色，而那只能靠
+ *      看图确认，我这边读图受限；② 这道闸现在的收益本来就可疑 —— `reload` 0 次、
+ *      `menu_misread` 1 次/118 步，认名的防糊帧另有 `petalnames` 的多帧投票兜底（糊帧
+ *      只是投票表里的一张少数派票，下一帧正常帧会赢者通吃纠正）；③ 而它的损害是确定的。
+ *    0.002 只挡"窗内连一点暖色都没有"的页（记忆里标题页 = 0.0000）。
+ *    ⚠️ 四条教训（累积）：① 阈值是跟着 UI 量出来的，UI 一动就得重量（别信常数）；
+ *    ② 判据退化成"读数连着几次一模一样"时，先怀疑取样窗**和颜色判据**，别急着调阈值；
+ *    ③ 阈值**别贴着数据下限量取**（0.011 就是照 0.0107 那几帧贴出来的，第二批帧一来就全崩）；
+ *    ④ 夹具文件名里的数字（`hudbar-ingame-min-0542`）是**旧窗**下的历史值，改窗后不再复现，
+ *       测试只认 `hudbar-`/`nobar-` 前缀，别拿名字里的数字当当前读数。
+ *
  * 它**只回答"要不要继续傻等"**，绝不替代模型决策：醒来后照旧由模型判 screen，模型说是
  * loading 下一轮还会进 loading 分支（所以不存在"用像素判据抢模型的方向盘"的风险）。
  *
@@ -82,8 +118,8 @@ export function hudBarFrac(im, opts = {}) {
   const H = im.height;
   const x0 = Math.round((opts.x0 ?? 0.34) * W);
   const x1 = Math.round((opts.x1 ?? 0.68) * W);
-  const y0 = Math.round((opts.y0 ?? 0.70) * H);
-  const y1 = Math.round((opts.y1 ?? 0.92) * H);
+  const y0 = Math.round((opts.y0 ?? 0.80) * H);
+  const y1 = Math.round((opts.y1 ?? 1.00) * H);
   if (x1 <= x0 || y1 <= y0) return 0;
   let n = 0;
   for (let y = y0; y < y1; y++) {
@@ -97,6 +133,50 @@ export function hudBarFrac(im, opts = {}) {
   return n / ((x1 - x0) * (y1 - y0));
 }
 
+/**
+ * 纯函数：判断"这一次从非对局切回对局"要不要**重置生命计时**（lifeStartAt）。
+ *
+ * 抽出来的原因（2026-09-21 实测根因）：florr.io 切区域会频繁 loading，而老逻辑只要
+ * 上一帧不是 ingame（loading/menu/dead 都算）就在下一帧 ingame 时把 lifeStartAt 归零。
+ * 于是"刚复活还脆、需活过 panelAfterRespawnMs 才敢开面板"的窗口永远走不完 →
+ * 天赋被无限期推迟（整轮 allocated:0，面板一直报"才活 0 秒"）。
+ *
+ * 判定：
+ *   · 必须真的切回了 ingame 且之前不在对局（screen==="ingame" && !inLife）；
+ *   · 且是**一条新命**才重置——genuineLifeEnd=true（真的死过一条命，dead 分支置位）
+ *     或 lifeStartAt 还没起算过（首条命）。
+ *   · 切区域的 loading、误判的 menu 这类**临时离开**→ 不重置，生命计时延续。
+ *
+ * 抽成纯函数是为了能脱离浏览器做单测（见 test-daemon.mjs）。
+ */
+export function isFreshLife({ screen, inLife, genuineLifeEnd, lifeStartAt }) {
+  return screen === "ingame" && !inLife && (genuineLifeEnd || !lifeStartAt);
+}
+
+/**
+ * 纯函数：这一帧是不是"面板/弹窗打开"（blocking）——
+ * 决定要不要走关面板分支，以及**下一步要不要跳过挂机解除**（`lastPanelLikely`）。
+ *
+ * 为什么必须把"挂机检测浮层"从 blocking 里摘出来（2026-09-21 修）：
+ * 那道闸的原始用途是"别把背包/合成面板的 UI 误判成挂机走廊"（见 handleAfk 注释）。
+ * 但**挂机检测浮层本身就是个弹窗** —— 模型在 note 里写「挂机检测弹窗」完全合理，
+ * 于是 `popup` 正则会命中 → lastPanelLikely=true → 下一步 `afk_skipped_panel` →
+ * **跳过解除 → 超时被踢下线**。这正是"提示词与代码耦合"的一个实例：
+ * 只要提示词开始让模型描述这层浮层，这条路就会被撞上。
+ * 所以：note 里一旦提到挂机检测，一律**不判 blocking**，交回 afk.mjs 处理。
+ * （缺一次关面板的代价是"面板多开一步"；误跳过挂机解除的代价是"被踢下线"，两者不对称。）
+ *
+ * @returns {{blocking:boolean, big:boolean}} big = 大面板（背包/合成/天赋/设置），用于选关闭兜底策略
+ */
+export function classifyPanel({ screen, note } = {}) {
+  const s = typeof screen === "string" ? screen : "";
+  const n = typeof note === "string" ? note : "";
+  if (/挂机检测|AFK[\s_-]*Check|拖动到终点|将圆球拖动/i.test(n)) return { blocking: false, big: false };
+  const big = /背包界面|背包打开|打开背包|合成界面|天赋(树)?界面|设置菜单|面板(打开|遮挡)|打开面板/.test(n);
+  const popup = /弹窗|公告|教程|引导/.test(n);
+  return { blocking: s === "panel" || big || popup, big };
+}
+
 export async function runDaemon(cfg) {
   const reg = await registry();
   const { key, def } = resolveGame(reg, cfg.game);
@@ -105,6 +185,13 @@ export async function runDaemon(cfg) {
   // （宁可少一层保险，也不要因为一条坏 URL 把整轮跑挂）。
   let gameOrigin = "";
   try { gameOrigin = new URL(def.url).origin; } catch { gameOrigin = ""; }
+  // 界面语言在游戏 localStorage 里的键名（2026-09-23 事故后新增）。
+  // 为什么这个键必须能被代码直接写：florr.io 的界面语言**不在浏览器里**，就存在这个键里。
+  // 它被外部改成 pt_BR 之后整副卡组都成了葡语名，而 `loadout.mjs::ROLE_WORDS` 只认中文+英文 →
+  // 所有卡退化成"输出"、`minHeal` 这条唯一硬约束被**静默架空**（不报错），死亡率 0.64→3.05/小时。
+  // 默认值是 florr 的实测键名；别的游戏在 def.storage.langKey 里写自己的（不写也不会出错）。
+  const langKey = def?.storage?.langKey || "florrio_lang";
+  const langWant = def?.storage?.langDefault || "zh_CN";
   // 视口一开始就钉死。见 core.pinViewport 的长注释：ego lite 的视口会随时间**减半塌缩**
   // （1910x842→955x421→478x211…），塌了以后 at() 的绝对坐标跟游戏热区对不上 ——
   // 起名页点「确定」点空、换装拖拽"没落地"。钉不住也继续跑，主循环每步还会再补一次。
@@ -161,13 +248,28 @@ export async function runDaemon(cfg) {
   // 阈值 0.04 是**量出来**的，不是拍的：跨三轮 502 帧汇总，非局内帧最大 0.0259、
   // 局内帧最小 ~0.050，0.030~0.050 是空谷，0.04 落在谷底。
   // 一律用 `Number(...) > 0` 而不是 `??`：daemon.sh 会把键透传过来，shell 侧缺省是 0。
-  const hudBarMin = Number(cfg.hudBarMin) > 0 ? Number(cfg.hudBarMin) : 0.04;
+  // 默认值 = 实测谷底（见 hudBarFrac 的长注释）：卡组可见 ≥0.0143 / 看不见或被压暗 ≤0.0084。
+  // 取 0.011 落在谷里。⚠️ 别再用 0.04 —— 那是旧窗（y0.70-0.92）时代的数，在新窗下它比
+  // **一切**真·局内帧都高，会把认名在局内整段跳过（2026-09-24 就这么白跑了一轮）。
+  const hudBarMin = Number(cfg.hudBarMin) > 0 ? Number(cfg.hudBarMin) : 0.002;
   // 连续覆盖多少次"模型判 loading 但画面明明是局内"之后放弃覆盖、退回原来的长等。
   // 防的是"模型死活坚持说 loading"时被打成热循环（每次覆盖都要多一次模型往返）。
   const loadingOverrideCap =
     Number(cfg.loadingOverrideCap) > 0 ? Number(cfg.loadingOverrideCap) : 8;
   // 真·加载页的轮询间隔：醒来只为看一眼花瓣栏在不在，在就立刻交回主循环。
   const loadingPollMs = Number(cfg.loadingPollMs) > 0 ? Number(cfg.loadingPollMs) : 3000;
+  //
+  // ---- 专用文字识别（OCR）的开关 ----
+  // ⚠️ 这里一律用 `??`（null/undefined = 没配 = 用默认），**不要**学上面那几个用
+  //     `Number(...) > 0 ? ... : ...`：这三个值的"零值"本身有含义 ——
+  //       · `ocrSingleConf: 0` = 不接受任何单票采信（不是"用默认 0.9"）；
+  //       · `ocrScales: []`   = 只跑原尺寸一档（不是"用默认四档"）；
+  //     用 `Number(...) > 0` 会把 0 和空数组一律吞成默认值，开关就永远关不掉。
+  //     默认值与 ocr.mjs 内部默认**必须一致**（改一处就要改两处，两边都写了注释）。
+  const ocrOn = cfg.hudOcr !== false && ocr.ocrAvailable();
+  const ocrScales = cfg.ocrScales && cfg.ocrScales.length ? cfg.ocrScales : [3, 4, 5, 6];
+  const ocrMinVotes = cfg.ocrMinVotes ?? 2;
+  const ocrSingleConf = cfg.ocrSingleConf ?? 0.9;
 
   // 提示词由 vlm.decide() 每步现拼（因为要带上随时在变的知识块），这里不再预先构建一份。
   const learned = await core.readJson(learnedPath, {});
@@ -235,6 +337,18 @@ export async function runDaemon(cfg) {
     }
   };
 
+  // ---- 反思循环：让**模型自己**把这一局的教训写成一条经验（玩家 2026-09-22「让大模型积累经验」）----
+  // 与"知识体系"的分工：引擎记"发生了什么"，模型写"为什么 / 下次怎么办"（见 reflection.mjs 文件头）。
+  // 只在**死亡**节点反思（代价最大、信息量最密、频率天然低），再叠节流 + 本轮预算 → 对步频几乎无影响。
+  // 默认开：它**只读**（只多一次模型调用 + 写一个本地文件），不改游戏里任何状态，风险低。
+  const reflect = await import("./reflection.mjs");
+  const reflectOn = cfg.reflect !== false;
+  const reflectMinGapMs = cfg.reflectMinGapMs ?? 120000;   // 两次反思至少隔 2 分钟
+  const reflectBudget = cfg.reflectBudget ?? 8;            // 每轮最多反思几次（daemon 进程 = 一轮）
+  let reflectSpent = 0;
+  let lastReflectAt = 0;
+  let lessonCount = 0;
+
   // ---- 策略状态机：把"经验"变成"现在该换打法了" ----
   // 只把结论告诉模型是没用的（实测它会照一种打法打到底），所以这里显式切模式，
   // 并把模式指令放到提示词**最末尾**（注意力最强的位置）。
@@ -252,6 +366,7 @@ export async function runDaemon(cfg) {
   // 所以必须显式 --loadout on 才做。开了之后也只做 chooseLoadout 判定为"确实更好"的改动，
   // 并且有 maxChanges 上限 —— 一轮最多动几张，避免一次把整套搭配洗掉。
   const loadoutMod = await import("./loadout.mjs");
+  const petalStatsMod = await import("./petalstats.mjs");
   const review = await import("./review.mjs");
   // 换装（卡组）检查间隔：600000(10 分钟) → 240000(4 分钟)。
   // 注意下面还有"只在刚复活时换"的门槛，所以查得勤不等于换得勤 —— 不会站着挨打。
@@ -261,6 +376,45 @@ export async function runDaemon(cfg) {
   let lastLoadoutAt = 0;
   let loadoutTotal = 0;
   let loadoutWaiting = false;   // 已经提示过"在等新的一条命"，避免每步都刷日志
+
+  // ---- 进阶：读花瓣战斗数值（点开每朵的详情面板，让模型读 伤害/生命 等）----
+  // 和配装同源的"站着不动开背包"窗口：挑刚复活、附近怪最少时做。
+  // 只读不改 —— 它只点击（不拖拽），绝不动玩家的卡组，所以风险远低于配装。
+  // 默认**关**：要显式 --petal-stats on。feature 还没在真帧上验证过点击序列，开着会多一轮
+  // 开背包 + 每朵一次点击 + 一次 VLM 读数，先小范围确认详情面板位置再长期开。
+  const petalStatsEveryMs = cfg.petalStatsEveryMs ?? 600000;   // 默认 10 分钟扫一次
+  const petalStatsRetryMs = cfg.petalStatsRetryMs ?? 60000;
+  let lastPetalStatsAt = 0;
+  let petalStatsTotal = 0;
+
+  // ---- 区域地图：认出"现在在哪个区域"，按区域累计停留/升级/死亡 ----
+  //
+  // 分工（2026-09-22 定稿，踩过坑才定下来）：**像素只判"变没变"，模型判"叫什么"**。
+  // 一开始是想让像素指纹直接聚出区域的，但实测同一区域名的多次渲染会亚像素抖动
+  // （字重/抗锯齿/缩放），同区域 IoU 从 50% 到 100% 都有，而不同区域之间最高能到 87% ——
+  // **簇内簇间分布重叠，不存在干净阈值**（详见 zone.mjs 文件头）。
+  // 所以命名整块交给模型，像素只用来省调用：只有"跟上次问模型时几乎一模一样"
+  // （IoU ≥ 0.92）才复用旧名字，否则就去问。判错的最坏后果只是多问一次模型，不记错账。
+  // 再加**周期复核**（默认 10 分钟强制重问），把像素去重的误判关进 10 分钟的笼子里。
+  const zoneMod = await import("./zone.mjs");
+  const zoneTracker = zoneMod.zoneTracker({ sameMin: cfg.zoneSameMin ?? 0.92 });
+  const zoneLedger = zoneMod.zoneLedger();
+  // 跨轮累计：上一轮去过的区域 + 待了多久，读进来接着算
+  const zonePath = `${dir}/zones.json`;
+  try {
+    const prev = JSON.parse(await fs.readFile(zonePath, "utf8"));
+    zoneLedger.load(prev.zones || []);
+  } catch { /* 第一次跑没有文件，正常 */ }
+  const zoneEveryMs = cfg.zoneEveryMs ?? 15000;
+  const zoneRecheckMs = cfg.zoneRecheckMs ?? 600000;   // 周期复核：10 分钟
+  let zoneAt = 0;
+  let zoneNamedAt = 0;
+  let zoneCurrent = null;       // 当前区域名（null = 还没认出来）
+  let zoneCalls = 0;            // 这一轮问了模型几次（成本可见）
+  const zoneKnown = new Set();  // 见过的区域名，喂给模型当参考（帮它认字）
+  // 死亡也要记到"死在哪个区域" —— 但死亡那一刻**不在**那个区域了（画面已经是结算页），
+  // 所以要记住"死之前最后待的区域"，由死亡分支去 bump。
+  let zoneBeforeLeave = null;
 
   // ---- 「模型看一眼」：**纯诊断，绝不参与分支** ----
   //
@@ -348,6 +502,13 @@ export async function runDaemon(cfg) {
   // 于是配装永远只走"等新的一条命"分支，**一次都没真正换过装**。
   // 现在改为由**对局入口**统一计时：只要从非对局切回对局，就是新的一条命。
   let inLife = false;
+  // 这条命是否"真正结束过"——只有**死亡/复活**（dead 分支会置 true）才认。
+  // 切区域时的 loading、误判的 menu 这些都只是**临时离开对局**，不代表死亡或开新局，
+  // 不该把"刚复活还脆（需活过 panelAfterRespawnMs 才敢开面板）"的计时清零。
+  // 否则 florr 频繁切区域 loading 会把 lifeStartAt 反复归零 → 天赋被无限期推迟
+  // （实测：约 60% 时间在 loading，整轮 allocated:0，面板一直报"才活 0 秒"）。
+  // 初值 true = 让"本轮第一次真正进对局"照旧起算这一条命。
+  let genuineLifeEnd = true;
   const clickGiveUpAfter = cfg.clickGiveUpAfter || 2;
   let consecutiveFail = 0;
   let stopReason = "step_cap";
@@ -486,6 +647,23 @@ export async function runDaemon(cfg) {
     // 本次启动是否**把跑偏的页面导航回游戏**了（见 core.ensureSpace 的 URL 守卫）。
     // 有值就说明上一轮留下的标签不在游戏站点上 —— 这是"静默跑偏"的唯一线索，必须进日志。
     urlFix: urlFix || null,
+    // 本次启动的**功能开关快照**。为什么必须记：
+    //   ① 这些开关（尤其 reflex/petalStats）改动后**必须重启才生效**，而"重启后到底带没带新功能"
+    //      以前只能靠读代码推断 —— 现在是"静默不生效"最容易发生的场景（漏一个 flag 就是功能没开）；
+    //   ② `--petal-stats` 默认 off、`--reflect` 默认 on，两者的默认值相反，不记下来根本分不清
+    //      "没生效" 和 "没触发"（例如 reflect 只在死亡时触发，deaths=0 时看不到任何 lesson 事件）。
+    flags: {
+      loadout: cfg.loadout !== false,
+      talents: cfg.talents !== false,
+      afk: cfg.afk !== false,
+      hud: cfg.hud !== false,
+      petalStats: cfg.petalStats === true,
+      reflect: cfg.reflect !== false,
+      // OCR 记的是**这一轮真的会用专用识别器**（`hudOcr` 没关 + 识别器二进制在位且可执行），
+      // 不是"代码里写了一段 OCR"。理由和上面 flags 一样的"开关快照"纪律：
+      // 想确认"重启后到底带没带 OCR"，看 start 事件里的 `flags.ocr` 就行，别去读代码。
+      ocr: ocrOn,
+    },
   });
   if (urlFix) {
     console.log(`[daemon] URL 守卫：${urlFix.ok ? "已导航回游戏" : "导航失败"} ${urlFix.from} → ${urlFix.to}${urlFix.error ? ` (${urlFix.error})` : ""}`);
@@ -514,6 +692,23 @@ export async function runDaemon(cfg) {
   } catch (err) {
     await emit({ event: "click_guard_fail", error: String(err.message || err) });
   }
+
+  // ---- 旁路任务队列（实现见 sidetasks.mjs，2026-09-24「任务拆分 + 模型并行」改造）----
+  // 认名 / 区域命名这类**只读**任务原来排在决策后面的 await 链上，等于每一步都要
+  // 额外等一次模型往返（实测 ≈9s），而它们和"这一步往哪走"没有任何因果关系。
+  // 现在登记成旁路任务，和决策**同帧并发**出去，关键路径（点击/攻击）只等决策。
+  //
+  // ⚠️ 并发上限默认 2，不是拍的：当前模型池（dsh auto-model 的 providers.json）里
+  //    有视觉能力的只有一个 qwen2.5vl:3b，maxConcurrency=2。并发路数超过它，
+  //    多余的请求不会"更快"，只会在 router 里排队，超过 queueTimeoutMs 就被
+  //    当成"没有可用模型"打回来。想开更大的并发，得先给模型池加一个真能看图的模型。
+  const sideLimit = Number(cfg.sideLimit) > 0 ? Number(cfg.sideLimit) : 2;
+  const side = createSideQueue({
+    emit,
+    limit: sideLimit,
+    budgetMs: Number(cfg.sideBudgetMs) > 0 ? Number(cfg.sideBudgetMs) : 90000,
+    totalMs: Number(cfg.sideTotalMs) > 0 ? Number(cfg.sideTotalMs) : 45000,
+  });
 
   let vlmMeta = null;      // 每步实际是哪个模型答的（由 decide 的 onMeta 回填）
   let lastModelName = null; // 上一次的模型名 —— 变了就说明发生了切换（降级/恢复）
@@ -544,7 +739,15 @@ export async function runDaemon(cfg) {
   let hudAt = 0;
   let hudTracker = mon.deckTracker();
   let hudColors = await mon.loadColors(hudColorsPath, fs).catch(() => ({}));
+  // 认名投票表（petalnames.mjs）：**跨 run 持久化**，所以重启之后已有结论不会丢，
+  // 新一局开局读到同一副卡组能直接复用 —— 这正是"认名稳定性"和"别重复花模型调用"两头都要的。
+  const petalNamesPath = `${core.RUNS_DIR}/petal-names.json`;
+  // ⚠️ 必须 await：loadReg 是 async（daemon 传的是 `node:fs/promises`，没有 readFileSync）。
+  //    漏掉 await 会拿到 Promise，`.names` 恒 undefined —— 又是一例静默失效。
+  const petalNames = await (await import("./petalnames.mjs")).loadReg(petalNamesPath, fs);
   let deckNamedAt = 0;
+  // "这一帧不在局内 → 不认名"的日志节流（避免每一步都刷一条 skip）
+  let deckSkipLogAt = 0;
   let xpLogAt = 0;
   let hudErr = 0;
 
@@ -564,6 +767,41 @@ export async function runDaemon(cfg) {
   let urlCheckAt = 0;
   const urlCheckMs = cfg.urlCheckMs ?? 30000;
   let driftFixes = 0;
+
+  // ---- 开局核对界面语言（2026-09-23 事故）----
+  //
+  // ⚠️ 为什么**必须在这里显式跑一次**，而不是只写在 `def.entry` 里：
+  //   `def.entry` 只被 `replayEntry` 调用，而 `replayEntry` 只挂在**5 条重启路径**上
+  //   （url_drift / page_hung / loading_restart / dead_restart / menu_restart）。
+  //   正常开局——这一轮页面本来就好好的、直接就在局内——**一次都不会执行**。
+  //   实测踩到：把语言钉死加到 entry 之后重启，新实例第一帧就 `screen=ingame`，
+  //   于是整轮没跑过 entry，localStorage 里的 `florrio_lang` 还是 `pt_BR`。
+  //   而语言恰恰是"每轮开局都该核对一次"的东西，不能指望"这轮恰好又挂了"。
+  //
+  // 代价说明：`ensureStorage` 幂等 —— 已经是目标值就整步跳过，**不写、不重载**（稳态零成本）；
+  // 真被改过才会写一次并重载（florr 的设置只在新页面生效），这一次重载会打断当前这一局，
+  // 但换来的是"卡组能重新认出保命卡"，值。entry 里那份保留：让 5 条重启路径也顺手核对。
+  if (langKey && langWant) {
+    try {
+      const pinLog = await core.runSteps(
+        page,
+        [{ type: "ensureStorage", items: { [langKey]: langWant }, settleMs: 8000 }],
+        {},
+      );
+      const changed = (pinLog || []).some((l) => /已重载生效/.test(l));
+      if (changed) {
+        await emit({ event: "lang_pinned", key: langKey, want: langWant, where: "round_start" });
+      } else {
+        await emit({ event: "lang_ok", key: langKey, want: langWant });
+      }
+    } catch (err) {
+      // 读/写设置失败绝不能拖垮整轮（可能是页面正在加载、主线程忙）—— 只记账
+      await emit({ event: "lang_pin_failed", key: langKey, error: String(err?.message || err).slice(0, 120) });
+    }
+  }
+  // 模型侧语言修复的节流状态（见主循环里那段）：streak 要求连续报告，act 保证一轮只重载一次。
+  let langStreak = 0;
+  let langActed = false;
 
   for (let i = 0; i < cfg.steps; i++) {
     if (Date.now() - t0 > cfg.maxMs) { stopReason = "time_cap"; break; }
@@ -809,16 +1047,142 @@ export async function runDaemon(cfg) {
       const nameDeckNow = async (deck, rec) => {
         if (cfg.hudVlm === false) return;
         if (Date.now() - deckNamedAt < (cfg.hudVlmMinMs ?? 30000)) return;
+        //
+        // ⚠️ 认名之前先确认**这一帧真的在局内**（2026-09-24 加）：
+        //    修完格数写死的 bug 之后又取了 5 个样本，其中 **1 次整块 12 格全被读成「基本」**
+        //     —— 那一帧压根不是正常局内画面（背包/设置面板挡住了卡组栏，或正在加载/切区域），
+        //    模型看到一片糊，就**全都答最常见的那个名字**（提示词里还专门说过"基本"最常见，
+        //    等于给它递了一根最顺手的拐杖）。
+        //    判据用 hudBarFrac（底部花瓣栏黄框占比，与界面语言无关）：面板一开它就被遮住，
+        //    正好把这批"不该读"的帧一起挡掉。
+        //    ⚠️ 挡掉只是**这一次不认**，下一轮 / 下一次卡组变化仍会再试，不会永久丢名字。
+        const hfDeck = hudBarFrac(img);
+        if (hfDeck < hudBarMin) {
+          if (Date.now() - deckSkipLogAt >= 60000) {
+            deckSkipLogAt = Date.now();
+            await emit({
+              event: "petal_names_skipped", i,
+              hudFrac: +hfDeck.toFixed(4), min: hudBarMin,
+              reason: "这一帧不在局内（卡组栏被遮住或还在加载），本次不认名",
+            });
+          }
+          return;
+        }
+        //
+        // 🔴 **第二道闸：这一帧的卡组栏到底看没看清**（2026-09-25 加）。
+        //    第一道闸（hudBarFrac）判的是"底部花瓣栏在不在"，但 florr 改了槽框样式之后那条
+        //    判据已经基本失效（详见 hudBarFrac 的长注释），阈值只能放到 0.002 —— 等于不拦。
+        //    于是真机上出现了这样的帧：`ocrRead 6/14`，上排 4 格底色全是 `#503020`（暗棕，
+        //    不是任何稀有度配色，是图标色/遮罩），模型把整排顺手答成「花粉/玻璃/玫瑰」——
+        //    正是 2026-09-24 那次"整块全读成「基本」"的同一个坑，只是换了个马甲。
+        //    这道闸不看黄框，看**更本质的东西**：这一帧有多少格真的读到了**合法的稀有度底色**。
+        //    卡组栏被面板盖住 / 卡片正在淡入 / 整排压暗 → 底色读不到 → 比例掉下去 → 不认名。
+        //    （配合 isJunkBg：草地背景、图标色这类冒牌货现在会被判成"读不到"，所以它们
+        //     不会反过来把比例撑起来 —— 两处是同一件事的两半。）
+        const deckTotal = Math.max((deck.slots || []).length, 1);
+        const deckSeen = (deck.slots || []).filter((s) => s.ok).length;
+        const deckSeenFrac = deckSeen / deckTotal;
+        // 0.7 = 14 格里至少 10 格读到。正常局内帧实测 14/14；只有整排被盖住才会掉到这个线下。
+        // ⚠️ 用 `??` 兜底：0 是"永远不挡"的合法值，不能被 Number(...) > 0 吞掉。
+        const deckSeenMin = cfg.hudDeckSeenMin ?? 0.7;
+        if (deckSeenFrac < deckSeenMin) {
+          if (Date.now() - deckSkipLogAt >= 60000) {
+            deckSkipLogAt = Date.now();
+            await emit({
+              event: "petal_names_skipped", i,
+              deckSeen: `${deckSeen}/${deckTotal}`, seenFrac: +deckSeenFrac.toFixed(3), min: deckSeenMin,
+              hudFrac: +hfDeck.toFixed(4),
+              reason: "这一帧卡组栏没看清（读到底色的格子太少：整排被盖住/在淡入/压暗），本次不认名",
+            });
+          }
+          return;
+        }
         deckNamedAt = Date.now();
         try {
-          const named = await mon.nameDeck(vlm, cfg.provider, img);
-          if (!named.ok) { await emit({ event: "petal_names", ok: false, raw: named.raw }); return; }
-          const learnedN = mon.mergeColors(hudColors, mon.colorPairs(deck, named));
+          //
+          // ⚠️ 认名走**多帧投票**（petalnames.nameRound），不是单次 `mon.nameDeck`。
+          //    单帧的单次印象 ≈ 噪声：真机上同一帧里两个相同图标被念成「玫瑰」和「花粉」，
+          //    跨帧还会「花粉→基本」地抖。投票表用「像素稀有度|图标指纹」当主键，
+          //    赢者通吃、平票确定性、冲突双方各扣一票；**票数 ≥2 才叫 stable**
+          //    （stable 的才允许占决策位，1 票的只显示，0 票的照样留 null）。
+          //    顺带把没认出来的格子用一次**补扫**（只问那几格）救回来，而不是整帧作废。
+          const pn = (await import("./petalnames.mjs"));
+          //
+          // 专用文字识别先跑一遍，把卡面上的字**逐字**读出来（见 ocr.mjs 的注释：
+          // 多尺度投票、不二值化、conf 只在平票时参考）。
+          // 好处有两层：① 名字的来源从"模型猜"变成"认字"，不再污染按指纹分组的投票表；
+          //            ② 整副卡组都读到时，这一轮**一次模型都不调**（省 11~31s）。
+          // ⚠️ 读不到/识别器缺失一律 fail-soft：ocr 为空时行为与旧版完全一致，不要在这里抛。
+          let ocrRes = null;
+          if (ocrOn) {
+            try {
+              ocrRes = ocr.readDeckText(img, mon.slotBoxes(img), pixels, {
+                scales: ocrScales, minVotes: ocrMinVotes, singleConf: ocrSingleConf,
+              });
+            } catch (e) {
+              await emit({ event: "ocr_error", why: String(e?.message || e).slice(0, 200) });
+            }
+          }
+          const round = await pn.nameRound(vlm, cfg.provider, img, deck, petalNames, {
+            refine: cfg.hudRefine !== false,
+            ocr: ocrRes,
+          });
+          if (!round.named.ok) { await emit({ event: "petal_names", ok: false, raw: round.named.raw }); return; }
+          const learnedN = mon.mergeColors(hudColors, mon.colorPairs(deck, round.named));
           if (learnedN) { try { await core.writeJson(hudColorsPath, hudColors); } catch { /* 落盘失败不影响 */ } }
-          const slots = mon.slotNames(deck, named);
+          // ⚠️ 落盘结果必须**看得见**：以前是 `try {...} catch {}`，写失败也一声不响 →
+          //    日志上"投票在跑"，盘上却一个字节都没有，排查时完全无从下手。
+          //    2026-09-24 实锤过一次：`saveReg(路径, 表)` 少传了 fs → `FsLike(undefined)` →
+          //    直接 `return false`，而且**旧代码把它吞进 catch 当"没得存"**，谁也看不出来。
+          //    现在用 `saveRegDetailed` 把失败原因分门别类带出来（no-fs / write-threw:EACCES …），
+          //    面板上一眼能看出是"没传 fs"还是"盘不让写"。
+          let namesSaved = false, namesEntries = Object.keys(petalNames.names || {}).length, namesWhy = "ok";
+          try {
+            const sr = await pn.saveRegDetailed(petalNamesPath, petalNames, fs);
+            namesSaved = sr.ok; namesWhy = sr.why;
+          } catch (e) { namesSaved = false; namesWhy = `throw:${e?.code || e?.message || "err"}`; }
+          if (!namesSaved) namesEntries = -1;   // -1 = 写失败（面板上直接显示"未落盘"）
+          // 每个格子的名字是**谁给的**：ocr（专用识别器，跨尺度投票一致）/ model（VLM）/ table（只有历史票）。
+          // 出了"认错卡"先把这一列看清楚，不要去猜模型。
+          const srcOf = (row, i) => {
+            const n = (round.named?.slots || []).find((x) => x.row === row && x.i === i);
+            if (n?.source) return n.source;
+            return (ocrRes?.slots || []).some((x) => x.row === row && x.i === i && x.name) ? "ocr" : "table";
+          };
+          const slots = (round.resolved || []).map((r) => ({
+            row: r.row, i: r.i, name: r.name, rarity: r.rarity,
+            bg: mon.hexOf(deck.slots.find((s) => s.row === r.row && s.i === r.i)?.bg) || null,
+            icon: r.icon, votes: r.votes, stable: r.stable, why: r.why, isNew: !!r.isNew,
+            src: srcOf(r.row, r.i),
+          }));
           if (rec) rec.names = slots;
           gameStats.petals = { at: new Date().toISOString(), runId, slots };
-          await emit({ event: "petal_names", slots, learned: learnedN });
+          await emit({
+            event: "petal_names", slots, learned: learnedN,
+            votes: round.votes, refined: round.refined, conflicts: round.conflicts || [],
+            stable: slots.filter((s) => s.stable).length,
+            // 🔴 「查不到＝新卡」必须看得见：这张卡是不是**这一轮才第一次认出来**，
+            //    光看 name/votes 分不清"认新了"和"早认了"。`why=new-petal/borrowed` 就是它。
+            fresh: slots.filter((s) => s.isNew).length,
+            suspects: (round.suspects || []).map((s) => `${s.row}:${s.i}=${s.name}`),
+            namesSaved, namesEntries, namesWhy,
+            // 专用文字识别的结果要能一眼看见：读了几格 / 有没有走到"全靠 OCR、不调模型"/
+            // 它跟模型读法打架的格子（打架说明有东西要查，不是随便打个日志）。
+            ocrRead: round.ocrRead ?? 0, ocrTotal: round.ocrTotal ?? 0,
+            ocrOnly: !!round.ocrOnly,
+            ocrWeak: (ocrRes?.weak || []).map((w) => `${w.row}:${w.i}=${w.name}(${w.conf})`),
+            ocrConflicts: (round.ocrConflicts || []).map((c) => `${c.row}:${c.i} ocr=${c.ocr} model=${c.model}`),
+            src: slots.map((s) => `${s.row}:${s.i}=${s.src}`).filter((v) => !v.endsWith("=table")),
+            // ⚠️ `hudFrac` 打进**成功**路径（当初只在 skipped 那条路上记）：2026-09-25 为了
+            //    搞清楚"为什么 petal_names 越跑越少"，得把真帧离线重跑一遍 hudBarFrac 才看
+            //    出 ingame 帧全在 0.0029~0.0079。以后**别再离线重算** —— 这里会现成带上。
+            //    下次 UI 一动，先看这个字段的分布，再决定要不要动 `hudBarMin`。
+            hudFrac: +hfDeck.toFixed(4), hudBarMin,
+            ocrOn,
+            // 卡组栏看清了多少格 —— 与上面那道 skipped 闸同一个量，成功路径也记一份，
+            // 这样"认名准不准"能直接对上"那一帧看没看清"。
+            deckSeen: `${deckSeen}/${deckTotal}`, seenFrac: +deckSeenFrac.toFixed(3),
+          });
         } catch (e) {
           await emit({ event: "petal_names", ok: false, error: String(e.message || e) });
         }
@@ -866,8 +1230,67 @@ export async function runDaemon(cfg) {
         gameStats.petalChanges.push(rec);
         gameStats.petalChanges = gameStats.petalChanges.slice(-100);
         await nameDeckNow(deck, rec);
+      } else if (Date.now() - deckNamedAt >= (cfg.hudVlmRefreshMs ?? 600000)) {
+        // 周期性兜底重认（2026-09-22 加）。原来只在"首次读出"和"真变化"时才认名字，
+        // 于是这一趟里**头一次认失败**（模型抽风 / 帧太糊 / 卡槽压根没读出来）就会让面板
+        // 一直停在旧数据 —— 实测事故：连续 6 轮 `hud_deck`/`petal_names` 0 次，面板卡槽
+        // 卡片停在 8 小时前。根因（`slotBg` 亮度地板滤掉紫/蓝系底色）已修，这里再加一道
+        // **周期性兜底**：不靠"事件恰好发生"来刷新，认失败下一轮也能自己恢复。
+        // 间隔默认 10 分钟（一次 VLM 调用，可忽略），且仍受 hudVlmMinMs 的 30 秒地板约束。
+        await nameDeckNow(deck, null);
       }
       return { xp, deck, st };
+    };
+
+    /**
+     * 区域地图：认出"现在在哪个区域"，并把它记到账本上。
+     *
+     * 三步，其中**只有第 2 步会调模型**：
+     *   ① 像素：这一帧有没有区域名文字行（不在局内 / 纯色 → null，直接返回）；
+     *   ② 像素说"跟上次问模型时不一样"→ **问模型**这行字是什么；
+     *      没变 → 复用上次的名字，这一步 0 次模型调用；
+     *   ③ 把名字喂给账本，换了区域就发 `zone_enter` 事件。
+     *
+     * ⚠️ 整段兜住：模型抽风/网关超时只是"这帧没名字"，绝不能拖垮主循环。
+     */
+    const readZone = async () => {
+      const { img } = await shotPix();
+      const p = zoneTracker.push(img);
+      if (!p.sig) return null;                 // 不在局内（menu/loading/结算页）
+
+      const now = Date.now();
+      let name = p.id;                          // 像素说"没变"时这里带着上次的名字
+      let asked = false;
+      if (!p.same) {
+        asked = true;
+        zoneCalls += 1;
+        const hint = [...zoneKnown].slice(-6).join("、");
+        const r = await zoneMod.nameZone(vlm, cfg.provider, img, { hint });
+        name = zoneTracker.settle(p.sig, r.name);
+        if (r.name) {
+          zoneKnown.add(r.name);
+          await emit({ event: "zone_named", i, name: r.name, ok: true, asked: zoneCalls });
+        } else {
+          // 读不出也要落个事件：否则"一直读不出"会变成静默退化（面板上什么都没有，
+          // 谁也不知道是模型瞎了还是压根没在跑）。
+          await emit({ event: "zone_named", i, name: null, ok: false, fallback: name, raw: r.raw || r.error || null });
+        }
+      } else if (name && now - zoneNamedAt >= zoneRecheckMs) {
+        // ★ 周期复核：像素去重偶尔会把"其实换了区域"误判成"没变"（同区域渲染抖动），
+        //   所以不管像素怎么说，到点就强制重问一次模型。这是唯一能纠正记账错误的闸门。
+        zoneTracker.invalidate();
+        zoneNamedAt = now;
+        return readZone();
+      }
+      if (asked) zoneNamedAt = now;
+
+      const moved = zoneLedger.tick(name);
+      if (name) zoneBeforeLeave = name;   // 死亡时画面已经是结算页，得靠它记"死在哪个区域"
+      if (moved && moved.to) {
+        zoneCurrent = moved.to;
+        await emit({ event: "zone_enter", i, from: moved.from, to: moved.to, zones: zoneLedger.export().length });
+      }
+      return name;
     };
 
     /**
@@ -1002,6 +1425,55 @@ export async function runDaemon(cfg) {
       lastModelName = vlmMeta.model;
     }
 
+    // ---- 界面语言：模型报"界面语言不对" → **由代码修**（写设置 + 重载），不让模型碰设置菜单 ----
+    // 分工的理由和别处一致：模型只负责"我看不懂这屏的字"这个**语义判断**（它比像素可靠），
+    // 至于"怎么改"是**确定性动作**，交给代码 —— 写 localStorage（游戏自己就存那儿）+ 重载页面
+    // （florr 只在加载时读这个设置，不重载改了也不生效），不点设置菜单（canvas 界面点错会改坏别的设置）。
+    //
+    // 为什么要**连续 2 步都报**才动手：3b 模型很弱，会在看不懂的画面上把这个字段当占位符复述
+    // （本轮实测踩到：界面明明已经是中文，它连着 3 步都填 "zh_CN"）。而修一次要整页重载 ——
+    // florr 加载慢、还会丢掉当前这一局，代价不对称，所以要求佐证（同 menuStreak/dangerStreak 的思路）。
+    // 再加 `langActed` 一轮一次：重载之后界面就对了，同一轮里没必要来第二遍。
+    if (action.lang) langStreak += 1; else langStreak = 0;
+    if (action.lang && langStreak === 2 && !langActed) {
+      langActed = true;
+      // 落盘的值**永远是注册表里的目标值**，不是模型挑的那个：模型这个字段是"信号"（界面不对），
+      // 不是"设定"。否则模型今天说 en 明天说 zh_CN，会和每轮开局的钉死互相打架。
+      await emit({ event: "lang_request", i, want: action.lang, apply: langWant, key: langKey });
+      try {
+        // ⚠️ 为什么用 `ensureStorage`（幂等）而不是 setStorage 自己配一次重载 —— 两个理由，都是踩过的：
+        //
+        // ① **"写"和"重载"必须原子，不能拆开**。第一版是 `setStorage`（无条件写）+ 随后走
+        //    `reloadIfAllowed` 闸门重载。可闸门是会**退避拒绝**的：一旦被拒，就留下一个半成品状态 ——
+        //    localStorage 已经是 zh_CN、页面还渲染着葡语。而下一轮开局那次核对读到"已是目标值"
+        //    → 记 `lang_ok` → **再也不修**。原事故顺着另一扇门回来了。
+        //    `ensureStorage` 是"先读 → 真不一致才写 → 写完自己重载"，不存在这个中间态。
+        //    （round_start 那次钉死用的也是它；它的重载是原语自带的，不归 reloadGate 管。）
+        //
+        // ② **3b 的误报在这里零代价**。提示词里 `lang` 的唯一合法取值就是 `zh_CN`（= 目标值），
+        //    所以它其实只表达一件事："这屏的字我读不懂"。界面本来就对时它也会照抄（实测），
+        //    而 ensureStorage 读到"已是目标值"就**整步跳过：不写、不重载** —— 不会白丢一局。
+        //    实测旧版 9 分钟里被误报骗了 6 次整页重载（白丢 6 局）。
+        const fixLog = await core.runSteps(
+          page,
+          [{ type: "ensureStorage", items: { [langKey]: langWant }, settleMs: 8000 }],
+          {},
+        );
+        const changed = (fixLog || []).some((l) => /已重载生效/.test(l));
+        if (changed) {
+          await replayEntry("lang_fix", i);   // 重载后回到开始页，得重走入门口才拿得回对局
+          await emit({ event: "lang_applied", i, want: action.lang, key: langKey, apply: langWant });
+        } else {
+          // 界面本来就是目标语言 → 模型误报（3b 常见）。不重载、不写，只留痕供排障。
+          await emit({ event: "lang_false_positive", i, want: action.lang, key: langKey });
+        }
+      } catch (err) {
+        // 修语言失败不能拖垮整轮 —— 只记账，下一步照常跑（界面将就着也能跑，只是保命卡分类会退化）
+        await emit({ event: "lang_apply_failed", i, want: action.lang, error: String(err?.message || err).slice(0, 120) });
+      }
+      continue;   // 这一步已经用来修语言了，重新截图再决策
+    }
+
     steps += 1;
     await emit({
       event: "decision", i, ...action,
@@ -1021,16 +1493,21 @@ export async function runDaemon(cfg) {
     // 附带好处：死亡事件里的 livedMs（这条命活了多久）从此只算"真的在对局里"的时间，
     // 不再把加载/菜单的等待算进去 —— 策略层赖以决策的存活时长才准。
     if (action.screen === "ingame" && !inLife) {
-      lifeStartAt = Date.now();
-      lifeStartLevel = null;
-      lastLevelUpAt = lifeStartAt;
+      // 只在"真的是一条新命"时才重置计时：切区域时的 loading、误判的 menu 都是临时离开，
+      // 不重置生命计时（否则天赋"需活过 30 秒"的窗口永远走不完，见 genuineLifeEnd 注释）。
+      if (isFreshLife({ screen: action.screen, inLife, genuineLifeEnd, lifeStartAt })) {
+        lifeStartAt = Date.now();
+        lifeStartLevel = null;
+        lastLevelUpAt = lifeStartAt;
+        await emit({ event: "life_start", i, reason: "回到对局，这条命开始计时" });
+      }
       inLife = true;
+      genuineLifeEnd = false;
       // 真的回到对局 = 服务端这一轮是好的，退避时钟从头开始。
       // 这样"曾经繁忙过一晚上"不会连累一次偶发掉线的恢复速度：
       // 下次再卡住时，第一刷仍是"攒够耐心就刷"，而不是接着昨晚的 60 分钟慢慢磨。
       const usedReloads = reloadGate.reset();
       if (usedReloads > 0) await emit({ event: "reload_gate_reset", i, usedReloads });
-      await emit({ event: "life_start", i, reason: "回到对局，这条命开始计时" });
     }
 
     // ---- 记账：VLM 回报的成果指标 ----
@@ -1068,7 +1545,9 @@ export async function runDaemon(cfg) {
         gameStats.levelUps = gameStats.levelUps.slice(-100);
         // 升级那一刻这一级打到了多少（经验条读数），一起记下来：
         // "升到 5 级时经验条才走了 3%"这种异常说明读数或对局有问题，事后能查。
-        await emit({ event: "level_up", from: prevLevel, to: st.level, lifeMs, xpPct: run.xpPct });
+        // 升级记到"在哪个区域升的"（面板据此出"各区域收益"）
+        if (zoneBeforeLeave || zoneCurrent) zoneLedger.bump("levelUps", zoneBeforeLeave || zoneCurrent);
+        await emit({ event: "level_up", from: prevLevel, to: st.level, lifeMs, xpPct: run.xpPct, zone: zoneBeforeLeave || zoneCurrent });
         lastLevelUpAt = Date.now();
         // 升级 = 刚拿到天赋点 —— 下一步立刻去点掉，比干等轮询更准、也更及时。
         // （置 0 让下面的 interval 判定立即成立；真正执行完会由 talentRetryMs 重新排期）
@@ -1082,14 +1561,36 @@ export async function runDaemon(cfg) {
       prevLevel = st.level;
     }
     // HUD 进度监控：等级（经验条）+ 花瓣（卡组）。坏了不能拖垮游玩，所以整段兜住。
+    //
+    // ⚠️ 2026-09-24：这里原来是 `await readHud()`（外加一层 try/catch）。改成**旁路登记**，
+    //    真正执行被推迟到这一步的 hold 等待期间（在循环末尾统一 drain）——
+    //    认名只截图 + 问模型 + 记账，**不碰页面**，和"这一步往哪走"也没有因果关系。
+    //    于是这一步的墙钟从 `决策 + 认名` 变成 `max(决策, 认名)`。
+    //    排期表：登记 → 点击/hold（模型那边同时在跑）→ 末尾 drain。
     if (cfg.monitor !== false && cfg.hud !== false && action.screen === "ingame" && Date.now() - hudAt >= hudEveryMs) {
       hudAt = Date.now();
-      try {
-        await readHud();
-      } catch (err) {
-        hudErr += 1;
-        if (hudErr <= 3) await emit({ event: "hud_error", i, error: String(err.message || err) });
-      }
+      // hud_error 这条信号不能因为搬进旁路就丢（面板上"最近一次读到等级"靠它）。
+      side.schedule("hud", async () => {
+        try {
+          await readHud();
+        } catch (err) {
+          hudErr += 1;
+          if (hudErr <= 3) await emit({ event: "hud_error", i, error: String(err.message || err) });
+        }
+      });
+    }
+    // ---- 区域地图（只在局内查，坏了不影响游玩）----
+    // 同上：与认名同批并发（旁路队列的并发上限由 sideLimit 管）。
+    if (cfg.zone !== false && action.screen === "ingame" && Date.now() - zoneAt >= zoneEveryMs) {
+      zoneAt = Date.now();
+      side.schedule("zone", async () => {
+        try {
+          await readZone();
+        } catch (err) {
+          // 只报前 3 次：这类错误一旦持续，刷屏反而淹没真正有用的信号
+          if (zoneCalls <= 3) await emit({ event: "zone_error", i, error: String(err.message || err) });
+        }
+      });
     }
     if (Date.now() - lastStatWrite > 20000) {
       lastStatWrite = Date.now();
@@ -1197,6 +1698,7 @@ export async function runDaemon(cfg) {
     if (action.screen === "dead") {
       deadStreak += 1;
       inLife = false;   // 死亡结算页不在对局里；复活后由"判出 ingame"那一步重新起算
+      genuineLifeEnd = true;   // 真死了一条命：复活后那条命才重新计时（区别于切区域的临时 loading）
       // 只在**首次**发现死亡时记一次账，否则死亡页停留几步就会把一次死亡数成好几次
       if (deadStreak === 1) {
         const cause = st.deathCause || "未知";
@@ -1204,9 +1706,12 @@ export async function runDaemon(cfg) {
         run.deathCauses[cause] = (run.deathCauses[cause] || 0) + 1;
         gameStats.deathCauses[cause] = (gameStats.deathCauses[cause] || 0) + 1;
         const livedMs = Date.now() - lifeStartAt;
+        // 死在哪个区域：结算页上没有区域名了，用"死之前最后待的区域"
+        if (zoneBeforeLeave) zoneLedger.bump("deaths", zoneBeforeLeave);
         await emit({
           event: "death", cause, level: run.lastLevel,
           levelStart: lifeStartLevel, livedMs, strategy: activeMode,
+          zone: zoneBeforeLeave,
           // 旧字段名保留，老看板/老统计还能读；但口径已修正为"本条命"
           survivalsMs: livedMs,
         });
@@ -1217,6 +1722,40 @@ export async function runDaemon(cfg) {
           runId, cause, level: run.lastLevel, levelStart: lifeStartLevel, livedMs,
           strategy: activeMode,
         });
+
+        // 反思循环：让模型对**这一局**写一条可复用经验（跨轮注入后续决策）。
+        // 答不出 / 重复 / 写成空话 → reflectOnLife 返回 null，这里跳过，**绝不硬塞一条垃圾进库**。
+        if (reflectOn && reflect.reflectEligible({
+          now: Date.now(), lastAt: lastReflectAt, minGapMs: reflectMinGapMs, spent: reflectSpent, budget: reflectBudget,
+        })) {
+          reflectSpent += 1;
+          lastReflectAt = Date.now();
+          try {
+            const prior = await know.loadLessons(key);
+            const facts = `等级 ${run.lastLevel ?? "?"}；这条命活了 ${Math.round(livedMs / 1000)} 秒；`
+              + `死因「${cause}」；区域「${zoneBeforeLeave || "未知"}」；当时打法 ${activeMode || "默认"}。`;
+            // ⚠️ 必须 `(await shotPix()).img`，不能直接用循环里的 `img`：
+            //    `img` 是**懒加载**缓存，这一步如果只走了模型决策（用 b64）而没做像素判定，
+            //    它就还是 null → reflectOnLife 会因 `img?.width` 缺失直接返回 null，
+            //    表现是"反思永远没产出"却不报错（静默退化）。死亡帧本来就要整帧给模型，解一次不亏。
+            const L = await reflect.reflectOnLife(vlm, cfg.provider, (await shotPix()).img, {
+              facts, known: prior.map((r) => r.text),
+            });
+            if (L) {
+              await know.recordLesson(key, {
+                text: L.text, tag: L.tag, level: run.lastLevel, zone: zoneBeforeLeave,
+                cause, strategy: activeMode, runId,
+              });
+              lessonCount += 1;
+              knowledgeAt = 0;   // 经验库变了 → 下一步重算知识块，把新经验带进决策
+              await emit({ event: "lesson", i, text: L.text, tag: L.tag, level: run.lastLevel, zone: zoneBeforeLeave });
+            } else {
+              await emit({ event: "lesson_none", i, reason: "模型没反思出新经验（答不出/重复/空话）" });
+            }
+          } catch (err) {
+            await emit({ event: "lesson_fail", i, error: String(err.message || err) });
+          }
+        }
       }
       // 页面上通常有两个按钮：绿色「继续」（复活）和灰色「关闭」（关掉弹窗，不能复活）。
       // 「复活按钮长什么样」写在目标词表里（并且**显式排除**灰色的「关闭」），
@@ -1383,10 +1922,17 @@ export async function runDaemon(cfg) {
         if (menuLooksInGame) {
           // 归零 streak：一次误读不该在计数器上累积，攒到 4 就会把 reload 放出来。
           menuStreak = 0;
+          // ⚠️ 关键：把 inLife 恢复成 true。本步开头（menu 分支）刚把它置 false——
+          // 这帧其实是对局内的帧被模型误读成 menu，玩家这条命**一直活着**。
+          // 如果不恢复，下一帧模型判回 ingame 时会走 `!inLife → ingame` 分支，
+          // 把 lifeStartAt 重置成"现在"，于是 lifeAliveMs 永远 < panelAfterRespawnMs(30s)，
+          // talentSafe 恒假，天赋被无限期推迟（日志里一直报"刚复活还脆"）。
+          // 恢复 inLife 后，下一帧 genuine ingame 不会重置 lifeStartAt，30 秒窗口顺理成章地走完。
+          inLife = true;
           await emit({
             event: "menu_misread", i, hudFrac: +mhud.toFixed(4),
-            startAt, source, note: action.note,
-            why: "模型报 menu 但底部花瓣栏在画面里 → 这是局内帧，既不整页重载也不照它的坐标点",
+            startAt, source, note: action.note, inLife: true,
+            why: "模型报 menu 但底部花瓣栏在画面里 → 这是局内帧，既不整页重载也不照它的坐标点；恢复 inLife 以免天赋被误判'刚复活还脆'",
           });
         }
       }
@@ -1433,12 +1979,10 @@ export async function runDaemon(cfg) {
     // 关法：优先用模型给的 clickAt（关闭按钮坐标）；点不掉 / 没给坐标时，大面板（背包/合成/天赋/设置）
     // 用缓存的 closePanel 坐标兜底（talents.closePanel 自带 closeAt 注册表兜底），小弹窗（成就/公会/公告）
     // 多半自动消失，强行点缓存坐标反而误触，先等它自己走。
-    const panelBig = /背包界面|背包打开|打开背包|合成界面|天赋(树)?界面|设置菜单|面板(打开|遮挡)|打开面板/.test(action.note || "");
-    const popup = /弹窗|公告|教程|引导/.test(action.note || "");
     // 只要 note 里出现"面板/弹窗打开"的明确信号就判定为 blocking —— **不要求** clickAt 为 null。
     // 实测模型在面板打开时常常仍会给一个无用的 [0.5,0.5] 中心点；若要求 clickAt 为 null 就会漏判，
     // 结果面板一直开着、bot 卡死（真机 i=0 就挂着个天赋树界面、clickAt=[0.5,0.5]）。screen=panel 是新规则也要覆盖。
-    const panelLikely = action.screen === "panel" || panelBig || popup;
+    const { blocking: panelLikely, big: panelBig } = classifyPanel(action);
     lastPanelLikely = panelLikely;
     if (panelLikely) {
       panelStreak += 1;
@@ -1522,6 +2066,10 @@ export async function runDaemon(cfg) {
       try {
         const r = await talents.allocateTalents(page, def, core, {
           key, vlm, provider: cfg.provider, cachePath: uiCachePath, ctx: uiCtx,
+          // 培养目标：喂给"让模型挑下一个该投资的天赋节点"（build-aware 决策，见 review.mjs）。
+          // 打法模式是模型最该知道的上下文（保守求生时优先生存向天赋，正常刷怪时优先输出向）。
+          goal: `当前打法模式：${strategy.MODE_LABEL[activeMode] || activeMode || "正常刷怪"}；`
+            + "优先补能提升当前生存与输出的**核心**天赋，低等级阶段先打基础（攻/防/回复），别点冷门、边缘节点",
         });
         // 面板真打开了 → 按结果重新排期（而不是一律推满一整轮）。
         // 排期公式：`lastTalentAt = now - talentEveryMs + X` ⇒ 恰好 X 毫秒后再次到期。
@@ -1594,6 +2142,10 @@ export async function runDaemon(cfg) {
         try {
           const r = await loadoutMod.autoEquip(page, def, core, {
             key, vlm, provider: cfg.provider, cachePath: uiCachePath,
+            // HUD 侧那套认名（petalnames 投票表）的结果塞进来，给"模型这轮认不出名字"
+            // 的槽位做回填 —— 见 autoEquip 里的说明（2026-09-24：「主槽一号位装的
+            // 还是黄色石头」的直接修复：那格被永久跳过，就是因为换装侧认不出名字）。
+            petalNames: gameStats.petals?.slots || null,
           });
           if (r.scanned) lastLoadoutAt = Date.now();
           if (r.attempted) {
@@ -1604,6 +2156,36 @@ export async function runDaemon(cfg) {
           }
         } catch (err) {
           await emit({ event: "loadout_fail", i, error: String(err.message || err) });
+        }
+      }
+    }
+
+    // ---- 进阶：读花瓣战斗数值（点开每朵的详情面板，让模型读 伤害/生命 等）----
+    // 和配装同窗口（刚复活、panelSafe），但**只读不改**——它只点击不拖拽，不会动卡组。
+    // 默认关（cfg.petalStats），开着会每 petalStatsEveryMs 开一次背包逐朵点开读数。
+    if (cfg.petalStats === true && Date.now() - lastPetalStatsAt >= petalStatsEveryMs) {
+      const lifeMsNow = Date.now() - lifeStartAt;
+      const freshMs = cfg.petalStatsFreshMs ?? cfg.loadoutFreshMs ?? 90000;
+      if (lifeMsNow > freshMs || !panelSafe) {
+        lastPetalStatsAt = Date.now() - petalStatsEveryMs + petalStatsRetryMs;
+        await emit({
+          event: "petal_stats_deferred", i, reason:
+            lifeMsNow > freshMs ? "不是刚复活，等新的一条命再扫描（扫描要站着不动开背包）"
+              : "当前不安全，推迟 60 秒",
+        });
+      } else {
+        lastPetalStatsAt = Date.now() - petalStatsEveryMs + petalStatsRetryMs;
+        try {
+          const r = await petalStatsMod.scanPetalStats(page, def, core, vlm, cfg.provider, {
+            key, cachePath: uiCachePath,
+          });
+          if (r.attempted) {
+            petalStatsTotal += r.scanned;
+            await emit({ event: "petal_stats", i, ...r });
+            await flushStats(false);
+          }
+        } catch (err) {
+          await emit({ event: "petal_stats_fail", i, error: String(err.message || err) });
         }
       }
     }
@@ -1675,6 +2257,10 @@ export async function runDaemon(cfg) {
       await page.waitForTimeout(action.hold);
       await page.mouse.up();
     }
+      // ⚠️ 旁路任务在这里才收 —— **位置很要紧**：必须在 hold 之后。
+      //    放在点击之前等于没有并行（等于把 await 搬了个地方），放在 hold 之后，
+      //    认名/区域命名的模型往返就和"按住攻击"这段等待重叠掉了。
+      await side.drain();
       await page.waitForTimeout(cfg.intervalMs);
       stepErrors = 0;   // 完整走完一步 → 连续失败计数清零
     } catch (err) {
@@ -1684,6 +2270,10 @@ export async function runDaemon(cfg) {
       stepErrorTotal += 1;
       await emit({ event: "step_error", i, consecutive: stepErrors, error: String(err?.message || err) });
       if (stepErrors >= (cfg.stepErrorCap ?? 8)) { stopReason = "step_error_cap"; break; }
+      // 出错那一步也不能把旁路任务落下：它们挂在队列上，下一轮会照跑，
+      // 但"这一轮到底登记了几个旁路任务"的可观测性就断了。这里补收一次
+      // （drain 内部每个任务都自带兜底，不会二次抛错）。
+      await side.drain().catch(() => {});
       await page.waitForTimeout(cfg.stepErrorWaitMs ?? 3000).catch(() => {});
     }
   }
@@ -1698,11 +2288,30 @@ export async function runDaemon(cfg) {
   }
   await know.prune(key, cfg.experienceMax ?? 2000);
   await know.pruneMistakes(key, cfg.mistakeMax ?? 3000);
+  await know.pruneLessons(key, cfg.lessonMax ?? 400);   // 模型自己写的经验，同样只留最近 N 条
+
+  // ---- 区域地图收尾：跨轮累计落盘 + 发一条汇总事件 ----
+  // 落盘是为了跨轮累计（"这周去过哪些区域"不该因为重启 daemon 就清零）；
+  // 事件是为了让面板**当轮**就能看到，不必等下一个轮次。
+  const zoneRows = zoneLedger.export();
+  if (zoneRows.length) {
+    try {
+      await fs.writeFile(zonePath, JSON.stringify({ updatedAt: Date.now(), game: key, zones: zoneRows }, null, 2));
+    } catch { /* 落盘失败不影响收尾 */ }
+    await emit({ event: "zone_summary", zones: zoneRows, calls: zoneCalls, current: zoneCurrent });
+  }
+
+  // 旁路任务收尾：主循环里 `continue` 掉的那几步（loading / 语言修复 / 浮层）会跳过末尾的
+  // drain，队列里可能还压着任务。收工前必须清干净，否则"登记了但没跑"会变成静默丢失。
+  await side.drain().catch(() => {});
 
   await flushStats(true);
 
   const summary = {
     game: key, spaceId: task.spaceId, runId, stopReason, steps, restarts,
+    // 旁路任务跑了多少 —— 如果 steps 很大而 sideTaskScheduled 很小，说明这一轮根本没到
+    // 过"局内 + 到期"的分支（一直在 loading/面板里挣扎），不是并行没生效。
+    sideTasks: side.stats(),
     elapsedMs: Date.now() - t0, logPath, summaryPath, latestScreenshot: `${dir}/latest.png`,
     // 本轮成果
     deaths: run.deaths, respawns: run.respawns, antiIdle: run.antiIdle,
@@ -1716,6 +2325,10 @@ export async function runDaemon(cfg) {
     ingameSteps: run.ingameSteps, deathCauses: run.deathCauses, statsPath,
     talentsAllocated: talentsTotal,
     loadoutApplied: loadoutTotal,
+    // 区域地图：这轮去过哪些区域、各待了多久；zoneCalls = 为认区域问了模型几次（成本可见）
+    zones: zoneRows, zoneCurrent, zoneCalls,
+    // 反思循环：这轮模型自己写下了几条经验（累计库见 lessons.jsonl）
+    lessonsWritten: lessonCount,
     // 策略层的落点：跑完能直接看到"这局用了哪些打法、最后停在哪个"
     strategyModes: [...new Set(strategyHistory)], finalStrategy: activeMode,
     // 跑偏自愈：>0 就说明这一轮页面**跑偏过**（被本层导航回来）。这是"整轮在瞎玩"的

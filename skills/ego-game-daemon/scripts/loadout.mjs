@@ -16,9 +16,15 @@
 // （模型说"底部那一排卡组槽位"，像素给出每一格的精确位置），注册表里的
 // 实测值只当提示。所以换一个新游戏也能直接换装，不必先量一遍。
 
+// hover 读卡要读**当帧**那张截图的字节，但 `fsp` 在 autoEquip 里是局部量（模块作用域够不着），
+// 所以这里顶层再引一份（autoEquip 内部的那个是同名局部，会正常遮蔽，不用改它）。
+import fsp from "node:fs/promises";
 import { cropToBase64, decodePng, countColor } from "../../ego-browser-core/scripts/pixels.mjs";
 import { makeContext } from "../../ego-ui-locate/scripts/targets.mjs";
 import { askCrop } from "./review.mjs";
+// 真实强度分：让配装在同稀有度内按"战斗数值"排，而不只是看稀有度（玩家 2026-09-22 要求）。
+// 只在 chooseLoadout 里作为排序依据，绝不改变"上场哪 N 张"的硬规则（保命卡保底等）。
+import { lookupPetalPower, loadPetalStats } from "./petalstats.mjs";
 
 const hex = (c) => (c ? "#" + c.map((v) => v.toString(16).padStart(2, "0")).join("") : "-");
 
@@ -177,6 +183,19 @@ export function rarityFromColor(rgb, opts = {}) {
  * 分类只需要**够用**，不追求穷尽：认不出来的按 offense 处理（绝大多数花瓣确实是输出），
  * 但"回血/防御"这两类必须认准 —— 因为"至少留一个保命卡"是唯一硬规则。
  *
+ * ⚠️⚠️ **这张表只认中文 + 英文，它对"游戏界面语言"是硬依赖**（2026-09-23 实测翻过车）：
+ * florr.io 的语言存在 **localStorage `florrio_lang`** 里（当前实测值形如 `pt_BR`），
+ * 与 `navigator.language` **无关**；一旦它被改成第三种语言，`roleOf` 对**整副卡组**都会退化成
+ * `offense`（因为葡语名和这里的英文/中文词**没有任何公共子串**：Rosa/Folha/Pedra/Milho/
+ * Ferrão/Trevo/Pólen… 一个都不匹配），于是 `minHeal` 这条**唯一硬约束被静默架空** ——
+ * 不报错、不进告警，只是保命卡不再被选进来。
+ * 实测对照（同一份 roleOf）：中文 14 个名 → 4 种角色 ✅ / 英文同义名 → 4 种 ✅ /
+ * **葡语名 → 1 种（全 offense）❌**。同期死亡率 **0.64/h → 3.05/h（4.8×）**。
+ * 唯一"救回来"的路径是 VLM 自己把葡语名翻成英文（日志里 `plan` 出现过 `rose/leaf/cactus/corn`），
+ * 所以坏起来是**时好时坏**（有时保命卡在、有时全是输出），比彻底坏更难发现。
+ * **防复发**：① 别让界面语言漂（可加 `ensureStorage florrio_lang` 钉死，见 games.json entry）；
+ * ② 想彻底语言无关就得让这层改成"按像素/图标"或补多语言词表。改语言后**必须**重跑本文件的角色断言。
+ *
  * `heal` 和 `defense` 在决策里是同一类（保命卡）：回血的目的是活着，高耐久/加血上限/护盾也是。
  */
 const ROLE_WORDS = {
@@ -296,6 +315,62 @@ export function enforceGuardInPrimary(plan = [], { primary = 5 } = {}) {
   const last = primary - 1;
   const tmp = out[gi]; out[gi] = out[last]; out[last] = tmp;
   return { plan: out, forced: true };
+}
+
+/**
+ * 硬规则兜底：**主槽里不许留着比副槽更弱的卡**（稀有度单调）。
+ *
+ * 为什么必须加这一闸（2026-09-23 实测，玩家报的"卡组不是最优"就是这个）：
+ *   主槽才参战、副槽不参战（见上面"主槽 / 副槽"）。而 3b 模型**根本不看稀有度** ——
+ *   它给的名单两次都把史诗挤到副槽、让稀有卡占着主槽：
+ *     · 一轮：order=[6,9,10,11,1,2] → 主槽 4 张 rare + 2 张 epic，4 张 epic 窝在副槽；
+ *     · 另一轮：order=[0,1,5,9,10,11] → leaf/mystery/pearl 三张 epic 全在副槽（不参战），
+ *       主槽却是 corn/bee/light/basic 四张 rare。
+ *   这不是风格差异，是**白白少掉几份史诗输出**，而且日志里一切正常、不报错。
+ *
+ * 为什么只做"最小对调"而不是整个退回代码排序：模型在**同稀有度内**的判断是有价值的
+ * （它认得出卡名和角色），全盘推翻等于把它那点价值也扔了。所以只把"主槽最弱的那张"
+ * 和"副槽最强的那张"反复对调，直到单调成立 —— 跨稀有度的错被纠掉，同阶顺序保留。
+ *
+ * 三条不换的保险（每条都对应一个踩过的坑）：
+ *   · 稀有度读不出来（rank=-1）**不换** —— "任何卡都比它强"是最危险的误换；
+ *   · 主槽里**最后一张保命卡**不换走 —— 否则把唯一的硬约束（副槽不回血）关掉了；
+ *   · 副槽里没有更强的卡就**什么都不做**。
+ *
+ * @returns { plan, forced, why }  forced=true 表示确实推翻了模型的排序（要记账）
+ */
+export function enforceRarityMonotonic(plan = [], { primary = 5, rules = null } = {}) {
+  const out = plan.slice();
+  if (primary <= 0 || primary >= out.length) return { plan: out, forced: false, why: "" };
+  const isGuard = (p) => p?.role === "heal" || p?.role === "defense";
+  const rk = (p) => rarityRank(p?.rarity, rules);
+  const swaps = [];
+  for (;;) {
+    const guardN = out.slice(0, primary).filter(isGuard).length;
+    // 主槽里最该让位的那一张（稀有度最低）。最后一张保命卡不许动。
+    let hi = -1;
+    let hiR = Infinity;
+    for (let i = 0; i < primary; i++) {
+      if (isGuard(out[i]) && guardN <= 1) continue;
+      const r = rk(out[i]);
+      if (r < hiR) { hiR = r; hi = i; }
+    }
+    // 副槽里最该上来的那一张（稀有度最高）
+    let lo = -1;
+    let loR = -Infinity;
+    for (let j = primary; j < out.length; j++) {
+      const r = rk(out[j]);
+      if (r > loR) { loR = r; lo = j; }
+    }
+    // 认不出稀有度就别动（-1 不是"最弱"，是"不知道"）
+    if (hi < 0 || lo < 0 || hiR < 0 || loR < 0 || hiR >= loR) break;
+    const weak = out[hi];
+    const strong = out[lo];
+    out[hi] = strong;
+    out[lo] = weak;
+    swaps.push(`「${strong?.name}」(${strong?.rarity ?? "?"}) 提到主槽，「${weak?.name}」(${weak?.rarity ?? "?"}) 让到副槽`);
+  }
+  return { plan: out, forced: swaps.length > 0, why: swaps.join("；") };
 }
 
 /**
@@ -434,7 +509,14 @@ export function assignSlots(picked = [], current = [], opts = {}) {
     // 只把 heal/defense 算"补保命卡"。原来写成 `want.role !== "offense"`，
     // 于是功能卡（utility，比如蒲公英）也会被打上"补保命卡"的标签 —— 误导玩家也误导日志；
     // 而它本来就是稀有度提升，走下面那条理由更准确。
-    const roleFix = (want.role === "heal" || want.role === "defense") && roleOf(have.name, rules) === "offense";
+    // 「补保命卡」只在**主槽**成立（2026-09-23 实测修的）。
+    //   副槽不参战 —— 那里的回血/防御**根本不生效**，所以"为了一张副槽保命卡把史诗换成稀有"
+    //   是纯粹的净损失：线上真出现过 `slot6 bee(epic) → 叶子(rare)，理由=补保命卡`。
+    //   而 `roleFix` 的优先级又高于下面的"稀有度提升"，于是这类降级会被**放行**。
+    //   primary 不生效时（primary<=0 或 >=槽位数 = 不分主副）保持老行为，避免改变语义。
+    const inSecondary = primaryN > 0 && primaryN < slotN && i >= primaryN;
+    const roleFix = !inSecondary
+      && (want.role === "heal" || want.role === "defense") && roleOf(have.name, rules) === "offense";
     // 稀有度读不出来就当成"任何卡都比它强"是**最危险的误换**，所以必须有稀有度才算升级
     const better = have.rarity != null && have.rarity !== "" && rarityRank(have.rarity, rules) < want.rank;
     // 主槽优先的**例外通道**：这一格在主槽、而它现在装着的那张卡已经被安排到副槽了
@@ -494,6 +576,17 @@ export function chooseLoadout(candidates = [], current = [], opts = {}) {
   // 稀有度阶梯 / 角色词表可被覆写（换应用时不必改代码）。opts.rules 一般是 loadoutRules() 的产物。
   const rules = opts.rules || null;
 
+  // 真实强度分（花瓣战斗数值）：键为 `名字|稀有度` → { stats, ... } 的表，来自 petals.json。
+  // 没有表（或这张卡没记录）→ power 一律 0，退化为"只看稀有度"；这层**永远是增强、不削弱**。
+  // 排序口径（刻意保守，避免误把低稀有度强卡顶掉高稀有度卡）：
+  //   ① 跨稀有度：只看稀有度（rank）；
+  //   ② 同稀有度内：用真实强度分破平（数值更强的排前面）。
+  // 这正是玩家要的"按真实强度排"的安全落点——解决的是"同阶卡谁更强"那一层，
+  // 而不是推翻稀有度阶梯。
+  const pStats = opts.petalStats || null;
+  const powerOf = (p) =>
+    pStats ? (lookupPetalPower(pStats, p.name, p.rarity, p.role || roleOf(p.name, rules)) ?? 0) : 0;
+
   // 归一化"身上这张卡"的三种状态：看不见的空位 / 有卡但认不出 / 认出来了（norm 见"主槽/副槽"一节）
   const equipped = (current || [])
     .map((c, i) => ({ i, c: norm(c) }))
@@ -518,8 +611,14 @@ export function chooseLoadout(candidates = [], current = [], opts = {}) {
   //   老数据之所以没炸，是因为那时保命卡来自身上（id="slot:i"），used 里装的是真字符串。
   const pool = raw
     .filter((p) => p && p.name)
-    .map((p, n) => ({ ...p, id: p.id ?? `bag:${p.index ?? n}`, role: p.role || roleOf(p.name, rules), rank: rarityRank(p.rarity, rules) }))
-    .sort((a, b) => b.rank - a.rank || (roleOrder[a.role] ?? 1) - (roleOrder[b.role] ?? 1));
+    .map((p, n) => ({ ...p, id: p.id ?? `bag:${p.index ?? n}`, role: p.role || roleOf(p.name, rules), rank: rarityRank(p.rarity, rules), power: powerOf(p) }))
+    .sort((a, b) => {
+      // ① 跨稀有度：只看稀有度（rank 高的在前）
+      if (a.rank !== b.rank) return b.rank - a.rank;
+      // ② 同稀有度内：真实强度分破平（数值更强的排前面）
+      if (a.power !== b.power) return b.power - a.power;
+      return (roleOrder[a.role] ?? 1) - (roleOrder[b.role] ?? 1);
+    });
 
   const bagUsable = (candidates || []).filter((p) => p && p.name).length;
   if (!bagUsable) {
@@ -535,11 +634,18 @@ export function chooseLoadout(candidates = [], current = [], opts = {}) {
   const picked = [];
   const used = new Set();
 
-  // ① 保命卡：先占坑。取"稀有度最高的治疗"，拿不到治疗就退而求其次用防御。
-  const guards = pool.filter((p) => p.role === "heal" || p.role === "defense");
-  const guardPick = guards.find((p) => p.role === "heal") || guards[0];
-  for (let i = 0; i < minHeal && guardPick && picked.length < slots; i++) {
-    if (!used.has(guardPick.id)) { picked.push(guardPick); used.add(guardPick.id); }
+  // ① 保命卡：先占坑。治疗优先、其次防御；同一档里按稀有度从高到低（pool 已排好）。
+  //
+  // ⚠️ 老写法是 `for (i < minHeal) { if (!used.has(guardPick.id)) push(guardPick); }` ——
+  //    **第一次 push 之后 used 里就有它了，第二次及以后恒被跳过**，于是 `minHeal=2`
+  //    实际只放了 1 张保命卡（`minHeal` 是唯一硬约束，这条静默失效了很久）。
+  //    正解：依次取**不同的**保命卡，直到凑够 minHeal 张（不够就用防御补）。
+  const guardPool = [...pool.filter((p) => p.role === "heal"), ...pool.filter((p) => p.role === "defense")];
+  for (const p of guardPool) {
+    if (picked.length >= minHeal || picked.length >= slots) break;
+    if (used.has(p.id)) continue;
+    picked.push(p);
+    used.add(p.id);
   }
 
   // ② 输出优先填满，utility 限流
@@ -600,6 +706,23 @@ export function chooseLoadout(candidates = [], current = [], opts = {}) {
 //   对策两件事：① 把"底色 → 稀有度"的对照表写进提示词，让它有据可依；
 //   ② 明确要求"底色看不清就返回 null，绝对不要猜" —— 留空会触发 planToPicks 的安全闸
 //   （"看不懂就不动"），而猜一个 common 会**打开**误换的通道。猜错比留空危险得多。
+/**
+ * 「中文规范名 → `identifyPetals` 那套英文名小写」的反查表。
+ *
+ * 为什么必须有：HUD 侧认出来的是**中文**（豌豆/玫瑰/石头），换装侧模型回报的是**英文**
+ * （peas/rose/rock）。决策层靠 `name|rarity` 当 key 匹配"这张卡是不是已经在槽位上"，
+ * 两边词不一样就永远匹配不上 —— 表现是**每轮都以为要换、每轮换一个**（抖动）。
+ * 所以回填时中文必须换回英文再塞进 `current[i].name`。
+ * 这里只收 florr 真出现过的名字（与 petalnames.mjs 的 CANON 一一对应，缺的一条都会让
+ * 那一格永远填不回来，所以加新花瓣时要**两边同时加**）。
+ */
+export const CN2EN = {
+  基本: "basic", 玫瑰: "rose", 刺: "stinger", 轻: "light", 米: "rice",
+  石头: "rock", 豌豆: "peas", 玉米: "corn", 花粉: "pollen", 蜜蜂: "bee",
+  仙人掌: "cactus", 丝兰: "yucca", 海星: "starfish", 大丽花: "dahlia",
+  更快: "faster", 磁铁: "magnet", 蛛网: "web", 沙: "sand", 叶子: "leaf",
+};
+
 const DEFAULT_IDENTIFY_PROMPT =
   '这是游戏《florr.io》里一个花瓣格子的放大截图（已放大）。花瓣格子的样子是：'
   + '圆角方块（**方块本身有颜色**）+ 中间一个图标 + 底下写着花瓣的中文名，右上角可能有「xN」数量角标。'
@@ -658,6 +781,199 @@ export async function identifyPetals(vlm, provider, img, boxes, opts = {}) {
       out.push({ empty, name, rarity, raritySrc, role: name ? roleOf(name, rules) : null });
     } catch {
       out.push(null);
+    }
+  }
+  return out;
+}
+
+/**
+ * 用 HUD 侧认出的名字，补上 `identifyPetals` 认不出来的槽位（原地改 `current`）。
+ *
+ * 见 autoEquip 那段长注释（2026-09-24「主槽一号位装的还是黄色石头」的直接修复）。
+ *
+ * @param current    identifyPetals 的输出（会被就地修改）
+ * @param hudSlots   `gameStats.petals.slots`（`[{row, i, name, rarity, stable}]`）
+ * @param opts.primaryCount 像素现算到的**上排格数 = 每行槽位数**（主键换算要它）
+ * @param opts.slots 像素现算到的总槽位数；为 0 表示**没走像素现算 → 一律不回填**
+ * @returns { filled, names }   names 是补进去的英文名（写日志用）
+ */
+export async function fillFromHudNames(current = [], hudSlots, opts = {}) {
+  const empty = { filled: 0, names: [] };
+  // ⚠️ ① 没有像素现算就**绝不回填**：注册表坐标量旧了（下排右移一格），
+  //    拿它换算 HUD 的 (row,i) 会把名字填到隔壁格 —— 那比不填危险得多。
+  if (!opts?.slots || !opts?.primaryCount || !Array.isArray(hudSlots) || !hudSlots.length) return empty;
+  let pn = null;
+  try { pn = await import("./petalnames.mjs"); } catch { return empty; }
+  const bySlot = new Map();
+  for (const s of hudSlots) {
+    if (!s || !s.name) continue;
+    const cn = pn.canonName(s.name);
+    const en = cn && CN2EN[cn];
+    if (!en) continue;                        // ③ 反查不到英文 → 这一格不填（fail-soft）
+    const key = s.row * opts.primaryCount + s.i;
+    // `stable` 的票更可信：同一格出现两种读法时优先用它（stable = 跨帧攒够了）。
+    const prior = bySlot.get(key) ? 2 : 0;
+    if ((s.stable === true ? 2 : 1) >= prior) bySlot.set(key, en);
+  }
+  if (!bySlot.size) return empty;
+  const names = [];
+  current.forEach((c, i) => {
+    if (!c || c.name || c.empty === true) return;   // ② 不覆盖模型已经认出来的
+    const en = bySlot.get(i);
+    if (!en) return;
+    // rules 只影响"这个角色词表分不认识这张卡"；HUD 认出来的名字都是 florr 原生中文，
+    // 默认词表就认得，传 null 走默认表即可（调用方传 opts.rules 也一并吃）。
+    current[i] = { ...c, name: en, role: roleOf(en, opts.rules || null), fromHud: true };
+    names.push(en);
+  });
+  return { filled: names.length, names };
+}
+
+// ================================================================ hover 读卡
+//
+// 「模型认不出这一格」三层补救的**第三层**，也是信息量最大的一层（2026-09-25 用户点题：
+// 「可以让模型将鼠标移到卡槽上方详细查看卡牌信息，避免幻觉」）。
+//
+// 前两层（`identifyPetals` 再问一次 / `fillFromHudNames` 用 HUD 认名回填）都还是"猜"：
+// 前者换取景问同一个小图标，后者借的是另一条链路的读数。icon 本身就不够 —— 很多花瓣的
+// 图标长得几乎一样，模型只能靠名字那几个字蒙。
+// 而 florr 在**鼠标悬停**时会弹出一张详情浮层：中文花名、稀有度、**伤害/间隔数值**全都在
+// 上面，且是游戏自己渲染的、不是模型从像素里认出来的。真机实测（见下面 hoverWindow）：
+//   · 主槽（上排）hover → 浮层弹出，读得「玻璃 / 史诗 / 594」；
+//   · 下排副槽不弹浮层（实测 #7 返回 null）；
+//   · **负样本**（鼠标放在画布中央、画面里根本没有浮层）模型老实返回 null，**零幻觉**。
+// 最后这点正是这次要改的东西：以前"认不出"时模型有编的动机（任务要求它给名字），
+// 有了浮层它读的是**确定存在的东西**，读不到就是 null —— 幻觉沿着任务结构被消掉了。
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/**
+ * hover 详情浮层的取景窗口（**纯函数**，只做几何，不碰浏览器）。
+ *
+ * 单位跟随 `bounds`（CSS 像素或图像像素都行，只要同单位一致）。
+ *
+ * 为什么窗口是「鼠标正上方一整条」而不是"tooltip 会在的那个矩形"：
+ * 真机实测浮层的位置**每次都不一样**（两帧之间差 ~100px）—— 它跟着卡槽往上顶、
+ * 超出屏幕时会往左/右让位。所以**不能写死偏移去猜它的位置**，只能给它一块足够大的
+ * 区域让它自己找。实测窗口 560×460（水平 ±280、垂直 -500..-40）足够框住整张浮层
+ * （真帧上文字全部可读）。
+ */
+export function hoverWindow(mx, my, bounds, opts = {}) {
+  const dx = opts.dx ?? 280;
+  const dyDown = opts.dyDown ?? 40;
+  const h = opts.h ?? 460;
+  if (!bounds?.w || !bounds?.h) return null;
+  const x0 = Math.max(0, Math.round(mx - dx));
+  const x1 = Math.min(bounds.w, Math.round(mx + dx));
+  const y1 = Math.max(0, Math.round(my - dyDown));
+  const y0 = Math.max(0, Math.round(y1 - h));
+  if (x1 - x0 < 80 || y1 - y0 < 40) return null;
+  return [x0, y0, x1, y1];
+}
+
+export const DEFAULT_HOVER_PROMPT = [
+  "这是一张游戏截图的局部。画面里可能有一个**深色半透明信息浮层**（深灰底、白色文字），",
+  "那是鼠标悬停在下方卡槽上弹出的花瓣详情。如果有，请读出内容；如果**没有这样的深色浮层**，name 必须是 null。",
+  '只输出 JSON：{"name":"浮层里最大的那个中文字（花瓣名）或 null","rarity":"稀有度词或 null","damage":数字或null}',
+  "**不许猜**：没看到浮层就给 name:null。草地、泥土、石头上的灰块都**不算**浮层。",
+].join("\n");
+
+/**
+ * 把 hover 浮层里读到的名字归一到 `identifyPetals` 用的**英文小写**命名空间。
+ *
+ * 走 `petalnames.canonName`（它同时认中文和英文别名），再过 `CN2EN`。
+ * 归不出英文（表里没有的中文明名）返回 null —— 这一格**不填**，
+ * 宁可继续"认不出"，也不能塞一个决策层不认识的词进去（那会让这一格永远匹配不上候选人，
+ * 比现在安静地跳过更难查）。
+ */
+export async function hoverNameToEn(raw) {
+  const s = raw && String(raw).trim();
+  if (!s) return null;
+  try {
+    const pn = await import("./petalnames.mjs");
+    const canon = pn.canonName(s);
+    if (!canon) return null;
+    if (CN2EN[canon]) return CN2EN[canon];
+    return /[\u4e00-\u9fff]/.test(canon) ? null : canon.toLowerCase();
+  } catch {
+    return s.toLowerCase() === s ? s : null;
+  }
+}
+
+/**
+ * 读一次 hover 详情（**不碰鼠标**，纯模型调用）。
+ *
+ * @param img   任意一张截图（用来裁窗口，用**自己的**像素尺寸裁剪）
+ * @param win   已经在 `img` 坐标系里的窗口 `[x0,y0,x1,y1]`
+ * @returns { name, nameEn, rarity, damage, win, raw, why }
+ */
+export async function readHoverTooltip(vlm, provider, img, win, opts = {}) {
+  const empty = { name: null, nameEn: null, rarity: null, damage: null, win: null, raw: null, why: null };
+  if (!vlm?.call || !provider || !img?.width || !win) return { ...empty, why: "前置条件不足" };
+  try {
+    const b64 = cropToBase64(img, win, opts.scale ?? 2);
+    const text = await vlm.call(provider, b64, opts.hoverPrompt ?? DEFAULT_HOVER_PROMPT);
+    const parsed = vlm.extractJson(text);
+    const o = typeof parsed === "string" ? JSON.parse(parsed) : parsed;
+    const name = o?.name != null ? String(o.name).trim() : null;
+    if (!name || ["null", "none", "无", "none"].includes(name.toLowerCase())) {
+      return { ...empty, raw: o ?? null, why: "模型没读到浮层（负样本应如此）" };
+    }
+    const rarity = o?.rarity != null ? String(o.rarity).trim() : null;
+    const damage = Number.isFinite(Number(o?.damage)) ? Number(o.damage) : null;
+    const nameEn = await hoverNameToEn(name);
+    return { ...empty, name, nameEn, rarity, damage, win, raw: o ?? null };
+  } catch (e) {
+    return { ...empty, why: `读浮层失败：${e?.message || e}` };
+  }
+}
+
+/** 把把「卡槽图像素坐标」换算成「CSS 坐标」的倍率，并处理边界。 */
+const cssPoint = (cx, cy, k) => [cx / (k || 1), cy / (k || 1)];
+
+/**
+ * 驱动一次「移动鼠标 → 等浮层 → 截图 → 读」的完整流程。
+ *
+ * @param page      playwright page
+ * @param core      ego-browser-core 的 core
+ * @param img       **几何依据图**（槽位坐标来自它），用来求 CSS 倍率
+ * @param centers   `[[cx, cy]...]`，图像素
+ * @param idx       要 hover 的槽位下标
+ * @returns `Map<slotIdx, readHoverTooltip 的结果>`（读不出也占一条，why 里说明）
+ */
+export async function hoverReadSlots(page, core, vlm, provider, img, centers, idx, opts = {}) {
+  const out = new Map();
+  const list = (Array.isArray(idx) ? idx : []).filter((i) => Array.isArray(centers[i]));
+  if (!list.length || !page?.mouse) return out;
+  let vp = null;
+  try { vp = await core.viewport(page); } catch { /* 取不到视口就算了 */ }
+  if (!vp?.w) return out;
+  // 🔴 每帧现算倍率：同一页面连续截图会在 1×/2× 之间漂（真机实测 3820x1684 ↔ 1910x842），
+  // 拿上一帧的倍率去裁这一帧会让窗口整体错位、文字糊掉 —— 表现是"hover 全读不出但不报错"。
+  const kGeom = img?.width ? img.width / vp.w : 1;
+  const settle = opts.settle ?? 1000;
+  const scale = opts.scale ?? 2;
+  for (const i of list) {
+    const [cx, cy] = centers[i];
+    const [mx, my] = cssPoint(cx, cy, kGeom);
+    try {
+      await page.mouse.move(mx, my);
+      await sleep(settle);
+      const shot = await core.shot(page, opts.key || "game", "loadout-hover");
+      const simg = decodePng(await fsp.readFile(shot.screenshot));
+      const win = hoverWindow(mx, my, vp);
+      if (!win) { out.set(i, { name: null, nameEn: null, why: "取景窗口太小" }); continue; }
+      const kk = simg.width / vp.w;
+      // ⚠️ 两个轴要各夹各的：x 夹 `width`、y 夹 `height`。写成四个都夹 `min(w,h)` 的话
+      //    在 1910x842 这种宽屏上 x1 会被 height 截到 842 —— 窗口缩成一半，模型什么都读不出，
+      //    而且**不报错**（这条是 test-loadout 的「1× 时取景窗口不缩放」把它顶出来的）。
+      const cl = (v, hi) => Math.max(0, Math.min(hi, Math.round(v)));
+      const box = [cl(win[0] * kk, simg.width), cl(win[1] * kk, simg.height),
+        cl(win[2] * kk, simg.width), cl(win[3] * kk, simg.height)];
+      const r = await readHoverTooltip(vlm, provider, simg, box, { scale });
+      out.set(i, r);
+    } catch (e) {
+      out.set(i, { name: null, nameEn: null, why: `hover 失败：${e?.message || e}` });
     }
   }
   return out;
@@ -901,12 +1217,58 @@ export async function autoEquip(page, def, core, opts = {}) {
     // 改成"槽位到底变没变"，再结合稀有度（对得上/认不出都算过），才是可信的落地信号。
     const sameRgb = (a, b, tol = 28) => !a || !b ? false : Math.abs(a[0] - b[0]) <= tol && Math.abs(a[1] - b[1]) <= tol && Math.abs(a[2] - b[2]) <= tol;
 
-    // 底部卡组槽位：注册表量过就直接用（最快），没量过就现找
-    // （模型圈区域 + 像素定每一格）。背包面板不覆盖底部那一排，所以开背包时量到的是同一排。
-    const lo = await tales.resolveLoadoutSlots(page, def, core, { key: opts.key, ctx, slots: slotN, vlm, provider, cachePath: opts.cachePath });
+    // 底部卡组槽位：**像素现算优先，量不到才回落注册表坐标**（原来只走注册表）。
+    //
+    // 为什么必须优先用像素（2026-09-24 修「主槽一号位认不出 / 装的还是老卡」）：
+    //   注册表里 `def.loadout.slots = 12`、`primary = 6`、`ui.loadoutSlots` 是**旧的**量法
+    //   （下排整体右移一格：0.4403 → 841px，而真实 row1/i0 在 784px）。真机卡组是
+    //   **上排 7 + 下排 7 = 14 格**，于是：
+    //     ① `slotN=12` 把 row0/i6 这格**当成了副槽**（其实它是主槽）；
+    //     ② `primary=6` 让模型永远看不到第 7 个主槽位，那一格只能靠副槽逻辑被动补；
+    //     ③ 认名字的框整体错位一格 —— 第 7 格被裁掉、另一格被切一半，模型对不上数。
+    //   这些都不会报错：`out.slotSource` 只会写 "registry"，日志里的识别率是 `x/12` 而
+    //   真实格子是 14，问题被 12 这个数字**遮住**了。
+    // 实测（#86）：背包面板不覆盖底部那排，**开背包**的截图和局内截图用 `deckGeometry`
+    //   探出的是同一套 14 格坐标（row0 完全一致；row1 的 y 取整差 1px；deckBox 差 1px），
+    //   所以换装侧拿到的这张图可以直接现算，不用回局内再去量一次。
+    let lo = null;
+    // 🔴 上排格数（= 主槽数）要**在两条路径上都算出来**，不能只在像素现算成功时才有。
+    //    回填 HUD 认名只需要"行布局"（谁在上排、上排几格），**不需要精确坐标**。而
+    //    `deckGeometry` 探测失败时返回的兜底 rows 本身就是真帧逐格量出来的 7+7，
+    //    行布局照样可信。老代码把"探测成功"当成回填前提，结果探测失败的那几轮回填被
+    //    整个关掉，那格又回到"认不出 → 永久跳过"（2026-09-25 用户报的主槽一号位就是它）。
+    let geoPrimary = null;
+    try {
+      const mon = await import("./monitor.mjs");
+      const geo = mon.deckGeometry(img);
+      // 上排格数 = 真正参战的槽位数（primary）；必须在构造 lo 之前就算出来。
+      if (geo.rows && geo.rows.length >= 2) geoPrimary = geo.rows[0].count ?? null;
+      const pxPrimary = geoPrimary;
+      if (geo.probed && geo.rows.length >= 2) {
+        const boxes = mon.slotBoxes(img, { rows: geo.rows });
+        if (boxes.length >= 4) {
+          lo = {
+            ok: true,
+            source: "pixel",
+            why: null,
+            primary: pxPrimary,
+            // 往下这些代码按 `[fx, fy]`（归一化中心）喂 slotsToBoxes，这里换算回去。
+            slots: boxes.map((b) => [((b.x0 + b.x1) / 2) / img.width, ((b.y0 + b.y1) / 2) / img.height]),
+          };
+        }
+      }
+    } catch { /* 探测失败就走注册表，别让异常打断配装 */ }
+    if (!lo || !lo.ok) {
+      lo = await tales.resolveLoadoutSlots(page, def, core, { key: opts.key, ctx, slots: slotN, vlm, provider, cachePath: opts.cachePath });
+    }
     if (!lo.ok) { out.reason = `没找到底部卡组槽位（${lo.why}）`; return out; }
-    const loSlots = lo.slots.slice(0, slotN);
+    // ⚠️ 像素现算时**不要**再按旧 slotN 截断：14 格就让它有 14 格，
+    //    截到 12 等于把第 13、14 格悄悄丢掉（那正是这次事故的第二个现场）。
+    const pxSlots = lo.source === "pixel" ? lo.slots.length : 0;
+    const slotUsed = pxSlots || slotN;
+    const loSlots = (pxSlots ? lo.slots : lo.slots.slice(0, slotN)).map(([fx, fy]) => [fx, fy]);
     out.slotSource = lo.source;
+    if (pxSlots && pxSlots !== slotN) out.log.push(`⚠️ 注册表写 ${slotN} 个槽位，像素现算到 ${pxSlots} 个 —— 以像素为准（注册表量过时了）`);
 
     const boxLoadout = slotsToBoxes(loSlots, img, boxSize);
     // 背包格子**先按"像素底色稀有度"排序**，再只把前 maxScan 个交给模型认名字。
@@ -939,8 +1301,118 @@ export async function autoEquip(page, def, core, opts = {}) {
         + `${fixed}/${retryIdx.length} 个认出来了${fixed ? `（${retryIdx.filter((i, k) => retry[k]?.name).map((i) => `#${i + 1}=${current[i].name}`).join(" ")}）` : ""}`
         + (unidIdx.length > idRetryCap ? `；另有 ${unidIdx.length - idRetryCap} 个超出预算没补（下一轮再说）` : ""));
     }
+    // ⚠️ 第三层：**把鼠标移到那一格上，让游戏自己把详情浮层弹出来，再让模型读浮层**
+    // （2026-09-25 用户点题：「可以让模型将鼠标移到卡槽上方详细查看卡牌信息，避免幻觉」）。
+    //   前两层都还在"猜"（同一个小图标换个取景 / 借 HUD 另一条链表的读数），而这次浮层是
+    //   游戏**自己渲染**的：中文花名、稀有度、伤害数值全在上面，模型读的是确定存在的东西。
+    //   真机实测（3 正样本 + 1 负样本，见 loadout.mjs 的 hoverWindow 注释）：
+    //     主槽 #0 → 「玻璃 / 史诗 / 594」；主槽 #3 → 「刺 / 史诗 / 2700」；
+    //     副槽 #7 不弹浮层 → null；**鼠标放在没浮层的地方 → 模型老实给 null，零幻觉**。
+    //   "零幻觉"是这条路的全部价值：以前认不出时模型有编的动机（任务要求它给名字），
+    //   有了浮层它读不到就是 null，`planToPicks` 把那格安全跳过（"看不懂就不动"）。
+    //
+    // 🔴 硬门槛：**只有槽位坐标是"本帧像素现算"出来的才敢 hover**。
+    //   hover 成立的前提是"鼠标底下那一格 = 我们以为的那一格"。坐标若来自注册表
+    //   （历史上量错过位，见上面 lo 那段），鼠标会停在隔壁格上，弹出来的浮层属于**另一张卡**
+    //   —— 那不是"少认一格"，而是**凭空给这一格安一个别人的名字**，比认不出危险得多。
+    //   认不出 → 跳过该格（安全）；认错了 → 换装备（不可回滚）。方向不能反。
+    const hoverCap = opts.hoverCap ?? L.hoverCap ?? 3;
+    if (lo.source === "pixel" && hoverCap > 0) {
+      const centers = boxLoadout.map((b) => [(b[0] + b[2]) / 2, (b[1] + b[3]) / 2]);
+      const stillUnid = current
+        .map((c, i) => (c && !c.name && c.empty !== true ? i : -1))
+        .filter((i) => i >= 0);
+      const tryIdx = stillUnid.slice(0, hoverCap);
+      if (tryIdx.length) {
+        const reads = await hoverReadSlots(page, core, vlm, provider, img, centers, tryIdx, {
+          key: opts.key || "game",
+          scale: 2,
+          settle: opts.hoverSettle,
+        });
+        out.modelReviews = (out.modelReviews || 0) + tryIdx.length;
+        const canonRarity = (w) => {
+          const k = (rules?.rarityAlias ?? RARITY_ALIAS)[String(w || "").trim().toLowerCase()];
+          return k && (rules?.rarities ?? RARITIES).includes(k) ? k : null;
+        };
+        let fixed = 0, noTip = 0, failed = 0;
+        tryIdx.forEach((i) => {
+          const r = reads.get(i);
+          if (!r) return;
+          if (!r.nameEn) {
+            // 副槽不弹浮层、页面没响应、模型读不出 → 都只算"这一格没拿到"，不写 current。
+            if (r.why === "模型没读到浮层（负样本应如此）") noTip += 1; else failed += 1;
+            return;
+          }
+          const rr = canonRarity(r.rarity);
+          current[i] = {
+            ...current[i],
+            name: r.nameEn,
+            role: roleOf(r.nameEn, rules),
+            rarity: rr || current[i]?.rarity || null,
+            raritySrc: rr ? "hover" : (current[i]?.raritySrc || null),
+            hoverDamage: r.damage,
+            fromHover: true,
+          };
+          fixed += 1;
+        });
+        out.log.push(`槽位 ${tryIdx.map((i) => i + 1).join("、")} 悬停让游戏弹出详情再读：`
+          + `${fixed}/${tryIdx.length} 读出名字${fixed ? `（${tryIdx.filter((i) => reads.get(i)?.nameEn).map((i) => `#${i + 1}=${reads.get(i).name}/${reads.get(i).rarity || "?"}`).join(" ")}）` : ""}`
+          + (noTip ? `；${noTip} 个没弹出浮层（副槽就不弹，属正常）` : "")
+          + (failed ? `；${failed} 个读失败` : "")
+          + (stillUnid.length > hoverCap ? `；另有 ${stillUnid.length - hoverCap} 个超出预算没读` : ""));
+        // 线上判定这条路径有没有跑起来：日志里 grep「悬停让游戏弹出详情再读」。
+        out.hoverTried = tryIdx.length;
+      }
+    }
+    // hover 会把鼠标留在卡片上，浮层留着会污染后面"拖完回读槽位底色"那几次截图
+    // （浮层在槽位**上方**，但取景不保证它不压到别的 HUD）。读完把鼠标挪回画面中央取消悬停。
+    try {
+      const vp0 = await core.viewport(page);
+      if (vp0?.w) { await page.mouse.move(Math.round(vp0.w / 2), Math.round(vp0.h / 2)); }
+    } catch { /* 挪不动就算了，不影响主流程 */ }
+
     const bagRaw = await identifyPetals(vlm, provider, img, boxBag, idOpts);
 
+    // 【认不出名字的槽位 → 用 HUD 那边的认名结果回填】（实现见 `fillFromHudNames`）。
+    try {
+      // ⚠️ `primaryCount` 用 `geoPrimary`（几何算出的上排格数）而不是 `pxSlots`：
+      //    探测失败走注册表那条路时 `pxSlots=0`，但行布局依然是 7 —— 拿 0 去当门槛会把
+      //    回填整个关掉（详见上面 geoPrimary 的注释）。
+      const r = fillFromHudNames(current, opts.petalNames || opts.gameStats?.petals?.slots, {
+        primaryCount: geoPrimary ?? 0,
+        slots: slotUsed,
+        rules,
+      });
+      if (r.filled) {
+        out.hudFilled = r.filled;
+        out.log.push(`槽位认名补了 ${r.filled} 个（HUD 已经认出来、模型这轮没认出的：${r.names.join("、")}）`);
+      }
+    } catch { /* 回填失败就当没有这份数据，不影响主流程 */ }
+
+    /**
+     * 【认不出名字的槽位 → 用 HUD 那边的认名结果回填】。
+     *
+     * 这条是 2026-09-24「主槽一号位装的还是黄色石头」的直接修复。
+     * 两处认名链路是**互不通气**的两条：
+     *   · HUD 侧（`monitor.nameDeck` + `petalnames` 指纹投票）走的是**整块一次问**、
+     *     再按「像素指纹」投票累计好几轮才 stable；
+     *   · 换装侧（`identifyPetals`）是**逐格单独问一次**，认不出就 `name:null`。
+     * 换装侧一旦认不出，planToPicks 的安全闸会把这格**永久跳过**（"槽位上的卡认不出来，
+     * 不动"）—— 下一轮还是同一个格子、还是认不出，于是那格永远不参与决策，卡也就永远不换。
+     * 而 HUD 侧对同一格早就 stable 地读出来了（实测 row0/i0 有 25 票）。
+     *
+     * 三条硬约束：
+ *   ① **只在"行布局可信"时回填**。这里填的名字来源是 HUD 的 (row,i)，落到 `current[]`
+ *      下标只取决于一排几格，**与格子坐标无关** —— 所以像素探测失败也没关系，只要行
+ *      布局没错位。行布局由几何给出（`geoPrimary`），探测失败时用的就是真帧逐格量过的
+ *      7+7 兜底；而注册表那套坐标**已同步改成 14/7**（见 games.json 的 loadoutSlotsComment）。
+ *      ⚠️ 老版本这里写的是"只在像素现算时回填"，于是探测失败的那几轮回填被整个关掉、
+ *         那格又退回"认不出 → 永久跳过"。闸门要卡的是**错位**，不是**探测是否成功**。
+     *   ② 只填**模型确实没认出名字**的格子（`c.name` 为空），不覆盖已有的。
+     *   ③ 名字必须换回 `identifyPetals` 用的**英文小写**命名空间 —— 背包那是英文名、
+     *      这里是英文名，两边必须是同一个词，否则"这张卡已在槽位上"永远匹配不上，
+     *      会每轮都以为要换、然后每轮换一个（抖动）。反查不到就**不填**（fail-soft）。
+     */
     // 默认**不接受"这个格子是空的"这个判断**（allowFill=false）。
     // 真机实测：模型把 4 个「基本」全看成空格子。而两种认错的代价极不对称 ——
     //   少填一个空位 = 少放一张卡，下一轮还能补；
@@ -965,19 +1437,38 @@ export async function autoEquip(page, def, core, opts = {}) {
       // id 必须给：决策层按 id 去重，缺 id 会让"保命卡来自背包"时整轮只剩 1 张（见 chooseLoadout 的注释）
       if (p && p.name) candidates.push({ id: `bag:${i}`, index: i, name: p.name, rarity: p.rarity, role: roleOf(p.name, rules) });
     });
-    out.log.push(`槽位识别 ${current.filter((c) => c && c.name).length}/${slotN}，背包可用花瓣 ${candidates.length}/${candTiles.length}`);
+    // ⚠️ 主槽数优先信**像素现算的上排格数**（这次事故里注册表 primary=6、真机上排是 7，
+    //    于是第 7 个主槽位永远不参与「谁进主槽」的比较）。注册表 primary 只在像素没量到时兜底。
+    //    （必须在这条日志**之前**算好，下面那句要把它带出来。）
+    const primaryN = Math.max(0, Math.min(
+      opts.primary ?? lo.primary ?? L.primary ?? rules.primary ?? 5,
+      pxSlots || slotN,
+    ));
+    // ⚠️ 分母用**实际参与决策的槽位数**，不能用注册表那个写死的 12 —— 分母对不上，
+    //    "6/12" 会被当成"识别率不错"，其实是 14 格里只认出 6 格（这次事故的遮羞布）。
+    out.log.push(`槽位识别 ${current.filter((c) => c && c.name).length}/${slotUsed}，背包可用花瓣 ${candidates.length}/${candTiles.length}`
+      + `（槽位来源 ${lo.source}，主槽 ${primaryN}）`);
 
     // 直接把 identifyPetals 的输出交给决策层：它自带"空位 / 有卡但认不出 / 认出来了"三种状态，
     // 塌成一个 {name,rarity} 会把"认不出"错当成"空位"（= 敢往里拖卡，最危险的方向）。
     // 主槽/副槽：**只有上排 primary 格会参战**，下排是备用栏（见文件头"主槽 / 副槽"一节）。
     // 上场哪 N 张由纯代码定（硬规则在这），**这 N 张里谁进主槽由模型定**。
-    const primaryN = Math.max(0, Math.min(opts.primary ?? L.primary ?? rules.primary ?? 5, slotN));
+    // 真实强度分：把 petals.json 里读到的战斗数值喂给 chooseLoadout，让它按"同稀有度内的真实强度"排序。
+    // 没开过 --petal-stats、或这张卡还没被扫到 → 表是空的/查不到 → power=0 → 退化为纯稀有度排序。
+    // 这一行只读不写（loadPetalStats 不落盘），不会干扰扫描流程。
+    let petalStatsMap = opts.petalStats;
+    if (!petalStatsMap) {
+      try { petalStatsMap = await loadPetalStats(opts.key || def?.game || ""); } catch { petalStatsMap = null; }
+    }
     let res = chooseLoadout(candidates, decisionCurrent, {
-      slots: slotN,
+      // ⚠️ 传**实际格数**而不是注册表那个 12：传 12 会让 chooseLoadout 以为只有 12 个槽，
+      //    于是真实第 13、14 格（下排最后两格）在计划里根本不存在，也就永远不会被换。
+      slots: slotUsed,
       minHeal: rules.minHeal,
       maxUtility: rules.maxUtility,
       primary: primaryN,
       rules,
+      petalStats: petalStatsMap,
     });
     out.slotPriority = { primary: primaryN, source: res.primarySwaps ? "code+主槽优先" : "code", order: null, why: "" };
     if (primaryN > 0 && primaryN < res.plan.length) {
@@ -992,16 +1483,28 @@ export async function autoEquip(page, def, core, opts = {}) {
       out.modelReviews = (out.modelReviews || 0) + 1;
       if (sp.order) {
         const ordered = orderPicks(res.plan, sp.order);
+        // 顺序：**先**保证主槽有一张保命卡（副槽不回血，这条是硬约束），
+        // **再**保证主槽不比副槽弱（3b 模型实测会把史诗挤到副槽，见 enforceRarityMonotonic）。
+        // 两道闸都只做最小改动，模型在**同稀有度内**的排序原样保留。
         const g = enforceGuardInPrimary(ordered, { primary: primaryN });
+        const mono = enforceRarityMonotonic(g.plan, { primary: primaryN, rules });
         // 模型定完顺序后**重跑落位**：这一步必须复用同一个纯函数，否则"主槽优先"
         // 的对调和改动计算会跟上一轮不一致（表现为同一套卡来回搬）。
-        const re = assignSlots(g.plan, decisionCurrent, { primary: primaryN, rules });
-        res = { ...res, plan: g.plan, changes: re.changes, blocked: re.blocked, reason: re.reason, primarySwaps: re.primarySwaps };
-        if (g.forced) out.modelOverruled = (out.modelOverruled || 0) + 1;
-        out.slotPriority = { primary: primaryN, source: g.forced ? "model(保命卡被强制留在主槽)" : "model", order: sp.order, why: sp.why };
+        const re = assignSlots(mono.plan, decisionCurrent, { primary: primaryN, rules });
+        res = { ...res, plan: mono.plan, changes: re.changes, blocked: re.blocked, reason: re.reason, primarySwaps: re.primarySwaps };
+        const overruled = g.forced || mono.forced;
+        if (overruled) out.modelOverruled = (out.modelOverruled || 0) + 1;
+        out.slotPriority = {
+          primary: primaryN,
+          source: overruled ? "model(被代码纠正)" : "model",
+          order: sp.order,
+          why: sp.why,
+          corrected: mono.forced ? mono.why : "",
+        };
         out.log.push(`主槽归属由模型定：${sp.order.join("、")} → `
-          + `${g.plan.slice(0, primaryN).map((p) => `${p.name}${p.rarity ? `(${p.rarity})` : ""}`).join("、")}`
-          + `${g.forced ? "（模型把唯一保命卡放到了副槽 → 已强制留一张在主槽）" : ""}`);
+          + `${mono.plan.slice(0, primaryN).map((p) => `${p.name}${p.rarity ? `(${p.rarity})` : ""}`).join("、")}`
+          + `${g.forced ? "（模型把唯一保命卡放到了副槽 → 已强制留一张在主槽）" : ""}`
+          + `${mono.forced ? `（模型把更强的卡留在副槽 → 已对调：${mono.why}）` : ""}`);
       } else {
         out.slotPriority = { primary: primaryN, source: "code", order: null, why: sp.why };
         out.log.push(`主槽归属没问到模型（${sp.why}）→ 退回纯代码排序（保命卡优先，其余按稀有度）`);

@@ -19,15 +19,32 @@ set -uo pipefail
 
 SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 RUNS="${HOME}/.workbuddy/ego-game-runs"
-NODE="${NODE:-/Users/claw/.workbuddy/binaries/node/versions/22.22.2-3/bin/node}"
+NODE="${NODE:-$HOME/.workbuddy/binaries/node/versions/22.22.2-3/bin/node}"
 
 GAME=""
 TOTAL=480          # 总时长（分钟）
 ROUND=60           # 单轮时长（分钟）
 LOADOUT="off"
 TALENTS="on"
+# ⚠️ 这一组才是**真正生效的默认值**（看门狗的 extraArgs 里没有 --petal-stats，
+#    所以下面 `set --` 里那个 `${PETAL_STATS:-on}` 的 fallback **永远不会被触发** ——
+#    变量在这里已经被赋成非空值了。改默认值要改这里，改那里没用（2026-09-23 踩到）。
+#    开着会每 10 分钟开一次背包、逐朵点开详情面板读数值（VLM 调用增加、换装变慢），
+#    换来的是**同稀有度内能按真实强度排**，而不是只看稀有度。玩家 2026-09-23 拍板开启；
+#    要临时关：看门狗 extraArgs 里加 "--petal-stats", "off"。
+PETAL_STATS="on"
+REFLECT="on"
 AFK="on"
 HUD="on"
+# ⚠️ 花瓣栏阈值（判"这一帧在不在局内"）：**已删掉这里的 export，走代码默认 0.011**。
+#    这里曾经 export 0.03（2026-09-23，因为当时代码默认 0.04 比局内区间还高）。2026-09-24
+#    再查时卡组栏又往下挪了一截，问题变本加厉：**局内每一帧都被判成"不在局内"**，
+#    `petal_names` 全被跳过，日志里 `hudFrac:0.0144 / min:0.03` 连着三次一模一样。
+#    根因不是阈值而是**取样窗**（黄框现在落在 y 0.83H~0.95H，旧窗只盖到 0.92H）——
+#    已把窗下移到 y0.80-1.00 并按真帧重新量出谷底，默认值随之改成 0.011（详见
+#    daemon.mjs::hudBarFrac 的长注释）。这行 export 因此成为**历史包袱**：
+#    两处各写一个数，下次 UI 一动必然只改一处 → 干脆删掉，只留代码里那一个实测值。
+#    临时覆盖仍然可以：`export HUD_BAR_MIN=<值>` 即可（daemon.sh 会透传）。
 INTERVAL=""
 MODEL=""
 HANG=240           # 日志多久没新内容就判定卡死（秒）
@@ -37,12 +54,13 @@ DOCTOR="on"        # 每轮结束是否让医生自检自愈（默认开；见�
 usage() {
   cat <<'EOF'
 用法: autopilot.sh <game> [--total 分钟] [--round 分钟] [--loadout on|off]
-                          [--talents on|off] [--interval 毫秒] [--model 名] [--hang 秒]
+                          [--talents on|off] [--petal-stats on|off] [--interval 毫秒] [--model 名] [--hang 秒]
                           [--doctor on|off]
 
   --total    总时长（分钟，默认 480）。用完就收工。
   --round    单轮时长（分钟，默认 60）。每轮结束会写一份 summary。
   --loadout  是否允许自动换装（默认 off；合成永远归玩家）
+  --petal-stats  只读地扫每朵花瓣的战斗数值（伤害/生命）落盘 petals.json，供配装按真实强度排序（默认 off）
   --afk      是否自动解除挂机检测（默认 on；关掉就会被踢下线）
   --hud      是否做 HUD 进度监控——经验条等级进度% + 卡组花瓣（默认 on）
   --hang     日志超过这么久没写入就判定卡死并重起（秒，默认 240）
@@ -59,6 +77,8 @@ while [ $# -gt 0 ]; do
     --round) ROUND="$2"; shift 2 ;;
     --loadout) LOADOUT="$2"; shift 2 ;;
     --talents) TALENTS="$2"; shift 2 ;;
+    --petal-stats) PETAL_STATS="$2"; shift 2 ;;
+    --reflect) REFLECT="$2"; shift 2 ;;
     --afk) AFK="$2"; shift 2 ;;
     --hud) HUD="$2"; shift 2 ;;
     --interval) INTERVAL="$2"; shift 2 ;;
@@ -85,7 +105,13 @@ echo $$ > "$RUNS/autopilot.pid" 2>/dev/null
 # 组装 daemon 参数。
 # ⚠️ 用 `set --` + `"$@"` 而不是字符串拼接：本沙箱的 shell 是受限 shim，
 #    未加引号的变量**不做词分割**，拼成字符串会整个变成一个参数。
-set -- "$GAME" --minutes "$ROUND" --loadout "$LOADOUT" --talents "$TALENTS" --afk "$AFK" --hud "$HUD"
+# ⚠️ `--petal-stats` 这里的默认值是 **on**（2026-09-23 玩家拍板开启），和 daemon.sh 里
+#    的 off **不一样**，别照着那边改：无人值守挂机由**本脚本**拼参数，而看门狗的
+#    `extraArgs` 里**没有**这一项（它只给了 round/talents/afk/hud/loadout），
+#    所以真正生效的就是这个默认值。要临时关掉：显式传 `--petal-stats off`。
+#    开着会每 10 分钟开一次背包、逐朵点开详情面板读数值（VLM 调用增加、换装变慢），
+#    换来的是**同稀有度内能按真实强度排**，而不是只看稀有度。
+set -- "$GAME" --minutes "$ROUND" --loadout "$LOADOUT" --talents "$TALENTS" --petal-stats "${PETAL_STATS:-on}" --reflect "${REFLECT:-on}" --afk "$AFK" --hud "$HUD"
 [ -n "$INTERVAL" ] && set -- "$@" --interval "$INTERVAL"
 [ -n "$MODEL" ] && set -- "$@" --model "$MODEL"
 # 上一轮刚写完日志，daemon.sh 的"防重复启动"会拦（它看日志 90 秒内有没有在写），

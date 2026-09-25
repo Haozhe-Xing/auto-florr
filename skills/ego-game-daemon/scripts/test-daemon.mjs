@@ -6,8 +6,8 @@
 // （日志里只剩一条 hud_error）。这条路径不依赖浏览器，所以可以进测试。
 //
 // 用法： node test-daemon.mjs
-const S = "/Users/claw/.workbuddy/skills";
-const { normalizeGameStats } = await import(`${S}/ego-game-daemon/scripts/daemon.mjs`);
+const S = (process.env.HOME || "") + "/.workbuddy/skills";
+const { normalizeGameStats, isFreshLife, classifyPanel } = await import(`${S}/ego-game-daemon/scripts/daemon.mjs`);
 const pixels = await import(`${S}/ego-browser-core/scripts/pixels.mjs`);
 
 let pass = 0, fail = 0;
@@ -288,6 +288,85 @@ console.log("\n== 花瓣栏判据 hudBarFrac ==");
   const { hudBarFrac } = await import(`${S}/ego-game-daemon/scripts/daemon.mjs`);
   ok(typeof hudBarFrac === "function", "daemon.mjs 导出了 hudBarFrac");
 
+  // 阈值**只从源码里读一处**（别在测试里另写一个 0.04/0.011 —— 两处各写一个数，
+  // 下次 UI 一动必然只改一处，测试反而变成"锁住旧值"的帮凶）。
+  const dmSrc0 = (await import("node:fs")).readFileSync(`${S}/ego-game-daemon/scripts/daemon.mjs`, "utf8");
+  const TH = Number((dmSrc0.match(/Number\(cfg\.hudBarMin\)\s*>\s*0\s*\?\s*Number\(cfg\.hudBarMin\)\s*:\s*([\d.]+)/) || [])[1]);
+
+  // 🔴 **取样窗必须盖住卡组所在的那条带**。2026-09-24 的事故就是窗没跟上 UI：
+  //    卡组下移到 y≈0.83H~0.95H，窗还是 y0.70-0.92 → 局内每一帧都被判"不在局内"。
+  //    这条断言钉住窗的下沿，以后谁把 y0 往上提就得先解释清楚。
+  ok(/opts\.y0 \?\? 0\.80/.test(dmSrc0) && /opts\.y1 \?\? 1\.00/.test(dmSrc0),
+    "取样窗覆盖卡组所在的下沿（y0.80-1.00，不是旧的 0.70-0.92）");
+
+  // 🔴 **阈值只能有一个主人（daemon.mjs）**。2026-09-24 第三次踩同一个坑：
+  //    这个数同时写在 autopilot.sh 的 export、daemon.sh 的 `${HUD_BAR_MIN:-0.03}`、
+  //    daemon.mjs 的代码默认三处，**谁在后面谁赢**。于是"删掉 autopilot 那行 export"
+  //    看着像是改完了，实际一点效果都没有 —— daemon.sh 的 0.03 一直盖着代码默认，
+  //    线上事件里照样打 `min:0.03`（实锤见 daemon.sh 那段注释）。
+  //    所以要钉死：**shell 侧一个字都不许写**，只准继承环境变量（`:-` 后面必须为空）。
+  const shSrc = (await import("node:fs")).readFileSync(`${S}/ego-game-daemon/scripts/daemon.sh`, "utf8");
+  const shLine = (shSrc.match(/^HUD_BAR_MIN=(.*)$/m) || [])[1];
+  ok(shLine !== undefined && /^"\$\{HUD_BAR_MIN:-\}"$/.test(shLine.trim()),
+    "daemon.sh 不写死 hudBarMin 数值（`\"${HUD_BAR_MIN:-}\"`：只继承，没有就走代码默认）",
+    `实际：${shLine === undefined ? "没找到" : shLine.trim()}`);
+  ok(!/^HUD_BAR_MIN=.*:-\s*[0-9]/m.test(shSrc) && !/^HUD_BAR_MIN=""/m.test(shSrc),
+    "shell 侧既没有 `${HUD_BAR_MIN:-<数字>}` 这种第二来源，也没有 `HUD_BAR_MIN=\"\"` 那种洗掉 export 的写法");
+  // ⚠️ 上面只盯**赋值那一行**：第 196 行的 cfg 透传 `hudBarMin: ${HUD_BAR_MIN:-0}`（小写键名）
+  //    是正当的 —— shell 侧的 0 正好等于"用 daemon.mjs 的默认"，别把它误判成第二来源。
+  const apSrc = (await import("node:fs")).readFileSync(`${S}/ego-game-daemon/scripts/autopilot.sh`, "utf8");
+  ok(!/^\s*(export\s+)?HUD_BAR_MIN=/m.test(apSrc),
+    "autopilot.sh 也不设 hudBarMin（它曾经 export 0.03，是同一个数的第三份拷贝）");
+
+  // ---- 旁路任务（认名/区域命名与决策并行，2026-09-24）----
+  // 这组断言防的是"并行被悄悄改回串行"——那不会报错，只会让每步多等一次模型往返
+  // （实测 ≈9s），而线上日志上看不出来（事件照发、结果照常）。所以钉在源码上。
+  const sideSrc = (await import("node:fs")).readFileSync(`${S}/ego-game-daemon/scripts/sidetasks.mjs`, "utf8");
+  ok(/export function createSideQueue/.test(sideSrc) && /export async function runBatch/.test(sideSrc),
+    "sidetasks.mjs 导出 createSideQueue / runBatch");
+  // ① 认名与区域名只能经旁路登记，**不许**再出现 `await readHud()` / `await readZone()`：
+  //    那等于把旁路又串回关键路径，并行名存实亡。
+  //    注意判据是"只出现在旁路回调里"，不是"源码里搜不到 await readHud()" ——
+  //    旁路任务内部当然要 await 它，搜不到反而说明任务体是空的。
+  ok(/side\.schedule\("hud", async \(\) => \{[\s\S]{0,240}?await readHud\(\)/.test(dmSrc0),
+    "readHud 只出现在旁路任务的回调里（关键路径上不再等它）");
+  ok(/side\.schedule\("zone", async \(\) => \{[\s\S]{0,240}?await readZone\(\)/.test(dmSrc0),
+    "readZone 只出现在旁路任务的回调里");
+  ok(/side\.schedule\("hud"/.test(dmSrc0) && /side\.schedule\("zone"/.test(dmSrc0),
+    "认名与区域名都登记为旁路任务");
+  // ② 会改页面的任务**绝不能**旁路化 —— 它们和这一步的点击抢同一块画布，
+  //    并行只会让"到底点成了什么"变成随机。
+  ok(!/side\.schedule\(\s*"talent/.test(dmSrc0) && !/side\.schedule\(\s*"loadout/.test(dmSrc0),
+    "天赋/配装这类会改页面的任务仍然留在关键路径（不能并行）");
+  // ③ drain 必须在 hold 之后：放前面 = 没并行，放后面 = 模型调用与按住攻击重叠。
+  const drainAt = dmSrc0.indexOf("await side.drain()");
+  const holdAt = dmSrc0.indexOf("await page.mouse.up()");
+  ok(drainAt > 0 && holdAt > 0 && drainAt > holdAt,
+    "drain 排在按住攻击之后（旁路任务的耗时与 hold 重叠，而不是叠加）");
+  // ④ 收工前必须清队列：`continue` 掉的那几步会跳过末尾 drain，不补一次就会静默丢任务。
+  ok((dmSrc0.match(/await side\.drain\(\)/g) || []).length >= 3,
+    "主循环正常路径 / 异常路径 / 收工前各收一次旁路任务");
+  // ⑤ shell 侧必须透传，否则代码里的默认值被 shell 的 0 盖掉（见上面 hudBarMin 的坑）。
+  ok(/sideLimit: \$\{SIDE_LIMIT:-0\}/.test(shSrc) && /sideBudgetMs: \$\{SIDE_BUDGET_MS:-0\}/.test(shSrc)
+     && /sideTotalMs: \$\{SIDE_TOTAL_MS:-0\}/.test(shSrc),
+    "daemon.sh 透传 sideLimit / sideBudgetMs / sideTotalMs（0 = 走代码默认）");
+  ok(/const sideLimit = Number\(cfg\.sideLimit\)/.test(dmSrc0)
+     && /Number\(cfg\.sideLimit\) > 0 \? Number\(cfg\.sideLimit\) : 2/.test(dmSrc0),
+    "旁路并发默认 2 —— 对齐模型池里唯一那个视觉模型的 maxConcurrency");
+  // ⑥ heredoc 里的注释符只能是 `//`。
+  //    事故（2026-09-24）：新加的 sideLimit 三行注释用了 shell 的 `#`，heredoc 不做展开、原样
+  //    落进 .mjs，而 JS 的 `#` 不是注释 → 整个临时脚本 SyntaxError，线上 daemon 起不来，
+  //    日志里只有一行 SyntaxError、没有别的线索。文件里其它注释全是 `//`，只有这三条打错。
+  // ⚠️ 必须切到收尾的 EOF 那一行为止：往后多切几行就会连上 heredoc 之后真正的 shell 注释
+  //    （比如"# 启动一个脱离当前进程组的后台任务"），把 shell 注释当成 JS 注释查就必然误报。
+  const heredocAt = shSrc.indexOf('cat > "$TMP" <<EOF');
+  const heredocEnd = heredocAt >= 0 ? shSrc.indexOf("\nEOF", heredocAt) : -1;
+  const heredocBody = heredocEnd > heredocAt ? shSrc.slice(heredocAt, heredocEnd) : "";
+  const hashLines = heredocBody.split("\n").filter((l) => /^\s*#/.test(l));
+  ok(heredocAt > 0 && hashLines.length === 0,
+    `daemon.sh 生成的临时脚本里没有 # 注释（# 在 JS 里不是注释，会让线上 daemon 直接起不来）`,
+    hashLines.slice(0, 2).join(" | "));
+
   // 纯函数边界：它是每一步都会跑的代码，坏输入只能返回 0，绝不能抛（抛了就是整轮挂）
   let threw = null;
   for (const b of [null, undefined, {}, { data: null }, { width: 0, height: 0, data: Buffer.alloc(0) }]) {
@@ -306,7 +385,8 @@ console.log("\n== 花瓣栏判据 hudBarFrac ==");
   const withBar = mk();
   for (let s = 0; s < 5; s++) {                       // 5 个花瓣槽：黄框
     const x0 = Math.round((0.38 + s * 0.05) * W), x1 = x0 + Math.round(0.04 * W);
-    const y0 = Math.round(0.78 * H), y1 = Math.round(0.88 * H);
+    // 画在**卡组真实所在的那条带**里（0.82-0.92H）—— 跟着取样窗一起动，别画在窗外
+    const y0 = Math.round(0.82 * H), y1 = Math.round(0.92 * H);
     for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) {
       const o = (y * W + x) * 3;
       withBar.data[o] = 240; withBar.data[o + 1] = 200; withBar.data[o + 2] = 90;
@@ -314,7 +394,7 @@ console.log("\n== 花瓣栏判据 hudBarFrac ==");
   }
   ok(hudBarFrac(plain) === 0, "纯草地（没有槽）→ 0");
   const fBar = hudBarFrac(withBar);
-  ok(fBar >= 0.04, "画上花瓣槽后 ≥ 阈值 0.04", "frac=" + fBar.toFixed(4));
+  ok(fBar >= TH, `画上花瓣槽后 ≥ 阈值 ${TH}`, "frac=" + fBar.toFixed(4));
 
   // 真图夹具：**命名即契约**（跟 afk 那套一致，以后往 fixtures/hud 丢图不用改代码）
   //   hudbar-*.png → 必须判出"有花瓣栏"（局内，含"被判 loading 但其实是局内"的最险样本）
@@ -327,14 +407,15 @@ console.log("\n== 花瓣栏判据 hudBarFrac ==");
   for (const n of names) {
     const v = hudBarFrac(pixels.decodePng(await fs2.readFile(`${dir}/${n}`)));
     const want = n.startsWith("hudbar-");
-    ok(want === (v >= 0.04), n, "frac=" + v.toFixed(4));
+    ok(want === (v >= TH), n, "frac=" + v.toFixed(4));
     if (want) minYes = Math.min(minYes, v); else maxNo = Math.max(maxNo, v);
   }
   // 这条才是整个改动的立身之本：阈值必须落在**空谷**里，两边都有余量。
-  // 跨三轮 502 帧量出来的分布：非局内最高 0.0259、局内最低 ~0.050。
-  ok(maxNo < 0.04 && minYes >= 0.04,
-    "阈值 0.04 落在两簇之间的空谷（不是贴着某一簇拍的）",
-    `nobar 最高 ${maxNo.toFixed(4)} < 0.04 ≤ hudbar 最低 ${minYes.toFixed(4)}`);
+  // ⚠️ 夹具文件名里的数字（`hudbar-ingame-min-0542`）是**旧窗**下的历史读数，换窗后不再复现 ——
+  //    别拿名字里的数当当前值，测试只认 `hudbar-`/`nobar-` 前缀。
+  ok(maxNo < TH && minYes >= TH,
+    `阈值 ${TH} 落在两簇之间的空谷（不是贴着某一簇拍的）`,
+    `nobar 最高 ${maxNo.toFixed(4)} < ${TH} ≤ hudbar 最低 ${minYes.toFixed(4)}`);
 
   // ---- menu 误报防线：两个像素判据必须**互补** ----
   //
@@ -400,7 +481,18 @@ console.log("== 加载期覆盖的接线 ==");
   ok(/hudBarMin,\s*loadingOverrideCap,\s*loadingPollMs,/.test(dm),
     "start 事件里汇报了新参数（排障时不用去猜生产上用的是哪套值）");
   const th = Number((dm.match(/Number\(cfg\.hudBarMin\)\s*>\s*0\s*\?\s*Number\(cfg\.hudBarMin\)\s*:\s*([\d.]+)/) || [])[1]);
-  ok(th === 0.04, "阈值默认 0.04（实测空谷正中）", String(th));
+  // 不钉"必须等于某个数"，而是钉**它必须落在实测谷里** —— 这样以后 UI 再动、重新量出
+  // 新的谷底，改数是合理动作；但要是随手填一个谷外的数（比如回到 0.04 或 0.011），这里立刻红。
+  //
+  // ⚠️ 谷的范围在 2026-09-25 整体下移过（原来是 0.0084~0.0143）。原因见 daemon.mjs::hudBarFrac
+  //    的长注释：florr 改了花瓣槽的边框样式，`hudBarFrac` 的暖色判据在卡组栏窗内几乎命中不到
+  //    （命中率 0.29%），读数从"卡组可见 ≥0.0143"整体塌到 **局内 0.0029~0.0079**。
+  //    于是 0.011 这个"照着第一批帧贴出来"的阈值把**每一帧局内画面**都判成不在局内 ——
+  //    `petal_names` 触发数 13→12→8→3→1→0，OCR 接进去也没机会跑。
+  //    新谷底 = 0.0000（标题页）~ 0.0079（局内上限），阈值取 0.002（只挡"窗内一点暖色都没有"）。
+  //    改这个范围时**必须同时改 daemon.mjs 里那段实测记录**，否则两边各说一套话。
+  ok(th > 0.0005 && th <= 0.008,
+    "阈值默认值落在实测空谷（0.0005 < th ≤ 0.008）里", String(th));
 }
 
 // ---------------------------------------------------------------- 接线自检：标题页「开始」按钮必须"像素优先"
@@ -468,6 +560,90 @@ console.log("== 加载期覆盖的接线 ==");
   ok(dm2.indexOf("menuLooksInGame") > dm2.indexOf('locateButton("menuStart"'),
     "闸排在 startAt 定位之后（先设法把「开始」找到，找不到才用花瓣栏反证）");
   ok(/menu_misread[\s\S]{0,400}?花瓣栏/.test(dm2), "日志文案里写清了为什么判成局内（花瓣栏）");
+}
+
+console.log("== 生命计时：只有真死一条命才重置 lifeStartAt（2026-09-21 天赋无限推迟的根因） ==");
+{
+  // 纯函数行为：切区域的 loading、误判的 menu 这类"临时离开对局"不该重置生命计时，
+  // 否则"刚复活还脆、需活过 30 秒"的窗口永远走不完 → 天赋 allocated 恒为 0。
+  ok(isFreshLife({ screen: "ingame", inLife: false, genuineLifeEnd: true, lifeStartAt: 111 }) === true,
+    "真死过一条命（genuineLifeEnd）→ 切回对局时重置计时");
+  ok(isFreshLife({ screen: "ingame", inLife: false, genuineLifeEnd: false, lifeStartAt: 111 }) === false,
+    "切区域 loading 后回对局（genuineLifeEnd=false）→ **不**重置计时（修复的核心）");
+  ok(isFreshLife({ screen: "ingame", inLife: false, genuineLifeEnd: false, lifeStartAt: 0 }) === true,
+    "首条命（lifeStartAt 还没起算）→ 重置计时");
+  ok(isFreshLife({ screen: "ingame", inLife: false, genuineLifeEnd: false, lifeStartAt: null }) === true,
+    "lifeStartAt 为 null 也当成首条命");
+  ok(isFreshLife({ screen: "ingame", inLife: true, genuineLifeEnd: true, lifeStartAt: 111 }) === false,
+    "本来就在对局里（inLife=true）→ 不该重复重置");
+  ok(isFreshLife({ screen: "loading", inLife: false, genuineLifeEnd: true, lifeStartAt: 111 }) === false,
+    "还在 loading（没切回对局）→ 不重置");
+  ok(isFreshLife({ screen: "dead", inLife: false, genuineLifeEnd: true, lifeStartAt: 111 }) === false,
+    "死亡结算页本身不重置（等复活后判出 ingame 那一步才重置）");
+
+  // 源码级断言：确保那段内联代码真的走 isFreshLife，且 dead 分支确实置了 genuineLifeEnd。
+  const { readFileSync } = await import("node:fs");
+  const dms = readFileSync(`${S}/ego-game-daemon/scripts/daemon.mjs`, "utf8");
+  ok(/action\.screen\s*===\s*"ingame"\s*&&\s*!inLife/.test(dms), "ingame 重入分支还在");
+  ok(/if\s*\(\s*isFreshLife\(\{[\s\S]{0,120}?lifeStartAt\s*\}\s*\)\s*\)/.test(dms),
+    "ingame 重入分支用 isFreshLife 判定是否重置（不是无条件重置）");
+  ok(/deadStreak\s*\+=\s*1;[\s\S]{0,200}?genuineLifeEnd\s*=\s*true/.test(dms),
+    "dead 分支置 genuineLifeEnd=true（真死一条命才算数）");
+  // loading / menu 分支只置 inLife=false，**不能**置 genuineLifeEnd（否则又变成临时离开也重置）
+  const loadBlk = dms.slice(dms.indexOf('action.screen === "loading"'), dms.indexOf('action.screen === "dead"'));
+  ok(!/genuineLifeEnd/.test(loadBlk), "loading 分支没有碰 genuineLifeEnd（临时离开不重置计时）");
+}
+
+// ---------------------------------------------------------------- 面板/弹窗 blocking 判定
+// 2026-09-21 修：挂机检测浮层本身就是个"弹窗"，模型在 note 里写「挂机检测弹窗」完全合理。
+// 但这道闸一旦判成 blocking，下一步 handleAfk 就会走 afk_skipped_panel 跳过解除 → 被踢下线。
+console.log("\n[panel] classifyPanel：什么算 blocking 面板（错判=跳过挂机解除=被踢）");
+{
+  const r1 = classifyPanel({ screen: "ingame", note: "挂机检测浮层" });
+  ok(!r1.blocking, "note『挂机检测浮层』→ 不算 blocking（必须交回 afk.mjs）");
+  const r2 = classifyPanel({ screen: "ingame", note: "挂机检测弹窗，要拖圆球" });
+  ok(!r2.blocking, "note 里出现『弹窗』也不许翻案（这正是修掉的那条路）");
+  const r3 = classifyPanel({ screen: "ingame", note: "AFK Check: drag the ball to the end" });
+  ok(!r3.blocking, "英文客户端 AFK Check 同样豁免");
+  const r4 = classifyPanel({ screen: "panel", note: "挂机检测浮层" });
+  ok(!r4.blocking, "模型自相矛盾（screen=panel + note 提到挂机检测）→ 仍走挂机解除（被踢的代价更大）");
+  const r5 = classifyPanel({ screen: "panel", note: "天赋树界面" });
+  ok(r5.blocking && r5.big, "screen=panel → blocking，且『天赋树界面』判 big（走 closePanel 兜底）");
+  const r6 = classifyPanel({ screen: "ingame", note: "背包打开，正在换装" });
+  ok(r6.blocking && r6.big, "只报 ingame、把面板写在 note 里也要能关（老口径，不许回退）");
+  const r7 = classifyPanel({ screen: "ingame", note: "公会公告弹窗" });
+  ok(r7.blocking && !r7.big, "小弹窗 → blocking 但不 big（等它自己消失，别乱戳）");
+  const r8 = classifyPanel({ screen: "ingame", note: "在打怪" });
+  ok(!r8.blocking, "普通对局帧 → 不 blocking");
+  ok(!classifyPanel({}).blocking && !classifyPanel().blocking, "入参缺失不炸（返回不 blocking）");
+}
+
+console.log("== start 事件必须带功能开关快照 ==");
+{
+  // 为什么用"扫源码"而不是跑一遍：start 事件在 runDaemon 深处发，要整条假浏览器链路才跑得到。
+  // 而这条断言的目的是防**字段被删掉**（删了之后"重启到底带没带新功能"又只能靠读代码猜），
+  // 源码形状检查足够了 —— 本仓库对提示词也用的是同一种便宜手段（见 test-prompts）。
+  const src = await (await import("node:fs/promises")).readFile(`${S}/ego-game-daemon/scripts/daemon.mjs`, "utf8");
+  const seg = src.slice(src.indexOf('event: "start"'), src.indexOf('event: "start"') + 2200);
+  ok(/flags:\s*\{/.test(seg), "start 事件里有 flags 快照块", seg.slice(0, 80));
+  for (const k of ["petalStats", "reflect", "loadout", "talents"]) {
+    ok(new RegExp(`${k}:\\s*cfg\\.`).test(seg), `flags 快照含 ${k}（读 cfg，而不是写死 true）`);
+  }
+  // OCR 这条特殊：它的值是**算出来的**（`hudOcr` 没关 **且** 识别器在位），不是纯读 cfg。
+  // 所以不能套用上面那条"必须形如 `k: cfg.`"的通配 —— 那会逼着人把 `ocr.ocrAvailable()`
+  // 写进 flags 里当成一个布尔字段，反而看不出"识别器到底装没装"。
+  // 这里只钉两件事：① 它在 flags 里（能被删掉就白记了）；② 它是 `ocrOn`（说明真的
+  // 把"开关"和"识别器是否存在"两件事都算进去了，而不是写死 true 假装永远可用）。
+  ok(/flags:[\s\S]{0,400}?ocr:\s*ocrOn/.test(seg),
+    "flags 快照含 ocr（且用 ocrOn，把识别器在位也算进去）");
+  // 常量定义处：三个 OCR 参数必须用 `??` 兜底，不能用 `Number(...) > 0 ? ... : ...`。
+  // 因为 `ocrSingleConf: 0`「不接受单票」和 `ocrScales: []`「只跑原尺寸」都是有意义的零值，
+  // 用 `Number(...) > 0` 会把它们吞成默认值，开关永远关不掉（2026-09-25 补）。
+  const ocrSeg = src.slice(src.indexOf("const ocrOn"), src.indexOf("const ocrOn") + 460);
+  ok(/cfg\.ocrMinVotes\s*\?\?/.test(ocrSeg) && /cfg\.ocrSingleConf\s*\?\?/.test(ocrSeg),
+    "OCR 参数用 `??` 兜底（0 是有含义的关掉值，不能被 Number(...) 吞掉）");
+  ok(/ocrScales\s*=\s*cfg\.ocrScales\s*&&\s*cfg\.ocrScales\.length/.test(ocrSeg),
+    "ocrScales 认空数组（[] = 只跑原尺寸，不是「用默认四档」）");
 }
 
 console.log(`\n${fail === 0 ? "全部通过" : "有失败"}：${pass} 通过 / ${fail} 失败`);

@@ -237,6 +237,45 @@ console.log("\n=== 负样本：正常游玩画面（大亮底板 + 十字花瓣�
   ok(!a.found, "没有误报成 AFK 面板", `reason=${a.reason}`);
 }
 
+// ---------------------------------------------------------------- 面板闸门：`dimmed || onCard`（2026-09-22）
+//
+// 起因：florr 的挂机检测**改版**了 —— 不再是"全屏半透明遮罩 + 深色卡片"，而是**一张直接盖在
+// 草地上的卡片**，画面整体一点没暗（实测全屏 darkFrac 0.049~0.05、greenFrac 0.35~0.67，
+// 完全落在"正常游戏画面"那一档）。只认"整屏被压暗"的老判据于是把真面板 **100% 漏掉**：
+// 连续 6 帧 `ball=true, th=39` 却全部 `not_dimmed`，机器人被踢回标题页、白丢一局。
+// 放宽成"整屏被压暗 **或** 球坐在一块又暗又不绿的底板上"，并把判据钉在这里，
+// 免得以后有人把 `onCard` 当成冗余分支删掉（一删就是静默掉线）。
+{
+  const src = await fs.readFile(`${SCRIPTS_DIR}/afk.mjs`, "utf8");
+  ok(/dimmed \|\| onCard/.test(src), "源码契约：闸门是 dimmed || onCard（onCard 不能删）");
+  ok(/panelLocalDarkMin \?\? 0\.45/.test(src), "源码契约：onCard 的暗部下限 0.45 仍在");
+  ok(/panelLocalGreenMax \?\? 0\.15/.test(src), "源码契约：onCard 的绿地上限 0.15 仍在");
+  ok(/darkFrac \* \(opts\.panelLocalDarkK \?\? 3\)/.test(src), "源码契约：onCard 要求局部明显比整屏暗");
+
+  // 直接喂一张"整屏不暗"的真 AFK 卡片帧：只靠 onCard 才能认出来。
+  const cardPath = `${SKILL_DIR}/fixtures/panel-afk-card-2026-09-22.png`;
+  try {
+    const a = afk.analyze(pixels.decodePng(await fs.readFile(cardPath)), { pixels });
+    ok(!!a.found, "不压暗的卡片型 AFK 面板要能认出来", `found=${a.found} reason=${a.reason}`);
+    ok(a.panel?.dimmed === false, "这一帧整屏确实没被压暗（所以走的是 onCard 那条路）",
+      `dark=${a.panel?.darkFrac} green=${a.panel?.greenFrac}`);
+    ok(a.panel?.onCard === true, "onCard 证据命中（球坐在暗底板上）",
+      `localDark=${a.panel?.localDark} localGreen=${a.panel?.localGreen}`);
+  } catch (err) {
+    if (err?.code === "ENOENT") console.log(`  （缺夹具 ${cardPath}，跳过真帧断言）`);
+    else throw err;
+  }
+
+  // 反过来：一张**整屏压暗**的老式真面板，走 dimmed 那条路也必须照旧认出来（不能因为改判据而退化）。
+  const oldPath = `${SKILL_DIR}/fixtures/panel-real-fullscreen.png`;
+  try {
+    const a = afk.analyze(pixels.decodePng(await fs.readFile(oldPath)), { pixels });
+    ok(!!a.found, "老式全屏遮罩面板照旧要能认出来", `found=${a.found} reason=${a.reason}`);
+  } catch (err) {
+    if (err?.code === "ENOENT") console.log(`  （缺夹具 ${oldPath}，跳过）`);
+  }
+}
+
 // ---------------------------------------------------------------- 真实截图
 
 const real = process.argv[2];

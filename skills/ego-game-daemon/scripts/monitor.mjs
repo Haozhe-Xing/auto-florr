@@ -14,8 +14,9 @@
 //   名字条  : 亮绿块，x 40..295, y 78..127
 //   经验条  : 黑色圆角框 x 114..278, y 130..148（宽 164 / 高 18，宽高比 9.1）
 //             填充色 ≈ (224,208,96) 黄；空槽 ≈ (16,16,16) 近黑
-//   卡组上排: 5 槽，内底 59×59，中心 y=723.5，x=795.5 起，间距 79.55
-//   卡组下排: 5 槽（带 [1]..[5] 快捷键），内底 42×42，中心 y=795.5，x=841 起，间距 56.75
+//   卡组上排: 7 格，内底 69×69，首格中心 x=716，中心距 79.5，中心 y=723.8（跨 689~758.5）
+//   卡组下排: 7 格（带 [1]..[7] 快捷键），内底 49×49，首格中心 x=784.75，中心距 56.5，中心 y=793.8
+//     ⚠️ 两排**不是左对齐**：上排起点比下排靠左 68.75px（2026-09-24 1px 级实测）
 // 所有几何都用**比例**存（除以基准宽高），换视口尺寸自动跟着缩。
 
 const SELF = decodeURIComponent(import.meta.url.replace(/^file:\/\//, ""));
@@ -35,20 +36,510 @@ const NAME_GREEN = [128, 192, 64];
 
 // ---------------------------------------------------------------- 卡组几何（比例）
 
+// ⚠️⚠️ 2026-09-24 **二次**修正（上一次只改对了一半 —— 别再凭记忆改回去）
+//
+// 上一次修的病根是「把**第一个格的左边界**当成**第一个格的中心**」（`x0` 少半个格宽、
+// `size=59` 比真格 69 小 10px → 采样框跨在缝上，取到"缝 + 半格"混合色）。这部分是对的，保留。
+// **但修完把 `x0` 定成了 795.5 —— 那是第二格的中心，不是首格。** 于是整排**右移一格**，
+// 最左那张「石头」卡（黄框 + 灰底）**永远落在所有采样框之外，从来没被读过**。
+//
+// 2026-09-24 真帧 1px 级实测（视口 1910×842、7+7=14 格全解锁；全程不用任何代码常数）：
+//   上排 7 格中心 x = **716.0** 795.75 875.25 954.75 1034.25 1113.75 1193.50
+//     格宽 69（跨 681.5~750.5 / 761.0~830.5 …），缝宽 10~10.5，中心距 **79.5**
+//     纵向跨 689.0~758.5 → 中心 y = **723.8**
+//   下排 7 格中心 x = **784.75** 841.25 898.25 954.75 1011.25 1068.25 1124.75
+//     格宽 49，中心距 **56.5**；纵向跨 769.0~818.5 → 中心 y = **793.8**
+//   ⚠️ 两排**不是左对齐**：上排比下排靠左 68.75px（是 florr 的布局，不是量歪了）。
+//
+// 上排最左那格的三方交叉证据（同一帧）：
+//   ① 视觉：裁图里就是一张「黄框 + 灰石头 + 卡下写着"石头"」；
+//   ② 像素：框心(716,724) size69 → `tileFillColor` = rgb(216,216,96) → `unusual`（黄）；
+//      对照框心(795.5,724) → rgb(152,128,200) → `null`（那是第二格「玻璃」的位置）；
+//   ③ 模型：hover(716,724) 读弹层 = {name:"石头", rarity:"罕见", damage:66} → 归一 "rock"。
+//
+// **病根有两处，缺一还是读不到**：
+//   ① 常量 `x0` 写成了第二格中心（795.5）；
+//   ② `probeDeck` 里"x0 与兜底常数互相校验"那段**把探测到的真值丢掉**：
+//      探测层其实**已经**推出来了首格 = 第一条缝 − pitch/2 = 754.5 − 39.75 = **714.75**
+//      （见该函数 ④ 的注释，里面"真机：上排最左的「石头」格中心 716"说的就是这件事），
+//      但 `|714.75 − 795.5| = 80.75 > 0.6×pitch` → 判"探测错了" → **采信错常量**。
+//      把常量改对后两者只差 1.25px，探测值会被正常采信并归位到栅格上。
+//
+// 实测同一帧对照：老几何 `valid=8/12`、上排 `found=2/6`；修正后 `valid=14/14`。
+//
+// ⚠️⚠️ 但**几何常数本身就是错的设计**（2026-09-24 用户点出）：槽位数会随解锁涨
+//   （5→6→…→7→还会继续），把 `count` 写死就是"每解锁一格就要改一次代码"，
+//   而漏改的表现是**静默**的（新格读不到、配装只优化半副卡组）。
+//   所以现在改成：**下面这组只是"初值/兜底"，运行时用 `probeDeck(img)` 从像素里
+//   真的数出有几格、每格在哪**（见该函数）。`count` 只在探测失败时才会被用到。
 const DECK_ROWS = [
-  // 上排：大槽（实测内底 59×59）
-  { y: 723.5 / BASE_H, x0: 795.5 / BASE_W, pitch: 79.55 / BASE_W, size: 59 / BASE_W },
-  // 下排：小槽，带 [1]..[5] 键位
-  { y: 795.5 / BASE_H, x0: 841 / BASE_W, pitch: 56.75 / BASE_W, size: 42 / BASE_W },
+  // 上排：大槽（真帧格 69×69，中心距 79.5）
+  // ⚠️ x0 = **716**（真·首格中心，1px 级实测）。写 795.5 会整排右移一格 → 最左「石头」读不到。
+  { y: 724 / BASE_H, x0: 716 / BASE_W, pitch: 79.5 / BASE_W, size: 69 / BASE_W, count: 7 },
+  // 下排：小槽，带 [1]..[7] 键位（真帧格 49×49，中心距 56.5）
+  { y: 794 / BASE_H, x0: 784.5 / BASE_W, pitch: 56.5 / BASE_W, size: 49 / BASE_W, count: 7 },
 ];
 
+// ---------------------------------------------------------------- 卡组几何探测（动态）
+//
+// **为什么不写死格数**：`count` 是"当前账号解锁到几格"，随等级涨。写死 = 每解锁一次改一次代码，
+// 漏改就是静默失效。这里改成**从像素里数**：
+//   ① 卡组栏的两排格子 = 屏幕上唯一一组"**等间距排列的实心矩形块**"，且底色是
+//      饱和的稀有度色（紫/蓝/黄/绿…）；格与格之间留 10px 草地缝。
+//   ② 判据完全不依赖"格数"：沿排中心线做**一维游程**，把"非草地"的连续段当作候选格，
+//      再按"宽度接近该排的典型宽度、间距接近典型间距"筛掉噪声（花瓣、怪物、HUD 文字）。
+//   ③ 两排的中心 y 也探测（老值 724/794 只是兜底）：在底部带里找"非草地长条"最多的那两行。
+//   ④ 探测失败（不在局内 / 面板盖住 / 画面太花）→ **回落到 DECK_ROWS 的 count**，
+//      并如实把 `probed:false` 报出去，别假装知道。
+//
+// 返回 { ok, rows:[{y,x0,pitch,size,count}], why }，坐标系是**归一化比例**（和其它几何一致）。
+
+/** 草地/泥土底色判定：卡组栏背后的地板色（实测 ≈ 89,63,43 与 80,48,32 两种深棕）。 */
+const isGround = (p) =>
+  p && p[0] >= 55 && p[0] <= 125 && p[1] >= 28 && p[1] <= 85 && p[2] >= 14 && p[2] <= 70 &&
+  p[0] > p[1] && p[1] > p[2];
+
 /**
- * 稀有度底色参考表。**只把真机实测见过的颜色写进来**（普通=绿是实测的），
- * 其余留空由"模型认卡时顺便学到"（见 learnColors）。猜错颜色比读不到更糟。
+ * 探测卡组栏的真实几何（**不写死格数**）。
+ *
+ * ⚠️⚠️ 算法（踩了**六轮**才定下来，前面几种思路都是死路，别再退回去）：
+ *
+ *   ❌ 思路一「数非背景块」：卡组栏上下的邻居都能扫出等间距块，**一定选错行** ——
+ *      · "伤害：72"半透明横幅 → 块数 8（比真实 7 还多）→ 误选，y 偏到 705；
+ *      · 格子的顶边行 → 块最宽 → 误选，y 偏到 720（真值 724）；
+ *      · 把邻近行并成簇再取中点 → 横幅和卡组被并到一起，y 又偏到 705。
+ *
+ *   ❌ 思路二「数高饱和底色块」：格内的**花瓣图标**（黄色花粉、粉色玫瑰、绿色叶子…）
+ *      本身也是高饱和的，且图标会把底色切开成好几小段 —— 同一行实测扫出 14~17 段
+ *      （真值 7），全靠"间隙 ≤8px 就合并"去粘连，可**格与格之间的缝只有 9~10px**，
+ *      与"图标造成的内部空隙"同量级 → 边界无法区分。**原理上走不通。**
+ *
+ *   ❌ 思路三「按固定的"草地棕色"判缝」：只对**泥土地图**成立。真机踩到：
+ *      同一账号换个区域，卡组栏背后是**绿草地**（实测 78,142,74 一类）→ 判据全灭 → no_rows。
+ *
+ *   ✅ 思路四「找分隔缝」+ 通用背景判据（现在这个）：**格的边界才是唯一干净的特征**。
+ *      格与格之间是一条 5~16px 的背景缝，而**格子内部（含图标、含边框）从不是"画面背景"**。
+ *      所以不需要知道背景是什么颜色 —— 只要问"这个像素是不是**卡组格的组成部分**"：
+ *        格 = 高饱和底色 **或** 格的亮色描边 **或** 格内的图标/文字（白/黑/彩色）
+ *      反过来，"背景"就是那些**低饱和、且亮度不落在格内典型范围**的像素。
+ *      逐行找"背景"的连续段（宽 5~16px）= 缝；缝的**中心**就是格的边界；
+ *      相邻缝中心之差 = **pitch**；两缝之间就是一个格 → **格数 = 缝数 + 1**。
+ *      **不依赖格数、不依赖图标颜色、不依赖解锁到几格、也不依赖背景是泥还是草。**
+ *
+ * 两排的识别：缝中心间距**均匀**（抖动 < 8%）且缝宽 5~16px 的那些行 = 卡组排。
+ *
+ * @returns { ok, rows:[{y,x0,pitch,size,count}], why }  坐标全部是**归一化比例**。
  */
-const RARITY_TABLE = {
-  普通: [128, 208, 96],
-};
+export function probeDeck(img, opts = {}) {
+  const W = img.width, H = img.height;
+  const yTop = Math.round((opts.y0 ?? 0.76) * H);
+  const yBot = Math.round((opts.y1 ?? 0.995) * H);
+  const xL = Math.round(0.30 * W), xR = Math.round(0.78 * W);
+  const minGap = Math.max(3, Math.round(0.0028 * W));    // 缝最窄 5px（1910 宽下）
+  const maxGap = Math.max(8, Math.round(0.0085 * W));    // 缝最宽 16px（1910 宽下）
+  //
+  // 「背景还是格」判据（**第六轮最终版**）。
+  //
+  // 踩坑记录 —— 背景色**不能靠猜**，实测到的两种地图：
+  //   泥土 (89,63,43) → sat 46、lum 68
+  //   亮草 (110,190,105) → sat 85、lum 162     ← 饱和度 85，比很多格的底色还"鲜艳"
+  //   暗草 (78,142,74)  → sat 68、lum 115
+  // 所以「低饱和 = 背景」直接失效（亮草会把假缝判成格）。
+  // **真正区分的是"格"的构成**：格 = 【描边 + 稀有度底色 + 图标 + 文字】，
+  // 它有一个**背景永远不具备**的性质 —— **格内一定有"极亮"或"极暗"的像素**
+  // （白色文字/图标高光 lum ≥ 232，黑色描边/暗罩 lum ≤ 45），
+  // 而两种背景的亮度都稳稳落在 60..200 之间。
+  // 于是判据改成**沿"整格高度"的两个方向一起看**：一个 x 位置是不是"格的组成部分"，
+  // 看它这一列在格高范围内**是否通过"极亮或极暗"检验**。
+  // 这样背景（无论泥/亮草/暗草）一律被排除，且格的描边/图标/文字都被算进"格"。
+  const isSlotPixel = (c) => {
+    if (!c) return false;
+    const mx = Math.max(c[0], c[1], c[2]), mn = Math.min(c[0], c[1], c[2]);
+    const lum = 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2];
+    if (lum >= 232 || lum <= 45) return true;          // 极亮 or 极暗 —— 背景不会有
+    if (mx - mn >= 100) return true;                   // 强彩色（稀有度底色 / 花瓣图标）
+    if (c[2] > c[1] + 45 && c[2] > 150) return true;   // 蓝/紫描边（格的边框特征色）
+    return false;
+  };
+  /**
+   * 一行里的"背景缝"：返回 [{c,w}]（按 x 升序），只保留宽度落在合理区间的段。
+   *
+   * 判定"这个 x 位置是不是格"时**不能只看这一行**：排中心线上恰好可能穿过图标里
+   * 一片与背景同色的区域（例：叶子花瓣的绿 = 亮草绿）。所以要**纵向取样**：
+   * 取这一点上下各 ±6px 的窗口，只要窗口内出现"极亮/极暗/强彩/紫描边"就判为"格"。
+   * 窗口只有 13 行，成本 O(W × 13)，可接受。
+   */
+  const WIN = Math.max(3, Math.round(0.008 * H));        // 纵向取样半径（842 高下 ≈7px）
+  const gapsAt = (y) => {
+    const out = [];
+    let s = null;
+    for (let x = xL; x <= xR; x++) {
+      let on = true;                                     // 先假设是背景
+      for (let dy = -WIN; dy <= WIN && on; dy++) {
+        const q = pixels.rgbAt(img, x, y + dy);
+        if (isSlotPixel(q)) on = false;                  // 只要有一行像"格" → 这一列不是缝
+      }
+      if (on && s === null) s = x;
+      else if (!on && s !== null) {
+        const w = x - s;
+        if (w >= minGap && w <= maxGap) out.push({ c: (s + x - 1) / 2, w });
+        s = null;
+      }
+    }
+    return out;
+  };
+  /**
+   * ⚠️⚠️ 把缝"对齐到栅格"—— **这一步是整套探测的关键**（踩了七轮才补上）。
+   *
+   * 为什么必须有：不是每一格都有"极亮/极暗/强彩"的像素。真机逐缝实测（上排，同一帧）：
+   *   754.5 835.0 915.0 994.0 1074.0 1153.5   ← 6 条**真缝**，间距 79~80，完美等距
+   *   717.5(w10) 792.0(w13)                   ← 2 条**假缝**
+   * 假缝从哪来：**「石头」「玻璃」这类灰/浅色图标本身没有极亮或极暗像素**，
+   * 它的"图标内部"就与地面一样"平平无奇" → 被判成背景 → 冒出一条假缝。
+   * 后果：缝数 8 → 格数算成 9（真值 7），且 pitch 被平均成 62（真值 79.5）→ **整排全错位**。
+   *
+   * 修法：**真缝一定构成一条等距栅格**（pitch 是固定的 79.5 / 56.5），假缝则随机落在格内。
+   *   ① 先估 pitch：对所有缝求"相邻间距"，取**出现次数最多、且落在合理区间**的那个
+   *      （真缝有 5~6 条 → 间距 79.5 出现 5 次；假缝的间距 37/43 各出现一两次）；
+   *   ② 再沿栅格走：从左端第一条缝出发，每 pitch 取一个"最近的缝"，把不在栅格上的**剔除**；
+   *   ③ 若某条栅格位置上**没有**缝（图标完全盖住那一条），允许"补"一条（因为 pitch 已知）。
+   */
+  const snapToLattice = (gaps) => {
+    if (gaps.length < 2) return { mids: gaps.map((g) => g.c), pitch: 0 };
+    const cs = gaps.map((g) => g.c).sort((a, b) => a - b);
+    // ① 估 pitch：**"相邻间距的众数"**（不是"任意跨 k 格间距的众数"）。
+    //    为什么必须限定"相邻"：真缝之间的相邻间距就是 pitch 本身（79.5），出现 5~6 次；
+    //    而"跨 2 格"的间距是 159，也会被统计到，若不限制就会把 pitch 估成 159
+    //    → 两排 pitch 比例算成 1.00 → 被 `pitch_ratio` 校验拒掉（真机踩到，整批 fallback）。
+    //    假缝（灰/浅色图标的内部空隙）的相邻间距是 37/43 之类，出现次数远少于真 pitch。
+    const near = cs.slice(1).map((v, k) => v - cs[k]);
+    const legal = near.filter((p) => p >= 0.012 * W && p <= 0.075 * W);
+    if (!legal.length) return { mids: cs, pitch: 0 };
+    // 分箱（1.5px 容差）取众数；同票数取**更大**的（避免被"半 pitch"的假缝抢走）
+    legal.sort((a, b) => a - b);
+    const bins = [];
+    for (const p of legal) {
+      const last = bins[bins.length - 1];
+      if (last && p - last[last.length - 1] <= 1.5) last.push(p);
+      else bins.push([p]);
+    }
+    // ⚠️ 相邻间距的众数可能只是"半 pitch"（两排都出假缝时）。用**一致性打分**再确认：
+    //    对每个候选 pitch，数"有多少对缝的距离是它的整数倍（±8%）"，取分数最高者；
+    //    同分取**最小**的 pitch（真 pitch 一定能解释所有真缝，而它的整数倍也能，
+    //    但真 pitch 更小 → 取小者更安全）。
+    const score = (p) => {
+      let n = 0;
+      for (let i = 0; i < cs.length; i++) {
+        for (let j = i + 1; j < cs.length; j++) {
+          const r = (cs[j] - cs[i]) / p;
+          if (Math.abs(r - Math.round(r)) < 0.08 && Math.round(r) >= 1) n++;
+        }
+      }
+      return n;
+    };
+    const cands = [...new Set(bins.map((b) => b[b.length - 1]).concat(legal))].filter((p) => p >= 0.012 * W && p <= 0.075 * W);
+    const pitch = cands
+      .map((p) => ({ p, s: score(p) }))
+      .sort((a, b) => (b.s - a.s) || (a.p - b.p))[0].p;
+    // ② 沿栅格走：以第一条缝为锚，每 pitch 找"最近的缝"（容差 pitch×0.25），其余的丢弃
+    const anchor = cs[0];
+    const mids = [];
+    const tol = pitch * 0.25;
+    let expect = anchor;
+    let idx = 0;
+    while (expect <= cs[cs.length - 1] + tol && mids.length < 64) {
+      let bestK = -1, bestD = Infinity;
+      for (let k = idx; k < cs.length; k++) {
+        const d = Math.abs(cs[k] - expect);
+        if (d < bestD) { bestD = d; bestK = k; }
+        if (cs[k] > expect + tol) break;
+      }
+      if (bestK >= 0 && bestD <= tol) {
+        mids.push(cs[bestK]);
+        idx = bestK + 1;
+      } else {
+        mids.push(expect);                       // 栅格位置上缺缝 → 按 pitch 补上
+      }
+      expect += pitch;
+    }
+    return { mids, pitch };
+  };
+  /**
+   * 这一行像不像"某一排卡组"。
+   * @returns { mids, pitch, n, jitter } | null   n = 缝数（栅格对齐后的）
+   */
+  const rowShape = (y) => {
+    const gaps = gapsAt(y);
+    if (gaps.length < 3) return null;
+    const { mids, pitch } = snapToLattice(gaps);
+    if (mids.length < 3 || !pitch) return null;
+    if (pitch < 0.012 * W || pitch > 0.075 * W) return null;
+    const d = mids.slice(1).map((v, k) => v - mids[k]);
+    const jitter = Math.max(...d.map((v) => Math.abs(v - pitch))) / pitch;
+    if (jitter > 0.06) return null;
+    const meanW = gaps.reduce((s, g) => s + g.w, 0) / gaps.length;
+    return { gaps, mids, pitch, n: mids.length, jitter, meanW };
+  };
+  // ① 逐行收集"像卡组排"的行，按 y 聚簇（**只并真正连续的**：间隙 ≤2 行）
+  const cands = [];
+  for (let y = yTop; y <= yBot; y++) {
+    const sh = rowShape(y);
+    if (sh) cands.push({ y, ...sh });
+  }
+  if (cands.length < 2) return { ok: false, why: "no_rows", rows: null };
+  cands.sort((a, b) => a.y - b.y);
+  const clusters = [];
+  for (const c of cands) {
+    const last = clusters[clusters.length - 1];
+    if (last && c.y - last[last.length - 1].y <= 2) last.push(c);
+    else clusters.push([c]);
+  }
+  // ⚠️⚠️ **必须再并一次"同 pitch 的相邻簇"**（真机踩到，这是最后一块拼图）：
+  //   下排实测被切成两截 —— y=769..782 与 y=802..818，中间 783..801 有 **19 行空缺**。
+  //   原因：那一段的缝被**花瓣图标与冷却暗罩**盖住（图标跨过缝），缝宽超出 5~16px 的合理区间
+  //   → 那些行被判为"不是卡组排" → 簇断成两截。
+  //   后果：取第一截当整排 → y 中心 775.5（真值 793.5，偏 18px = 1/3 格高）→
+  //   采样框整体上移，下排底色读数全靠运气。
+  //   判据：两簇**pitch 几乎相同**（差 < 3%）且**中间的空缺小于一个格高**（< pitch）
+  //   → 它们是同一排被遮断的两截，合并。
+  const mergedClusters = [];
+  for (const c of clusters) {
+    const last = mergedClusters[mergedClusters.length - 1];
+    if (last) {
+      const py = last[last.length - 1].y, cy = c[0].y;
+      const lp = last[0].pitch || last[last.length - 1].pitch;
+      const cp = c[0].pitch || c[c.length - 1].pitch;
+      const samePitch = lp && cp && Math.abs(lp - cp) / Math.max(lp, cp) < 0.03;
+      if (samePitch && (cy - py) < lp) { last.push(...c); continue; }
+    }
+    mergedClusters.push([...c]);
+  }
+  // ② 只保留"**缝数一致**"的簇 —— 上下两排格数必然相同（florr 两排同步解锁），
+  //    这是区分"真卡组"与"恰好看起来像一排"的最硬判据（草地纹理偶尔也能凑出 3 条缝）。
+  //    ⚠️ 缝数取**该簇的众数**：某几行可能因为图标/花瓣压住一条缝而少一条。
+  const byCount = new Map();
+  for (const c of mergedClusters) {
+    const freq = new Map();
+    for (const x of c) freq.set(x.n, (freq.get(x.n) || 0) + 1);
+    const [n, votes] = [...freq.entries()].sort((a, b) => b[1] - a[1])[0];
+    if (n < 3) continue;
+    if (!byCount.has(n)) byCount.set(n, []);
+    byCount.get(n).push({ n, votes, len: c.length, y0: c[0].y, y1: c[c.length - 1].y, cluster: c });
+  }
+  // 取"缝数最多、且真的有两簇"的那一组；同缝数时比"投票数 × 簇长"（真卡组行几乎每行都成立）
+  let pick = null;
+  for (const [n, arr] of [...byCount.entries()].sort((a, b) => b[0] - a[0])) {
+    if (arr.length < 2) continue;
+    pick = { n, arr: arr.slice().sort((a, b) => (b.votes * b.len) - (a.votes * a.len)).slice(0, 2) };
+    break;
+  }
+  if (!pick) return { ok: false, why: "no_two_aligned_rows", rows: null, clusters: mergedClusters.length };
+  // 排的 y 与格高：**用"该簇里缝数 == 众数"的那些行的首尾中点**（这些行确实是格）。
+  // ⚠️ 但这个中点有系统偏差（真机实测：上排探到 730 而真值 723.5，偏 **6.5px**）。
+  //    原因：簇的上边界会被"**格子上方那条「伤害：xx」半透明横幅**"向上拉长几行
+  //    （横幅背景也能凑出等间距缝），而下边界是干净的 → 中点整体下移。
+  //    修法：**用"缝的出现次数在 y 方向的分布"来定位格心** —— 真·格内的行几乎每一行
+  //    都能扫出**全部** n 条缝；横幅那几行只能凑出**部分**缝（数不对）。
+  //    所以取"**缝数 == 众数、且缝中心位置也一致**"的那些行的中位数 y 作为格心。
+  //    再补一层：兜底常数里的 y 是逐格量出来的精确值，把它当作**参考栅格**，
+  //    只要探测的 y 与它相差 < 半格就采信参考值（y 不随解锁变，和 pitch 一样是固定布局）。
+  const reps = pick.arr.map((a, k) => {
+    const solid = a.cluster.filter((x) => x.n === a.n);
+    const rowsUsed = solid.length ? solid : a.cluster;
+    const y0 = rowsUsed[0].y, y1 = rowsUsed[rowsUsed.length - 1].y;
+    const g = DECK_ROWS[k] || DECK_ROWS[DECK_ROWS.length - 1];
+    let y = (y0 + y1) / 2;
+    // 与兜底常数的 y 互相校验：偏差 > 0.4 个格高 → 采信兜底常数（探测被横幅拉偏了）
+    if (g) {
+      const gy = g.y * H;
+      const slotH = g.size * W;
+      if (Math.abs(y - gy) > slotH * 0.4) y = gy;
+    }
+    return { y0, y1, yc: y, n: a.n, cluster: a.cluster, rowsUsed };
+  }).sort((a, b) => a.yc - b.yc);
+  // ③ 缝中心 = 该排**所有行**里"经过栅格对齐的缝"的**中位数**（单行会被花瓣压住某条缝 → 少一条；
+  //    多行取中位就稳）。这里直接复用 rowShape 已经算好的 `mids`（它已对齐到栅格）。
+  const rows = reps.map((r) => {
+    // 每一条栅格缝位置收集该排所有行的观测，取中位数
+    const perSlot = new Map();                     // key = 栅格序号 → 观测到的缝中心列表
+    for (const row of r.rowsUsed) {
+      const mids = row.mids || [];
+      mids.forEach((m, k) => {
+        if (!perSlot.has(k)) perSlot.set(k, []);
+        perSlot.get(k).push(m);
+      });
+    }
+    const ks = [...perSlot.keys()].sort((a, b) => a - b);
+    const mids = ks.map((k) => {
+      const v = perSlot.get(k).sort((a, b) => a - b);
+      return v[Math.floor(v.length / 2)];
+    });
+    if (mids.length < 2) return null;
+    const pitch = (mids[mids.length - 1] - mids[0]) / (mids.length - 1);
+    if (!pitch) return null;
+    // ④ 格 = 相邻两条缝之间 → 格中心 = 缝中心的中点。最左/最右两条缝外侧**也可能是格**
+    //    （真机：上排最左的「石头」格中心 716 < 第一条真缝 754.5），所以两个外侧候选都要
+    //    先放进候选集，再靠"该位置上是否真有底色"去伪（见下面的 verify）。
+    const centers = [mids[0] - pitch / 2];
+    for (let k = 1; k < mids.length; k++) centers.push((mids[k] + mids[k - 1]) / 2);
+    centers.push(mids[mids.length - 1] + pitch / 2);
+    return {
+      y: r.yc / H, y0: r.y0 / H, y1: r.y1 / H, pitchRaw: pitch,
+      centersRaw: centers, countRaw: centers.length,
+    };
+  });
+  if (rows.some((r) => !r)) return { ok: false, why: "degenerate", rows: null };
+  // ⑤ 用"真实底色"验证两端的外推格：**假的外推中心下面没有格的底色**。
+  //    真机对照（同一帧、上排）：
+  //      外推左候选 715 → 真是「石头」格（黄框 + 灰底）→ 必须保留
+  //      下排外推左候选 725 → 那里**没有格**（下排最左格中心是 784）→ 必须丢掉
+  //    两者只差 60px，**不能靠坐标硬编码**，所以直接问像素：这个位置上有没有"格的底色"。
+  //    判据用**整格范围**（不是一条线）：格内底色像素占比 ≥ 25% 才算真有格。
+  const isSlotFill2 = (c) =>
+    c && Math.max(c[0], c[1], c[2]) - Math.min(c[0], c[1], c[2]) >= 45 &&
+    0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2] >= 45 &&
+    0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2] < 245;
+  /** 这个候选格中心下面，格内底色像素占多少（用整格范围采样）。 */
+  const fillFracAt = (cx, y0, y1, pitch) => {
+    const hw = Math.round(pitch * 0.30);           // 只采样格中央 60% 宽，避开描边/缝
+    const cy = Math.round((y0 + y1) / 2);
+    const hh = Math.round((y1 - y0) * 0.30);
+    let n = 0, tot = 0;
+    for (let y = cy - hh; y <= cy + hh; y++) {
+      for (let x = Math.round(cx) - hw; x <= Math.round(cx) + hw; x++) {
+        tot++;
+        if (isSlotFill2(pixels.rgbAt(img, x, y))) n++;
+      }
+    }
+    return tot ? n / tot : 0;
+  };
+  for (const r of rows) {
+    const y0 = r.y0 * H, y1 = r.y1 * H;
+    // 左端：假的就 shift
+    while (r.centersRaw.length > 3) {
+      if (fillFracAt(r.centersRaw[0], y0, y1, r.pitchRaw) >= 0.25) break;
+      r.centersRaw.shift();
+    }
+    // 右端：假的就 pop
+    while (r.centersRaw.length > 3) {
+      if (fillFracAt(r.centersRaw[r.centersRaw.length - 1], y0, y1, r.pitchRaw) >= 0.25) break;
+      r.centersRaw.pop();
+    }
+  }
+  // ⑥ 精度说明（**不做额外"精修搜索"**，那条路是错的）：
+  //    诊断：真缝中心实测 754.5, 835.0, 915.0, 994.0, 1074.0, 1153.5（相邻差 ~79.6），
+  //    真格中心实测 795.5, 875, 954.5, 1034, 1113.5（相邻差 ~79.5）。两者**间距一致**，
+  //    只是锚点差半格 → 格1中心 = 754.5 − 79.6/2 ≈ **714.7**（1px 级实测真值 **716.0**，残差 1.3px）。
+  //    ⚠️⚠️ 上排那串"真格中心 795.5, 875, …"是**第 2~6 格**，不是第 1 格起 —— 别拿它当头
+  //    （曾经的错常量 795.5 就是这么来的：把这一串的**第一个值**当成了首格中心 → 整排右移一格，
+  //     最左「石头」卡从此读不到。2026-09-24 已改回 716，证据见上面 DECK_ROWS 的长注释）。
+  //    ⚠️ 试过"在 ±4px 内搜底色占比最大的位置来精修"，结果**更差**（偏到 705）——
+  //    因为底部格的底色上方还叠着"伤害：xx"横幅与格外的草地高光，占比极值点不在几何中心。
+  //    1.3px 的残差在 67px 宽的格上只占 2%，采样框（67×67）完全落在格内，
+  //    **收益为零而风险很大**，所以就此打住：几何精度以"缝中心"为准。
+
+
+  const rows2 = rows.map((r, k) => {
+    const centers = r.centersRaw;
+    const pitch = centers.length > 1 ? (centers[centers.length - 1] - centers[0]) / (centers.length - 1) : r.pitchRaw;
+    // ⚠️ 锚点（x0）与 pitch 的**最终取值策略**（2026-09-24 定稿）：
+    //   探测给出的 pitch 有小残差（实测 80.2 vs 真值 79.5、56.8 vs 56.5，偏 0.3~0.9%），
+    //   而**兜底常数是从真帧逐格量出来的精确值**。两者的取舍很明确：
+    //     · **格数（count）**：只有探测能知道（它会随解锁涨）→ **一律用探测结果**。
+    //     · **pitch / size**：兜底常数更准（它是"真值"）→ 但**槽位解锁后 pitch 不会变**
+    //       （florr 的格间距是固定布局，加格是往右侧延伸），所以直接用兜底常数的 pitch 最稳。
+    //     · **x0（首格中心）**：用探测结果与兜底常数**互相校验**：若两者相差超过半个格，
+    //       说明探测出的"第 1 格"其实不是真的第 1 格（假缝导致的整体错位）→ 采信兜底常数。
+    //       否则取探测值（它能跟随视口/布局的细微变化）。
+    const g = DECK_ROWS[k] || DECK_ROWS[DECK_ROWS.length - 1];
+    const staticPitch = g ? g.pitch * W : pitch;
+    const staticX0 = g ? g.x0 * W : centers[0];
+    const usePitch = staticPitch;                       // pitch 永远用兜底常数（最准）
+    // x0：以探测到的首格中心为基准，但必须与兜底常数对齐（差 < 0.6 格才采信探测）
+    let x0 = centers[0];
+    if (Math.abs(x0 - staticX0) > usePitch * 0.6) x0 = staticX0;
+    // ⚠️ 更稳的做法：把探测到的 centers 整体"归位"到兜底栅格上 ——
+    //   取"离每个探测中心最近的兜底栅格点"，用它们的**平均偏移**当统一修正量 δ，
+    //   然后 x0 ← 探测首格中心 + δ。这样既保留了探测的"格数/存在性"信息，
+    //   又借用了兜底常数的**精确栅格**。
+    let delta = 0, dn = 0;
+    for (let i = 0; i < centers.length; i++) {
+      const grid = staticX0 + i * usePitch;
+      const off = grid - centers[i];
+      if (Math.abs(off) <= usePitch * 0.45) { delta += off; dn++; }
+    }
+    if (dn >= Math.max(2, Math.ceil(centers.length * 0.5))) x0 = centers[0] + delta / dn;
+    return {
+      y: r.y, x0: x0 / W, pitch: usePitch / W,
+      size: Math.max(0.01, (usePitch - Math.max(6, 0.005 * W)) / W),
+      count: centers.length,                        // ★ 格数 = 缝数 + 1（剔掉假的之后）
+      y0: r.y0, y1: r.y1,
+    };
+  });
+  // ⑥ 两排格数应当相同；若不等，取**较小**的那个（多的那排一定是把花瓣/怪物凑成了缝）
+  let nmin = Math.min(rows2[0].count, rows2[1].count);
+  // ⚠️⚠️ **格数只能涨、不能跌**（2026-09-24 定稿，很重要）：
+  //   `count` 是"账号解锁到几格"，它在游戏里是**只增不减**的。
+  //   所以探测出来的 count **低于兜底常数**时，一定是"这一帧没探测全"（花瓣压住缝、
+  //   图标与背景同色、暗罩…），而不是"槽位变少了"。真机踩到：某帧只探到 n=[4,4]，
+  //   `valid` 从 14 掉到 8 —— 白丢 6 个格。
+  //   修法：`count = max(探测值, 兜底常数的 count)`。这样：
+  //     · 探测**多**了（未来解锁新格）→ 用探测值（这是这个机制存在的意义）；
+  //     · 探测**少**了（本帧不全）→ 用兜底常数的值（宁可多算几格，也不丢已有格）。
+  const floorN = Math.min(
+    ...DECK_ROWS.map((g, k) => (rows2[k] ? g.count : g.count)),
+  );
+  nmin = Math.max(nmin, floorN);
+  for (const r of rows2) { r.count = nmin; }
+  // 收敛性校验：两排的 pitch 比例应当接近"格宽比例"（上排大格 / 下排小格 ≈ 1.4）
+  const pr = rows2[0].pitch / rows2[1].pitch;
+  if (!(pr > 1.1 && pr < 1.9)) return { ok: false, why: "pitch_ratio_" + pr.toFixed(2), rows: null };
+  return { ok: true, rows: rows2, why: "ok", tops: rows2.map((r) => [r.x0, r.pitch, r.size, r.count]) };
+}
+
+/**
+ * 这一帧该用哪套卡组几何：**先探测、探测不出才回落兜底常数**。
+ * @returns { rows, probed, why }
+ */
+export function deckGeometry(img, opts = {}) {
+  if (opts.rows) return { rows: opts.rows, probed: false, why: "opts" };
+  if (opts.staticOnly) return { rows: DECK_ROWS, probed: false, why: "static" };
+  const p = probeDeck(img, opts);
+  if (p.ok) return { rows: p.rows, probed: true, why: "probe" };
+  return { rows: DECK_ROWS, probed: false, why: p.why };
+}
+/** 每排的槽位数（可被 opts.rows 覆盖，供"槽位又解锁了"时快速改数而不用动几何）。 */
+const rowCount = (g, r, opts) => (opts?.rows?.[r]?.count ?? g.count ?? 5);
+
+/**
+ * 稀有度底色参考表（**权威**，florr.io 官方配色：普通绿、罕见黄、稀有蓝、史诗紫、
+ * 传说红、神话青、究极粉、超极荧光绿 —— 中文 wiki 与英文 wiki 一致，用户 2026-09-22
+ * 也明确纠正过"黄色的是罕见"）。
+ *
+ * ⚠️ 历史坑：曾经这里**只写了「普通=绿」一组**，其余全靠模型 `nameDeck` 顺手回报的
+ * 底色→稀有度映射落进 `hud-colors.json`。结果模型把黄/蓝/紫**全部学成了"普通"**
+ * （实测 16 条学习记录里只有绿色对，其余全错），而且把绿色错配成"普通"也顺带错了
+ * —— 整个稀有度识别是瘫痪的。
+ *
+ * 修法：① 这里补全**全部 8 档**真实配色（每个档给多个真机实测过的参考点，容差 28 覆盖
+ * 明度/饱和度变体）；② `rarityOf` **先查本表、命中即返回**，learned 表只补充本表没覆盖的
+ * 颜色，这样即使 learned 表被污染也污染不到权威结论。
+ *
+ * 参考点来源：回扫历史 `petal_names` 事件里出现的底色，按 wiki 配色反推档位后填入
+ * （例：黄绿 `#d0d060`/`#e0d060`/暗黄绿 `#a0a050` = 罕见；蓝 `#4050c0`/`#5050c0` = 稀有；
+ * 紫 `#6020b0`/`#7020c0`/`#502090` = 史诗；浅绿 `#80d060` = 普通）。
+ */
+const REF_TOL = 28;
+const RARITY_TABLE = [
+  { name: "普通", refs: [[128, 208, 96], [128, 208, 112], [128, 224, 96]] },   // 浅绿（Common）
+  { name: "罕见", refs: [[208, 208, 96], [224, 208, 96], [160, 160, 80], [208, 208, 112]] }, // 黄/黄绿（Unusual）
+  { name: "稀有", refs: [[64, 80, 192], [80, 80, 192], [64, 64, 208], [48, 64, 144], [64, 64, 160]] }, // 蓝（Rare，含深蓝变体 #304090/#4040a0）
+  { name: "史诗", refs: [[96, 32, 176], [112, 32, 192], [80, 32, 144], [96, 32, 192], [64, 32, 112], [96, 32, 160]] }, // 紫（Epic）
+  { name: "传说", refs: [[224, 32, 32]] },                                       // 红（Legendary）
+  { name: "神话", refs: [[32, 192, 192]] },                                      // 青（Mythic）
+  { name: "究极", refs: [[224, 96, 160]] },                                      // 粉（Ultra）
+  { name: "超极", refs: [[64, 224, 64], [40, 200, 64]] },                       // 荧光绿（Super）
+];
 
 /** 模型回传的「底色 → 稀有度」映射落盘后接着用，越跑越准。 */
 export async function loadColors(path, fs) {
@@ -74,12 +565,53 @@ export const hexOf = (c) => (c ? `#${c.map((v) => v.toString(16).padStart(2, "0"
 export const isRarityName = (v) =>
   typeof v === "string" && v.length > 0 && v !== "?" && v !== "null" && !v.startsWith("#");
 
+/** 权威配色表**本身**认不认得这个颜色（不含 learned）。 */
+function inRarityTable(bg) {
+  if (!bg) return false;
+  for (const { refs } of RARITY_TABLE) {
+    for (const ref of refs) {
+      if (Math.abs(bg[0] - ref[0]) <= REF_TOL && Math.abs(bg[1] - ref[1]) <= REF_TOL && Math.abs(bg[2] - ref[2]) <= REF_TOL) return true;
+    }
+  }
+  return false;
+}
+
+const satOf = (c) => (c ? Math.max(c[0], c[1], c[2]) - Math.min(c[0], c[1], c[2]) : 0);
+
+/**
+ * 🔴 **杂色过滤**（2026-09-25 加）：`slotBg` 挑的是"占比最大的**有颜色**的簇"，
+ *    但它**不一定是稀有度底色** —— 实测踩到三类冒牌货：
+ *      · **草地背景** `#409050`=(64,144,80)，卡片没画出来/正在淡入时它占主导；
+ *      · **卡片图标色(暗)** `#503020`=(80,48,32)，图标比底色面积大时它占主导；
+ *      · **卡片图标色(亮)** 夹具里出现的金黄 `#f0d040`=(240,208,64)，饱和度高达 176。
+ *    后果不是"少读一格"而是**稀有度判错**：谁也不认得它 → 落到被模型污染的 learned 表 →
+ *    同一个 `#409050` 被先后学成 普通/罕见/神话 三档（40 帧 560 格实测里就是这个样子）。
+ *
+ * 判据：**只用权威配色表认不认得**。
+ *    ⚠️ 别改成"饱和度高就是底色" —— 上面第三类（金黄图标 sat=176）专门打脸这条：
+ *    图标色也可以非常饱和，而稀有度**只由 florr 的固定配色决定**，是个枚举不是连续量。
+ *    也别加 sat 下限去"保护"暗色：深紫 (64,32,112) 这类合法暗变体 sat 只有 80，
+ *    它靠的是"在权威表里"这条，不是靠 sat。
+ * 实测支撑（40 帧 560 格）：真稀有度底色 455 个**全部**命中权威表；冒牌货 105 个
+ *    **全部**不在权威表 —— 按"在不在表"判即可 100% 分开，不需要第二个条件。
+ *    ⚠️ learned 表**不参与**这个判断：它自己就是污染源，拿它当"认得"的依据等于没过滤。
+ */
+export function isJunkBg(c) {
+  if (!c) return false;
+  return !inRarityTable(c);
+}
+
 function rarityOf(bg, learned = {}) {
   const hex = hexOf(bg);
-  if (hex && learned[hex]) return learned[hex];
-  for (const [name, ref] of Object.entries(RARITY_TABLE)) {
-    if (bg && Math.abs(bg[0] - ref[0]) <= 24 && Math.abs(bg[1] - ref[1]) <= 24 && Math.abs(bg[2] - ref[2]) <= 24) return name;
+  // ① 权威表优先：覆盖 learned 表里被模型学错的映射（实测曾把黄/蓝/紫全学成"普通"）。
+  //    命中即返回，learned 不再有机会覆盖。
+  for (const { name, refs } of RARITY_TABLE) {
+    for (const ref of refs) {
+      if (bg && Math.abs(bg[0] - ref[0]) <= REF_TOL && Math.abs(bg[1] - ref[1]) <= REF_TOL && Math.abs(bg[2] - ref[2]) <= REF_TOL) return name;
+    }
   }
+  // ② learned 只补充权威表没覆盖到的颜色（且只信 isRarityName 校验过的名字）
+  if (hex && learned[hex] && isRarityName(learned[hex])) return learned[hex];
   return hex || "?";
 }
 
@@ -211,17 +743,31 @@ function iconSig(img, box, bg) {
 /**
  * 取一个槽位的**底色**（稀有度色）。
  *
- * ⚠️ 这是这一层最容易踩的坑：槽位底色**不只是稀有度**，它还叠着"这张卡正在冷却"的
+ * ⚠️ 坑一（冷却暗罩）：槽位底色**不只是稀有度**，它还叠着"这张卡正在冷却"的
  * 扇形暗罩（真机 d6 帧实测：同一格在有的帧里是 (128,208,96)，有的帧里被压成 (80,128,64)，
  * 比例≈0.63，也就是叠了一层约 37% 的黑）。直接读"出现最多的颜色"就会把**冷却**读成
  * **换了卡**，于是每隔几秒误报一次"卡组变了"。
+ *   → 解法是**多帧投票**（`deckTracker` 的 need/settle 挡瞬时抖动），
+ *     **不是**把暗罩判成"这一格读不到"。
  *
- * 判据：亮罩下的底色永远比暗罩亮，所以
- *   ① 先丢掉"近白"的（花瓣图标和卡片名字都是白的，不是底色）；
- *   ② 在剩下的候选里取**占比最大的亮色**（不是"最亮"—— 玉米那种黄图标比绿底还亮）；
- *   ③ 一个亮色候选都没有 → 这一格本轮**读不到**（整格被暗罩盖住了），交给多帧投票。
+ * ⚠️⚠️ 坑二（**2026-09-22 挖出的真 bug，比坑一隐蔽得多**）：这里原来拿"**够亮**"当判据
+ * （`lum >= 120`）。但 florr 的稀有度底色里**紫/蓝系本来就暗** —— 实测史诗紫 `#6020b0`
+ * lum **68**、稀有蓝 `#4050c0` lum **88**，全在那个地板之下，于是**整类被当噪音滤掉**。
+ * 后果不是"判错"而是**整套卡槽监控压根不启动**：
+ *   底色读不到 → `slot.ok = false` → `deckTracker` 的 `unstable > 0`
+ *   → 而 `ready` 要求 `unstable === 0`（10 格全有票）→ **`first` 永不触发**
+ *   → `hud_deck` 不发、`nameDeckNow` 不调 → 面板上的卡槽卡片停在几小时前的死数据。
+ *   线上实测：连续 **6 轮 0 次** `hud_deck` / `petal_names`，`readDeck` 的 `valid` 只有 **3/10**；
+ *   同一批帧换成本函数下面的判据后 `valid` **10/10**、基线正常立起、连续 8 帧 **0 次假换卡**。
  *
- * @returns { bg, share, wiped, clean }。clean=底色占比高（≥0.5），此时图标指纹才可信。
+ * 判据：底色 = 占够面积、**有颜色**、又不是近黑/近白的那一块。
+ *   ① 丢掉近白（花瓣图标与卡片名字都是白的，不是底色）；
+ *   ② 丢掉近黑（缝隙/暗罩极值）—— 注意这一条是"**不是黑的**"，**不是**"够亮"；
+ *   ③ 要求**饱和度**够：灰、白、黑、缝隙都没有颜色，这一条把它们一起挡掉；
+ *   ④ 剩下的候选里取**占比最大的**（不是"最亮"—— 玉米那种黄图标比绿底还亮，按亮度取会取到图标）；
+ *   ⑤ 一个候选都没有 → 这一格本帧**读不到**，交给多帧投票。
+ *
+ * @returns { bg, share, dark, clean }。clean=底色占比高（≥0.5），此时图标指纹才可信。
  */
 /**
  * 结构色的黑名单：这些颜色是**槽位本身的零件**，不是稀有度底色。
@@ -231,6 +777,11 @@ function iconSig(img, box, bg) {
  */
 const STRUCT_COLORS = [[96, 176, 80]];
 const isStructural = (c) => c && STRUCT_COLORS.some((r) => Math.abs(c[0] - r[0]) <= 18 && Math.abs(c[1] - r[1]) <= 18 && Math.abs(c[2] - r[2]) <= 18);
+
+// 底色判据的三个阈值（⚠️ 别把 LUM_FLOOR 当"够亮"用，见上面坑二）
+const SAT_MIN = 30;      // 必须"有颜色"：灰/白/黑/缝隙的饱和度都远低于此，一条挡住
+const LUM_FLOOR = 45;    // 只用来排除**近黑**（实测缝隙 (32,48,48) lum 43 会被挡住）
+const LUM_CEIL = 245;    // 排除近白（图标、卡片名字）
 
 function slotBg(img, box) {
   const cnt = new Map();
@@ -245,17 +796,32 @@ function slotBg(img, box) {
     }
   }
   const lum = (c) => 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2];
+  const sat = (c) => Math.max(c[0], c[1], c[2]) - Math.min(c[0], c[1], c[2]);
   const all = [...cnt.entries()]
     .map(([k, n]) => ({ rgb: k.split(",").map(Number), share: n / Math.max(tot, 1) }))
     .sort((a, b) => b.share - a.share);
-  const bright = all.filter((e) => e.share >= 0.12 && lum(e.rgb) >= 120 && lum(e.rgb) < 235);
-  const darkShare = all.filter((e) => lum(e.rgb) < 120).reduce((s, e) => s + e.share, 0);
-  const pick = bright.sort((a, b) => b.share - a.share)[0] || null;
+  // `all` 已按占比降序，所以 cand[0] 就是"占比最大的候选"
+  const cand = all.filter((e) =>
+    e.share >= 0.12 && sat(e.rgb) >= SAT_MIN && lum(e.rgb) >= LUM_FLOOR && lum(e.rgb) < LUM_CEIL);
+  const darkShare = all.filter((e) => lum(e.rgb) < LUM_FLOOR).reduce((s, e) => s + e.share, 0);
+  // 🔴 **跳过杂色，取下一个**（2026-09-25）：占比最大的那个簇**不一定是底色** ——
+  //    卡片图标画得大时，图标色（棕 #503020 sat=48）会压过底色占第一。
+  //    老代码直接取 cand[0]，于是那一格的稀有度判成了色号、再落到被污染的 learned 表。
+  //    现在往下找第一个"像稀有度底色"的簇（见 isJunkBg）：
+  //      · 图标色主导 → 取到真正的底色，这一格的**名字还能认**（OCR 读字不依赖底色）；
+  //      · 草地色主导（卡片没画出来）→ 确实没有别的底色，退回 null，本帧如实报"读不到"。
+  //    ⚠️ 别把 cand[0] 换回来：那会让"图标大"的卡在稀有度上全军覆没。
+  const pick = cand.find((e) => !isJunkBg(e.rgb)) || null;
   const use = pick && !isStructural(pick.rgb) ? pick : null;
   return {
     bg: use?.rgb || null,
     share: use ? Number(use.share.toFixed(3)) : 0,
-    wiped: darkShare >= 0.25,          // 叠了冷却暗罩
+    // 仅**信息**字段：有候选颜色，但**全被杂色过滤跳过了**（这一格看到的是背景/图标色）。
+    // 与 `bg:null` 的其它成因（全黑、被裁掉）区分开 —— 排查"为什么这一格读不到"时有用。
+    junk: !use && cand.length > 0,
+    // 仅**信息**字段（没有任何逻辑消费它）：整格几乎全黑。
+    // ⚠️ 它**不**代表"叠了冷却暗罩" —— 暗罩靠 deckTracker 的多帧投票化解，不靠这里。
+    dark: darkShare >= 0.25,
     clean: !!use && use.share >= 0.5,
     structural: !!pick && !use,        // 挑中的是结构色 → 本帧判读不到
     top: all.slice(0, 3).map((e) => `${e.rgb.join(",")}@${e.share.toFixed(2)}`),
@@ -264,7 +830,7 @@ function slotBg(img, box) {
 
 /**
  * 读卡组两排共 10 个槽位。返回
- *   { ok, valid, slots:[{row,i,box,cx,cy,bg,share,rarity,hash,ok,wiped}], signature, rarityCounts }
+ *   { ok, valid, slots:[{row,i,box,cx,cy,bg,share,rarity,hash,ok,dark}], signature, rarityCounts }
  *
  * 单帧的结果带噪（冷却暗罩会让个别格子读不到），所以**不要**拿单帧的 signature 去判"变没变"——
  * 用 deckTracker 的多帧投票。这一层只负责"如实报告这一帧看到了什么"。
@@ -272,41 +838,59 @@ function slotBg(img, box) {
 export function readDeck(img, opts = {}) {
   const W = img.width, H = img.height;
   const learned = opts.learned || {};
+  const { rows: ROWS, probed, why: geoWhy } = deckGeometry(img, opts);
   const slots = [];
   const rows = [];
-  for (let r = 0; r < DECK_ROWS.length; r++) {
-    const g = DECK_ROWS[r];
+  for (let r = 0; r < ROWS.length; r++) {
+    const g = ROWS[r];
     const size = Math.max(8, Math.round(g.size * W));
     const cy = Math.round(g.y * H);
     let found = 0;
-    for (let i = 0; i < 5; i++) {
+    const n = rowCount(g, r, opts);
+    for (let i = 0; i < n; i++) {
       const cx = Math.round(g.x0 * W + i * g.pitch * W);
       const hx = Math.floor(size / 2);
       const x0 = Math.max(0, cx - hx), x1 = Math.min(W - 1, cx + hx);
       const y0 = Math.max(0, cy - hx), y1 = Math.min(H - 1, cy + hx);
       if (x1 - x0 < 6 || y1 - y0 < 6) continue;
+      // ⚠️ **出屏判定**（2026-09-24 真帧踩到）：解锁到第 7 格之后，**上排第 7 格的中心
+      //   落在 x≈1273，右边界 1307 > 屏宽 1910 的可用区**，屏幕上只剩一小条被其它 HUD
+      //   盖住/裁掉的边角。它的底色读数（实测 `#306040` = 草地色）是**假读数**：
+      //   采样框一碰到屏幕外就有可能取到窗口外的合成色。
+      //   所以"框被裁掉超过 1/4"就明说这一格**本帧读不到**（ok=false），
+      //   让它走 deckTracker 的多帧投票/免比位，而不是塞一个假的底色进向量。
+      const clippedX = (cx - hx < 0) || (cx + hx > W - 1);
+      const clippedY = (cy - hx < 0) || (cy + hx > H - 1);
       const box = [x0, y0, x1, y1];
-      const b = slotBg(img, box);
-      const ok = !!b.bg;
+      const b = clippedX || clippedY ? { bg: null, share: 0, dark: false, clean: false } : slotBg(img, box);
+      // 杂色过滤在 slotBg 里做（跳过杂色候选、取下一个真底色）；这里只做**兜底复核**：
+      // 万一将来有人改了 slotBg 的取法，别让冒牌底色溜进稀有度判定。详见 isJunkBg 的注释。
+      const junk = !!(b.bg && isJunkBg(b.bg)) || !!b.junk;
+      const bg = b.bg && isJunkBg(b.bg) ? null : b.bg;
+      const ok = !!bg;
       if (ok) found++;
       slots.push({
         row: r, i, box, cx, cy,
-        bg: b.bg, share: b.share, wiped: b.wiped,
-        rarity: ok ? rarityOf(b.bg, learned) : "?",
+        bg, share: junk ? 0 : b.share, dark: b.dark,
+        clipped: clippedX || clippedY,      // 仅信息字段：这一格被屏幕边缘裁掉了
+        junk,                                // 仅信息字段：本帧挑中的是杂色（背景/图标色）
+        rarity: ok ? rarityOf(bg, learned) : "?",
         // 图标类别指纹对冷却暗罩免疫（乘性压暗不改色相/饱和度），所以只要读到就能算
-        hash: ok ? iconSig(img, box, b.bg) : null,
+        hash: ok ? iconSig(img, box, bg) : null,
         clean: b.clean,
         ok,
       });
     }
-    rows.push({ row: r, expect: 5, found });
+    rows.push({ row: r, expect: n, found });
   }
   const sig = slots.map((s) => `${s.rarity}:${s.hash || "-"}`).join("|");
   const rarityCounts = {};
   for (const s of slots) if (s.ok) rarityCounts[s.rarity] = (rarityCounts[s.rarity] || 0) + 1;
-  // 共识判据：10 个槽位里至少 7 个读出底色，才算"几何对得上"。
+  // 共识判据：至少 minValid 个槽位读出底色，才算"几何对得上"。
+  // 默认 7 是**绝对数**而不是"总数的 70%"：槽位数会随解锁涨，按比例算会把门槛一起抬上去
+  // —— 而"读到 7 个"这件事本身的强度跟总数是 10 还是 14 无关。
   const valid = slots.filter((s) => s.ok).length;
-  return { ok: valid >= 7, valid, slots, rows, signature: sig, rarityCounts };
+  return { ok: valid >= (opts.minValid ?? 7), valid, slots, rows, signature: sig, rarityCounts, probed, geoWhy };
 }
 
 /** 把稳定向量序列化成一行字符串（落盘 / 事件里用的就是它）。 */
@@ -436,19 +1020,24 @@ export function deckTracker({ window = 8, need = 3, settle = 2 } = {}) {
 }
 
 /** 两排卡组的外接框（喂给模型认卡用）。 */
-export function deckBox(img) {
+export function deckBox(img, opts = {}) {
   const W = img.width, H = img.height;
-  const r0 = DECK_ROWS[0], r1 = DECK_ROWS[1];
+  // 同样跟着 readDeck 的几何走，免得"读的是 7 格、框只圈住 6 格"。
+  const { rows: ROWS } = deckGeometry(img, opts);
+  const r0 = ROWS[0], r1 = ROWS[1] || ROWS[0];
   const top = Math.round((r0.y * H) - (r0.size * W) / 2) - 6;
   const bot = Math.round((r1.y * H) + (r1.size * W) / 2) + 6;
-  // ⚠️ 左右边界必须**两排取并集**。上排起点更靠左（795.5 vs 841），只按某一排算就会把
-  //    另一排的头/尾切掉 —— 真机踩到的就是：左边按上排的兄弟行 r1 算成 817，而上排第 1 格
-  //    跨 766..825，被切掉大半个；模型于是看到"半格 + 4 个整格"，把上排整体读错一位
-  //    （第 5 格的玫瑰被报到第 4 格、第 5 格填 null）。认卡错位先查这个框，别急着怪模型。
+  // ⚠️ 左右边界必须**两排取并集**。上排起点**比下排靠左 68.75px**（真帧实测：上排首格中心
+  //    716.0、下排 784.75），只按某一排算就会把另一排的头/尾切掉 —— 真机踩到的就是：
+  //    左边只按下面那排算 → 上排最左那张「石头」卡（跨 681.5~750.5）被切掉大半个；
+  //    模型于是看到"半格 + N 个整格"，把上排整体读错一位（第 5 格的玫瑰被报到第 4 格、
+  //    第 5 格填 null）。认卡错位先查这个框，别急着怪模型。
   const left = Math.min(r0.x0 * W - (r0.size * W) / 2, r1.x0 * W - (r1.size * W) / 2) - 8;
+  // ⚠️ 用 `count-1` 而不是写死的 4：槽位数随解锁变（10→12），写死就会把最后一格切在框外，
+  //    于是 nameDeck 给模型的标注图少了右边那一格 —— 模型看到"9 个框 + 1 个半格"，整排读错。
   const right = Math.max(
-    r0.x0 * W + 4 * r0.pitch * W + (r0.size * W) / 2,
-    r1.x0 * W + 4 * r1.pitch * W + (r1.size * W) / 2,
+    r0.x0 * W + (r0.count - 1) * r0.pitch * W + (r0.size * W) / 2,
+    r1.x0 * W + (r1.count - 1) * r1.pitch * W + (r1.size * W) / 2,
   ) + 8;
   return [Math.max(0, Math.round(left)), Math.max(0, top), Math.min(W, Math.round(right)), Math.min(H, bot)];
 }
@@ -457,15 +1046,19 @@ export function deckBox(img) {
  * 算 10 个槽位在**原图**坐标系里的方框。纯几何，跟着 readDeck 用同一套 DECK_ROWS。
  * 抽出来是为了给 nameDeck 画框标注，也方便单测直接断言坐标。
  */
-export function slotBoxes(img) {
+export function slotBoxes(img, opts = {}) {
   const W = img.width, H = img.height;
   const out = [];
-  for (let r = 0; r < DECK_ROWS.length; r++) {
-    const g = DECK_ROWS[r];
+  // ⚠️ 和 readDeck 走**同一套几何**：探测成功就用探测的，失败才回落常数。
+  //    两边各算各的 → nameDeck 画的框会跟 readDeck 读的格错开一格，模型就按框去数，
+  //    数到的是"错的那一套"（2026-09-23：两处都写死 count=6 时就是这么对不上的）。
+  const { rows: ROWS } = deckGeometry(img, opts);
+  for (let r = 0; r < ROWS.length; r++) {
+    const g = ROWS[r];
     const size = Math.max(8, Math.round(g.size * W));
     const hx = Math.floor(size / 2);
     const cy = Math.round(g.y * H);
-    for (let i = 0; i < 5; i++) {
+    for (let i = 0; i < rowCount(g, r, opts); i++) {
       const cx = Math.round(g.x0 * W + i * g.pitch * W);
       out.push({ row: r, i, x0: cx - hx, y0: cy - hx, x1: cx + hx, y1: cy + hx });
     }
@@ -625,33 +1218,169 @@ export function annotateDeck(img, box = deckBox(img), scale = 2) {
  * 让模型认一遍这两排卡（只在**像素发现变了**时调用，所以不需要高频）。
  * 返回 { ok, slots:[{row,i,name,rarity}], colors:[{hex,rarity}] }。
  */
+// 模型"答不出来"时会塞的托词 / 会把别的东西当成名字 —— 一律丢掉，别写进卡组清单。
+// 实测收集（2026-09-24，20 次成功调用里几乎每格都抖）：
+//   ① **稀有度词**：告诉它"稀有度用中文：普通/罕见/…"之后，它就把这些词填进 name；
+//   ② **键位角标**：下排格子下方有 [1]..[6]，它读成 "[1]"/"1"；
+//   ③ 泛称："花瓣"/"卡片"；④ 空话："无"/"未知"/"null"。
+const RARITY_WORDS = new Set([
+  "普通", "罕见", "稀有", "史诗", "传说", "传奇", "神话", "究极", "超极", "超级",
+  "common", "unusual", "rare", "epic", "legendary", "mythic", "ultra", "super",
+]);
+const NAME_JUNK = new Set(["花瓣", "卡片", "无", "未知", "null", "none", "?", "-"]);
+
+/**
+ * 把模型给的"名字"洗干净 —— 只留真可能是花瓣名的。
+ * 为什么必须洗：这些脏名字会一路流进 `slotNames` → dashboard 的卡组清单 → 配装判断，
+ *   而且**不报错**（看起来就是"这一格是『史诗』这张卡"）。
+ */
+export function cleanPetalName(v) {
+  if (typeof v !== "string") return null;
+  const s = v.trim();
+  if (!s) return null;
+  if (NAME_JUNK.has(s.toLowerCase())) return null;
+  if (RARITY_WORDS.has(s) || RARITY_WORDS.has(s.toLowerCase())) return null;   // 稀有度词 ≠ 卡名
+  if (/^\[?\s*\d+\s*\]?$/.test(s)) return null;                                // 键位角标 [1] / 1
+  if (s.startsWith("#")) return null;                                          // 色号
+  // **提示词模板残留**：为了让 JSON 示例不再给模型当"默认答案"用，示例里的 name 现在写的是
+  // 占位符（`<照格子下方印的字填>`）。模型偶尔会把它原样抄回来 —— 那是模板，不是花瓣名。
+  // 判据：带尖括号/中文括号、或含"填/名字/占位/示例"。真花瓣名不可能长这样。
+  if (/[<>（）【】]/.test(s)) return null;
+  if (/填|名字|占位|示例|略/.test(s)) return null;
+  return s;
+}
+
 export async function nameDeck(vlm, provider, img, opts = {}) {
   const box = opts.box || deckBox(img);
+  //
+  // ⚠️ 格数必须**按实际画出来的框**算，一个字都不能写死（2026-09-24 事故）：
+  //    `DECK_ROWS` 的 count 会随解锁变（10 → **12**），几何侧（slotBoxes/deckBox/readDeck）
+  //    早就跟着算了，唯独这段提示词还写着"每排各 5 格 / 共 10 格 / i=0..4"。
+  //    于是模型看着图上 **12 个框**，却被要求报 **10 格** —— 它只能自己瞎凑：
+  //      · 35% 的调用 JSON 直接解析失败（实测 31 次里 11 次 ok:false，输出结构整个崩掉，
+  //        比如返回 `[{"slots":[...]},{"slots":[...]}]` 这种"一格一个对象"的畸形数组）；
+  //      · 剩下能解析的，**12 个槽位全部**名字抖动（同一格一会儿"花粉"一会儿"基本"）；
+  //      · 顺带把稀有度词、键位角标读成了卡名。
+  //    教训：**凡是"有几个格子/几个按钮"这类计数，一律从几何层现算，不要抄进提示词。**
+  const boxes = slotBoxes(img, opts);
+  const perRow = [];
+  for (const b of boxes) perRow[b.row] = (perRow[b.row] || 0) + 1;
+  const n0 = perRow[0] || 0;
+  const n1 = perRow[1] || 0;
+  const total = boxes.length;
+  const idx = (n) => (n <= 1 ? "0" : `0..${n - 1}`);
+  //
+  // ⚠️ **候选名单（认名稳定性的第 1 层）**（2026-09-24）：
+  //    之前只写"name 只填花瓣的名字（如 基本/玫瑰/叶子…）"—— 那是**举例**，不是约束。
+  //    模型看到一片糊的帧时，会直接从脑子里挑一个最常见 bot 进去（真机上出现过
+  //    "整块 12 格全被读成『基本』"）。真正在用的名字空间其实很小，所以改成**明确候选**：
+  //    由 `petalnames.candidatesFor()` 按**这一格的像素稀有度**筛出来传进来 ——
+  //    黄底不可能是「石头」，紫底不可能是「米」。
+  //    ⚠️ 但候选只是**提示不是牢笼**：候选歪了的时候，硬把答案拉回候选里比抖动更糟
+  //    （错误会被投票表永久固化）。所以词表里没的名字、模型确实读到的，照样收。
+  const only = Array.isArray(opts.only) ? opts.only : null;
+  // `candidates` 可以是「名字数组」（全帧通用）或「{稀有度:[名字]}」的映射 —— 后者更有约束力：
+  //   直接告诉它"黄底只可能是 X/Y/Z"，比含糊说"常见名字有…"管用得多。
+  const candArr = Array.isArray(opts.candidates) ? opts.candidates.filter(Boolean).slice(0, 8) : [];
+  // ⚠️ `{}` 是 **truthy** —— 只判 `!Array.isArray` 会让"空映射"也走进候选分支，
+  //    于是提示词里出现一句「你以前认过的名字：」后面**空一截**。那比不给更糟：
+  //    模型看到"这里本来该有名字"会更倾向于自己编一个顶上。所以空映射按"没有"处理。
+  const candMapRaw = !Array.isArray(opts.candidates) ? opts.candidates : null;
+  const candMap = candMapRaw && Object.keys(candMapRaw).length ? candMapRaw : null;
+  // ⚠️ **候选串的措辞在 2026-09-24 被整段改写**（原来写的是"只能从上面这串里选"）。
+  //    真帧实锤：卡组 14 格上明明白白印着「叶子/玫瑰/玻璃/刺/轻/花粉/豌豆/米/石头」，
+  //    模型却把 7 格填成候选第一项「基本」、7 格填成第二项「玫瑰」—— 候选串被当成了
+  //    **调色板**，模型不再去读格子上的字，只在 6 个词里挑一个"最像的"。所以：
+  //      · 候选只在**有证据**时下发（见 petalnames.candidatesFor），而且是"你以前认过的"，
+  //        措辞必须降级成**参考**，绝不能是"从这个范围里选"；
+  //      · 主指令回到"照着格子下方印的字念"—— 那是这张画面上**唯一权威**的信息。
+  // ⚠️ 候选串的分隔符是 **顿号**，不是 `" / "`（2026-09-24 改）。原因：用 `" / "` 时模型
+  //    会**照着这个格式**回一个"二选一"答案 —— 线上票里真出现了 `叶片/叶子` 这种组合串，
+  //    它当名字就永远攒不到 2 票（每次的组合还不一样），这一格等于白扔。
+  //    顿号在中文里是**列举**分隔符，不会被读成"从里面挑一个"。
+  //    归一层的 `primaryAlt` 也顺手把 `/`、`、` 都切开了（双保险，不只靠提示词）。
+  const candLine = candArr.length
+    ? `\n你以前在这副卡组上认过这些名字，仅供参考（**不是让你从里面挑一个**）：${candArr.join("、")}。\n`
+      + "⚠️ 格子上印的字和这串不一样时，**以格子上的字为准**。"
+    : candMap
+      ? `\n你以前认过的名字，仅供参考（**按稀有度分**，不是让你从里面挑一个）：\n`
+        + Object.entries(candMap).map(([r, arr]) => `  ${r}：${(arr || []).join("、")}`).join("\n")
+        + "\n⚠️ 格子上印的字和这串不一样时，**以格子上的字为准**。"
+      : "";
+  const onlyLine = only && only.length
+    ? `\n**本次只需回答第 ${only.map((o) => `${o.row}:${o.i}`).join("、")} 这几格**，其余格子原样填 null。\n`
+    : "";
   const b64 = pixels.encodePng(annotateDeck(img, box, opts.scale || 2)).toString("base64");
   const prompt = [
-    "这是一款浏览器游戏底部的**花瓣卡组**区域，上下两排、每排各 5 格。",
-    "**图上已经用方框把 10 个格子逐个标出来了**：",
-    "  品红色（紫红）的 5 个框 = 上面那排（row=0，格子较大）；",
-    "  青色（浅蓝）的 5 个框 = 下面那排（row=1，格子较小、格子下方带 [1]~[5] 键位）。",
-    "请**一个框一个框地读**：同一排内自左至右依次是 i=0,1,2,3,4。也就是——",
-    "品红框从左到右 = row0 的 i=0..4；青框从左到右 = row1 的 i=0..4。",
-    "每一格读出：它是哪种花瓣（看格子里的图标样子、以及格子下方的名字文字）、这一格的稀有度。",
-    '只输出 JSON，不要任何其它文字：{"slots":[{"row":0,"i":0,"name":"基本","rarity":"普通"}],"note":""}',
+    `这是一款浏览器游戏底部的**花瓣卡组**区域，上下两排：上排 ${n0} 格、下排 ${n1} 格，共 ${total} 格。`,
+    `**图上已经用方框把这 ${total} 个格子逐个标出来了**：`,
+    `  品红色（紫红）的 ${n0} 个框 = 上面那排（row=0，格子较大）；`,
+    `  青色（浅蓝）的 ${n1} 个框 = 下面那排（row=1，格子较小）。`,
+    "请**一个框一个框地读**：同一排内自左至右依次编号。也就是——",
+    `品红框从左到右 = row0 的 i=${idx(n0)}；青框从左到右 = row1 的 i=${idx(n1)}。`,
+    "每一格读出：它是哪种花瓣、这一格的稀有度。",
+    // 🔴 **每格里都印着名字**（真帧 2026-09-24 逐格确认：格子内部、图标**正下方**有一行
+    //    带黑边的白色字，上下两排**都有**）。之前这条写成了"每一格的下方就印着名字"，
+    //    模型读图时找不到"格子下方"（那里只有下一格或者屏幕边缘），于是大半格子返回 null。
+    //    另外这里也**不能再**写"下排只有 [n] 角标" —— 下排格子外**多**一个 `[n]` 快捷键角标
+    //    （在格子边框外面、名字那行旁边），名字照样印在格里；写成"只有角标"会让人以为
+    //    下排没有名字可抄，直接放弃读。
+    "🔴 **每一格的内部、图标正下方印着一行白底黑边的中文花瓣名**（「叶子」「玫瑰」「豌豆」这种两三个字）。"
+      + "**先照着那串字念**；只有字糊得实在看不清时，才看图标形状猜一个。",
+    '只输出 JSON，不要任何其它文字：{"slots":[{"row":0,"i":0,"name":"<照格子下方印的字填>","rarity":"普通"}],"note":""}',
     "⚠️ **不要按「列」把两排对齐** —— 两排的左右起点并不相同（下排更窄、整体偏右）。",
-    "以上面画出来的框为准，有几个框就读几格，**10 格都要出现在结果里**（看不清的也要给这一格）。",
-    "稀有度用中文：普通/罕见/稀有/史诗/传奇/神话/究极/超级。",
+    `以上面画出来的框为准，有几个框就读几格，**这 ${total} 格每一格都要出现在结果里**（看不清的也要给这一格）。`,
+    `⚠️ 下排格子**外面**多一个 [1]..[${n1}] 的**键位角标**（贴在格子边框外侧），那是快捷键编号，**不是花瓣名字**，不要读进 name；`,
+    "    格子里面印的那行中文才是名字 —— 上下两排一样都有，别因为看到一个 [n] 就以为这格没名字。",
+    // 这里原来举例"（如 基本/玫瑰/叶子/刺/米/豌豆/石头/玉米…）"—— 8 个真名同样是锚，
+    // 一并删掉：只留"填格子下方印的字"这一条判据，不给任何词。
+    "⚠️ name 填花瓣的名字（**照格子下方印的字填**）；"
+      + "**稀有度词（普通/罕见/稀有/史诗/传说/神话/究极/超极）绝对不能填进 name**。",
+    "稀有度用中文：普通/罕见/稀有/史诗/传说/神话/究极/超极。",
     "**实在看不清的格子 name 和 rarity 都填 null，绝对不要猜、也不要把别格的答案挪过来。**",
-  ].join("\n");
+    candLine.trim() ? candLine.trim() : null,
+    onlyLine.trim() ? onlyLine.trim() : null,
+  ].filter(Boolean).join("\n");
   const raw = await vlm.call(provider, b64, prompt);
-  const obj = JSON.parse(vlm.extractJson(String(raw)));
-  const slots = Array.isArray(obj.slots)
-    ? obj.slots.map((s) => ({
+  //
+  // 兜底解析：模型偶尔会把结构整个弄坏（实测返回过 `[{"slots":[…]},{"slots":[…]}]`
+  // 这种"一格一个对象"的畸形数组，也有 JSON 被截断一半的）。那时候 `obj.slots` 不是数组，
+  // 整次认卡直接作废 —— 代价是**这一轮卡组一个名字都没有**。
+  // 所以退一步：把文本里**所有带 row/i 的对象**抠出来抢救。宁可拿到残缺但坐标明确的结果，
+  // 也不要全丢（坐标明确 = 后续 `slotNames` 能正确贴回槽位，不会张冠李戴）。
+  // 两条路**合起来用**，不是二选一：
+  //   · 主解析：走 `extractJson` 拿到规范结构 —— 但它**只取第一个平衡块**，所以模型要是
+  //     返回 `[{"slots":[…格1]},{"slots":[…格2]}]`（实测出现过），它只能拿到第一格；
+  //   · 全文扫描：把原文里所有带 row/i 的对象抠出来补齐剩下的格子。
+  //   ⚠️ 顺序有意义：**主解析的优先**（它是模型最先写下的、最完整的那一块），扫描只补空缺。
+  const seen = new Set();
+  const slotsArr = [];
+  const addSlot = (s) => {
+    const r = Number(s?.row), i = Number(s?.i);
+    if (!Number.isInteger(r) || !Number.isInteger(i)) return;
+    const k = `${r}:${i}`;
+    if (seen.has(k)) return;            // 同一格出现多次 → 只认第一次
+    seen.add(k);
+    slotsArr.push(s);
+  };
+  try {
+    const obj = JSON.parse(vlm.extractJson(String(raw)));
+    if (Array.isArray(obj?.slots)) for (const s of obj.slots) addSlot(s);
+  } catch { /* 主解析没成，全靠下面的扫描 */ }
+  for (const m of String(raw).matchAll(/\{[^{}]*\}/g)) {
+    try { addSlot(JSON.parse(m[0])); } catch { /* 这一段不是合法对象，跳过 */ }
+  }
+  const slots = slotsArr.map((s) => ({
         row: Number(s.row), i: Number(s.i),
-        name: typeof s.name === "string" ? s.name : null,
-        rarity: typeof s.rarity === "string" ? s.rarity : null,
-      })).filter((s) => Number.isInteger(s.row) && Number.isInteger(s.i))
-    : [];
-  return { ok: slots.length > 0, slots, box, raw: String(raw).slice(0, 400) };
+        // ⚠️ 名字必须过一遍 cleanPetalName：模型会把稀有度词/键位角标/色号填进 name，
+        //    不洗就变成"这一格装了一张叫『史诗』的卡"，而且一路静默流到配装判断里。
+        name: cleanPetalName(s.name),
+        rarity: typeof s.rarity === "string" && s.rarity ? s.rarity : null,
+      })).filter((s) => Number.isInteger(s.row) && Number.isInteger(s.i));
+  // `only` = 补扫模式：这一趟只问其中几格，别格的答案一律丢掉（模型 often 顺手把整排都答了，
+  // 那些没被要求的答案谁也说不清是它真看到的还是顺手复制的，混进来会污染投票）。
+  const final = only && only.length ? slots.filter((s) => only.some((o) => o.row === s.row && o.i === s.i)) : slots;
+  return { ok: final.length > 0, slots: final, asked: only ? only.length : total, box, raw: String(raw).slice(0, 400) };
 }
 
 /** 把模型认出的"槽位底色 → 稀有度"配成学习对（供 mergeColors 落盘）。 */
@@ -719,7 +1448,7 @@ if (process.argv[1] && process.argv[1].endsWith("monitor.mjs")) {
     }
     if (process.env.MON_DETAIL) {
       for (const s of deck.slots) {
-        console.log(`         [r${s.row}i${s.i}] ${String(s.rarity).padEnd(8)} bg=${hexOf(s.bg)} share=${s.share} wiped=${s.wiped} hash=${s.hash}`);
+        console.log(`         [r${s.row}i${s.i}] ${String(s.rarity).padEnd(8)} bg=${hexOf(s.bg)} share=${s.share} dark=${s.dark} hash=${s.hash}`);
       }
     }
   }

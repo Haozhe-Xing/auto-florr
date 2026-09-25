@@ -8,7 +8,7 @@
 //      "写 localStorage 并重载让设置生效"，也没法"失败了就重载重来"。
 //
 // 用法： node test-core.mjs
-const S = "/Users/claw/.workbuddy/skills";
+const S = (process.env.HOME || "") + "/.workbuddy/skills";
 const core = await import(`${S}/ego-browser-core/scripts/core.mjs`);
 
 let pass = 0;

@@ -6,7 +6,7 @@
 //   ② 卡组**只在真的换了卡**时才报变化 —— 抖动、文字抗锯齿、冷却暗罩都不能触发。
 //
 // 用法： node test-monitor.mjs
-const S = "/Users/claw/.workbuddy/skills";
+const S = (process.env.HOME || "") + "/.workbuddy/skills";
 const pixels = await import(S + "/ego-browser-core/scripts/pixels.mjs");
 const mon = await import(`${S}/ego-game-daemon/scripts/monitor.mjs`);
 
@@ -61,10 +61,13 @@ const dim = (img, x0, y0, x1, y1, k) => {
 // 和 monitor.mjs 里同一套比例（真机 1910×842 实测）
 const XP = { x0: 114 / 1910, x1: 278 / 1910, y0: 130 / 842, y1: 148 / 842 };
 const PLATE = { x0: 40 / 1910, x1: 295 / 1910, y0: 78 / 842, y1: 127 / 842 };
-const ROWS = [
-  { y: 723.5 / 842, x0: 795.5 / 1910, pitch: 79.55 / 1910, size: 59 / 1910 },
-  { y: 795.5 / 842, x0: 841 / 1910, pitch: 56.75 / 1910, size: 42 / 1910 },
-];
+// ⚠️⚠️ 这里**不许抄一份几何常数**（真机踩过：抄出来的那份和 monitor 里的错开一格，
+//     于是"测试全绿、线上整排读错"）。现算：拿一张空帧问 monitor 要它当前用的那套几何
+//     （默认就是兜底那套），画场景和断言都用**同一份**，两者就不可能对不上。
+//     monitor 的几何将来改成 8+8 / 12+12，这里自动跟着走，测试不会静默过期。
+const ROWS = mon.deckGeometry(makeImg(8, 8), { staticOnly: true }).rows;
+const N_SLOTS = ROWS.reduce((s, r) => s + r.count, 0);   // 随解锁变（现在 7+7=14）
+const PER_ROW = ROWS[0].count;                            // 7
 const BG_GREEN = [128, 208, 96];
 
 function drawNamePlate(img) {
@@ -94,22 +97,23 @@ const ICONS = {
   h2s2: [175, 220, 150],   // 豌豆：浅绿（比底色更浅、更不饱和）
 };
 
-/** 画一排 10 个槽位。classes 是长度 10 的数组（行优先：上排 5 + 下排 5）。 */
+/** 画两排共 N_SLOTS 个槽位。classes 是长度 N_SLOTS 的数组（行优先：上排 6 + 下排 6）。 */
 function drawDeck(img, classes, opts = {}) {
   const { width: W, height: H } = img;
+  const BG = opts.bg || BG_GREEN;      // 底色可换：稀有度不同，底色就不同（见"暗彩底色"一节）
   const boxes = [];
   let k = 0;
   for (let r = 0; r < ROWS.length; r++) {
     const g = ROWS[r];
     const size = Math.max(8, Math.round(g.size * W));
     const cy = Math.round(g.y * H);
-    for (let i = 0; i < 5; i++) {
+    for (let i = 0; i < g.count; i++) {
       const cx = Math.round(g.x0 * W + i * g.pitch * W);
       const hx = Math.floor(size / 2) + 2;                 // 底色画大一点，保证取样框整个落在底色里
       const x0 = cx - hx, x1 = cx + hx, y0 = cy - hx, y1 = cy + hx;
       const cls = classes[k++] || "w";
       const jit = opts.jitter ? Math.round((Math.random() - 0.5) * 2) : 0;
-      rect(img, x0, y0, x1, y1, BG_GREEN);
+      rect(img, x0, y0, x1, y1, BG);
       // 图标画在"图标带"里（上 10%~62%），下面再画一条白色卡片名字，
       // 用来验证"名字文字不会把图标类别冲掉"
       const iy = y0 + (y1 - y0) * 0.36 + jit;
@@ -124,13 +128,15 @@ function drawDeck(img, classes, opts = {}) {
   return boxes;
 }
 
-const DECK_A = ["w", "w", "w", "w", "h7s1", "h2s2", "h1s3", "h2s2", "h2s2", "w"];
+// 格数跟着 ROWS 现算（行优先），别在这里写死 —— 见上面 ROWS 的那条注释。
+const DECK_A = Array.from({ length: N_SLOTS }, (_, i) =>
+  ["w", "w", "w", "w", "h7s1", "h2s2", "h2s2", "h1s3", "h2s2", "h2s2", "w", "w"][i % 12]);
 
-function scene(W, H, { ratio = 0.5, deck = DECK_A, jitter = false } = {}) {
+function scene(W, H, { ratio = 0.5, deck = DECK_A, jitter = false, bg = null } = {}) {
   const img = makeImg(W, H);
   drawNamePlate(img);
   drawXp(img, ratio);
-  drawDeck(img, deck, { jitter });
+  drawDeck(img, deck, { jitter, bg });
   return img;
 }
 
@@ -153,14 +159,14 @@ console.log("== 经验条：不该误认名字条 ==");
 console.log("== 卡组：槽位识别 ==");
 for (const [W, H] of [[1910, 842], [1280, 720]]) {
   const deck = mon.readDeck(scene(W, H));
-  ok(deck.ok, `${W}x${H} 10 格全部读到（valid=${deck.valid}）`);
+  ok(deck.ok, `${W}x${H} ${N_SLOTS} 格全部读到（valid=${deck.valid}）`);
   const bad = deck.slots.filter((s) => s.rarity !== "普通");
   ok(bad.length === 0, `${W}x${H} 底色稀有度都是普通`, JSON.stringify(bad.map((s) => [s.i, s.rarity])));
   // 不写死具体编码（覆盖度那一位本来就随图标大小变），只断言**等价关系**：
   // 画得一样的卡 → 编码一样；画得不一样的卡 → 编码不一样。这才是"能区分花瓣"这条性质。
   const byDrawn = new Map();
   let same = true, distinct = true;
-  for (let i = 0; i < 10; i++) {
+  for (let i = 0; i < N_SLOTS; i++) {
     const drawn = DECK_A[i], code = deck.slots[i].hash;
     if (!byDrawn.has(drawn)) byDrawn.set(drawn, code);
     else if (byDrawn.get(drawn) !== code) same = false;
@@ -169,6 +175,191 @@ for (const [W, H] of [[1910, 842], [1280, 720]]) {
   distinct = new Set(codes).size === codes.length;
   ok(same, `${W}x${H} 同一种卡编码一致`, JSON.stringify([...byDrawn.entries()]));
   ok(distinct, `${W}x${H} 四种卡彼此可区分`, JSON.stringify([...byDrawn.entries()]));
+}
+
+// ---------------------------------------------------------------- 暗彩底色（2026-09-22 真 bug 回归）
+//
+// 事故：线上连续 **6 轮** `hud_deck` / `petal_names` **一次都没触发**，面板上的卡槽卡片停在
+// 几小时前的死数据。根因是 `slotBg` 原来用"**够亮**"当底色判据（`lum >= 120`），而
+// florr 的**紫/蓝系稀有度底色本来就暗**（史诗紫 #6020b0 lum 68、稀有蓝 #4050c0 lum 88）
+// → 整类被滤掉 → 真帧上 `valid` 只有 3/10 → `deckTracker` 的 `ready`（要求 `unstable === 0`）
+// 永远不成立 → `first` 永不触发 → 整套卡槽监控**压根不启动**。
+//
+// 这一节把三件事钉死：① 暗彩底色必须读到；② 近黑/灰/白仍然不许当底色；③ 立基线的路径真的走得通。
+console.log("== 卡组：暗彩底色必须读到（2026-09-22 回归）==");
+{
+  // ⚠️ 改版后全是**名字**而非色号：RARITY_TABLE 现 8 档全覆盖，旧代码"整类读不到"的紫/蓝
+  // 现在能正确读出名字；黄/黄绿读成「罕见」（用户 2026-09-22 纠正："黄色的是罕见"）。
+  const RARITY_BGS = [
+    { name: "史诗紫", bg: [96, 32, 176], lum: 68, want: "史诗" },
+    { name: "稀有蓝", bg: [64, 80, 192], lum: 88, want: "稀有" },
+    { name: "罕见黄", bg: [208, 208, 96], lum: 197, want: "罕见" },   // 旧代码会把黄学成"普通"
+    { name: "普通绿", bg: [128, 208, 96], lum: 163, want: "普通" },
+  ];
+  for (const { name, bg, lum, want } of RARITY_BGS) {
+    const hex = `#${bg.map((v) => v.toString(16).padStart(2, "0")).join("")}`;
+    const deck = mon.readDeck(scene(1910, 842, { bg }));
+    ok(deck.valid === N_SLOTS, `${name} ${hex}（lum ${lum}）→ ${N_SLOTS} 格全读到（valid=${deck.valid}）`);
+    const wrong = deck.slots.filter((s) => s.rarity !== want).map((s) => [s.i, s.rarity]);
+    ok(wrong.length === 0, `${name} 底色稀有度都读成 ${want}`, JSON.stringify(wrong));
+  }
+
+  // 反向：这些东西**不是**底色，读到它们当底色就会把缝隙/图标/名字误当稀有度
+  for (const { name, bg, why } of [
+    { name: "近黑缝隙", bg: [32, 48, 48], why: "lum 43 < 45" },
+    { name: "中性灰", bg: [108, 108, 108], why: "饱和度 0" },
+    { name: "近白图标", bg: [238, 238, 238], why: "近白且饱和度 0" },
+  ]) {
+    const deck = mon.readDeck(scene(1910, 842, { bg }));
+    ok(!deck.ok, `${name}（${why}）不该被当底色（valid=${deck.valid}）`);
+  }
+
+  // 端到端：真机帧上"基线能立起来"。这是事故的直接症状 —— 旧判据下 first 永远是 false。
+  const fsa = await import("node:fs");
+  const real = `${S}/ego-game-daemon/fixtures/pages/ingame-mislabel-menu-real.png`;
+  if (fsa.existsSync(real)) {
+    const img = pixels.decodePng(fsa.readFileSync(real));
+    const deck = mon.readDeck(img);
+    ok(deck.valid >= 9, `真机帧（紫/蓝卡占多数）valid ≥ 9（实际 ${deck.valid}；修复前是 3）`);
+    const readable = deck.slots.filter((s) => s.ok).length;
+    ok(readable >= 9, `真机帧可读格子 ≥ 9（实际 ${readable}）`);
+    // 同一帧连推 5 次 → 必须恰好立起一次基线（不再"永远不启动"）
+    const trk = mon.deckTracker();
+    let firsts = 0, changes = 0;
+    for (let f = 0; f < 5; f++) {
+      const st = trk.push(mon.readDeck(img));
+      if (st.first) firsts++;
+      if (st.changed) changes++;
+    }
+    ok(firsts === 1, `真机帧连推 5 次 → 恰好立 1 次基线（实际 ${firsts}；修复前是 0）`);
+    ok(changes === 0, `真机帧同一卡组 → 0 次假换卡（实际 ${changes}）`);
+  } else console.log("  - 跳过：真机局内夹具不存在");
+}
+
+// ---------------------------------------------------------------- 12 格卡组（2026-09-22 真 bug 回归）
+//
+// 事故：玩家反馈「AI 明显没有注意到多出来的一个槽」。查下来是真的 ——
+// florr **会随等级解锁加槽**（16 级时两排各 +1，10 → 12），而 `DECK_ROWS` 写死每排 5 格，
+// 于是新解锁的第 6 格（上下排各一）**从来没被读过**：不进 readDeck、不进卡组签名、
+// 不进 nameDeck 给模型画的框、也不在 loadout 的优化范围里 —— 那两张卡等于白带。
+// 历史帧能佐证"是新解锁的"：老帧上第 6 格位置读到的是草地（64,144,80），只有最近这批读到 128,208,96。
+// ---------------------------------------------------------------- 稀有度色表（2026-09-22 修正：用户"黄色的是罕见"）
+//
+// 事故：曾经 RARITY_TABLE 只写了「普通=绿」一组，其余全靠模型顺手回报的
+// 底色→稀有度映射落进 hud-colors.json。结果模型把黄/蓝/紫**全部学成了"普通"**
+// （实测 16 条学习记录里只有绿色对），整个稀有度识别瘫痪。
+// 修法：① 补全 8 档权威配色（florr.io 官方：普通绿/罕见黄/稀有蓝/史诗紫/传说红/
+//   神话青/究极粉/超极荧光绿，中英文 wiki 一致）；② rarityOf 先查权威表、命中即返，
+//   learned 表只补充未覆盖色，即使被污染也污染不到权威结论。
+console.log("== 卡组：稀有度色表 8 档权威映射（2026-09-22 修正）==");
+{
+  // [稀有度名, 一个代表底色] —— 覆盖 8 档，每档挑 RARITY_TABLE 里的一个参考点
+  const TABLE = [
+    ["普通", [128, 208, 96]], ["罕见", [208, 208, 96]], ["稀有", [64, 80, 192]],
+    ["史诗", [96, 32, 176]], ["传说", [224, 32, 32]], ["神话", [32, 192, 192]],
+    ["究极", [224, 96, 160]], ["超极", [64, 224, 64]],
+  ];
+  for (const [name, bg] of TABLE) {
+    const deck = mon.readDeck(scene(1910, 842, { bg }));
+    ok(deck.slots.length === N_SLOTS && deck.slots.every((s) => s.rarity === name),
+      `${name} 色 ${JSON.stringify(bg)} → 全部读成「${name}」`);
+  }
+
+  // ⚠️ 用户原话："黄色的是罕见"。黄/黄绿/暗黄绿系列都必须是「罕见」，绝不能读成「普通」。
+  for (const y of [[208, 208, 96], [224, 208, 96], [160, 160, 80], [208, 208, 112]]) {
+    const deck = mon.readDeck(scene(1910, 842, { bg: y }));
+    ok(deck.slots.every((s) => s.rarity === "罕见"),
+      `黄色系 ${JSON.stringify(y)} → 「罕见」（用户纠正：黄≠普通）`);
+  }
+
+  // 蓝/紫同理必须读成稀有/史诗，不能因为"暗"就被滤成普通或读不出
+  for (const [name, bg] of [["稀有", [64, 80, 192]], ["稀有", [80, 80, 192]], ["稀有", [48, 64, 144]], ["稀有", [64, 64, 160]], ["史诗", [96, 32, 176]], ["史诗", [112, 32, 192]]]) {
+    const deck = mon.readDeck(scene(1910, 842, { bg }));
+    ok(deck.slots.every((s) => s.rarity === name), `${name} 暗彩 ${JSON.stringify(bg)} → 「${name}」（不被亮度误杀）`);
+  }
+
+  // learned 表被污染（黄/蓝/紫全学成"普通"）也**不能**覆盖权威结论 —— 这是上次瘫痪的根因
+  const poisoned = { "#d0d060": "普通", "#4050c0": "普通", "#6020b0": "普通" };
+  for (const [name, bg] of [["罕见", [208, 208, 96]], ["稀有", [64, 80, 192]], ["史诗", [96, 32, 176]]]) {
+    const deck = mon.readDeck(scene(1910, 842, { bg }), { learned: poisoned });
+    ok(deck.slots.every((s) => s.rarity === name),
+      `learned 污染(${name}→普通) 不影响权威 → 仍读「${name}」`);
+  }
+  // 权威表没列的颜色：**宁可读不到，也不让 learned 猜**。
+  // ⚠️ 这条断在 2026-09-25 被**反过来**过：原来测的是"权威表没覆盖但 learned 有正确名
+  //    → 采信 learned"，当时用的是 [171,205,239]→#a0c0e0。杂色过滤上线后这条路走不通了
+  //    —— slotBg 只挑权威表认得的簇，rarityOf 拿到的必然是表内色，learned 兜底自然不触发。
+  //    这不是退化而是**有意的取舍**：learned 表自己就是污染源（实测把同一个 #409050
+  //    先后学成普通/罕见/神话三档），而稀有度是 florr 固定配色的**枚举量**，靠"猜"补不出来。
+  //    所以这里改成钉住新行为：不猜，如实报"读不到"。
+  const unkHex = mon.hexOf([160, 96, 48]);
+  const unk = mon.readDeck(scene(1910, 842, { bg: [171, 100, 60] }), { learned: { [unkHex]: "普通" } });
+  ok(unk.slots.every((s) => s.rarity === "?" && !s.ok),
+    `权威表没覆盖的颜色 → 如实报「读不到」，不让 learned 猜（${unkHex} 即使 learned 说「普通」）`);
+
+  // ---- 杂色过滤（2026-09-25）----
+  // `slotBg` 挑的是"占比最大的有颜色的簇"，但**不一定是稀有度底色**。真机踩到两类冒牌货：
+  //   草地背景 #409050=(64,144,80) sat=80（卡片没画出来时它占主导）
+  //   卡片图标色 #503020=(80,48,32) sat=48（图标比底色面积大时它占主导）
+  // 它们谁也不认得 → 落到被模型污染的 learned 表 → 同一个 #409050 被学成普通/罕见/神话三档。
+  for (const [label, bg] of [["草地背景", [64, 144, 80]], ["图标棕", [80, 48, 32]]]) {
+    const d = mon.readDeck(scene(1910, 842, { bg }), { learned: { [mon.hexOf(bg)]: "神话" } });
+    const got = d.slots.map((s) => `${s.row}:${s.i} ok=${s.ok} bg=${s.bg} junk=${s.junk} rar=${s.rarity}`);
+    const bad = got.filter((g) => !/ok=false bg=null junk=true/.test(g));
+    ok(bad.length === 0,
+      `杂色「${label}」不再当底色用（bg=null，且 junk 标出来供排查）`,
+      bad.length ? `异常格: ${bad.slice(0, 3).join(" | ")}` : `${d.slots.length} 格全对`);
+    // 🔴 顺带钉住：learned 表**不能**给杂色翻案 —— 它就是污染源本身。
+    const wrong = d.slots.filter((s) => s.rarity !== "?").map((s) => `${s.row}:${s.i}=${s.rarity}`);
+    ok(wrong.length === 0,
+      `杂色「${label}」即使 learned 说它是「神话」也不采信`,
+      wrong.length ? `被翻案: ${wrong.slice(0, 3).join(" ")}` : "全部保持 ?");
+  }
+  // 🔴🔴 反向钉住"两条缺一不可"：深紫 (64,32,112) 是**合法的史诗暗变体**，sat 只有 80
+  //     —— 低于 JUNK_SAT_MIN(90)，但它在权威表里，所以必须保留。
+  //     这条防的是后人"顺手把杂色过滤简化成 sat >= 90 就行"，那会静默干掉一批暗色卡。
+  const darkEpic = mon.readDeck(scene(1910, 842, { bg: [64, 32, 112] }), { learned: {} });
+  ok(darkEpic.slots.every((s) => s.ok && s.rarity === "史诗"),
+    "深紫 (64,32,112) sat=80 但**在权威表里** → 仍是史诗（不被杂色过滤误杀）");
+  ok(mon.isJunkBg([64, 32, 112]) === false && mon.isJunkBg([64, 144, 80]) === true,
+    "isJunkBg：权威表认得的一律不算杂色（与 sat 无关）");
+}
+
+console.log(`== 卡组：解锁到 ${N_SLOTS} 格时，新增的格必须被读到（2026-09-22 回归）==`);
+{
+  const fsa = await import("node:fs");
+  // ⚠️ 别放进 fixtures/hud/ —— 那个目录被 test-daemon 的"HUD 条占比"一节**按目录**扫，
+  //    一张局内帧混进去就会把"无 HUD 帧"的簇顶高、把阈值那条断言打红（刚踩过）。
+  const real = `${S}/ego-game-daemon/fixtures/deck/deck-12slot-2026-09-22.png`;
+  if (fsa.existsSync(real)) {
+    const img = pixels.decodePng(fsa.readFileSync(real));
+    const deck = mon.readDeck(img);
+    ok(deck.slots.length === N_SLOTS, `真机帧读出 ${N_SLOTS} 格（实际 ${deck.slots.length}；修复前是 10）`);
+    ok(deck.valid === N_SLOTS, `真机帧 ${N_SLOTS} 格全部读到底色（valid=${deck.valid}）`);
+    // ⚠️ 这份夹具其实是 **7+7=14 格**（文件名里的 "12slot" 是旧名，当时账号是 6+6=12）。
+    //    帧里的内容（2026-09-24 肉眼核对 + 逐格像素对账）：
+    //      上排：石头(黄框) 花粉 石头 豌豆 导弹(黄框) 刺 玫瑰(绿框)
+    //      下排：叶子 花粉 叶子 米 橙子 蒲公英 石头
+    //    **最新解锁的两格 = 每排第 7 格（下标 6 / 13）**，都是「普通」绿底 128,208,96。
+    //    老代码写的是下标 5 / 11 —— 那是因为**几何整排右移一格**，下标 5 的框正好落在
+    //    第 7 格（玫瑰）上，于是"读到普通绿"这个断言**是靠错位碰对的**。
+    //    几何改回 716 之后下标才是真的，断言里的下标也必须跟着改成 6 / 13。
+    const s6 = deck.slots[PER_ROW - 1], sLast = deck.slots[N_SLOTS - 1];
+    ok(!!s6?.ok && s6.rarity === "普通", `上排最新解锁那格读到了（i${PER_ROW - 1} = ${s6?.rarity}）`);
+    ok(!!sLast?.ok && sLast.rarity === "普通", `下排最新解锁那格读到了（i${N_SLOTS - 1} = ${sLast?.rarity}）`);
+    // ★ 用户 2026-09-24 点名的那张卡：**上排最左（下标 0）= 黄框石头**。
+    //   几何右移一格时它**根本不在任何框里**（框从 760.5 才开始），所以这一条就是"读得到"的总闸。
+    const s0 = deck.slots[0];
+    ok(!!s0?.ok && s0.rarity === "罕见", `上排最左那格（黄框石头）读到了（i0 = ${s0?.rarity}）`,
+      "读不到先查 DECK_ROWS[0].x0 是不是又变回 795.5（第二格中心）");
+    // 认卡标注图必须把 14 个格子**都**框进去（少一个框 → 模型看到"半格"，整排读错一位）
+    const boxes = mon.slotBoxes(img);
+    ok(boxes.length === N_SLOTS, `slotBoxes 给出 ${N_SLOTS} 个框（实际 ${boxes.length}）`);
+    const db = mon.deckBox(img);
+    const lastBox = boxes[N_SLOTS - 1];
+    ok(lastBox.x1 <= db[2] && lastBox.x0 >= db[0],
+      `最右那一格没被外接框切掉（格 ${lastBox.x0}-${lastBox.x1} vs 框 ${db[0]}-${db[2]}）`);
+  } else console.log("  - 跳过：真机卡组夹具不存在");
 }
 
 console.log("== 卡组：多帧投票应当零误报 ==");
@@ -222,7 +413,11 @@ console.log("== 卡组：稀有度升级必须报出来 ==");
     if (f >= 8) {
       const g = ROWS[0];
       const size = Math.round(g.size * 1910), cx = Math.round(g.x0 * 1910), cy = Math.round(g.y * 842);
-      rect(img, cx - size / 2, cy - size / 2, cx + size / 2, cy + size / 2, [180, 60, 220]);
+      // ⚠️ 这里原本用的是 [180,60,220]（亮紫），2026-09-25 改成权威表里的史诗紫 [96,32,176]：
+      //    杂色过滤上线后，不在权威配色表里的颜色一律不当底色（详见 isJunkBg 的注释），
+      //    于是那格会被判"读不到"、变化也就报不出来了 —— 但那不是回归，是夹具用了
+      //    **真机上不存在的颜色**（实测 455 个真底色全部能命中权威表，不存在"表里没有的真紫"）。
+      rect(img, cx - size / 2, cy - size / 2, cx + size / 2, cy + size / 2, [96, 32, 176]);
       disc(img, cx, cy - size * 0.14, size * 0.28, ICONS.w);
     }
     const st = trk.push(mon.readDeck(img));
@@ -234,12 +429,12 @@ console.log("== 卡组：稀有度升级必须报出来 ==");
   ok(rarity && rarity !== "普通", `稀有度变成新色号（实际 ${rarity}）`);
 }
 
-console.log("== 认卡标注：算出来的 10 个框位置必须对得上 ==");
+console.log(`== 认卡标注：算出来的 ${N_SLOTS} 个框位置必须对得上 ==`);
 {
   const img = scene(1910, 842);
   const boxes = mon.slotBoxes(img);
-  ok(boxes.length === 10, `刚好 10 个框（实际 ${boxes.length}）`);
-  ok(boxes.every((b, k) => b.row === Math.floor(k / 5) && b.i === k % 5), "顺序是 row0 i0..4 → row1 i0..4");
+  ok(boxes.length === N_SLOTS, `刚好 ${N_SLOTS} 个框（实际 ${boxes.length}）`);
+  ok(boxes.every((b, k) => b.row === Math.floor(k / PER_ROW) && b.i === k % PER_ROW), `顺序是 row0 i0..${PER_ROW - 1} → row1 i0..${PER_ROW - 1}`);
 
   // 每个框的中心必须等于 readDeck 用的那个槽位中心（同一套 DECK_ROWS 推出来的）
   let worst = 0, sizeBad = 0;
@@ -252,11 +447,11 @@ console.log("== 认卡标注：算出来的 10 个框位置必须对得上 ==");
     const want = 2 * Math.floor(Math.max(8, Math.round(g.size * 1910)) / 2) + 1;
     if (b.x1 - b.x0 + 1 !== want || b.y1 - b.y0 + 1 !== want) sizeBad++;
   });
-  ok(worst <= 1, `10 个框的中心都和槽位中心对齐（最大偏差 ${worst}px）`);
-  ok(sizeBad === 0, `10 个框的边长都和槽位等大（不符 ${sizeBad} 个）`);
+  ok(worst <= 1, `${N_SLOTS} 个框的中心都和槽位中心对齐（最大偏差 ${worst}px）`);
+  ok(sizeBad === 0, `${N_SLOTS} 个框的边长都和槽位等大（不符 ${sizeBad} 个）`);
 }
 
-console.log("== 认卡外接框：10 个格子必须一个都不被切掉 ==");
+console.log(`== 认卡外接框：${N_SLOTS} 个格子必须一个都不被切掉 ==`);
 {
   // 真机踩过：外接框左边界只按下排算，把一个上排格子切掉大半个，
   // 模型看到"半格 + 4 个整格"就把整排读错一位（玫瑰报到隔壁格）。
@@ -264,7 +459,7 @@ console.log("== 认卡外接框：10 个格子必须一个都不被切掉 ==");
     const img = scene(W, H);
     const [bx0, by0, bx1, by1] = mon.deckBox(img);
     const out = mon.slotBoxes(img).filter((b) => b.x0 < bx0 || b.y0 < by0 || b.x1 > bx1 - 1 || b.y1 > by1 - 1);
-    ok(out.length === 0, `${W}×${H}：10 格全在框内（越界 ${out.length} 格）`,
+    ok(out.length === 0, `${W}×${H}：${N_SLOTS} 格全在框内（越界 ${out.length} 格）`,
       out.map((b) => `r${b.row}i${b.i}[${b.x0},${b.y0},${b.x1},${b.y1}]`).join(" "));
   }
 }
@@ -291,8 +486,8 @@ console.log("== 认卡标注：框真的画上去了，而且两排颜色不同 
     if (same(c, want)) (b.row === 0 ? drawnMagenta++ : drawnCyan++);
     else missed++;
   }
-  ok(drawnMagenta === 5 && drawnCyan === 5,
-    `上排 5 个品红框、下排 5 个青框都画到了（品红 ${drawnMagenta} / 青 ${drawnCyan}，没画上 ${missed}）`);
+  ok(drawnMagenta === PER_ROW && drawnCyan === PER_ROW,
+    `上排 ${PER_ROW} 个品红框、下排 ${PER_ROW} 个青框都画到了（品红 ${drawnMagenta} / 青 ${drawnCyan}，没画上 ${missed}）`);
   // 框内不该被涂改：拿一个槽位中心的颜色跟原图比
   const mid = boxes[0];
   const cx = Math.round((mid.x0 + mid.x1) / 2 - bx) * 2, cy = Math.round((mid.y0 + mid.y1) / 2 - by) * 2;
@@ -397,7 +592,7 @@ console.log("== 卡组：开机图标晚一步收敛，不能算成换卡 ==");
   ok(!mon.detectDeathRespawn(ingame).found, "游戏内绿色花瓣（无灰按钮）→ 不命中");
   // 真实截图（若存在）：死亡页命中、进行中页不命中 —— 锁定真机行为
   const fsa = await import("node:fs");
-  const RR = "/Users/claw/.workbuddy/ego-game-runs/florr.io/";
+  const RR = (process.env.HOME || "") + "/.workbuddy/ego-game-runs/florr.io/";
   const realD = `${RR}1789407872986-d7.png`, realI = `${RR}1789407974279-d8.png`;
   if (fsa.existsSync(realD)) {
     const rd = mon.detectDeathRespawn(pixels.decodePng(fsa.readFileSync(realD)));
@@ -470,7 +665,7 @@ console.log("== 卡组：开机图标晚一步收敛，不能算成换卡 ==");
   // 真实截图（若存在）：标题页命中、死亡页不命中 —— 锁定真机行为
   {
     const fsa2 = await import("node:fs");
-    const RR2 = "/Users/claw/.workbuddy/ego-game-runs/florr.io/";
+    const RR2 = (process.env.HOME || "") + "/.workbuddy/ego-game-runs/florr.io/";
     const realT = `${RR2}1789909176960-d54.png`;      // 2026-09-20 实测标题页（就是卡住那一轮）
     const realD2 = `${RR2}1789407872986-d7.png`;      // 2026-09-15 实测死亡结算页
     if (fsa2.existsSync(realT)) {
@@ -484,6 +679,146 @@ console.log("== 卡组：开机图标晚一步收敛，不能算成换卡 ==");
       const rd2 = mon.detectMenuStart(pixels.decodePng(fsa2.readFileSync(realD2)));
       ok(!rd2.found, "真实死亡结算页截图 → 不命中（与 detectDeathRespawn 互不串台）");
     } else console.log("  - 跳过：真实死亡截图不存在");
+  }
+}
+
+// ---------------------------------------------------------------- 卡组认名（nameDeck）
+//
+// ⚠️ 这一段是 2026-09-24 事故的钉子：几何层早就按 **每排 6 格 / 共 12 格** 算了
+//    （DECK_ROWS.count=6，槽位解锁从 10 变 12），唯独 nameDeck 的提示词还写着
+//    "每排各 5 格 / 共 10 格 / i=0..4"。模型看着图上 12 个框却被要求报 10 格 →
+//    31 次调用里 **11 次 JSON 直接解析失败**，剩下能解析的 **12 个槽位全部**名字抖动。
+console.log("\n== 花瓣名字清洗 cleanPetalName ==");
+{
+  const c = mon.cleanPetalName;
+  ok(c("基本") === "基本", "真名保留（基本）");
+  ok(c("玫瑰") === "玫瑰" && c(" 叶子 ") === "叶子", "真名保留（玫瑰/叶子，去空格）");
+  // 模型把"稀有度用中文：普通/罕见/…"这句指令反过来填进了 name —— 实测每格都出现过
+  for (const w of ["普通", "罕见", "稀有", "史诗", "传说", "神话", "究极", "超极", "rare", "epic"]) {
+    ok(c(w) === null, `稀有度词「${w}」不是卡名 → null`);
+  }
+  ok(c("[1]") === null && c("3") === null, "键位角标 [1] / 3 → null");
+  ok(c("#6020b0") === null, "色号 → null");
+  for (const j of ["花瓣", "无", "未知", "null", "", null, undefined, 42]) {
+    ok(c(j) === null, `噪声 ${JSON.stringify(j)} → null`);
+  }
+}
+
+console.log("\n== nameDeck 提示词：格数不许写死 ==");
+{
+  const { readFileSync } = await import("node:fs");
+  const src = readFileSync(`${S}/ego-game-daemon/scripts/monitor.mjs`, "utf8");
+  // ⚠️ 只检查**提示词那一段**：上面那条注释为了交代事故，本身就写着"每排各 5 格"这几个字，
+  //   全文匹配恒为真 → 断言等于没写（和 petal-census 里那条"裸 node"是同一个坑）。
+  const p0 = src.indexOf("const prompt = [");
+  // ⚠️ 结尾形式会变（现在有 `.filter(Boolean)` 才允许插入行），别只认一种写法
+  const p1 = src.indexOf('].join("\\n")', p0);
+  const p1b = src.indexOf('.filter(Boolean).join("\\n")', p0);
+  const pEnd = Math.max(p1, p1b);
+  ok(p0 > 0 && pEnd > p0, "定位到 nameDeck 的提示词块");
+  const prompt = src.slice(p0, pEnd);
+  ok(!/每排各\s*5\s*格/.test(prompt), "提示词不再写死「每排各 5 格」");
+  ok(!/i=0,1,2,3,4/.test(prompt), "提示词不再写死「i=0,1,2,3,4」");
+  ok(!/10 格/.test(prompt), "提示词不再写死「10 格」");
+  ok(/const boxes = slotBoxes\(img, opts\);/.test(src), "格数从 slotBoxes 现算（跟着几何层走）");
+  ok(/const total = boxes\.length;/.test(src), "总数 = 实际画出来的框数");
+  ok(/共 \$\{total\} 格/.test(src) && /这 \$\{total\} 格每一格/.test(src), "提示词里的格数是模板变量，不是常数");
+  ok(/不是花瓣名字/.test(src), "提示词点明键位角标不是名字");
+  ok(/绝对不能填进 name/.test(src), "提示词点明稀有度词不能填进 name");
+  // ⚠️ 这里**不钉格数**（格数会随解锁涨，钉了就是"每解锁一次改一次测试"）。
+  //    钉的是**真帧逐格量出来的几何本身**（2026-09-24）：探测层 `probeDeck` 的 pitch 校正、
+  //    x0 归位、y 校验全靠这组常数，量歪一格就会把"探测成功"这整条路带偏。
+  const geo = src.match(/const DECK_ROWS = \[[\s\S]*?\];/);
+  ok(!!geo, "定位到 DECK_ROWS");
+  const g = geo ? geo[0] : "";
+  const pin = (re, label) => ok(re.test(g), `兜底几何：${label}`);
+  // ⚠️ 先写对的半句："把左边界当成中心"那次的修正保留；**但那次把 x0 定成了 795.5**，
+  //    那是**第二格**的中心 → 整排右移一格 → 最左那张「石头」卡从来没被读过（2026-09-24 修）。
+  pin(/x0:\s*716\s*\/\s*BASE_W/, "上排首格中心 x0=716（真帧 1px 级实测；795.5 是第二格、会导致最左「石头」读不到）");
+  ok(!/x0:\s*795\.5\s*\/\s*BASE_W/.test(g), "不再把第二格中心 795.5 写成首格 x0");
+  pin(/pitch:\s*79\.5\s*\/\s*BASE_W/, "上排中心距 79.5");
+  pin(/size:\s*69\s*\/\s*BASE_W/, "上排格宽 69（老值 59 会让采样框跨进格缝）");
+  pin(/y:\s*724\s*\/\s*BASE_H/, "上排中心 y=724");
+  pin(/x0:\s*784\.5\s*\/\s*BASE_W/, "下排首格中心 x0=784.5（不是 841）");
+  pin(/pitch:\s*56\.5\s*\/\s*BASE_W/, "下排中心距 56.5");
+  pin(/size:\s*49\s*\/\s*BASE_W/, "下排格宽 49");
+  pin(/y:\s*794\s*\/\s*BASE_H/, "下排中心 y=794");
+  // 兜底只算兜底：`count` 允许写（探测失败时要用），但**提示词不许跟着写死** —— 上面几条
+  // 已经断言过了。这里只补一条「探测层存在且是动态的」，防止被误删。
+  // ⚠️ 用整份 src 匹配：DECK_ROWS 那一段里没有 probeDeck（它定义在后面），用 g 会恒假。
+  ok(/export function probeDeck\(/.test(src), "像素探测层存在（几何不写死，运行时现数）");
+  ok(/export function deckGeometry\(/.test(src) && /opts\.staticOnly/.test(src),
+    "几何有统一入口 deckGeometry（静态/探测/兜底三选一）");
+}
+
+console.log("\n== 卡组几何：上排首格必须是「石头」那一格（x0=716，不是 795.5）==");
+{
+  // 场景按**真帧 1px 级实测的真值**画（**不抄 monitor 里的常数**，抄了就测不出错常量了）：
+  //   上排 7 格：中心 716 + i*79.5，格宽 69，中心 y 724（纵向跨 689~758.5）
+  //   下排 7 格：中心 784.75 + i*56.5，格宽 49，中心 y 794（纵向跨 769~818.5）
+  // 草色用真帧实测的 rgb(69,154,92)。⚠️ **不能**用本文件别处的 BG_GREEN(128,208,96)：
+  // 它的饱和度 112 ≥ 100，会被 `isSlotPixel` 判成"格" → 缝整条消失 → 探测直接失败。
+  // （别处的画布用 BG_GREEN 没事，因为那些用例走 staticOnly 几何，根本不跑探测层。）
+  const GRASS2 = [69, 154, 92];
+  const img = makeImg(1910, 842, GRASS2);
+  const drawCell = (cx, cy, size, fill) => {
+    rect(img, cx - size / 2, cy - size / 2, cx + size / 2, cy + size / 2, [16, 16, 16]);
+    rect(img, cx - size / 2 + 3, cy - size / 2 + 3, cx + size / 2 - 3, cy + size / 2 - 3, fill);
+  };
+  for (let i = 0; i < 7; i++) drawCell(716 + i * 79.5, 724, 69, i === 0 ? [216, 216, 96] : [102, 47, 189]);
+  for (let i = 0; i < 7; i++) drawCell(784.75 + i * 56.5, 794, 49, [102, 47, 189]);
+
+  const g2 = mon.deckGeometry(img);
+  ok(g2.probed === true, "探测层认出这是卡组帧（probed=true）", String(g2.why));
+  const x0 = g2.rows ? g2.rows[0].x0 * 1910 : NaN;
+  // 这一条就是"最左那格能不能读到"的总闸：探测到的首格 714.75 若被"互校"丢掉、改采信错常量，
+  // 这里立刻红。真机表现是**最左那张「石头」永远读不到**（用户 2026-09-24 报的现象）。
+  ok(near(x0, 716, 8), `上排首格中心 = 实测真值 716（实际 ${x0.toFixed(1)}）`,
+    "错常量 795.5 会在这里红：探测值被互校丢掉 → 整排右移一格");
+  ok(g2.rows && g2.rows[0].count === 7, `上排 7 格（实际 ${g2.rows && g2.rows[0].count}）`);
+  const x1 = g2.rows ? g2.rows[1].x0 * 1910 : NaN;
+  ok(near(x1, 784.75, 8), `下排首格中心 = 实测真值 784.75（实际 ${x1.toFixed(1)}）`);
+  ok(g2.rows && g2.rows[1].count === 7, `下排 7 格（实际 ${g2.rows && g2.rows[1].count}）`);
+
+  // 最左那格必须**真的落在 #0 框里**（实测该格跨 681.5~750.5）—— 这是用户报的问题的直接判据。
+  const bx = mon.slotBoxes(img, { rows: g2.rows })[0];
+  ok(bx.x0 <= 690 && bx.x1 >= 750, "上排 #0 框覆盖最左那格（实测跨 681.5~750.5）",
+    `框 ${bx.x0.toFixed(1)}~${bx.x1.toFixed(1)}`);
+  // 而且不该框到第二格上去（第二格跨 761~830.5）
+  ok(bx.x1 < 761, "上排 #0 框没有越界压到第二格（761 起）", `框右沿 ${bx.x1.toFixed(1)}`);
+}
+
+console.log("\n== nameDeck：模型输出畸形时的兜底 ==");
+{
+  const { extractJson } = await import(`${S}/ego-vlm-decide/scripts/decide.mjs`);
+  const img = makeImg(1910, 842);
+  const fakeVlm = (raw) => ({ call: async () => raw, extractJson });
+  const rowsOf = (r) => (r.slots || []).map((s) => `${s.row}:${s.i}:${s.name}`).join(",");
+
+  // ① 正常输出 → 照常解析，且名字被清洗
+  {
+    const raw = '{"slots":[{"row":0,"i":0,"name":"基本","rarity":"史诗"},'
+      + '{"row":0,"i":1,"name":"史诗","rarity":"史诗"},{"row":1,"i":0,"name":"[1]","rarity":"稀有"}]}';
+    const r = await mon.nameDeck(fakeVlm(raw), {}, img, {});
+    ok(r.ok && r.slots.length === 3, "正常 JSON → 3 格", rowsOf(r));
+    ok(r.slots[0].name === "基本" && r.slots[1].name === null && r.slots[2].name === null,
+      "稀有度词/角标被洗掉（只留真名）", rowsOf(r));
+  }
+  // ② 畸形：一格一个对象（实测出现过的形态）→ 抢救出来
+  {
+    const raw = '[{"slots":[{"row":0,"i":0,"name":"玫瑰","rarity":"史诗"}]},'
+      + '{"slots":[{"row":0,"i":1,"name":"叶子","rarity":"稀有"}]}]';
+    const r = await mon.nameDeck(fakeVlm(raw), {}, img, {});
+    ok(r.ok && r.slots.length === 2, "畸形数组 → 兜底抢救出 2 格", rowsOf(r));
+    ok(r.slots[0].name === "玫瑰" && r.slots[1].name === "叶子", "抢救出来的坐标没错位", rowsOf(r));
+  }
+  // ③ JSON 被截断 → 能救几格救几格，而不是整次作废
+  {
+    const raw = '```json\n{"slots":[{"row":0,"i":0,"name":"花粉","rarity":"史诗"},'
+      + '{"row":0,"i":1,"name":"玻璃","rar';
+    const r = await mon.nameDeck(fakeVlm(raw), {}, img, {});
+    ok(r.ok && r.slots.length >= 1 && r.slots[0].name === "花粉",
+      "截断的 JSON → 至少救回完整那一格", rowsOf(r));
   }
 }
 

@@ -8,12 +8,15 @@
 //
 // 依赖：运行在 `ego-browser nodejs` 内部（有 taskSpace 全局）。
 
+import os from "node:os";
+
 const SELF = decodeURIComponent(import.meta.url.replace(/^file:\/\//, ""));
 const SCRIPTS_DIR = SELF.slice(0, SELF.lastIndexOf("/"));
 export const SKILL_DIR = SCRIPTS_DIR.slice(0, SCRIPTS_DIR.lastIndexOf("/"));
 export const SKILLS_ROOT = SKILL_DIR.slice(0, SKILL_DIR.lastIndexOf("/"));
 
-const HOME = process.env.HOME || "/Users/claw";
+// 🔴 不要在这里写死某个用户名：仓库是公开的，换一台机器就全错。
+const HOME = process.env.HOME || os.homedir();
 export const RUNS_DIR = `${HOME}/.workbuddy/ego-game-runs`;
 export const STATE_PATH = `${HOME}/.workbuddy/ego-game-state.json`;
 

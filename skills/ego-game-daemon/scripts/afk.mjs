@@ -220,13 +220,51 @@ function panelEvidence(im, W, H, extra = {}, opts = {}) {
   //   真面板 darkFrac 0.196~0.735、greenFrac 0.001~0.035；
   //   被挡掉的 16 帧 darkFrac 0.047~0.132、greenFrac 0.19~0.82。
   const dimmed = darkFrac >= (opts.panelDarkMin ?? 0.15) && greenFrac < (opts.panelGreenMax ?? 0.06);
+
+  // 证据 B′「那颗球坐在一块**又暗又不绿**的底板里」（2026-09-22 加，见下面 why 的注释）。
+  // 只统计球周围一小块（边长 ≈ 0.14×短边），坐标用的是**工作图**尺度（和 extra.dot 同一套）。
+  let localDark = null, localGreen = null;
+  if (extra.dot && extra.dot.cx != null) {
+    const imd = im.data;
+    const half = Math.max(6, Math.round(0.07 * Math.min(W, H)));
+    const cx = Math.round(extra.dot.cx), cy = Math.round(extra.dot.cy);
+    let n = 0, ld = 0, lg = 0;
+    for (let y = Math.max(0, cy - half); y <= Math.min(H - 1, cy + half); y++) {
+      for (let x = Math.max(0, cx - half); x <= Math.min(W - 1, cx + half); x++) {
+        const i = (y * W + x) * 3;
+        const r = imd[i], g = imd[i + 1], b = imd[i + 2];
+        n++;
+        if (_LUM(r, g, b) < 70) ld++;
+        if (g > 150 && r < 120 && b < 140) lg++;
+      }
+    }
+    localDark = ld / Math.max(n, 1);
+    localGreen = lg / Math.max(n, 1);
+  }
+  const onCard = localDark != null
+    && localDark >= (opts.panelLocalDarkMin ?? 0.45)
+    && localGreen <= (opts.panelLocalGreenMax ?? 0.15)
+    // 还得**明显比整屏暗**：否则一片暗色地形（本来就不绿）就能把它顶上来
+    && localDark >= Math.max(0.45, darkFrac * (opts.panelLocalDarkK ?? 3));
+
   const th = extra.thicknessPx;
   const thicknessOk = th == null || (th >= (opts.panelThMin ?? 6) && th <= (opts.panelThMax ?? 80));
-  const why = !hasBall ? "no_ball" : !dimmed ? "not_dimmed" : !thicknessOk ? "thickness_out_of_range" : null;
+  // ⚠️ 为什么改成 `dimmed || onCard`（2026-09-22）：florr 的挂机检测**改版了** ——
+  // 不再是"全屏半透明遮罩 + 深色卡片"，而是**一张直接盖在草地上的卡片**，画面整体一点没暗。
+  // 实测那 6 帧：全屏 darkFrac 0.049~0.05、greenFrac 0.35~0.67 —— 完全落在"正常游戏画面"
+  // 那一档，于是只认"整屏被压暗"的老判据把真面板 **100% 漏掉**（`ball=true, th=39` 却
+  // 全部 `not_dimmed`），机器人被踢回标题页、白丢一局。
+  // 新证据不看整屏、只看球周围那一小片：真面板上球是画在卡片里的，实测 ±60px 内
+  // dark=0.75 / green=0.00（同帧全屏 dark=0.06 / green=0.39~0.68）。
+  // 判据仍然是**放宽**（多一条 OR），老的真面板（整屏压暗）照旧放行，不会把已验证的行为改坏。
+  const why = !hasBall ? "no_ball" : !(dimmed || onCard) ? "not_dimmed" : !thicknessOk ? "thickness_out_of_range" : null;
   return {
     ok: !why, why, greenFrac: +greenFrac.toFixed(4), darkFrac: +darkFrac.toFixed(3),
     sampleW: s.width, hasBall, thickness: th ?? null,
     dotCirc: extra.dot ? extra.dot.circ : null,
+    localDark: localDark == null ? null : +localDark.toFixed(3),
+    localGreen: localGreen == null ? null : +localGreen.toFixed(3),
+    onCard: !!onCard, dimmed: !!dimmed,
   };
 }
 

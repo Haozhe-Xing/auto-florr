@@ -61,6 +61,10 @@ async function load() {
         async (p) => JSON.parse(await readFile(p, "utf8"))
       );
       if (cfg) {
+        // 线上走的就是这一条（日志里 routerPath = "dsh-capabilities:model-router"）。
+        // mode 是**配置里的原值**（当前 providers.json 写的是 speed），只在配置缺 mode 时兜底 quality。
+        // 为什么这样也安全：池里只有一个模型时三种 mode 完全等价。**加第二个模型前先看
+        // auto-model/SKILL.md 的 ⚠️ —— speed 会把 ewma=null 的新模型当成"无限慢"永久雪藏。**
         const mode = cfg.value?.router?.mode || "quality";
         const router = createRouter(cfg.value, { mode });
         _cache = { router, mode, routerPath: "dsh-capabilities:model-router", cfgPath: cfg.path };
@@ -83,8 +87,11 @@ async function load() {
     return _cache;
   }
 
-  // 决策类调用是"画质敏感"的：必须 quality 模式，否则全空闲时会退化成比延迟，
+  // 决策类调用是"画质敏感"的：理想是 quality 模式，否则全空闲时会退化成比延迟，
   // 又快又弱的小模型会永远中选（真机踩过，见 router.mjs 里 pick 的注释）。
+  // ⚠️ 但这里只是**把配置里的值原样透传**：真正的取值由 providers.json 的 router.mode 决定
+  //    （当前是 `speed`；池里只有一个模型时三种 mode 无差别，所以一直没暴露）。
+  //    `|| "quality"` 只在配置**缺 mode** 时兜底。改动 mode 前先看 auto-model/SKILL.md 的 ⚠️。
   const mode = cfg.value?.router?.mode || "quality";
   const router = mod.value.createRouter(cfg.value, { mode });
 
