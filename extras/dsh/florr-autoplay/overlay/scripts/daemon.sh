@@ -1,0 +1,278 @@
+#!/bin/bash
+# daemon.sh —— 启动常驻后台自动游玩（detached）。**dsh 原生版**。
+#
+#   daemon.sh florr.io --minutes 60
+#   daemon.sh florr.io --minutes 30 --model qwen2.5vl:3b
+# 停止：stop-daemon.sh
+#
+# ────────────────────────────────────────────────────────────────────────────
+# 与 WorkBuddy 侧 `skills/ego-game-daemon/scripts/daemon.sh` 的**全部差别**（其余逐行相同）：
+#
+#   ① 仍然通过 `ego-browser nodejs` 起进程 —— **这一点不能改**。
+#      `core.mjs` 依赖 ego lite 的运行时全局（`taskSpace` / `task` / Page API），
+#      用裸 node 跑会在第一行就炸（2026-09-26 修掉：这里曾经改成 `"$NODE" "$TMP"`）。
+#   ② 不再依赖 WorkBuddy 托管的 node（原来写死 ~/.workbuddy/binaries/node/...）。
+#   ③ 运行目录走 EGO_RUNS_DIR，缺省仍沿用 ~/.workbuddy/ego-game-runs（与看门狗同一套规则）。
+#   ④ 智能模块从 `vendor/` 取（发布产物），不是从 ~/.workbuddy/skills 取。
+#   ⑤ KEY 缺失时先看 ~/.dsh/florr-autoplay.env，方便无人值守自举。
+# ────────────────────────────────────────────────────────────────────────────
+set -uo pipefail
+
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SKILL_ROOT="$(cd "$SELF_DIR/.." && pwd)"
+SKILLS_ROOT="$SKILL_ROOT/vendor"          # ①④ 发布出来的能力层（源码唯一在仓库 skills/）
+CLI="${EGO_BROWSER_CLI:-${HOME}/.local/bin/ego-browser}"   # ego lite 的 CLI（nodejs 通道的入口）
+
+# ③ 运行目录：显式 → WorkBuddy 侧已存在 → dsh 自留地。与 dsh-florr-watchdog 的
+#    resolveRunsDir 规则**必须一致**，否则看门狗会盯着一个没有人写的目录，
+#    每 10 分钟误判"挂机死了"再拉起一个。
+pick_runs() {
+  if [ -n "${EGO_RUNS_DIR:-}" ]; then echo "$EGO_RUNS_DIR"; return; fi
+  if [ -d "${HOME}/.workbuddy/ego-game-runs" ]; then echo "${HOME}/.workbuddy/ego-game-runs"; return; fi
+  echo "${HOME}/.dsh/florr-runs"
+}
+RUNS="$(pick_runs)"
+
+# ② 先 PATH，再 dsh 自己的 node，最后才退回 WorkBuddy 托管的那份。
+NODE="${NODE:-}"
+if [ -z "$NODE" ] || [ ! -x "$NODE" ]; then
+  for c in "$(command -v node || true)" /opt/homebrew/bin/node \
+           "$(ls -d "${HOME}"/.dsh/profiles/*/node_modules/.bin/node 2>/dev/null | head -1)" \
+           "$(ls -d "${HOME}"/.workbuddy/binaries/node/versions/*/bin/node 2>/dev/null | head -1)"; do
+    [ -n "$c" ] && [ -x "$c" ] && { NODE="$c"; break; }
+  done
+fi
+
+# ⑤ 无人值守自举：key 不在环境里就看一眼 env 文件（看门狗注入的是同名的 LOCAL_API_KEY）
+#
+# 只认 `KEY=VALUE`，逐行白名单校验变量名后 export；**不 source**（不执行文件里的任何东西）。
+# ⚠️ 不用 `${!var}` 间接展开 —— 这个仓库的 shell 是受限 shim，间接展开会 `Bad substitution`；
+#    改成 `printenv` 探一次"是否已存在"。
+load_env_file() {
+  local f="$1" line k v
+  [ -f "$f" ] || return 0
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in ''|\#*) continue ;; esac
+    case "$line" in *=*) ;; *) continue ;; esac
+    k="${line%%=*}"; v="${line#*=}"
+    case "$k" in [A-Za-z_]*) ;; *) continue ;; esac
+    case "$k" in *[!A-Za-z0-9_]*) continue ;; esac
+    v="${v%\"}"; v="${v#\"}"; v="${v%\'}"; v="${v#\'}"
+    if [ -z "$(printenv "$k" 2>/dev/null || true)" ]; then
+      export "$k=$v"
+    fi
+  done < "$f"
+}
+[ -z "${LOCAL_API_KEY:-}" ] && load_env_file "${HOME}/.dsh/florr-autoplay.env"
+
+GAME=""
+STEPS=100000
+MINUTES=60
+MODEL=""
+PROVIDER=""
+API="${LOCAL_API_BASE:-}"
+KEY="${LOCAL_API_KEY:-}"
+INTERVAL=1200
+LOADING_WAIT=""
+LOADING_RESTART_AFTER=""
+LOADING_FIRST_RELOAD=""
+RELOAD_BACKOFF=""
+RELOAD_BACKOFF_MAX=""
+RELOAD_WAIT_TICK=""
+# 花瓣栏阈值：这个数**只能有一个主人：daemon.mjs**（历史上写在三处，改的时候必然只改一处）。
+# 这里只留"继承"，不留数字 —— `:-` 后面留空 = 没设就走代码默认，设了就用你设的。
+HUD_BAR_MIN="${HUD_BAR_MIN:-}"
+LOADING_OVERRIDE_CAP=""
+LOADING_POLL_MS=""
+TALENTS="on"
+TALENT_EVERY=""
+LOADOUT="off"
+LOADOUT_EVERY=""
+PETAL_STATS="off"
+REFLECT="on"
+AFK="on"
+HUD="on"
+HUD_MS=""
+FORCE=false
+GUIDES=""
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --force) FORCE=true; shift ;;
+    --steps) STEPS="$2"; shift 2 ;;
+    --minutes) MINUTES="$2"; shift 2 ;;
+    --model) MODEL="$2"; shift 2 ;;
+    --provider) PROVIDER="$2"; shift 2 ;;
+    --api) API="$2"; shift 2 ;;
+    --interval) INTERVAL="$2"; shift 2 ;;
+    --loading-wait) LOADING_WAIT="$2"; shift 2 ;;
+    --loading-restart-after) LOADING_RESTART_AFTER="$2"; shift 2 ;;
+    --loading-first-reload) LOADING_FIRST_RELOAD="$2"; shift 2 ;;
+    --reload-backoff) RELOAD_BACKOFF="$2"; shift 2 ;;
+    --reload-backoff-max) RELOAD_BACKOFF_MAX="$2"; shift 2 ;;
+    --reload-wait-tick) RELOAD_WAIT_TICK="$2"; shift 2 ;;
+    --talents) TALENTS="$2"; shift 2 ;;
+    --talent-every) TALENT_EVERY="$2"; shift 2 ;;
+    --talent-idle) TALENT_IDLE="$2"; shift 2 ;;
+    --talent-busy) TALENT_BUSY="$2"; shift 2 ;;
+    --talent-busy-cap) TALENT_BUSY_CAP="$2"; shift 2 ;;
+    --loadout) LOADOUT="$2"; shift 2 ;;
+    --loadout-every) LOADOUT_EVERY="$2"; shift 2 ;;
+    --petal-stats) PETAL_STATS="$2"; shift 2 ;;
+    --reflect) REFLECT="$2"; shift 2 ;;
+    --afk) AFK="$2"; shift 2 ;;
+    --hud) HUD="$2"; shift 2 ;;
+    --hud-ms) HUD_MS="$2"; shift 2 ;;
+    --guides) GUIDES=on; shift ;;
+    -h|--help)
+      echo "usage: daemon.sh <game> [--minutes M] [--steps N] [--model M] [--provider P] [--api URL]"
+      echo "                  [--interval MS] [--loading-wait MS] [--loading-restart-after N]"
+      echo "                  [--talents on|off] [--loadout on|off] [--petal-stats on|off]"
+      echo "                  [--reflect on|off] [--afk on|off] [--hud on|off] [--guides] [--force]"
+      echo ""
+      echo "  环境变量：EGO_RUNS_DIR / EGO_CHROME_PROFILE（透传给 ego lite 的 profile）"
+      exit 0 ;;
+    *) GAME="$1"; shift ;;
+  esac
+done
+
+[ -z "$GAME" ] && { echo "usage: daemon.sh <game> [--minutes M] [--model M]" >&2; exit 2; }
+[ -z "$KEY" ] && {
+  echo "LOCAL_API_KEY 未设置 —— 后台决策需要本地 VLM 网关的 key" >&2
+  echo "  临时：export LOCAL_API_KEY=...；无人值守：写进 ${HOME}/.dsh/florr-autoplay.env" >&2
+  exit 2
+}
+
+# 防重复启动：同一时间只允许一个 daemon（两个会抢同一个浏览器页面/同一个 profile）。
+if [ "$FORCE" != true ] && [ -f "$RUNS/daemon.log.path" ]; then
+  PREV_LOG="$(cat "$RUNS/daemon.log.path" 2>/dev/null || echo "")"
+  if [ -n "$PREV_LOG" ] && [ -f "$PREV_LOG" ]; then
+    AGE=$(( $(date +%s) - $(stat -f %m "$PREV_LOG" 2>/dev/null || echo 0) ))
+    if [ "$AGE" -lt 90 ]; then
+      echo "⚠️  已有后台自动游玩在运行（${AGE}s 前还在写日志）：" >&2
+      echo "     $PREV_LOG" >&2
+      echo "    同时跑两个会互相抢页面。先停掉：$(dirname "$0")/stop-daemon.sh" >&2
+      echo "    确认要并存（一般没必要）再加 --force。" >&2
+      exit 2
+    fi
+  fi
+fi
+
+q() { printf '"%s"' "$(printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g')"; }
+
+# 浏览器前置检查： ego lite 没起 / CLI 不在，都会在**几十秒后**才以"core 里 taskSpace
+# 未定义"的形式炸出来，排障时完全看不出是环境没装。所以就在这一行先挡住（幂等，可重跑）。
+"$SKILLS_ROOT/ego-browser-core/scripts/ego-up.sh" || exit 1
+
+if [ "$GUIDES" = on ]; then
+  echo "[daemon] 联网查攻略中…"
+  "$NODE" "$SKILLS_ROOT/ego-game-daemon/scripts/guides.mjs" "$GAME" || echo "[daemon] 攻略刷新失败（不影响主循环）"
+fi
+
+mkdir -p "$RUNS"
+TMP="$(mktemp "${TMPDIR:-/tmp}/ego-daemon.XXXXXX")"
+chmod 600 "$TMP"   # 里面含 API key，仅本人可读
+
+if [ -n "$API" ]; then
+  PROVIDER_JSON="{ api: $(q "$API"), key: $(q "$KEY"), model: $(q "${MODEL:-qwen2.5vl:3b}") }"
+else
+  PROVIDER_JSON="await (await import(\"${SKILLS_ROOT}/ego-vlm-decide/scripts/decide.mjs\")).resolveProvider($(q "${PROVIDER:-}") || undefined)"
+  [ -n "$MODEL" ] && PROVIDER_JSON="{ ...($PROVIDER_JSON), model: $(q "$MODEL") }"
+fi
+
+rm -f "$RUNS/STOP"
+
+# 两份分开：$LOG 人类可读轨迹（daemon.mjs 自己 appendFile 逐行写 → 实时可 tail），
+#           $RAW 原始 stdout/stderr，兜住运行时的报错。
+LOG="$RUNS/daemon-$(date +%s).log"
+RAW="$LOG.raw"
+
+# ⚠️ 这个 heredoc 里**只能写 `//` 注释** —— 用 shell 的 `#` 不会被展开，会原样落进 .mjs，
+#    而 JS 里 `#` 不是注释 → 线上直接 SyntaxError 起不来（2026-09-24 真实事故）。
+cat > "$TMP" <<EOF
+const { runDaemon } = await import("${SKILLS_ROOT}/ego-game-daemon/scripts/daemon.mjs");
+const provider = $PROVIDER_JSON;
+provider.key = $(q "$KEY");   // key 只走内存，不落盘
+console.log(JSON.stringify(await runDaemon({
+  game: $(q "$GAME"),
+  provider,
+  steps: ${STEPS},
+  maxMs: ${MINUTES} * 60 * 1000,
+  intervalMs: ${INTERVAL},
+  loadingWaitMs: ${LOADING_WAIT:-0},
+  loadingRestartAfter: ${LOADING_RESTART_AFTER:-0},
+  // 整页重载的限流闸门（见 daemon.mjs / reload-gate.mjs）。全部 0 = 用代码默认：
+  // 首次耐心 12×45s≈9 分钟；之后 5→10→20→40→60 分钟退避封顶；被拦下时每 3 分钟回来看一眼。
+  loadingFirstReloadMs: ${LOADING_FIRST_RELOAD:-0},
+  reloadBackoffMs: ${RELOAD_BACKOFF:-0},
+  reloadBackoffMaxMs: ${RELOAD_BACKOFF_MAX:-0},
+  reloadWaitTickMs: ${RELOAD_WAIT_TICK:-0},
+  // 主线程探活超时（ms）。0/缺省 = 用 daemon.mjs 的默认 3000。
+  hungProbeMs: ${HUNG_PROBE_MS:-0},
+  // 加载期"边等边看"。0/缺省 = 用 daemon.mjs 的默认。
+  // ⚠️ 必须透传：shell 侧的 0 会把 daemon.mjs 的默认值整个盖掉。
+  hudBarMin: ${HUD_BAR_MIN:-0},
+  loadingOverrideCap: ${LOADING_OVERRIDE_CAP:-0},
+  loadingPollMs: ${LOADING_POLL_MS:-0},
+  talents: $([ "$TALENTS" = "off" ] && echo false || echo true),
+  // ⚠️ 这三个默认值必须和 daemon.mjs 里的一致（60000 / 180000 / 30000），
+  //    写死旧值会把代码里的新默认值整个盖掉。
+  talentEveryMs: ${TALENT_EVERY:-60000},
+  talentIdleMs: ${TALENT_IDLE:-180000},
+  talentBusyMs: ${TALENT_BUSY:-30000},
+  talentBusyCap: ${TALENT_BUSY_CAP:-3},
+  loadout: $([ "$LOADOUT" = "on" ] && echo false || echo true),
+  loadoutEveryMs: ${LOADOUT_EVERY:-240000},
+  petalStats: $([ "$PETAL_STATS" = "on" ] && echo false || echo true),
+  petalStatsEveryMs: 600000,
+  reflect: $([ "$REFLECT" = "off" ] && echo false || echo true),
+  afk: $([ "$AFK" = "off" ] && echo false || echo true),
+  hud: $([ "$HUD" = "off" ] && echo false || echo true),
+  hudEveryMs: ${HUD_MS:-4000},
+  // 旁路任务队列（认名/区域命名与决策并行，见 sidetasks.mjs）。0/缺省 = 用 daemon.mjs 的默认。
+  // ⚠️ sideLimit 不是"越大越好"：池里有视觉能力的目前只有 qwen2.5vl:3b（maxConcurrency=2）。
+  sideLimit: ${SIDE_LIMIT:-0},
+  sideBudgetMs: ${SIDE_BUDGET_MS:-0},
+  sideTotalMs: ${SIDE_TOTAL_MS:-0},
+  stopFile: $(q "$RUNS/STOP"),
+  logFile: $(q "$LOG"),
+}), null, 2));
+EOF
+
+# 脱离当前进程组起后台任务（nohup 挡不住"按进程组回收"，实测挂机只跑 49 秒就被外层清掉）。
+spawn_detached() {
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - "$1" <<'PY'
+import subprocess, sys
+p = subprocess.Popen(["bash", "-c", sys.argv[1]], stdin=subprocess.DEVNULL,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     start_new_session=True)
+print(p.pid)
+PY
+  else
+    nohup bash -c "$1" >/dev/null 2>&1 &
+    echo $!
+  fi
+}
+
+# ① 关键一行：把脚本**喂给 ego lite 的内嵌 node**（WorkBuddy 侧那句一模一样）。
+#    浏览器不是"被我们拉起来的"，它就跑在 ego lite 进程里 —— 所以登录态、COOKIE、
+#    localStorage（含界面语言 florrio_lang）全都是现成的，Cloudflare 也不会再拦一道。
+PID="$(spawn_detached "'$CLI' nodejs < '$TMP' > '$RAW' 2>&1; rm -f '$TMP'")"
+PID="$(printf '%s' "$PID" | tr -dc '0-9')"
+
+echo "$PID" > "$RUNS/daemon.pid"
+echo "$LOG" > "$RUNS/daemon.log.path"
+
+echo "已启动后台自动游玩（dsh 原生 / ego lite）"
+echo "  game    = $GAME"
+echo "  cli     = ${CLI:-${HOME}/.local/bin/ego-browser}   上限 ${MINUTES} 分钟 / ${STEPS} 步"
+echo "  browser = ego lite（profile ${EGO_CHROME_PROFILE:-缺省}）"
+echo "  model   = ${MODEL:-<providers.json 默认>}   上限 ${MINUTES} 分钟 / ${STEPS} 步"
+echo "  talents = ${TALENTS}   loadout = ${LOADOUT}   petal-stats = ${PETAL_STATS}"
+echo "  afk     = ${AFK}   hud = ${HUD}（每 ${HUD_MS:-4000}ms）"
+echo "  runs    = $RUNS"
+echo "  pid     = $PID"
+echo "  log     = $LOG        (实时可 tail -f)"
+echo "  raw     = $RAW"
+echo "  优雅停止 = $(dirname "$0")/stop-daemon.sh"
