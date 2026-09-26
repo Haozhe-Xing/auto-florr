@@ -483,7 +483,13 @@ console.log("== 分组：面板类区域不许把局内那两组的闸门拖死�
     "specsIn('ingame') 能直接喂 proposeLayout（一次只问这一组）");
   ok(deq(t.specsIn("panel").map((s) => s.name), ["talentPanel"]),
     "specsIn('panel') 能直接喂 proposeLayout（一次只问这一组）");
-  ok(deq(t.groups(), ["ingame", "minimap", "panel"]), "groups()：按登记顺序去重");
+  // 两条一起：先是**性质**（去重 + 顺序 = 登记顺序，新增区域不该改变已有顺序），
+  // 再是**实际清单**（把顺序钉死，加区域时必须在这里露个面、顺手确认一遍）。
+  const registered = [...new Set(t.specList.map((s) => layout.groupOf(s)))];
+  ok(deq(t.groups(), registered), "groups()：按登记顺序去重");
+  ok(deq(t.groups(), ["ingame", "minimap", "talent", "petals", "panel"]),
+    "groups() 的实际顺序（注册表新增区域会在这里红，逼你确认归到哪一组）",
+    `实际 ${JSON.stringify(t.groups())}`);
   ok(deq(t.specsIn(null), t.specList), "specsIn() 不传组 = 全部");
 
   // ★ 核心：局内那两组喂饱票之后，面板区域没票**不该**再要求提问

@@ -646,5 +646,30 @@ console.log("== start 事件必须带功能开关快照 ==");
     "ocrScales 认空数组（[] = 只跑原尺寸，不是「用默认四档」）");
 }
 
+console.log("== 步骤主循环用到的 `st` 必须真的绑过（作用域回归）==");
+{
+  const { readFileSync } = await import("node:fs");
+  const src = readFileSync(`${S}/ego-game-daemon/scripts/daemon.mjs`, "utf8");
+  // 事故（2026-09-26）：等级识别器那一路读 `st.level / st.deathCause`，而 `const st` 只存在于
+  // `readHud` 内部 —— 2026-09-24 把 `readHud` 搬进旁路队列时把 `st` 一起带走了，
+  // 步骤主循环里一引用就是 `ReferenceError: st is not defined`：新起的 daemon 每步都抛，
+  // 315 步的老进程却毫无症状（它跑在抽取之前那版代码上）。`node --check` 照不出来 ——
+  // 这是作用域问题，不是语法问题。所以只能用"绑定在不在、在不在用法之前"来钉。
+  // 缩进 4 空格 = 步骤主循环体；`readHud` 内部是 6 空格，正好把它排除掉。
+  // ⚠️ 要**先剔掉注释行**：本文件里到处是"某处为什么错"的长注释，自己就会提到 `st.level`
+  //    （上面那条事故注释就是），不过滤的话这条断言会永远不满足。
+  const code = src.split("\n").filter((l) => !l.trimStart().startsWith("//")).join("\n");
+  const uses = [...code.matchAll(/\bst\.(?:level|deathCause)\b/g)].map((m) => [m.index, m[0]]);
+  ok(uses.length >= 3, `daemon.mjs 里确实有 st 的用法（${uses.map((u) => u[1]).join(" ")}）`);
+  const decl = code.match(/^ {4}(?:const|let|var) st = .*$/m);   // 下标与 uses 同一套坐标系
+  ok(!!decl, "步骤主循环（4 空格缩进）里有 `const st =` 这条绑定");
+  ok(!!decl && uses.every(([i]) => i > decl.index),
+    "★ 所有 st.* 用法都在这条绑定之后（否则 ReferenceError，且只在真机才暴露）");
+  // 绑定本身要是 `action.stats`：1853 的 `st.level` 是**模型回报**的等级（真值另有识别器读），
+  // 2113 的 `st.deathCause` 也是模型的，不是 hudTracker 的内部状态。
+  ok(!!decl && /const st = action\.stats \|\| \{\}/.test(decl[0]),
+    "这条绑定取的是 action.stats（= 模型这一帧回报的现场数据）");
+}
+
 console.log(`\n${fail === 0 ? "全部通过" : "有失败"}：${pass} 通过 / ${fail} 失败`);
 process.exit(fail === 0 ? 0 : 1);
