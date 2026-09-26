@@ -173,6 +173,44 @@ wrapper 把 key 注入 600 权限的临时脚本，**进程结束后自动删除
 | ⑤ 同步专家包 | `rsync` → `validate_expert.py` → `register_expert.py` → `package_expert.py` | 可分发 zip |
 | ⑥ 推 GitHub | `github-api-push-dir.py` | 远端同步 |
 
+### ②' 先数热点，再决定改谁（别按印象挑，也别按"哪个像能换模型"挑）
+
+想优化判据之前，**先从事件流里数一遍谁在失败**。理由很实在：你要改的地方和
+真正在失败的地方，实测**经常不是同一个**（2026-09-26 找"还能把哪些固定像素判断交给模型"
+时，数出来的第一名是个**模型读数**问题，方向正好相反）。
+
+```bash
+cd ~/.workbuddy/ego-game-runs && python3 - <<'PY'
+import json,glob,collections,os
+files=sorted(glob.glob("daemon-*.log"),key=os.path.getmtime)[-8:]   # 最近 8 轮
+ev=collections.Counter(); bad=collections.Counter(); why=collections.Counter()
+for f in files:
+    for l in open(f,encoding="utf-8",errors="ignore"):
+        try: r=json.loads(l)
+        except: continue
+        e=r.get("event"); ev[e]+=1
+        if r.get("ok") is False: bad[e]+=1                    # ① 判据当场说"我没成功"
+        for k in ("reason","why"):
+            if r.get(k): why[(e,str(r[k])[:46])]+=1           # ② 它自己给出的失败理由
+print("总量 top25:"); [print(f"  {k:26s} {v}") for k,v in ev.most_common(25)]
+print("\nok:false top15（= 当场失败）："); [print(f"  {k:26s} {v}") for k,v in bad.most_common(15)]
+print("\nreason/why top25（= 为什么失败）："); [print(f"  {e:22s} {w:48s} {v}") for (e,w),v in why.most_common(25)]
+PY
+```
+
+读这张表的三条口径（都是踩出来的）：
+
+- **`ok:false` 只数"判据自己承认失败"的**。更危险的是**不承认**的那种（探不到就回落常量、
+  读不到就报个中性值）—— 那种要去 `why` / `raw` 里找"同一句话重复 N 遍"的痕迹。
+  🔴 实测例子：`decision.stats.level` 8 轮里答 `23` / `"23级"` **899 次（占 43%）**，
+  而真实等级是 14 —— **"同一个不可能的值反复出现"就是吸引子，比随机错更难发现**。
+- **先分清失败方是"像素"还是"模型"**。同一个症状（跳级 230 次）可能是模型读错，
+  也可能是像素框错 —— 处置方向**正好相反**：前者要补像素真值，后者才该换模型。
+  判法：看这个数值**是不是模型原话**（`decision` 事件里 `...action` 展开的字段都是模型答的）。
+- **绿测试什么也证明不了**：`zone_named` 线上 82% 失败，而离线夹具全绿 ——
+  因为 `fixtures/zone/` 恰好全是**标题页**帧，线上跑的是**局内**帧（两套布局，边长差 3 倍）。
+  数完热点后要顺手问一句：**夹具和线上是同一种画面吗**。
+
 ### ④ 回归测试（改完必跑，纯 Node，不需要浏览器）
 
 ```bash
