@@ -300,5 +300,102 @@ if (!trapFrames.length) {
   }
 }
 
+// ── ⑧ 粘连归并 + 「基线自锁」出口（2026-09-26 晚那轮 115 条 level_up_rejected 的两道出口） ────
+// ⑦ 节钉的是"粘连尾数字别进基线"；这两条钉的是它的反面 —— **护栏不能把正确值永久挡在门外**。
+// 同一轮日志的两组真数字（7 号 daemon，i=185~192）：
+//   读数：`x6:233 x8:23级 x10:233`（26 条 level_ocr_weak，25/26 帧至少一档认出「级」，但带
+//         「级」的那票每次都 votes:1）
+//   记账：`level_up_rejected` 115 条、`level_model_mismatch` 20 条、`level_up` 只有 1 次(14→15)
+// 归并没有单独的真帧可用（那些帧的模型值不可信），所以用**纯函数**打表 —— 输入就是日志里
+// 原样抄出来的三档读数，判定标准只有两条：≥2 票、且带证据那一票不能被夹掉。
+section("⑧ 粘连归并 / 基线自锁出口");
+
+/** 把日志里的 `x?:文本` 表成一个和 `readLevel` 内部同一形状的 tally。 */
+const tallyOf = (rows) => {
+  const m = new Map();
+  for (const [num, text, votes = 1] of rows) {
+    if (!m.has(num)) m.set(num, { num, votes: 0, conf: 0, closed: 0 });
+    const t = m.get(num);
+    t.votes += votes;
+    if (monS.levelReadClosed(text)) t.closed += 1;
+  }
+  return m;
+};
+const mergedOf = (rows) => [...monS.mergeGluedVotes(tallyOf(rows)).values()][0] || null;
+
+// ① 线上那一轮：带「级」的那一票（votes:1）把两个粘连票**救回来**
+{
+  const m = mergedOf([[233, "233"], [23, "23级"], [233, "233"]]);
+  eq(m.num, 23, "归并后拿到真值 23（两个 233 并成 23 的一票，凑够 3 票）");
+  eq(m.votes, 3, "  → 票数 3（不再被 ≥2 票判成弱票）");
+  eq(m.closed, 1, "  → 右边界证据仍归给 `23级` 那一票（位数可信的是它）");
+  eq(m.merged, 2, "  → 记下被并进来的 2 票（排障时能确认归并真的发生了）");
+  ok(m.votes >= 2, "  → 这条链此后不再退回模型（模型那侧 3B 把这行读成 13/14/15/16/25/5）");
+}
+// ② `20$` 那一票把 `203` 救回来（夹具 level20-glued-203 的形状，只是没跑真帧）
+{
+  const m = mergedOf([[203, "203", 2], [20, "20$"]]);
+  eq(m.num, 20, "`20$` 存在时归并为 20（有证据的位数 × 无证据的数值，互补）");
+  eq(m.votes, 3, "  → 3 票");
+}
+// ③ 反证一：一位数前缀 = "吃掉前导位"的形状（`level21-glued-214` 那帧 x6 读的是 `2级`）
+{
+  const t = tallyOf([[2, "2级"], [214, "214", 2]]);
+  eq(monS.mergeGluedVotes(t).size, 2, "一位数前缀不归并（`2级`/`214` 原样保留，交回记账层）");
+  eq(monS.mergeGluedVotes(t).get(2).closed, 1, "  → `2级` 的右边界证据仍在，但票数仍是 1 → 不采信");
+}
+// ④ 反证二：公共前缀本身就是粘连值（`level11-glued-113` 那帧读的是 `113`/`1135`，粘掉的是"11"）
+{
+  const t = tallyOf([[113, "113"], [1135, "1135"]]);
+  const m = monS.mergeGluedVotes(t).get(113);
+  eq(m ? m.num : null, 113, "公共前缀确实是 113 —— 只看前缀就会把粘连值当成等级");
+  eq(m ? m.closed : -1, 0, "  → 但没有任何一票认出右边界 → 没有票能担保它，不归并");
+}
+// ⑤ 读数之间连公共前缀都没有 → 不归并
+{
+  eq(monS.mergeGluedVotes(tallyOf([[23, "23"],
+                                   [29, "29"]])).size, 2, "23 / 29 没有 ≥2 位公共前缀 → 不归并");
+}
+// ⑥ 归并错了也只会偏小，而偏小会被记账层的"只增不减"拒掉（这一步只可能把值**降**下来）
+eq(monS.classifyLevelRead({ from: 230, seen: 23, src: "ocr" }).action, "reject",
+   "归并过头（真值 230 被压成 23）→ 记账层按" + "读数回退" + "拒掉，不会污染基线");
+
+// 「基线自锁」出口：护栏挡住正确值时的那条路
+eq(monS.LEVEL_RESYNC_REPEATS, 3, "自锁出口门槛 = 3（模型误读是抖动的，单帧异常永远攒不到）");
+eq(monS.classifyLevelRead({ from: 14, seen: 23, src: "ocr", repeats: 2 }).action, "reject",
+   "同一个读数才被拒 2 次 → 还是拒（差一次就放行 = 不会误放行）");
+{
+  const c = monS.classifyLevelRead({ from: 14, seen: 23, src: "ocr", repeats: 3 });
+  eq(c.action, "resync", "连续 3 次 → 认定错的是基线（实测这一轮 14→23 连续出现 33 次）");
+  eq(c.forced, true, "  → 打 forced 标记（日志里要能分清是哪条出口）");
+}
+eq(monS.classifyLevelRead({ from: 14, seen: 23, src: "ocr", repeats: 0 }).forced, undefined,
+   "正常漏读（跳幅 ≤ 5）走的是第一档，不算 forced");
+// 位数必须不变：粘连误读 `15→233` 在那一轮连续出现了 5 次，放行它就等于亲手造一个同款自锁
+eq(monS.classifyLevelRead({ from: 15, seen: 233, src: "ocr", repeats: 9 }).action, "reject",
+   "位数变了（15→233）→ 再连续也不放行（那是" + "「级」被当成数字吃掉" + "的形状）");
+eq(monS.classifyLevelRead({ from: 14, seen: 23, src: "model", repeats: 9 }).action, "reject",
+   "来源不是识别器 → 不放行（模型误读再稳定也不是真值）");
+eq(monS.classifyLevelRead({ from: 23, seen: 14, src: "ocr", repeats: 9 }).action, "reject",
+   "读数回退 → 不放行（哪怕连续 9 次）");
+{
+  // 整轮复现：按 daemon.mjs 里 levelRejectStreak 的语义走一遍 —— 计数器的语义与那里必须一致。
+  // 起点不是"没有基线"，而是那一轮的**真实状态**：基线已经被模型的 14 建立，真值 23 一直进不来。
+  let prev = 14, count = 0, streakVal = null, streak = 0, rejected = 0, healedAt = -1;
+  for (let i = 0; i < 40; i += 1) {
+    const seen = 23;
+    streak = streakVal === seen ? streak + 1 : 1;
+    streakVal = seen;
+    const cls = monS.classifyLevelRead({ from: prev, seen, src: "ocr", repeats: streak });
+    if (cls.action === "init") prev = seen;
+    else if (cls.action === "resync") prev = seen;
+    else if (cls.action === "reject") { rejected += 1; count = streak; }
+    if (healedAt < 0 && prev === 23) { healedAt = i; count = streak; }
+  }
+  eq(rejected, 2, "真值连续被拒 2 次（第 1、2 帧）才够门槛");
+  eq(count, 3, "第 3 帧那个读数已经是连续第 3 次 → 门槛达成");
+  eq(healedAt, 2, "第 3 帧退出自锁、基线掰到 23（日志里这个读数连了 33 帧，绰绰有余）");
+}
+
 console.log(`\n${fail === 0 ? "全部通过" : "有失败"}：${pass} passed, ${fail} failed`);
 process.exit(fail === 0 ? 0 : 1);

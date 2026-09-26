@@ -804,7 +804,13 @@ console.log("== 接线：daemon 里这几根线一根都不能断（断了就是
   has(/mon\.pickLevelRead\(\{ ocr: ocrLevel, model: modelLevel, closed: lvClosed, from: prevLevel \}\)/,
     "选择层带上「右边界证据」与「有没有基线」（三位数误读的唯一分界线）");
   has(/lvClosed = lv\.closed \|\| 0/, "右边界证据来自 readLevel 的 closed（票里有没有「级」被认出来的证据）");
-  has(/const cls = mon\.classifyLevelRead\(\{ from, seen, src: seenSrc \}\)/, "记账策略也走纯函数（「误读污染整轮」那条链才能离线复现）");
+  has(/const cls = mon\.classifyLevelRead\(\{ from, seen, src: seenSrc, repeats: streak \}\)/,
+    "记账策略也走纯函数（「误读污染整轮」那条链才能离线复现）");
+  has(/const streak = seen != null && levelRejectStreak\.value === seen \? levelRejectStreak\.count \+ 1 : 1/,
+    "「同一个读数连续被拒几次」要跨帧算出来（基线自锁的出口只认这个证据）");
+  has(/levelRejectStreak = reject \? \{ value: seen, count: streak \} : \{ value: null, count: 0 \}/,
+    "读数一变就把连击归零（攒不出连续 3 次 = 那条出口不会被抖动触发）");
+  has(/forced: cls\.forced === true/, "level_resync 要分得清「漏读」和「基线本来就是错的」（forced）");
   ok(!/typeof st\.level === "number"/.test(src),
     "不再用 typeof 卡 `stats.level`（实测 3b 多数时候回字符串「14级」，会被整个静默丢掉）");
   has(/event: "level_model_mismatch"/, "两边读数不一致要有事件（那 43% 误读的直接证据）");

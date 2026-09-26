@@ -827,6 +827,12 @@ export async function runDaemon(cfg) {
   //    （它们一行都不执行这段代码）。现在 test-layout.mjs 有一条"累加变量必须在本文件声明过"的静态检查盯着它。
   let levelOcrTried = 0, levelOcrOk = 0, levelOcrMiss = 0, levelOcrErrors = 0;
   let levelModelMismatch = 0, levelResyncs = 0, levelSuspects = 0;
+  // ★ 基线自锁出口的**跨帧**状态（2026-09-26 晚，判据见 monitor.classifyLevelRead 的函数头）：
+  //   `{ value, count }` = "这个读数连续被拒了几次"。**值一变就归零** —— 出口正是靠
+  //   "识别器反复说同一句话"来证明错的是基线；单帧的异常读数永远攒不到 `LEVEL_RESYNC_REPEATS`。
+  //   为什么要有它：那一轮基线被模型的 14 建立、真值 23 的跳幅 9 > `LEVEL_RESYNC_MAX` →
+  //   115 条 `level_up_rejected`、`level_up` 只记到 1 次，**没有出口就再也不会恢复**。
+  let levelRejectStreak = { value: null, count: 0 };
   // 「模型判 loading 但画面明明是局内」被覆盖掉、免掉一轮长等的次数（判据见 hudBarFrac）。
   // 粗略收益 = loadingOverrides × loadingWaitMs —— 这是事后复核"这次改动到底值多少"的硬数字。
   let loadingOverrides = 0;
@@ -1966,11 +1972,15 @@ export async function runDaemon(cfg) {
       // **"一次误读污染整轮"这条链只有抽成纯函数才能用离线真帧复现**（纯函数测试照不到这里）。
       // 它返回 5 种动作：init / same / step / resync / reject（判据全在那边，这里只做副作用）。
       const from = prevLevel;                    // ★ 先留一份旧值：下面会推进基线
-      const cls = mon.classifyLevelRead({ from, seen, src: seenSrc });
+      // ★ 「连续说了同一句话」的计数（含本次）：同一个 `seen` 被拒过多少次。值变了就从 1 起算。
+      //   它是"基线才是错的那一个"的唯一证据 —— 判据与理由都在 monitor.classifyLevelRead。
+      const streak = seen != null && levelRejectStreak.value === seen ? levelRejectStreak.count + 1 : 1;
+      const cls = mon.classifyLevelRead({ from, seen, src: seenSrc, repeats: streak });
       const resync = cls.action === "resync";
       const reject = cls.action === "reject";
       const levelStepOk = cls.action === "step";
       const rejectWhy = cls.why;
+      levelRejectStreak = reject ? { value: seen, count: streak } : { value: null, count: 0 };
       if (!reject) {
         // 只有**采信过的**读数才推进基线、才写进 run（含"本轮的起点/最佳"）—— 被拒的值不参与任何后续判断。
         if (run.startLevel == null) run.startLevel = seen;
@@ -1985,7 +1995,14 @@ export async function runDaemon(cfg) {
         levelResyncs += 1;
         const lifeMs = Date.now() - lifeStartAt;
         await emit({ event: "level_resync", i, from, to: seen, lifeMs, total: levelResyncs,
-                     src: seenSrc, why: "识别器读出的真值跳级（中间漏读），按新值对齐" });
+                     src: seenSrc,
+                     // `forced` = 走的是"基线自锁"那条出口（同一个读数连续被拒 N 次），而不是
+                     // 常规的"跳幅在 maxJump 以内"。两者事后要能分开看：常规 resync 说明漏读了几步，
+                     // forced 说明**之前的基线整个是错的** —— 它一出现就该去查基线当初怎么建立的。
+                     forced: cls.forced === true,
+                     why: cls.forced
+                       ? `同一个识别器读数连续被拒 ${streak} 次 —— 错的是基线，按它对齐`
+                       : "识别器读出的真值跳级（中间漏读），按新值对齐" });
         // 跳级没法知道"是哪一步升的"，但**升级这件事确实发生过**，而且刚拿到的天赋点是真实的。
         // 所以照常记进 levelUps（带 `resync:true`，让事后统计能把它们与 +1 的精确升级分开），
         // 也照常触发天赋点：宁可能多开一次面板（代价很小），也别把点数压着不用。
