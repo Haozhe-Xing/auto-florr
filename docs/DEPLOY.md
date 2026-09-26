@@ -152,7 +152,7 @@ python3 scripts/vision-probe.py
 
 `dsh-tool-computer` 主要覆盖**浏览器/网页**（浏览器内的点击/输入/滚动/截图）。若需操作系统级鼠标/键盘/窗口，二选一：
 - 复用 dsh 既有能力或 macOS 原生工具（`osascript` / `cliclick` / `AXUIElement`）；
-- 或后续补充专用桌面控制插件（本仓库 `dsh-nuro-computer-control-plan.md` §5 已规划 `@deepseek-ai/dsh-nuro-control` 作为编排层）。
+- 或后续补充专用桌面控制插件（本仓库 `docs/dsh-nuro-computer-control-plan.md` §5 已规划 `@deepseek-ai/dsh-nuro-control` 作为编排层）。
 
 ---
 
@@ -243,9 +243,12 @@ kill <PID>             # 清理残留 dsh/webserver 后再启动
 ```
 README.md                              项目总览
 LICENSE                                MIT
-dsh-nuro-computer-control-plan.md     完整方案/架构/可行性/风险
-docs/DEPLOY.md                         本文件：从 0 部署指南
-docs/PLUGINS.md                        插件清单与说明
+docs/dsh-nuro-computer-control-plan.md  完整方案/架构/可行性/风险
+docs/DEPLOY.md                           本文件：从 0 部署指南
+docs/PLUGINS.md                          插件清单与说明
+docs/dsh-interface-spec.md               dsh 插件接口规范
+docs/florr-loading-tls-diagnosis.md      「卡 loading」TLS 排障记录
+ARCHITECTURE.md                         A/B/C 三层架构与同步机制
 config/settings.yaml.example           dsh 配置样例（token 走环境变量）
 config/ego-browser.config.yaml.example ego-browser 配置样例
 scripts/deploy-vlm.sh                  部署 VLM

@@ -997,6 +997,137 @@ export async function runDaemon(cfg) {
       if (!img) img = pixels.decodePng(await fs.readFile(s.screenshot));
       return { img, b64 };
     };
+    // ─────────────────────────────────────────────────────────────────────────────────
+    // 区域层「按需提问」的入口。定义在这层、**不是** readHud 里，因为调用点在 readHud 之外 ——
+    //   步骤主循环里天赋面板、花瓣面板那两步会上来喊 `ensurePanelLayout` / `defWithRegion`。
+    //   ⚠️ 以后往这个方向加助手，务必确认调用点与定义在**同一层块**：
+    //      定义在 readHud 里会让 daemon 每步抛 `xxx is not defined`，而 node --check 照不出来
+    //      （2026-09-26 事故）。回归闸门里有 acorn 作用域扫描专盯此事。
+    // ─────────────────────────────────────────────────────────────────────────────────
+
+    // ---- 区域分类：只在"需要"时问一次模型 ----
+    // 需要 = 还没稳稳认出过 / 被判 stale（消费者在框里认不出东西）/ 超过 TTL / 换了视口。
+    // 一次调用拿回全部区域；**一帧的答案只算一票**，要 `need` 票 IoU 一致才生效（见 layout.mjs）。
+    // 节流兜底：`regionRetryMs`（失败重试间隔）与 `regionMaxAttempts`（一轮最多问几次）——
+    // 模型要是始终答不出，就让它安静地一直走兜底，而不是每帧烧一次调用。
+    // ⚠️ 用 `> 0 ? … : 默认` 而不是 `?? 默认`：daemon.sh 会把没设的项**透传成 0**
+    //    （字符串插值只能给具体值），而 `0 ?? 90000` 是 0 → 变成"每帧都问一次模型"。
+    //    本文件其它数值型开关也都是这个写法，别改成 ??。
+    // 🔴 默认值按"低频 + 大模型"定（2026-09-26 用户定调）：**2 次 / 10 分钟**。
+    //    实测 3b 的答案方差极大，问 8 次和问 2 次的期望收益一样（都是攒不够票），
+    //    但 8 次里有一半是把调用烧在"注定攒不够票"的尝试上；换大模型后单次更贵，
+    //    更不该用次数去换质量。想调回去就传 --region-max / --region-retry。
+    const regionRetryMs = Number(cfg.regionRetryMs) > 0 ? Number(cfg.regionRetryMs) : 600000;
+    const regionMaxAttempts = Number(cfg.regionMaxAttempts) > 0 ? Number(cfg.regionMaxAttempts) : 2;
+    // 大模型单次可能 100s+，超时必须能单独放大（不然会被 45s 默认值掐死 →
+    // 表现为"每次都失败"，看着像模型不可用）
+    const regionTimeoutMs = Number(cfg.regionTimeout) > 0 ? Number(cfg.regionTimeout) : 0;
+    // 这一轮"局内常驻区域"问的是哪一组。`deck`/`hudXp` 都不带 group → 落在这里。
+    // ⚠️ 以后往 `ui.regions` 加**面板类**区域时必须同时给它 `"group":"panel"` 之类，
+    //    否则它会混进这一组：面板不在屏幕上时它永远拿不到票 → `needsRefresh` 永远为真、
+    //    两次就把上面那个 `regionMaxAttempts` 配额耗光 → **连局内这两组也一起停**，
+    //    而且日志里只剩一个 `attempts: 2`，看起来像"问过了没答对"。
+    //    闸门必须按组分，理由见 layout.mjs 的 `groupOf` 注释。
+    const UI_GROUP = uiLayoutMod.DEFAULT_GROUP;
+    // ★ 小地图**单独一次提问**（2026-09-26，理由见 games.json 里 `minimap.$groupComment`）：
+    //   标题页那块小面板与局内那块大面板是**两套几何**，塞进同一次提问里模型会在两个框之间
+    //   反复横跳 → 永远攒不够票 → 顺手把 `ingame` 那 2 次配额耗光，`deck`/`hudXp` 一起停问。
+    //   拆成两次的代价只是"每 10 分钟多一次调用"，而省下的正是"一个区域卡死整组"这个坑。
+    const ZONE_GROUP = ZONE_REGION;                 // = "minimap"，这一组只装这一条区域
+    /**
+     * 问**一组**区域。
+     *
+     * 🔴 一次只问一组，不是省事：3b 一次被要求写满 3 个框时明显更容易写崩（那个 `unanswered`
+     *    字段就是为这种"问了但一个都没落到"准备的），拆开只是多花每 10 分钟一次的一次调用。
+     *
+     * `markKey` = 节流时间戳存在 `askState` 里的哪个键。两组**各花各的**节流：`state.lastAt`
+     *   是全局的（TTL 分支），共用一个时间戳会让"刚问过 ingame"把 minimap 那组的闸门压住。
+     */
+    const ensureLayoutGroup = async (group, markKey) => {
+      const askSpecs = layout.specsIn(group);
+      if (cfg.regionClassify === "off" || !askSpecs.length) return;
+      layout.setViewport([img.width, img.height]);
+      if (!layout.needsRefresh(group)) return;
+      const now = Date.now();
+      if (now - askState[markKey] < regionRetryMs) return;
+      if (layout.attemptsIn(group) >= regionMaxAttempts) return;
+      askState[markKey] = now;
+      layout.noteAttempt(group);
+      const askNames = askSpecs.map((s) => s.name);
+      try {
+        const r = await uiLayoutMod.proposeLayout(vlm, regionProvider, b64, askSpecs, img, {
+          context: def.ui?.regionsContext || "",
+          // 换了大模型就**绕开决策链的路由**（router）直连：那个 router 是给每步决策调的，
+          // 它不认识这个大模型，让它参与只会引入新的失败面。
+          callOpts: { router: !regionProviderName, ...(regionTimeoutMs > 0 ? { timeoutMs: regionTimeoutMs } : {}) },
+        });
+        // 🔴 把**这一帧实际观察到的框**也记下来（2026-09-26 线上教训）：只记 `got` 的名字时，
+        //    "deck 连着答对两次却一直 `votes:0`"完全没法解释 —— 是两帧的框对不上（IoU 不够），
+        //    还是压根没投进去？两种原因的处理方式完全不同，而当时的日志一个都答不了。
+        const observed = {};
+        for (const [name, box] of Object.entries(r.regions)) {
+          const v = layout.observe(name, box);
+          observed[name] = { box: box.map((n) => +n.toFixed(4)), votes: v.votes, promoted: v.promoted };
+        }
+        await layout.save();
+        await emit({
+          // ⚠️ `ok` 要跟着**解析结果**走（`r.ok`），不能恒为 true：模型整段没输出 JSON 时
+          //    事件里会是 `got: []`, `rejected: [{…unparsable}]` —— 恒 true 的话，"模型没答好"
+          //    与"答了但一个都没被采信"在日志里就分不开了。`asked` 用来对账收没收到全。
+          event: "ui_layout", i, src: "model", ok: !!r.ok, group, asked: askNames.length,
+          // ⚠️ 记下**是哪个模型答的**：区域分类允许单独用大模型（见 regionProvider），
+          //    不记这个字段就没法回答"这次烂答案是小模型还是大模型给的"，改配置等于盲改。
+          model: regionProvider.model, providerNote: regionProviderNote,
+          viewport: [img.width, img.height],
+          got: Object.keys(r.regions), rejected: r.rejected, unknown: r.unknown,
+          // ★ 完整性信号（2026-09-26）：这次提问**问全了没有** —— 列出问了但一个答案都没落到的名字。
+          //   为什么必须是显式字段：`parseLayout`/`salvagePairs` 会把**被截断的回复**里
+          //   "已经写完整的那几项"救出来 → "模型只答了前两个"于是表现成
+          //   `got:[deck,hudXp]` + `ok:true` + 没有任何错误，**看起来完全正常**。
+          //   唯一能揭穿它的是"答上来的名字数 < 问的名字数"，而那正好就是这一列。
+          //   区域越加越多，这个信号越重要（一次问 7 个当然比一次问 2 个更容易被写满）。
+          //   → 一旦 `unanswered` 长期非空，就该把这一类区域拆成两次提问（分 `group`）。
+          //   ⚠️ 被**拒**的（`rejected`）要算"答过了"：那说明模型答了、只是框不合格，
+          //      跟"压根没写到这一项"是两码事（前者改判据，后者拆提问），别混进来。
+          unanswered: askNames.filter((n) => !(n in r.regions)
+            && !(r.rejected || []).some((x) => x && x.name === n)),
+          observed,
+          // 模型的原话（截断）。没它就只能在"unparsable / missing / unknown"三个词之间猜 ——
+          // 而这三者的处置分别是改格式约束、改提示词、防自造名字，猜错方向等于白改一轮。
+          raw: String(r.text ?? "").slice(0, 200),
+          regions: layout.snapshot().regions,
+        });
+      } catch (e) {
+        await emit({ event: "ui_layout", i, src: "model", ok: false, error: String(e.message || e) });
+      }
+    };
+
+    const ensureUiLayout = () => ensureLayoutGroup(UI_GROUP, "ingame");
+    const ensureZoneLayout = () => ensureLayoutGroup(ZONE_GROUP, "minimap");
+    // 面板类区域：由消费者（天赋 / 花瓣数值那两步）在**要用它之前**喊一声，这里才去问。
+    // 两个参数分开传是因为 `markKey` 是"节流用的键"（与 `askState` 一一对应），
+    // 而 `group` 是"配额 / 闸门算哪一组" —— 两者在面板区这里恰好同名，但语义不是一回事。
+    const ensurePanelLayout = (group, markKey) => ensureLayoutGroup(group, markKey);
+
+    /**
+     * 把区域层采信的框**写进 def 的副本**，再交给面板类子系统。
+     *
+     * 为什么是"改一份 def 副本"而不是给 talents / petalstats 各加一个参数：
+     * 那两个子系统都是把 `def` 里那串数字当**唯一数据源**读的（`def.talents.node.box` /
+     * `def.loadout.petalStatsBox`），所以"覆盖 def 的这一格"是它们唯一认识的注入方式。
+     * 而这样做的好处恰恰也是退化等价由构造保证 —— **没有模型票时 `boxOf` 返回的正是注册表里
+     * 那条 fallback，也就是它们今天在用的那串常量**，写回去等于什么都没写。
+     *
+     * ⚠️ 必须返回新对象，**绝不能就地改原 def**：def 在这一步还要给关闭面板、`uiCtx`、
+     *    点击守卫用，就地改会让"这一帧用的是模型框还是兜底框"变成跨调用的隐藏状态，
+     *    而出错的那一帧往往正是出事的那一帧。
+     *
+     * @param region 区域名
+     * @param pick   拿到归一化框，返回要写进 def 的内容（可以返回 null 表示"这次不改"）
+     */
+    const defWithRegion = (region, pick) =>
+      uiLayoutMod.defWithRegionBox(def, pick, layout.boxOf(region));
+
 
     /**
      * 把"鼠标现在在哪"画成青色十字，再连同位置一起喂给模型。
@@ -1301,128 +1432,10 @@ export async function runDaemon(cfg) {
         }
       };
 
-      // ---- 区域分类：只在"需要"时问一次模型 ----
-      // 需要 = 还没稳稳认出过 / 被判 stale（消费者在框里认不出东西）/ 超过 TTL / 换了视口。
-      // 一次调用拿回全部区域；**一帧的答案只算一票**，要 `need` 票 IoU 一致才生效（见 layout.mjs）。
-      // 节流兜底：`regionRetryMs`（失败重试间隔）与 `regionMaxAttempts`（一轮最多问几次）——
-      // 模型要是始终答不出，就让它安静地一直走兜底，而不是每帧烧一次调用。
-      // ⚠️ 用 `> 0 ? … : 默认` 而不是 `?? 默认`：daemon.sh 会把没设的项**透传成 0**
-      //    （字符串插值只能给具体值），而 `0 ?? 90000` 是 0 → 变成"每帧都问一次模型"。
-      //    本文件其它数值型开关也都是这个写法，别改成 ??。
-      // 🔴 默认值按"低频 + 大模型"定（2026-09-26 用户定调）：**2 次 / 10 分钟**。
-      //    实测 3b 的答案方差极大，问 8 次和问 2 次的期望收益一样（都是攒不够票），
-      //    但 8 次里有一半是把调用烧在"注定攒不够票"的尝试上；换大模型后单次更贵，
-      //    更不该用次数去换质量。想调回去就传 --region-max / --region-retry。
-      const regionRetryMs = Number(cfg.regionRetryMs) > 0 ? Number(cfg.regionRetryMs) : 600000;
-      const regionMaxAttempts = Number(cfg.regionMaxAttempts) > 0 ? Number(cfg.regionMaxAttempts) : 2;
-      // 大模型单次可能 100s+，超时必须能单独放大（不然会被 45s 默认值掐死 →
-      // 表现为"每次都失败"，看着像模型不可用）
-      const regionTimeoutMs = Number(cfg.regionTimeout) > 0 ? Number(cfg.regionTimeout) : 0;
-      // 这一轮"局内常驻区域"问的是哪一组。`deck`/`hudXp` 都不带 group → 落在这里。
-      // ⚠️ 以后往 `ui.regions` 加**面板类**区域时必须同时给它 `"group":"panel"` 之类，
-      //    否则它会混进这一组：面板不在屏幕上时它永远拿不到票 → `needsRefresh` 永远为真、
-      //    两次就把上面那个 `regionMaxAttempts` 配额耗光 → **连局内这两组也一起停**，
-      //    而且日志里只剩一个 `attempts: 2`，看起来像"问过了没答对"。
-      //    闸门必须按组分，理由见 layout.mjs 的 `groupOf` 注释。
-      const UI_GROUP = uiLayoutMod.DEFAULT_GROUP;
-      // ★ 小地图**单独一次提问**（2026-09-26，理由见 games.json 里 `minimap.$groupComment`）：
-      //   标题页那块小面板与局内那块大面板是**两套几何**，塞进同一次提问里模型会在两个框之间
-      //   反复横跳 → 永远攒不够票 → 顺手把 `ingame` 那 2 次配额耗光，`deck`/`hudXp` 一起停问。
-      //   拆成两次的代价只是"每 10 分钟多一次调用"，而省下的正是"一个区域卡死整组"这个坑。
-      const ZONE_GROUP = ZONE_REGION;                 // = "minimap"，这一组只装这一条区域
-      /**
-       * 问**一组**区域。
-       *
-       * 🔴 一次只问一组，不是省事：3b 一次被要求写满 3 个框时明显更容易写崩（那个 `unanswered`
-       *    字段就是为这种"问了但一个都没落到"准备的），拆开只是多花每 10 分钟一次的一次调用。
-       *
-       * `markKey` = 节流时间戳存在 `askState` 里的哪个键。两组**各花各的**节流：`state.lastAt`
-       *   是全局的（TTL 分支），共用一个时间戳会让"刚问过 ingame"把 minimap 那组的闸门压住。
-       */
-      const ensureLayoutGroup = async (group, markKey) => {
-        const askSpecs = layout.specsIn(group);
-        if (cfg.regionClassify === "off" || !askSpecs.length) return;
-        layout.setViewport([img.width, img.height]);
-        if (!layout.needsRefresh(group)) return;
-        const now = Date.now();
-        if (now - askState[markKey] < regionRetryMs) return;
-        if (layout.attemptsIn(group) >= regionMaxAttempts) return;
-        askState[markKey] = now;
-        layout.noteAttempt(group);
-        const askNames = askSpecs.map((s) => s.name);
-        try {
-          const r = await uiLayoutMod.proposeLayout(vlm, regionProvider, b64, askSpecs, img, {
-            context: def.ui?.regionsContext || "",
-            // 换了大模型就**绕开决策链的路由**（router）直连：那个 router 是给每步决策调的，
-            // 它不认识这个大模型，让它参与只会引入新的失败面。
-            callOpts: { router: !regionProviderName, ...(regionTimeoutMs > 0 ? { timeoutMs: regionTimeoutMs } : {}) },
-          });
-          // 🔴 把**这一帧实际观察到的框**也记下来（2026-09-26 线上教训）：只记 `got` 的名字时，
-          //    "deck 连着答对两次却一直 `votes:0`"完全没法解释 —— 是两帧的框对不上（IoU 不够），
-          //    还是压根没投进去？两种原因的处理方式完全不同，而当时的日志一个都答不了。
-          const observed = {};
-          for (const [name, box] of Object.entries(r.regions)) {
-            const v = layout.observe(name, box);
-            observed[name] = { box: box.map((n) => +n.toFixed(4)), votes: v.votes, promoted: v.promoted };
-          }
-          await layout.save();
-          await emit({
-            // ⚠️ `ok` 要跟着**解析结果**走（`r.ok`），不能恒为 true：模型整段没输出 JSON 时
-            //    事件里会是 `got: []`, `rejected: [{…unparsable}]` —— 恒 true 的话，"模型没答好"
-            //    与"答了但一个都没被采信"在日志里就分不开了。`asked` 用来对账收没收到全。
-            event: "ui_layout", i, src: "model", ok: !!r.ok, group, asked: askNames.length,
-            // ⚠️ 记下**是哪个模型答的**：区域分类允许单独用大模型（见 regionProvider），
-            //    不记这个字段就没法回答"这次烂答案是小模型还是大模型给的"，改配置等于盲改。
-            model: regionProvider.model, providerNote: regionProviderNote,
-            viewport: [img.width, img.height],
-            got: Object.keys(r.regions), rejected: r.rejected, unknown: r.unknown,
-            // ★ 完整性信号（2026-09-26）：这次提问**问全了没有** —— 列出问了但一个答案都没落到的名字。
-            //   为什么必须是显式字段：`parseLayout`/`salvagePairs` 会把**被截断的回复**里
-            //   "已经写完整的那几项"救出来 → "模型只答了前两个"于是表现成
-            //   `got:[deck,hudXp]` + `ok:true` + 没有任何错误，**看起来完全正常**。
-            //   唯一能揭穿它的是"答上来的名字数 < 问的名字数"，而那正好就是这一列。
-            //   区域越加越多，这个信号越重要（一次问 7 个当然比一次问 2 个更容易被写满）。
-            //   → 一旦 `unanswered` 长期非空，就该把这一类区域拆成两次提问（分 `group`）。
-            //   ⚠️ 被**拒**的（`rejected`）要算"答过了"：那说明模型答了、只是框不合格，
-            //      跟"压根没写到这一项"是两码事（前者改判据，后者拆提问），别混进来。
-            unanswered: askNames.filter((n) => !(n in r.regions)
-              && !(r.rejected || []).some((x) => x && x.name === n)),
-            observed,
-            // 模型的原话（截断）。没它就只能在"unparsable / missing / unknown"三个词之间猜 ——
-            // 而这三者的处置分别是改格式约束、改提示词、防自造名字，猜错方向等于白改一轮。
-            raw: String(r.text ?? "").slice(0, 200),
-            regions: layout.snapshot().regions,
-          });
-        } catch (e) {
-          await emit({ event: "ui_layout", i, src: "model", ok: false, error: String(e.message || e) });
-        }
-      };
-
-      const ensureUiLayout = () => ensureLayoutGroup(UI_GROUP, "ingame");
-      const ensureZoneLayout = () => ensureLayoutGroup(ZONE_GROUP, "minimap");
-      // 面板类区域：由消费者（天赋 / 花瓣数值那两步）在**要用它之前**喊一声，这里才去问。
-      // 两个参数分开传是因为 `markKey` 是"节流用的键"（与 `askState` 一一对应），
-      // 而 `group` 是"配额 / 闸门算哪一组" —— 两者在面板区这里恰好同名，但语义不是一回事。
-      const ensurePanelLayout = (group, markKey) => ensureLayoutGroup(group, markKey);
-
-      /**
-       * 把区域层采信的框**写进 def 的副本**，再交给面板类子系统。
-       *
-       * 为什么是"改一份 def 副本"而不是给 talents / petalstats 各加一个参数：
-       * 那两个子系统都是把 `def` 里那串数字当**唯一数据源**读的（`def.talents.node.box` /
-       * `def.loadout.petalStatsBox`），所以"覆盖 def 的这一格"是它们唯一认识的注入方式。
-       * 而这样做的好处恰恰也是退化等价由构造保证 —— **没有模型票时 `boxOf` 返回的正是注册表里
-       * 那条 fallback，也就是它们今天在用的那串常量**，写回去等于什么都没写。
-       *
-       * ⚠️ 必须返回新对象，**绝不能就地改原 def**：def 在这一步还要给关闭面板、`uiCtx`、
-       *    点击守卫用，就地改会让"这一帧用的是模型框还是兜底框"变成跨调用的隐藏状态，
-       *    而出错的那一帧往往正是出事的那一帧。
-       *
-       * @param region 区域名
-       * @param pick   拿到归一化框，返回要写进 def 的内容（可以返回 null 表示"这次不改"）
-       */
-      const defWithRegion = (region, pick) =>
-        uiLayoutMod.defWithRegionBox(def, pick, layout.boxOf(region));
+    // ↑ 上面这几行注释（区域分类的来龙去脉 + regionRetryMs / regionMaxAttempts / regionTimeout
+    //   几个开关的取值理由）说明的**定义**已搬到本文件更靠前处（shotPix 之后）：
+    //   ensureLayoutGroup / ensureUiLayout / ensureZoneLayout / ensurePanelLayout / defWithRegion。
+    //   搬出去的理由：调用点在 readHud 之外（天赋面板 / 花瓣面板），定义必须与调用点同层。
 
       /**
        * 同一帧里"先按模型框读、读不到就退回兜底框再读一次"。

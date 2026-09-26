@@ -118,7 +118,7 @@ cp -R /tmp/egoshim/package "$E/node_modules/@deepseek-ai/dsh-settings"
 - 定位：把「感知（截图→VLM）→ 推理（qwen3.5-122b）→ 执行（`computer_*` + 桌面工具）→ 校验」串成自主闭环
 - 仅能力、不包装人设（用户决议：仅能力）
 - **桌面级鼠标/键盘/窗口控制尚未覆盖**：可复用 macOS 原生（`osascript` / `cliclick` / `AXUIElement`），或后续补专用插件
-- 见 `dsh-nuro-computer-control-plan.md` §5
+- 见 [`docs/dsh-nuro-computer-control-plan.md`](dsh-nuro-computer-control-plan.md) §5
 
 ## 验证清单
 - [x] `:3000/v1/models` 返回 `qwen3.5-122b` / `qwen2.5vl:3b` / `gemma4:latest` 等同预期

@@ -293,7 +293,7 @@ llm-pi-ai:
      --message "feat: ..." \
      --files LICENSE README.md config/settings.yaml.example \
        config/ego-browser.config.yaml.example docs/DEPLOY.md docs/PLUGINS.md \
-       dsh-nuro-computer-control-plan.md scripts/deploy-vlm.sh \
+       docs/dsh-nuro-computer-control-plan.md scripts/deploy-vlm.sh \
        scripts/install-plugins.sh scripts/vision-probe.py scripts/github-api-push.py
    ```
 3. 该工具以**单个新提交整体替换 `main` 树**（旧文件会被删掉），符合「覆盖旧内容」的意图；若需保留历史请在 Mac 本机（直连 GitHub）用 `git` 操作。
