@@ -10,31 +10,25 @@
 // 设计约束：只用 Node 内置能力（child_process / fs / os / path），**不 import 任何 WorkBuddy 的脚本或包**。
 // 唯一的外部路径是"拉起哪个脚本"，默认按 dsh 侧 → WorkBuddy 侧的顺序找（见 resolveAutopilot）。
 //
-// 判活分**强/弱两级证据**（pid 文件历史上长期是过期值，所以不能只看它）：
-//   强证据（任一成立 → 健康，绝不重复拉起）：
-//     · autopilot.pid / daemon.pid 存活
-//     · 进程表里能查到 autopilot.sh / daemon.sh（pid 文件撒谎时的兜底）
-//   弱证据（只在 staleSec 窗口内算数）：最新 daemon-*.log 刚被改写
-//     —— 留着它只为覆盖"进程刚起、pid 文件尚未落盘"的那几百毫秒。
-// 为什么弱证据窗口必须小：实测 staleSec=420s + 5 分钟巡检，会让"已经死透的挂机"
-// 最长 7 分钟仍被判健康，白等一轮。现在 150s 足够覆盖启动竞态，又不误判。
-// 只有「无强证据」且「日志超过 staleSec 没动」且「没有 STOP 标记」→ 才拉起。
+// 判活（照搬那条被实战验证过的口径，且能容忍**过期的 pid 文件**）：
+//   autopilot.pid / daemon.pid 任一存活  → 健康，绝不重复拉起（不跟 autopilot 自己的卡死处理抢）
+//   或 最新 daemon-*.log 在 staleSec 内被改写 → 也健康（pid 文件常常是旧的/错的，日志才是实况）
+//   只有「两个 pid 都死」且「日志超过 staleSec 没动」且「没有 STOP 标记」→ 才拉起
 //
 // 状态/日志：~/.dsh/dsh-florr-watchdog/（status.json + run.log，ASCII 标记便于 grep）
 
-import { execFile, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
 const TAG = "[dsh-florr-watchdog]";
-const VERSION = "1.1.1"; // 升版时改这里 —— 启动日志里有它，用来确认新代码真的被加载了
 
 const DEFAULTS = {
   enabled: true,
   game: "florr.io",
-  intervalMinutes: 3,      // 巡检间隔（一次巡检只是几个 stat + 两个 pgrep，便宜）
-  staleSec: 150,           // 「日志新鲜」这个弱证据的有效窗口（详见文件头判活说明）
+  intervalMinutes: 5,      // 巡检间隔
+  staleSec: 420,           // 最新日志超过这么久没动 → 视为不健康
   initialDelaySec: 60,     // dsh 启动后首次巡检延迟
   cooldownSec: 600,        // 两次拉起之间的最短间隔（防抖动）
   totalMinutes: 1440,      // 拉起时给 autopilot 的总时长（全天）
@@ -203,24 +197,6 @@ function mask(v) {
   return `${s.slice(0, 5)}…${s.slice(-3)}(len=${s.length})`;
 }
 
-/**
- * 进程表才是实况 —— pid 文件可能过期/根本没被写过。
- * 只用 pgrep（本机可用）；失败就返回 0，让调用方退回 pid/日志判据。
- */
-function countProcs(pattern) {
-  return new Promise((resolve) => {
-    try {
-      execFile("pgrep", ["-f", pattern], { timeout: 5000 }, (err, stdout) => {
-        if (err && !stdout) return resolve(0);
-        const n = String(stdout || "").split("\n").map((s) => s.trim()).filter(Boolean).length;
-        resolve(n);
-      });
-    } catch {
-      resolve(0);
-    }
-  });
-}
-
 async function readState() {
   try {
     return JSON.parse(await fs.readFile(path.join(stateDir(), "status.json"), "utf8"));
@@ -280,30 +256,18 @@ export function apply(ctx, config = {}) {
       const dPid = await readPid(path.join(runs, "daemon.pid"));
       const aliveAp = pidAlive(apPid);
       const aliveD = pidAlive(dPid);
-      // 进程表扫描：pid 文件不可信（实测 autopilot.pid 里写着早已死掉的 96303，
-      // 而真正在跑的是另一个 pid）。少了这一条就会重复拉起 → 两个 autopilot
-      // 驱动同一个页面、互相关闭对方会话 → "起来即崩"的风暴。
-      const nAp = await countProcs("autopilot[.]sh");
-      const nD = await countProcs("daemon[.]sh");
-      const procAlive = nAp > 0 || nD > 0;
       const mtime = await newestLogMtime(runs);
       const ageSec = mtime ? Math.round((now - mtime) / 1000) : Infinity;
 
-      // 强证据 = 明确有活着的挂机；弱证据 = 日志刚动过（只覆盖启动竞态）
-      const strongAlive = aliveAp || aliveD || procAlive;
-      const freshEnough = ageSec <= cfg.staleSec;
-
-      // 有强证据，或日志在窗口内还新鲜 → 健康（不跟 autopilot 自己的卡死处理抢）
-      if (strongAlive || freshEnough) {
+      // 任一 pid 活着，或日志还新鲜 → 健康（不跟 autopilot 自己的卡死处理抢）
+      if (aliveAp || aliveD || ageSec <= cfg.staleSec) {
         const why = aliveAp || aliveD
           ? `pid alive (autopilot=${apPid}:${aliveAp}, daemon=${dPid}:${aliveD})`
-          : procAlive
-            ? `process alive via pgrep (autopilot=${nAp}, daemon=${nD})`
-            : `log fresh (${ageSec}s <= ${cfg.staleSec}s, no pid/proc match yet)`;
+          : `log fresh (${ageSec}s)`;
         await logLine(ctx, `check trigger=${trigger} -> healthy (${why})`);
         await writeState({ ...st, checks: (st.checks || 0) + 1, lastCheckAt: new Date().toISOString(),
                            lastResult: "healthy", detail: why, logAgeSec: ageSec,
-                           autopilotPid: apPid, daemonPid: dPid, procs: { autopilot: nAp, daemon: nD } });
+                           autopilotPid: apPid, daemonPid: dPid });
         return;
       }
 
@@ -362,16 +326,16 @@ export function apply(ctx, config = {}) {
   const firstMs = Math.max(0, Number(cfg.initialDelaySec) || 0) * 1000;
   const everyMs = Math.max(60_000, (Number(cfg.intervalMinutes) || 5) * 60_000);
 
-  ctx.logger?.info?.(`${TAG} v${VERSION} active game=${cfg.game} every=${Math.round(everyMs / 60000)}m stale=${cfg.staleSec}s`);
+  ctx.logger?.info?.(`${TAG} active game=${cfg.game} every=${Math.round(everyMs / 60000)}m stale=${cfg.staleSec}s`);
 
   // 启动时先自曝"凭据从哪来"——这是最容易在无人值守时静默坏掉的一环。
   void (async () => {
     try {
       const { key, source } = await resolveSpawnEnv(cfg);
-      await logLine(ctx, `start v${VERSION} — credentials ` + (key
-        ? `ok ${cfg.keyVar}:${mask(key)} via ${source}`
-        : `MISSING ${cfg.keyVar} (checked config.env/process.env/~/.zshrc/envFile) `
-          + `—— 将拒绝拉起（autopilot.sh 会 exit 2）`));
+      await logLine(ctx, key
+        ? `credentials ok ${cfg.keyVar}:${mask(key)} via ${source}`
+        : `credentials MISSING ${cfg.keyVar} (checked config.env/process.env/~/.zshrc/envFile) `
+          + `—— 将拒绝拉起（autopilot.sh 会 exit 2）`);
     } catch (e) {
       await logLine(ctx, `credentials probe failed ${String(e?.message || e)}`);
     }
