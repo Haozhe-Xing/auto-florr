@@ -1219,13 +1219,18 @@ export async function runDaemon(cfg) {
       // 一次调用拿回全部区域；**一帧的答案只算一票**，要 `need` 票 IoU 一致才生效（见 layout.mjs）。
       // 节流兜底：`regionRetryMs`（失败重试间隔）与 `regionMaxAttempts`（一轮最多问几次）——
       // 模型要是始终答不出，就让它安静地一直走兜底，而不是每帧烧一次调用。
+      // ⚠️ 用 `> 0 ? … : 默认` 而不是 `?? 默认`：daemon.sh 会把没设的项**透传成 0**
+      //    （字符串插值只能给具体值），而 `0 ?? 90000` 是 0 → 变成"每帧都问一次模型"。
+      //    本文件其它数值型开关也都是这个写法，别改成 ??。
+      const regionRetryMs = Number(cfg.regionRetryMs) > 0 ? Number(cfg.regionRetryMs) : 90000;
+      const regionMaxAttempts = Number(cfg.regionMaxAttempts) > 0 ? Number(cfg.regionMaxAttempts) : 8;
       const ensureUiLayout = async () => {
         if (cfg.regionClassify === "off" || !layout.names.length) return;
         layout.setViewport([img.width, img.height]);
         if (!layout.needsRefresh()) return;
         const now = Date.now();
-        if (now - layoutAskedAt < (cfg.regionRetryMs ?? 90000)) return;
-        if ((layout.state.attempts || 0) >= (cfg.regionMaxAttempts ?? 8)) return;
+        if (now - layoutAskedAt < regionRetryMs) return;
+        if ((layout.state.attempts || 0) >= regionMaxAttempts) return;
         layoutAskedAt = now;
         layout.noteAttempt();
         try {

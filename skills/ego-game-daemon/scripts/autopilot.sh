@@ -36,6 +36,12 @@ PETAL_STATS="on"
 REFLECT="on"
 AFK="on"
 HUD="on"
+# 区域分类（2026-09-26 新增）：让模型先把画面切成几个**大块**（底部卡组栏、左上 HUD），
+# 像素识别只在块内做。默认 on —— 原来那些搜索带是写死的常量，UI 一改版就**静默**读错位置
+# （探不到就回落常量、读不到就报 no_bar，两边都不报错）。采信顺序是
+# 模型稳票 → 注册表 fallback（= 原来那段常量）→ 旧默认，所以模型一次都没答对时行为与
+# 关闭这一层完全相同。要临时关：这里改 off，或看门狗 extraArgs 里加 "--region-classify", "off"。
+REGION_CLASSIFY="on"
 # ⚠️ 花瓣栏阈值（判"这一帧在不在局内"）：**已删掉这里的 export，走代码默认 0.011**。
 #    这里曾经 export 0.03（2026-09-23，因为当时代码默认 0.04 比局内区间还高）。2026-09-24
 #    再查时卡组栏又往下挪了一截，问题变本加厉：**局内每一帧都被判成"不在局内"**，
@@ -78,6 +84,7 @@ while [ $# -gt 0 ]; do
     --loadout) LOADOUT="$2"; shift 2 ;;
     --talents) TALENTS="$2"; shift 2 ;;
     --petal-stats) PETAL_STATS="$2"; shift 2 ;;
+    --region-classify) REGION_CLASSIFY="$2"; shift 2 ;;
     --reflect) REFLECT="$2"; shift 2 ;;
     --afk) AFK="$2"; shift 2 ;;
     --hud) HUD="$2"; shift 2 ;;
@@ -111,7 +118,7 @@ echo $$ > "$RUNS/autopilot.pid" 2>/dev/null
 #    所以真正生效的就是这个默认值。要临时关掉：显式传 `--petal-stats off`。
 #    开着会每 10 分钟开一次背包、逐朵点开详情面板读数值（VLM 调用增加、换装变慢），
 #    换来的是**同稀有度内能按真实强度排**，而不是只看稀有度。
-set -- "$GAME" --minutes "$ROUND" --loadout "$LOADOUT" --talents "$TALENTS" --petal-stats "${PETAL_STATS:-on}" --reflect "${REFLECT:-on}" --afk "$AFK" --hud "$HUD"
+set -- "$GAME" --minutes "$ROUND" --loadout "$LOADOUT" --talents "$TALENTS" --petal-stats "${PETAL_STATS:-on}" --reflect "${REFLECT:-on}" --region-classify "${REGION_CLASSIFY:-on}" --afk "$AFK" --hud "$HUD"
 [ -n "$INTERVAL" ] && set -- "$@" --interval "$INTERVAL"
 [ -n "$MODEL" ] && set -- "$@" --model "$MODEL"
 # 上一轮刚写完日志，daemon.sh 的"防重复启动"会拦（它看日志 90 秒内有没有在写），
