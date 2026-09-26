@@ -137,5 +137,60 @@ if (!frames.length) {
   ok(avg >= 0.8, `平均命中率 ${(avg * 100).toFixed(0)}% ≥ 80%（真机实测 13~14/14）`);
 }
 
+// ── ⑥ 等级数字：**识别器当真值**（monitor.readLevel）─────────────────────────
+// 为什么这一节必须存在（2026-09-26 真帧实测）：
+//   模型回报的 `stats.level` 把像素风字体的 `8` 读成 `3` —— 真值 `28级` 被**稳定**答成 `23级`/`23`
+//   （一份日志里 899 次 = 全部等级回报的 43%）。而记账里那道"只能 +1"的跳级护栏本意是挡
+//   "画面跑偏到别的网页上读 HUD"，于是它拦下了**正确值**（230 次 `level_up_rejected`），
+//   连带 `level_up` 事件、升级时刻（天赋点排期靠它）、经验曲线上的 level 全错。
+//   等级改由识别器读之后，下面这几条就是它的全部保障 —— 每一条都是**静默**的，破了不会报错：
+//     · 裁剪锚点 = 经验条**正中**（等级数字画在那儿，不看别处）；
+//     · 三档倍率投票，≥2 票才采信（实测 x10 会犯和 3B 一样的 8→3 错，所以投票是必需的）；
+//     · 单调性（等级只增不减）把"变小"的误读票直接作废 —— 夹具里那张"投票分裂"的帧就靠它。
+//   夹具缺失 / 识别器未装 → 跳过真帧那段（不算失败），与上一节同一套纪律。
+section("⑥ 等级数字：识别器当真值（含真帧夹具）");
+const monS = await import(`${SKILLS_ROOT}/ego-game-daemon/scripts/monitor.mjs`);
+eq(monS.parseLevelText("28级"), 28, "「28级」→ 28");
+eq(monS.parseLevelText("28"), 28, "「28」→ 28");
+eq(monS.parseLevelText(28), 28, "数字 28 → 28（模型两种形态都要吃）");
+eq(monS.parseLevelText("100级"), 100, "三位数等级");
+eq(monS.parseLevelText("null"), null, "字符串 null → null");
+eq(monS.parseLevelText(null), null, "null → null");
+eq(monS.parseLevelText(""), null, "空串 → null");
+eq(monS.levelBox([114, 130, 278, 147]), [150, 126, 242, 152], "levelBox：以经验条正中为锚（实测几何）");
+// 把"锚在条正中"这条性质单独钉住：中心必须落在框内，且宽度要放得下三位数等级。
+const lb = monS.levelBox([114, 130, 278, 147]);
+ok(lb[0] < 196 && lb[2] > 196, "框跨过经验条中心 x=196");
+ok(lb[2] - lb[0] >= 76, "宽度 ≥ 76（`100级` 要放得下）");
+const lvNoBox = monS.readLevel({ width: 10, height: 10 }, {});
+ok(lvNoBox.ok === false && lvNoBox.why === "no_bar_box", "没有 barBox → 明确报 no_bar_box（不猜）");
+
+const LV_DIR = `${SKILLS_ROOT}/ego-game-daemon/fixtures/level`;
+const lvFrames = fs.existsSync(LV_DIR)
+  ? fs.readdirSync(LV_DIR).filter((f) => f.endsWith(".png")).sort() : [];
+if (!lvFrames.length) {
+  console.log("  · 没有 fixtures/level/ 夹具 → 跳过真帧那段（不算失败）");
+} else if (!ocr.ocrAvailable()) {
+  console.log("  · 识别器未安装 → 跳过真帧那段（不算失败）");
+} else {
+  const pixelsLv = await import(`${SKILLS_ROOT}/ego-browser-core/scripts/pixels.mjs`);
+  for (const f of lvFrames) {
+    const img = pixelsLv.decodePng(fs.readFileSync(path.join(LV_DIR, f)));
+    const xp = monS.readXp(img);
+    ok(xp.ok && !!xp.barBox, `${f}：先读到经验条（等级字的锚点）`);
+    const lv = monS.readLevel(img, { barBox: xp.barBox });
+    eq(lv.level, 28, `${f}：读出真值 28`);
+    ok(lv.agree >= 2, `${f}：≥2 档倍率一致（agree=${lv.agree}，单票不算）`);
+    console.log(`    · ${f}  ${lv.reads.join("  ")}`);
+  }
+  // 单调性：把 prev 设成真值本身，读数必须仍然是 28（"变小"的票被作废，且不该被顶成别的值）
+  const img0 = pixelsLv.decodePng(fs.readFileSync(path.join(LV_DIR, lvFrames[0])));
+  const xp0 = monS.readXp(img0);
+  const lvSame = monS.readLevel(img0, { barBox: xp0.barBox, prev: 28 });
+  ok(lvSame.ok && lvSame.level === 28, "prev=28（等级没变）→ 仍读 28，不会凭空造出别的值");
+  const lvNo = monS.readLevel(img0, { barBox: xp0.barBox, prev: null });
+  ok(lvNo.ok, "prev=null（本轮第一帧）也能读出来");
+}
+
 console.log(`\n${fail === 0 ? "全部通过" : "有失败"}：${pass} passed, ${fail} failed`);
 process.exit(fail === 0 ? 0 : 1);

@@ -47,6 +47,10 @@ PETAL_STATS="on"
 REFLECT="on"
 AFK="on"
 HUD="on"
+# 等级数字用**专用识别器**读屏幕上的那个数字当真值（2026-09-26）：模型回报的 stats.level
+# 有系统性误读（像素风的 8 被答成 3，实测占 43%），会被"只能 +1"的跳级护栏当成噪声杀掉。
+# off = 退回旧行为（等级只信模型），仅用于对照与排障。
+LEVEL_OCR="on"
 # 区域分类（2026-09-26）：让模型先把画面切成几个大块（底部卡组栏、左上 HUD），
 # 像素识别只在块内做。默认 on。采信顺序 = 模型稳票 → 注册表 fallback（= 原来那段写死的
 # 常量）→ 旧默认，所以模型一次都没答对时行为与关闭这一层完全相同。
@@ -96,6 +100,7 @@ while [ $# -gt 0 ]; do
     --reflect) REFLECT="$2"; shift 2 ;;
     --afk) AFK="$2"; shift 2 ;;
     --hud) HUD="$2"; shift 2 ;;
+    --level-ocr) LEVEL_OCR="$2"; shift 2 ;;
     --interval) INTERVAL="$2"; shift 2 ;;
     --model) MODEL="$2"; shift 2 ;;
     --hang) HANG="$2"; shift 2 ;;
@@ -125,6 +130,8 @@ set -- "$@" --region-provider "${REGION_PROVIDER:-local-region}"
 [ -n "$REGION_RETRY" ] && set -- "$@" --region-retry "$REGION_RETRY"
 [ -n "$REGION_MAX" ] && set -- "$@" --region-max "$REGION_MAX"
 [ -n "$REGION_TIMEOUT" ] && set -- "$@" --region-timeout "$REGION_TIMEOUT"
+# 等级读数（2026-09-26）：默认走识别器当真值；只有显式 --level-ocr off 才退回"只信模型"。
+set -- "$@" --level-ocr "${LEVEL_OCR:-on}"
 [ -n "$INTERVAL" ] && set -- "$@" --interval "$INTERVAL"
 [ -n "$MODEL" ] && set -- "$@" --model "$MODEL"
 # 上一轮刚写完日志，daemon.sh 的"防重复启动"会拦（它看日志 90 秒内有没有在写），

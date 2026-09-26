@@ -114,6 +114,63 @@ export function runOcr(files, { bin = OCR_BIN, env = null, timeoutMs = 60000 } =
 }
 
 /**
+ * 通用：给**任意一组框**做多尺度 OCR，取每框每倍率里"最像正文的那一条"。
+ *
+ * 为什么单独抽出来（而不是复用 `readDeckText`）：`readDeckText` 绑死在卡组槽位上
+ * （它的 `boxes` 必须带 `row`/`i`，还要按 `minVotes` 投"名字一致"）。但"多尺度读一小块"
+ * 这件事本身与语义无关 —— 等级数字要的是"**数值**一致"，判据完全不同
+ * （见 `monitor.readLevel`）。所以这里只做"裁剪 → 识别 → 每框一条"，
+ * **投票交给调用方**：投票的语义因调用方而异，塞进来只会把两套判据搅在一起。
+ *
+ * ⚠️ `boxes[].id` 会被当作**文件名**用 → 只许传 `[A-Za-z0-9_-]`（内部框 id，不是卡名）。
+ *
+ * @param {object} img     pixels.decodePng 的解码结果
+ * @param {{id:string, box:number[]}[]} boxes  box = [x0,y0,x1,y1] 像素坐标
+ * @param {object} pixels  ego-browser-core/scripts/pixels.mjs（注入以便离线单测）
+ * @returns {Map<string, {scale:number, text:string|null, conf:number}[]>}  key = box.id
+ */
+export function readBoxesText(img, boxes, pixels, { scales = SCALES, bin = OCR_BIN, padFrac = 0.06, keepDir = false } = {}) {
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), "box-ocr-"));
+  const files = [];
+  for (const b of boxes || []) {
+    const [x0, y0, x1, y1] = b.box || [];
+    const padX = Math.round((x1 - x0) * padFrac), padY = Math.round((y1 - y0) * padFrac);
+    const c = [
+      Math.max(0, x0 - padX), Math.max(0, y0 - padY),
+      Math.min(img.width, x1 + padX), Math.min(img.height, y1 + padY),
+    ];
+    // 太小的框送去识别只会拿到噪声，不如不送（留 6px 下限）
+    if (c[2] - c[0] < 6 || c[3] - c[1] < 6) continue;
+    for (const s of scales) {
+      const f = path.join(d, `${b.id}-x${s}.png`);
+      fs.writeFileSync(f, pixels.encodePng(pixels.crop(img, c, s)));
+      files.push({ id: b.id, scale: s, file: f });
+    }
+  }
+  const out = new Map();
+  try {
+    const raw = runOcr(files.map((f) => f.file), { bin });
+    for (const f of files) {
+      const items = raw.get(f.file) || [];
+      // 同 `bestOfItems` 的口径：面积最大的那一条是正文（小字噪声都比它小），面积平票再看 conf。
+      // 这里**不洗提示词**（`cleanOcrText` 会把带数字的整条丢掉 —— 而等级数字本身就是数字）。
+      const best = items.slice().sort(
+        (a, b) => ((b.w * b.h) - (a.w * a.h)) || (b.conf - a.conf),
+      )[0];
+      if (!out.has(f.id)) out.set(f.id, []);
+      out.get(f.id).push({
+        scale: f.scale,
+        text: best ? String(best.text) : null,
+        conf: best ? Number(best.conf) || 0 : 0,
+      });
+    }
+  } finally {
+    if (!keepDir) { try { fs.rmSync(d, { recursive: true, force: true }); } catch { /* 忽略 */ } }
+  }
+  return out;
+}
+
+/**
  * 多尺度投票：同一个槽位，哪个名字被读出 ≥2 次就是它。
  * 单票不采信（除非调用方把 minVotes 调成 1）—— 单票实测就是那些读岔的格子。
  * @returns {{row,i,name,conf,agree,all}[]}  all = 各倍率读到的原始名（排查用）

@@ -693,6 +693,31 @@ console.log("== 接线：daemon 里这几根线一根都不能断（断了就是
   ok(/--region-timeout\)/.test(sh), "daemon.sh 认得 --region-timeout");
   for (const k of ["regionProvider", "regionTimeout"])
     ok(new RegExp(`${k}:`).test(sh), `daemon.sh 把 ${k} 透传进 cfg（漏了就永远是 undefined）`);
+
+  // ---------------------------------------------------------------- 等级读数改由识别器给真值（2026-09-26）
+  // 起因是用户点题「用大模型替换别的固定像素的判断」时，我先去数了热点 —— 结果第一名
+  // **方向正好相反**：`level_up_rejected` 230 次、`stats.level` 里 43% 是同一个误读
+  // （florr 的像素风字体把 `8` 写成 3B 认不出的样子，真值 28 被稳定答成 23）。
+  // 所以这一处不是"把像素判断换成模型"，而是"**把模型的读数换成识别器**"。
+  // 本节钉的是"模型降级成兜底"而不是"模型被删掉"：识别器读不出时必须还能退回模型。
+  console.log("== 等级：真值来自识别器，模型读数降级成兜底 ==");
+  has(/mon\.readLevel\(img, \{ barBox: run\.barBox, prev: prevLevel \}\)/, "记账处用识别器读等级（锚点 = 经验条）");
+  has(/const levelOcrOn = cfg\.levelOcr !== false && cfg\.levelOcr !== "off"/, "有独立开关（JS 的 false 与 shell 的 \"off\" 都认）");
+  has(/const modelLevel = mon\.parseLevelText\(st\.level\)/, "模型的 stats.level 仍要洗出来当兜底");
+  has(/const seen = ocrLevel != null \? ocrLevel : modelLevel/, "**识别器优先、模型兜底**（退化等价）");
+  ok(!/typeof st\.level === "number"/.test(src),
+    "不再用 typeof 卡 `stats.level`（实测 3b 多数时候回字符串「14级」，会被整个静默丢掉）");
+  has(/event: "level_model_mismatch"/, "两边读数不一致要有事件（那 43% 误读的直接证据）");
+  has(/event: "level_resync"/, "真值跳级 → level_resync（重新对齐）");
+  has(/const resync = levelJump && seenSrc === "ocr"/, "只有**识别器**给的跳级才当重新对齐（模型给的仍算噪声）");
+  has(/const reject = \(levelJump \|\| levelBack\) && !resync/, "跳级 / 回退 → 拒收；识别器真值除外");
+  has(/const levelBack = from != null && seen < from/, "读数**回退**也拒收（等级只增不减，旧代码没拦这一路）");
+  has(/if \(!reject\) \{\s*(?:\/\/[^\n]*\n\s*)*prevLevel = seen;/, "被拒的值不推进 prevLevel（基线只跟采信过的值走）");
+  has(/levelOcr: \{/, "summary 里带 levelOcr 对账表（tried/ok/miss/mismatch/resyncs）");
+  ok(/--level-ocr\)/.test(sh), "daemon.sh 认得 --level-ocr");
+  ok(/levelOcr:/.test(sh), "daemon.sh 把 levelOcr 透传进 cfg（漏了就永远是 undefined）");
+  ok(/^LEVEL_OCR="on"/m.test(ap), "autopilot.sh 顶部给了默认值（无人值守真正生效的是这一份）");
+  ok(/--level-ocr "\$\{LEVEL_OCR/.test(ap), "autopilot.sh 把开关传给 daemon.sh");
   ok(/^REGION_PROVIDER="local-region"/m.test(sh), "daemon.sh 顶部默认指向 local-region（= 122B）");
   ok(/^REGION_PROVIDER="local-region"/m.test(ap), "autopilot.sh 顶部默认也指向 local-region");
   ok(/--region-provider "\$\{REGION_PROVIDER/.test(ap), "autopilot.sh 把 --region-provider 传给 daemon.sh");

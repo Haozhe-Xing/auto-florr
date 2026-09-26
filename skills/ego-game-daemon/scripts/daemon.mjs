@@ -321,6 +321,11 @@ export async function runDaemon(cfg) {
   const ocrScales = cfg.ocrScales && cfg.ocrScales.length ? cfg.ocrScales : [3, 4, 5, 6];
   const ocrMinVotes = cfg.ocrMinVotes ?? 2;
   const ocrSingleConf = cfg.ocrSingleConf ?? 0.9;
+  // 等级数字的识别器读数（见 monitor.readLevel 与下方记账块的长注释）——**等级的真值来源**。
+  // 单独一个开关、不复用 `hudOcr`：`hudOcr` 管的是"认卡名"，关掉它是为了省一次 56 张裁剪的
+  // 大开销；而这一次只要 3 张、修掉的却是 43% 的等级误报 —— 两者的取舍完全不同，不该捆一起。
+  // 两个写法都认（`false` 来自 JS 调用方，`"off"` 来自 daemon.sh 的字符串插值）。
+  const levelOcrOn = cfg.levelOcr !== false && cfg.levelOcr !== "off" && ocr.ocrAvailable();
 
   // 提示词由 vlm.decide() 每步现拼（因为要带上随时在变的知识块），这里不再预先构建一份。
   const learned = await core.readJson(learnedPath, {});
@@ -1340,6 +1345,9 @@ export async function runDaemon(cfg) {
       const xp = readRegion("hudXp", (roi) => mon.readXp(img, { roi }));
       if (xp.ok) {
         run.xpPct = Number(xp.ratio.toFixed(3));
+        // 经验条位置缓存给"等级识别"当锚点（等级数字画在条正中）。条的位置会跟着区域分类
+        // 给的框走，所以这里每次**真读到**都刷新一次 —— 缓存里永远是最新一次读出来的那个框。
+        if (xp.barBox) run.barBox = xp.barBox;
         if (run.xpStartPct == null) run.xpStartPct = run.xpPct;
         run.xpSamples += 1;
         // 曲线按时间抽稀（每 20s 一条），长跑几百步也不会把 run 记爆
@@ -1665,15 +1673,66 @@ export async function runDaemon(cfg) {
       if (usedReloads > 0) await emit({ event: "reload_gate_reset", i, usedReloads });
     }
 
-    // ---- 记账：VLM 回报的成果指标 ----
-    const st = action.stats || {};
-    run.steps += 1;
-    if (action.screen === "ingame") run.ingameSteps += 1;
-    if (typeof st.level === "number") {
-      run.lastLevel = st.level;
-      if (run.startLevel == null) run.startLevel = st.level;
-      if (lifeStartLevel == null) lifeStartLevel = st.level;   // 本条命第一次看到等级，作为起点
-      if (run.bestLevel == null || st.level > run.bestLevel) run.bestLevel = st.level;
+    // ---- 等级：读**屏幕上的那个数字**，不是问模型（2026-09-26，判据见 monitor.readLevel）----
+    // 模型回报的 `stats.level` 有一个**系统性误读**：florr 的等级是像素风字体，那个 `8` 在 3B
+    // 眼里就是 `3` —— 真值 `28级` 被稳定答成 `23级`/`23`（8 轮日志 899 次 = 全部等级回报的 43%）。
+    // 而下面那道"只能 +1"的跳级护栏，本意是挡"画面跑偏到别的网页上读 HUD"，结果被这堆误读喂成了
+    // **230 次误杀**：拦下的其实是**正确值**。代价是 `level_up` 事件、升级时刻（天赋点数的排期就
+    // 靠它）、`gameStats.best.level`、经验曲线里的 `level` 字段全是错的 —— 测量口径一旦会撒谎，
+    // 后面所有基于它的判断都白做。
+    // 所以真值改由**专用识别器**读，模型读数降级成兜底（识别器没编/关掉时）与对照。
+    let ocrLevel = null;
+    if (levelOcrOn && action.screen === "ingame") {
+      try {
+        // 锚点 = 经验条（等级数字画在它**正中**）。条不会动，所以缓存一次就够；
+        // 缓存由下方 readHud 每次成功读到经验条时刷新（区域分类若把 hudXp 挪了，缓存跟着挪）。
+        if (!run.barBox) {
+          const probe = mon.readXp(img);
+          if (probe.ok && probe.barBox) run.barBox = probe.barBox;
+        }
+        if (run.barBox) {
+          const lv = mon.readLevel(img, { barBox: run.barBox, prev: prevLevel });
+          levelOcrTried += 1;
+          if (lv.ok) { ocrLevel = lv.level; levelOcrOk += 1; } else { levelOcrMiss += 1; }
+          // 留痕只在"读法变了"或"读不出"时：这张数字每帧读到的都是同一串，每步都记会把日志淹掉。
+          const reads = (lv.reads || []).join(" ");
+          if (!lv.ok && (reads !== run.levelReads || !run.levelWeakLogged)) {
+            run.levelReads = reads;
+            run.levelWeakLogged = true;
+            await emit({ event: "level_ocr_weak", i, reads: lv.reads, prev: prevLevel, why: lv.why });
+          } else if (lv.ok && reads !== run.levelReads) {
+            run.levelReads = reads;
+            run.levelWeakLogged = false;
+          }
+        }
+      } catch (e) {
+        levelOcrErrors += 1;
+        // 只报前 3 次：识别器坏了的话每步都会抛，全记等于刷屏。
+        if (levelOcrErrors <= 3) {
+          await emit({ event: "level_ocr_error", i, error: String(e?.message || e).slice(0, 140) });
+        }
+      }
+    }
+    const modelLevel = mon.parseLevelText(st.level);
+    // 真值优先；识别器这一帧没有可信读数时才用模型的（**退化等价**：没编识别器、或 `--level-ocr off`
+    // 时，行为与本改动前完全一致）。注意 `parseLevelText` 也吃模型那侧：实测 3b 多数时候回的是
+    // **字符串** `"14级"`（一份日志 99 次），旧代码用 `typeof === "number"` 把它整个静默丢掉了。
+    const seen = ocrLevel != null ? ocrLevel : modelLevel;
+    const seenSrc = ocrLevel != null ? "ocr" : "model";
+    if (ocrLevel != null && modelLevel != null && ocrLevel !== modelLevel) {
+      levelModelMismatch += 1;
+      // 这类分歧每步都会发生（模型把 28 读成 23）→ 只记前 20 次，够看出来就行。
+      if (levelModelMismatch <= 20) {
+        await emit({ event: "level_model_mismatch", i, ocr: ocrLevel, model: modelLevel,
+                     raw: String(st.level ?? "").slice(0, 20), total: levelModelMismatch });
+      }
+    }
+    if (seen != null) {
+      // ⚠️ `run.lastLevel` **只在这个读数被采信时才写**（旧代码是无条件写的）：一次 `28→14` 的
+      //    误读会把曲线上的等级悄悄改小，比"少记一次升级"更难被发现。
+      if (run.startLevel == null) run.startLevel = seen;
+      if (lifeStartLevel == null) lifeStartLevel = seen;   // 本条命第一次看到等级，作为起点
+      if (run.bestLevel == null || seen > run.bestLevel) run.bestLevel = seen;
       // ★ 合理性校验：florr 的等级只会**一级一级**涨，所以"升级"必须满足 to === from + 1。
       //
       // 为什么要在记账处拦一道（2026-09-19 实测，代价是一个假结论）：
@@ -1682,27 +1741,65 @@ export async function runDaemon(cfg) {
       //   我当轮直接把 `level_up` 事件当成了"第一次真的在升级"写进试跑结论 —— 是错的，
       //   数字本身就自证了它不可能。测量口径比功能更怕被污染：数字一旦会撒谎，后面所有判断都白做。
       //   所以这里只认 +1；跳级算一次"读数不可信"，只记事件、不进统计。
-      const levelStepOk = prevLevel != null && st.level === prevLevel + 1;
-      if (prevLevel != null && st.level > prevLevel && !levelStepOk) {
+      //
+      // 🔴 2026-09-26：**这条护栏必须区分"读数来自谁"**。它原来只有一个来源（模型），于是一次
+      //    "跳级"既可能是"画面跑偏"、也可能是"模型又读错了"，两者混在一起没法分。现在真值来自
+      //    识别器，跳级的含义变了 —— 那是**中间有几步没读到**（面板挡住经验条、或那几帧没凑够票）：
+      //      · `src="ocr"` → 真值不会骗人 → 按新值**重新对齐**（记 `level_resync`，不记 rejects）；
+      //      · `src="model"`（识别器不可用）→ 保持原判：当噪声拒掉（`level_up_rejected`）。
+      //    另加一路"读数变小"：同一账号等级**只增不减**，变小必然是不可信读数 —— 旧代码没拦它，
+      //    于是一次 `28→14` 的误读会把 `run.lastLevel` 悄悄改小，升级曲线跟着错。
+      const from = prevLevel;                    // ★ 先留一份旧值：下面会推进 prevLevel
+      const levelStepOk = from != null && seen === from + 1;
+      const levelJump = from != null && seen > from + 1;
+      const levelBack = from != null && seen < from;
+      // 真值跳级 = **重新对齐**（唯一被采信的"非 +1"路径）；其余非 +1 一律拒收。
+      const resync = levelJump && seenSrc === "ocr";
+      const reject = (levelJump || levelBack) && !resync;
+      if (!reject) {
+        // 只有**采信过的**读数才推进基线、才写进 run —— 被拒的值不参与任何后续判断。
+        prevLevel = seen;
+        run.lastLevel = seen;
+        run.levelSeenSrc = seenSrc;
+        run.levelSeen = seen;
+      }
+      if (resync) {
+        levelResyncs += 1;
+        const lifeMs = Date.now() - lifeStartAt;
+        await emit({ event: "level_resync", i, from, to: seen, lifeMs, total: levelResyncs,
+                     src: seenSrc, why: "识别器读出的真值跳级（中间漏读），按新值对齐" });
+        // 跳级没法知道"是哪一步升的"，但**升级这件事确实发生过**，而且刚拿到的天赋点是真实的。
+        // 所以照常记进 levelUps（带 `resync:true`，让事后统计能把它们与 +1 的精确升级分开），
+        // 也照常触发天赋点：宁可能多开一次面板（代价很小），也别把点数压着不用。
+        gameStats.levelUps.push({ at: new Date().toISOString(), from, to: seen, runId, lifeMs, resync: true });
+        gameStats.levelUps = gameStats.levelUps.slice(-100);
+        if (zoneBeforeLeave || zoneCurrent) zoneLedger.bump("levelUps", zoneBeforeLeave || zoneCurrent);
+        lastLevelUpAt = Date.now();
+        lastTalentAt = 0;
+        talentBusyStreak = 0;
+        await know.recordLevelUp(key, { runId, from, to: seen, lifeMs, resync: true });
+      } else if (reject) {
         levelRejects += 1;
+        // 被拒的读数**不推进 prevLevel、也不写 run.lastLevel** —— 基线只跟着"采信过的值"走。
         await emit({
-          event: "level_up_rejected", i, from: prevLevel, to: st.level,
-          why: `跳级 ${prevLevel}→${st.level}（正常只 +1，说明画面里没有可信的游戏 HUD）`,
+          event: "level_up_rejected", i, from, to: seen, src: seenSrc,
+          why: levelBack
+            ? `读数回退 ${from}→${seen}（等级只增不减，这个读数不可信）`
+            : `跳级 ${from}→${seen}（正常只 +1，说明画面里没有可信的游戏 HUD）`,
           total: levelRejects,
         });
         // 这是 4 份日志里出现最多的错误（66 次/4 轮），而它的成因只有推测（"屏幕跑偏了"）。
         // 在这里问一句"这一帧到底是什么"，就能把推测变成证据 —— 且不改变任何行为。
         await diagnoseFrame("level_up_rejected", i, { img });
-      }
-      if (levelStepOk) {
+      } else if (levelStepOk) {
         const lifeMs = Date.now() - lifeStartAt;
-        gameStats.levelUps.push({ at: new Date().toISOString(), from: prevLevel, to: st.level, runId, lifeMs });
+        gameStats.levelUps.push({ at: new Date().toISOString(), from, to: seen, runId, lifeMs });
         gameStats.levelUps = gameStats.levelUps.slice(-100);
         // 升级那一刻这一级打到了多少（经验条读数），一起记下来：
         // "升到 5 级时经验条才走了 3%"这种异常说明读数或对局有问题，事后能查。
         // 升级记到"在哪个区域升的"（面板据此出"各区域收益"）
         if (zoneBeforeLeave || zoneCurrent) zoneLedger.bump("levelUps", zoneBeforeLeave || zoneCurrent);
-        await emit({ event: "level_up", from: prevLevel, to: st.level, lifeMs, xpPct: run.xpPct, zone: zoneBeforeLeave || zoneCurrent });
+        await emit({ event: "level_up", from: prevLevel, to: seen, lifeMs, xpPct: run.xpPct, zone: zoneBeforeLeave || zoneCurrent });
         lastLevelUpAt = Date.now();
         // 升级 = 刚拿到天赋点 —— 下一步立刻去点掉，比干等轮询更准、也更及时。
         // （置 0 让下面的 interval 判定立即成立；真正执行完会由 talentRetryMs 重新排期）
@@ -1711,9 +1808,8 @@ export async function runDaemon(cfg) {
         // 不代表这一轮还会卡，不清零的话 busy 档一旦熔断就再也回不来了。
         talentBusyStreak = 0;
         // 升级速度是策略层的另一个核心信号：记下"从 X 级升到 Y 级花了多久"
-        await know.recordLevelUp(key, { runId, from: prevLevel, to: st.level, lifeMs });
+        await know.recordLevelUp(key, { runId, from: prevLevel, to: seen, lifeMs });
       }
-      prevLevel = st.level;
     }
     // HUD 进度监控：等级（经验条）+ 花瓣（卡组）。坏了不能拖垮游玩，所以整段兜住。
     //
@@ -2491,6 +2587,14 @@ export async function runDaemon(cfg) {
     urlDriftFixes: driftFixes, urlFixAtStart: urlFix || null,
     // HUD 读出来的"不可能跳级"被拒了几次。>0 = 画面上没有真游戏 HUD 的强证据。
     levelRejects,
+    // 等级识别的对账表（见记账块）：`tried/ok/miss` = 识别器这一轮的表现，
+    // `mismatch` = "识别器 vs 模型读数不一致"的次数，`resyncs` = 真值跳级重新对齐的次数。
+    // 判"这一轮的等级数还可不可信"现在看这几个数字；以前只有一个 `levelRejects`，
+    // 它把"模型读错了"和"画面跑偏了"混成一个数，看不出该往哪边修。
+    levelOcr: {
+      tried: levelOcrTried, ok: levelOcrOk, miss: levelOcrMiss, err: levelOcrErrors,
+      mismatch: levelModelMismatch, resyncs: levelResyncs,
+    },
     // 「判 loading 但画面明明是局内」被覆盖了几次（判据见 hudBarFrac）。
     // >0 说明这一轮 loading 里有大量误判，覆盖直接省掉了 loadingOverrides × loadingWaitMs 的白等。
     loadingOverrides,

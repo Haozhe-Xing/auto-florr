@@ -62,6 +62,8 @@ REFLECT="on"
 AFK="on"
 HUD="on"
 HUD_MS=""
+# 等级数字用专用识别器读（屏幕上的那个数字 = 真值），模型读数降级成兜底。off = 退回旧行为。
+LEVEL_OCR="on"
 # 区域分类（模型先把 UI 分块）。⚠️ 这里是**单轮** daemon.sh 的默认，无人值守挂机由
 # autopilot.sh 拼参数，那边顶部那组赋值才是真正生效的默认值（见 autopilot.sh 的说明）。
 #
@@ -110,6 +112,7 @@ while [ $# -gt 0 ]; do
     --afk) AFK="$2"; shift 2 ;;
     --hud) HUD="$2"; shift 2 ;;
     --hud-ms) HUD_MS="$2"; shift 2 ;;
+    --level-ocr) LEVEL_OCR="$2"; shift 2 ;;
     --region-classify) REGION_CLASSIFY="$2"; shift 2 ;;
     --region-votes) REGION_VOTES="$2"; shift 2 ;;
     --region-retry) REGION_RETRY="$2"; shift 2 ;;
@@ -150,6 +153,9 @@ while [ $# -gt 0 ]; do
       echo "                 变化时记事件。默认 on —— 纯像素读表，几乎零成本。"
       echo "                 关闭用 --hud off。"
       echo "  --hud-ms MS    读 HUD 的间隔（默认 4000ms）。调大更省，调小曲线更细。"
+      echo "  --level-ocr on 等级数字用**专用识别器**读屏幕上的那个数字当真值（默认 on）。"
+      echo "                 模型的 stats.level 只当兜底与对照（它有系统性误读：像素风的 8 被答成 3，"
+      echo "                 实测占 43%，把跳级护栏喂成了 230 次误杀）。传 off 退回旧行为。"
       echo "  --loadout on   允许自动换装（选哪几张花瓣上场）。默认 off："
       echo "                 换装会改掉你自己的搭配，而且拖错不可回滚，所以要显式开。"
       echo "                 **合成永远归你** —— 消耗材料赌成功率不是自动化该拍板的。"
@@ -286,6 +292,12 @@ console.log(JSON.stringify(await runDaemon({
   //    provider"要显式传 none / off / -（daemon.mjs 三个都认）。
   regionProvider: $(q "${REGION_PROVIDER:-local-region}"),
   regionTimeout: ${REGION_TIMEOUT:-0},
+  // ---- 等级读数：用**专用识别器读屏幕上的数字**当真值（判据见 monitor.readLevel）----
+  // 为什么要有这个开关：模型回报的 stats.level 有一个**系统性误读** —— florr 的等级是像素风
+  // 字体，那个 8 在 3B 眼里就是 3（真值 28 被稳定答成 23，实测占全部等级回报的 43%），
+  // 而记账里那道「只能 +1」的跳级护栏于是拦下了**正确值**（实测 230 次误杀）。
+  // 传 off 退回旧行为（等级只信模型 + 跳级护栏），保留它是为了对照与排障。
+  levelOcr: $(q "${LEVEL_OCR:-on}"),
   stopFile: $(q "$RUNS/STOP"),
   logFile: $(q "$LOG"),
 }), null, 2));
