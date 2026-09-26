@@ -753,6 +753,14 @@ console.log("== 接线：daemon 里这几根线一根都不能断（断了就是
     const missing = mustReport.filter((n) =>
       !new RegExp(`^[ \\t]*let\\s+[^;\\n]*\\b${n}\\b`, "m").test(code) || !report.includes(n));
     ok(missing.length === 0, `等级读数计数器既要有声明、又要进 summary（缺：${missing.join(", ") || "无"}）`);
+    // 同一把尺子量**区域名**的四个计数器（2026-09-26：区域名改「识别器优先、模型兜底」时加的）。
+    // 这四个是同一个坑的第二批：声明和用处分两次落盘，第二次 Edit 会把第一次盖掉。
+    const zStart = code.indexOf("zoneOcr: {");
+    const zreport = zStart >= 0 ? code.slice(zStart, zStart + 300) : "";
+    const zMust = ["zoneOcrTried", "zoneOcrOk", "zoneOcrMiss", "zoneOcrErrors"];
+    const zMissing = zMust.filter((n) =>
+      !new RegExp(`^[ \\t]*let\\s+[^;\\n]*\\b${n}\\b`, "m").test(code) || !zreport.includes(n));
+    ok(zMissing.length === 0, `区域名计数器既要有声明、又要进 summary（缺：${zMissing.join(", ") || "无"}）`);
   }
   ok(/--level-ocr\)/.test(sh), "daemon.sh 认得 --level-ocr");
   ok(/levelOcr:/.test(sh), "daemon.sh 把 levelOcr 透传进 cfg（漏了就永远是 undefined）");

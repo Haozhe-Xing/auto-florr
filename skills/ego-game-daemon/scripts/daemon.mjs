@@ -445,13 +445,15 @@ export async function runDaemon(cfg) {
 
   // ---- 区域地图：认出"现在在哪个区域"，按区域累计停留/升级/死亡 ----
   //
-  // 分工（2026-09-22 定稿，踩过坑才定下来）：**像素只判"变没变"，模型判"叫什么"**。
-  // 一开始是想让像素指纹直接聚出区域的，但实测同一区域名的多次渲染会亚像素抖动
-  // （字重/抗锯齿/缩放），同区域 IoU 从 50% 到 100% 都有，而不同区域之间最高能到 87% ——
-  // **簇内簇间分布重叠，不存在干净阈值**（详见 zone.mjs 文件头）。
-  // 所以命名整块交给模型，像素只用来省调用：只有"跟上次问模型时几乎一模一样"
-  // （IoU ≥ 0.92）才复用旧名字，否则就去问。判错的最坏后果只是多问一次模型，不记错账。
-  // 再加**周期复核**（默认 10 分钟强制重问），把像素去重的误判关进 10 分钟的笼子里。
+  // 分工（2026-09-26 改版）：**像素判"变没变"，专用识别器判"叫什么"，模型只兜底**。
+  //   ① 像素指纹**从没**用来聚区域 —— 实测同一区域名的多次渲染会亚像素抖动（字重/抗锯齿/缩放），
+  //      同区域 IoU 从 50% 到 100% 都有，而不同区域之间最高能到 87%：
+  //      **簇内簇间分布重叠，不存在干净阈值**（详见 zone.mjs 文件头）。它只用来**省一次读数**。
+  //   ② 命名先走 `readZoneName`（ocr.mjs 的 macOS Vision，多尺度投票）——
+  //      屏幕上印着的那几个字是**位置类事实**，就在 `zoneProbe` 探到的那 68×15 里。
+  //      2026-09-26 七张真帧实测识别器 6/6 全对；而旧路径（每步都问模型）线上有 **82% 答 null**。
+  //   ③ 识别器读不出才**退回模型**（`nameZone`，旧行为逐字保留）= 退化等价的开关。
+  //   再加**周期复核**（默认 10 分钟强制重读一次），把像素去重的误判关进 10 分钟的笼子里。
   const zoneMod = await import("./zone.mjs");
   const zoneTracker = zoneMod.zoneTracker({ sameMin: cfg.zoneSameMin ?? 0.92 });
   const zoneLedger = zoneMod.zoneLedger();
@@ -466,7 +468,12 @@ export async function runDaemon(cfg) {
   let zoneAt = 0;
   let zoneNamedAt = 0;
   let zoneCurrent = null;       // 当前区域名（null = 还没认出来）
-  let zoneCalls = 0;            // 这一轮问了模型几次（成本可见）
+  let zoneCalls = 0;            // 这一轮**为认区域**问了模型几次（识别器优先之后 = 兜底次数，成本可见）
+  // ---- 区域名识别器的对账表（2026-09-26 加：识别器优先，模型只在识别器读不出时兜底）----
+  // 🔴 声明必须与用处**同批**落地：这几个计数器曾经"只有使用没有声明"过一次（见 levelOcr 那段的注释），
+  //    而 ES module 是严格模式，`zoneOcrTried += 1` 会抛 ReferenceError → 外面 try 吞掉 → **整步失败**。
+  //    `test-layout.mjs` 里有静态守卫按"复合赋值的目标"逐个回查声明，别再让它漂。
+  let zoneOcrTried = 0, zoneOcrOk = 0, zoneOcrMiss = 0, zoneOcrErrors = 0;
   const zoneKnown = new Set();  // 见过的区域名，喂给模型当参考（帮它认字）
   // 死亡也要记到"死在哪个区域" —— 但死亡那一刻**不在**那个区域了（画面已经是结算页），
   // 所以要记住"死之前最后待的区域"，由死亡分支去 bump。
@@ -1425,13 +1432,14 @@ export async function runDaemon(cfg) {
     /**
      * 区域地图：认出"现在在哪个区域"，并把它记到账本上。
      *
-     * 三步，其中**只有第 2 步会调模型**：
+     * 四步，**模型只在第 3 步兜底**：
      *   ① 像素：这一帧有没有区域名文字行（不在局内 / 纯色 → null，直接返回）；
-     *   ② 像素说"跟上次问模型时不一样"→ **问模型**这行字是什么；
-     *      没变 → 复用上次的名字，这一步 0 次模型调用；
-     *   ③ 把名字喂给账本，换了区域就发 `zone_enter` 事件。
+     *   ② 像素说"跟上次读数时不一样"→ **专用识别器**读这行字（多尺度投票）；
+     *      没变 → 复用上次的名字，连识别器都不跑；
+     *   ③ 识别器读不出（没编 / 投票不够 / 报错）→ 才**问模型**这行字是什么；
+     *   ④ 把名字喂给账本，换了区域就发 `zone_enter` 事件。
      *
-     * ⚠️ 整段兜住：模型抽风/网关超时只是"这帧没名字"，绝不能拖垮主循环。
+     * ⚠️ 整段兜住：识别器崩溃 / 模型抽风 / 网关超时只是"这帧没名字"，绝不能拖垮主循环。
      */
     const readZone = async () => {
       const { img } = await shotPix();
@@ -1443,21 +1451,54 @@ export async function runDaemon(cfg) {
       let asked = false;
       if (!p.same) {
         asked = true;
-        zoneCalls += 1;
-        const hint = [...zoneKnown].slice(-6).join("、");
-        const r = await zoneMod.nameZone(vlm, cfg.provider, img, { hint });
-        name = zoneTracker.settle(p.sig, r.name);
-        if (r.name) {
-          zoneKnown.add(r.name);
-          await emit({ event: "zone_named", i, name: r.name, ok: true, asked: zoneCalls });
+        // ★ 识别器优先：印在屏幕上的字交给专用识别器，这一路 0 次模型调用。
+        //   2026-09-26 七张真帧实测 6/6 全对（含死亡页的灰遮罩那张）；同一时期旧路径 82% 答 null。
+        zoneOcrTried += 1;
+        const zn = zoneMod.readZoneName(img);
+        // `err` 与 `miss` 分开记：`err` 是**机器坏了**（没编/被删/抛异常），
+        // `miss` 只是**这一帧没读出来**（画面问题）。两者的修法完全不同，混成一个数就白记了。
+        const ocrBroken = zn.why === "no_ocr" || zn.why === "ocr_error";
+        if (ocrBroken) zoneOcrErrors += 1;
+        if (zn.name) {
+          zoneOcrOk += 1;
+          name = zoneTracker.settle(p.sig, zn.name);
+          zoneKnown.add(zn.name);              // 也喂给模型的参考表，帮它的兜底认字
+          await emit({
+            event: "zone_named", i, name: zn.name, ok: true, src: "ocr",
+            agree: zn.agree, votes: zn.votes, reads: zn.reads, asked: zoneCalls,
+          });
         } else {
-          // 读不出也要落个事件：否则"一直读不出"会变成静默退化（面板上什么都没有，
-          // 谁也不知道是模型瞎了还是压根没在跑）。
-          await emit({ event: "zone_named", i, name: null, ok: false, fallback: name, raw: r.raw || r.error || null });
+          // 识别器没读出来 —— **先留痕，再退回模型**。
+          // 为什么必须留痕：识别器坏掉和"这一帧真没有名字"在**结果上完全一样**（都退模型、
+          // 都可能拿 null），不留痕就没人知道该去查识别器还是该去查画面。
+          // 但也不能每次刷（`zoneEveryMs` 15s 一次，坏一小时就是 240 行）：前 5 次逐条报，
+          // 之后每 50 次报一条；总数永远在 summary 的 `zoneOcr.miss` 里，一条都不会丢。
+          zoneOcrMiss += 1;
+          if (zoneOcrMiss <= 5 || zoneOcrMiss % 50 === 0) {
+            await emit({
+              event: "zone_ocr_miss", i, why: zn.why || "unknown", broken: ocrBroken,
+              reads: zn.reads || null, err: zn.error || null, total: zoneOcrMiss,
+            });
+          }
+          zoneCalls += 1;
+          const hint = [...zoneKnown].slice(-6).join("、");
+          const r = await zoneMod.nameZone(vlm, cfg.provider, img, { hint });
+          name = zoneTracker.settle(p.sig, r.name);
+          if (r.name) {
+            zoneKnown.add(r.name);
+            await emit({ event: "zone_named", i, name: r.name, ok: true, src: "model", asked: zoneCalls });
+          } else {
+            // 读不出也要落个事件：否则"一直读不出"会变成静默退化（面板上什么都没有，
+            // 谁也不知道是模型瞎了还是压根没在跑）。
+            await emit({
+              event: "zone_named", i, name: null, ok: false, src: "model",
+              ocrWhy: zn.why || null, fallback: name, raw: r.raw || r.error || null,
+            });
+          }
         }
       } else if (name && now - zoneNamedAt >= zoneRecheckMs) {
         // ★ 周期复核：像素去重偶尔会把"其实换了区域"误判成"没变"（同区域渲染抖动），
-        //   所以不管像素怎么说，到点就强制重问一次模型。这是唯一能纠正记账错误的闸门。
+        //   所以不管像素怎么说，到点就强制重读一次。这是唯一能纠正记账错误的闸门。
         zoneTracker.invalidate();
         zoneNamedAt = now;
         return readZone();
@@ -2620,6 +2661,10 @@ export async function runDaemon(cfg) {
     loadoutApplied: loadoutTotal,
     // 区域地图：这轮去过哪些区域、各待了多久；zoneCalls = 为认区域问了模型几次（成本可见）
     zones: zoneRows, zoneCurrent, zoneCalls,
+    // 区域名的对账表（识别器优先之后加）：`ok + miss === tried`；`err` 是 miss 里
+    // **机器坏了**的那一部分（识别器没编/被删/抛异常）—— 它 >0 该去修识别器，不是去查画面。
+    // 旧路径（每步都问模型）时期这几个数恒为 0，而 `zoneCalls` 一路涨、`ok:false` 占 82%。
+    zoneOcr: { tried: zoneOcrTried, ok: zoneOcrOk, miss: zoneOcrMiss, err: zoneOcrErrors },
     // 反思循环：这轮模型自己写下了几条经验（累计库见 lessons.jsonl）
     lessonsWritten: lessonCount,
     // 策略层的落点：跑完能直接看到"这局用了哪些打法、最后停在哪个"
