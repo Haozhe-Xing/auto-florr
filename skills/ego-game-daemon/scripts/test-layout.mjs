@@ -1,0 +1,498 @@
+// test-layout.mjs —— 「区域分类」层（ego-ui-locate/scripts/layout.mjs）的回归测试。
+//
+// 为什么要单独一套（2026-09-26 用户点题："为了避免 UI 改变而导致像素错位，加入一个 UI 识别的
+// 模型，先用这个模型对图片 UI 进行大块的分类，后续的识别在分类后的区域进行识别"）：
+//   这一层夹在**模型**和**像素消费者**之间，它出错的方式全都是**静默**的 ——
+//     · 模型框没被采信 → 悄悄退回常量带（功能看着还在跑，只是等于没加这一层）；
+//     · 模型框被**错**采信 → 像素在错的位置找东西，找不到只会报 `no_rows` / `no_bar`，
+//       没有人会知道"其实是框给错了"；
+//     · 框被裁成一条缝 → 缝里"找到了东西" = 假成功（locate.mjs 第 6 条的实测事故）。
+//   所以这里要钉死的不是"实现细节"，而是三条**性质**：
+//     ① **退化等价**：模型一次都没答对时，行为必须与"没有这一层"**逐字相同**
+//        （fallback 就是原来那段写死的常量，`boxOf()` 采信的框 == 常量框）；
+//     ② **不许半途采信**：单帧、抽风帧、跨视口的框都不能生效；
+//     ③ **闭环**：模型框在框里真的认不出东西 → 撤掉它，回到常量。
+//
+// 全合成：自己画「卡组挪了家」「经验条挪了家」的帧，不依赖截图；真机夹具存在时会额外跑一遍
+// "带 roi 与不带 roi 结果一致"（若夹具不在就跳过，不算失败）。
+//
+// 用法： node test-layout.mjs
+const S = (process.env.HOME || "") + "/.workbuddy/skills";
+const { readFileSync, existsSync } = await import("node:fs");
+const layout = await import(`${S}/ego-ui-locate/scripts/layout.mjs`);
+const mon = await import(`${S}/ego-game-daemon/scripts/monitor.mjs`);
+
+let pass = 0, fail = 0;
+const ok = (cond, name, extra = "") => {
+  if (cond) { pass++; console.log(`  ✓ ${name}`); }
+  else { fail++; console.log(`  ✗ ${name}  ${extra}`); }
+};
+const near = (a, b, tol) => Math.abs(a - b) <= tol;
+/** 深比较（都是同一串数字，JSON 往返不会失真）。 */
+const deq = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+const boxNear = (a, b, tol = 1e-9) =>
+  !!a && !!b && a.length === 4 && b.length === 4 && a.every((v, k) => near(v, b[k], tol));
+
+// ---------------------------------------------------------------- 画布
+
+function makeImg(W, H, bg = [128, 128, 128]) {
+  const data = Buffer.alloc(W * H * 3);
+  for (let i = 0; i < W * H; i++) {
+    data[i * 3] = bg[0]; data[i * 3 + 1] = bg[1]; data[i * 3 + 2] = bg[2];
+  }
+  // ⚠️ bpp 必须给 —— pixels.rgbAt 是按 (y*width+x)*bpp 取的，缺了整个画面在读取器眼里无色。
+  return { width: W, height: H, bpp: 3, data };
+}
+const px = (img, x, y, c) => {
+  if (x < 0 || y < 0 || x >= img.width || y >= img.height) return;
+  const o = (y * img.width + x) * 3;
+  img.data[o] = c[0]; img.data[o + 1] = c[1]; img.data[o + 2] = c[2];
+};
+const rect = (img, x0, y0, x1, y1, c) => {
+  for (let y = Math.round(y0); y <= Math.round(y1); y++) {
+    for (let x = Math.round(x0); x <= Math.round(x1); x++) px(img, x, y, c);
+  }
+};
+
+// ---------------------------------------------------------------- 注册表里的区域规格
+
+const REG = JSON.parse(readFileSync(`${S}/ego-game-registry/games.json`, "utf8")).games?.["florr.io"];
+const REGIONS = REG?.ui?.regions || {};
+const SPECS = layout.regionSpecsFromDef(REG);
+const W0 = 1910, H0 = 842;                      // 视口基准（games.json 的约定）
+const IMG0 = makeImg(W0, H0);
+
+console.log("== 注册表：区域规格本身 ==");
+{
+  ok(SPECS.length >= 2, `从 games.json 读到 ${SPECS.length} 个区域`);
+  ok(SPECS.every((s) => s.name && Array.isArray(s.fallback) && s.fallback.length === 4),
+    "每个区域都有名字和 4 元组 fallback");
+  ok(SPECS.every((s) => typeof s.desc === "string" && s.desc.length > 10),
+    "每个区域都有给模型看的 desc（没有 desc 模型只能瞎猜）");
+  const names = SPECS.map((s) => s.name);
+  ok(names.includes("deck") && names.includes("hudXp"),
+    `覆盖了当前两个消费者（实际 ${JSON.stringify(names)}）`);
+  // 没有 ui.regions 的老游戏 → 空表 → 这一层整体 no-op（行为与今天一致）
+  ok(deq(layout.regionSpecsFromDef({}), []) && deq(layout.regionSpecsFromDef({ ui: {} }), []),
+    "没有 ui.regions 的游戏 → 空表（这一层自动 no-op）");
+}
+
+console.log("== 提示词：只问「哪一大块」，而且要它宁大勿小 ==");
+{
+  const p = layout.buildLayoutPrompt(SPECS, { context: "这是对局中的一帧" });
+  ok(SPECS.every((s) => p.includes(s.name)), "每个区域名都出现在提示词里");
+  ok(SPECS.every((s) => p.includes(s.desc.slice(0, 12))), "desc（区域的自然语言描述）也带上了");
+  ok(/0\.\.1/.test(p) && /\[左, 上, 右, 下\]/.test(p), "明确要求 0..1 的相对坐标");
+  ok(/搜索范围/.test(p) && /宁可画大一点/.test(p), "点明「这是搜索范围、宁大勿小」");
+  ok(/包住整个区域/.test(p), "点明要包住整个区域（不是框其中一格）");
+  ok(/填 null/.test(p), "点明没有 / 拿不准就填 null");
+  ok(/"name"/.test(p) && /regions/.test(p), "输出格式要求按 name 对号入座（不用编号问法）");
+  ok(p.includes("这是对局中的一帧"), "额外上下文被带进提示词");
+}
+
+console.log("== 框的归一化与几何 ==");
+{
+  const img = IMG0;
+  ok(deq(layout.toNormBox([0.2, 0.3, 0.6, 0.8], img), [0.2, 0.3, 0.6, 0.8]), "四元组原样通过");
+  // ⚠️ 用 boxNear 而不是 deq：0.2+0.4 在浮点里是 0.6000000000000001，逐字节比较会假红。
+  ok(boxNear(layout.toNormBox({ x: 0.2, y: 0.3, w: 0.4, h: 0.2 }, img), [0.2, 0.3, 0.6, 0.5]),
+    "{x,y,w,h} → 转成 x0y0x1y1", JSON.stringify(layout.toNormBox({ x: 0.2, y: 0.3, w: 0.4, h: 0.2 }, img)));
+  ok(deq(layout.toNormBox({ left: 0.1, top: 0.2, right: 0.5, bottom: 0.6 }, img), [0.1, 0.2, 0.5, 0.6]),
+    "{left,top,right,bottom} 也认");
+  ok(deq(layout.toNormBox({ x0: 0.1, y0: 0.2, x1: 0.5, y1: 0.6 }, img), [0.1, 0.2, 0.5, 0.6]),
+    "{x0,y0,x1,y1} 也认");
+  ok(deq(layout.toNormBox({ box: [0.1, 0.1, 0.3, 0.3] }, img), [0.1, 0.1, 0.3, 0.3]),
+    "包一层 {box:[…]} 也要认（模型常这么写）");
+  const p2 = layout.toNormBox([600, 300, 1200, 700], img);
+  ok(p2 && near(p2[0], 600 / W0, 1e-9) && near(p2[2], 1200 / W0, 1e-9) && near(p2[1], 300 / H0, 1e-9),
+    "混着报像素坐标（>1.5）→ 按视口换回比例", JSON.stringify(p2));
+  ok(deq(layout.toNormBox([0.6, 0.8, 0.2, 0.3], img), [0.2, 0.3, 0.6, 0.8]), "写反了顺序 → 自动摆正");
+  ok(layout.toNormBox("abc", img) === null && layout.toNormBox({ foo: 1 }, img) === null
+    && layout.toNormBox([1, 2], img) === null && layout.toNormBox(null, img) === null,
+    "不认识的东西 → null（不抛异常）");
+
+  ok(near(layout.boxIoU([0, 0, 1, 1], [0, 0, 1, 1]), 1, 1e-9), "同一个框 IoU=1");
+  ok(near(layout.boxIoU([0, 0, 0.5, 1], [0, 0, 1, 1]), 0.5, 1e-9), "重叠一半 → IoU=0.5");
+  ok(layout.boxIoU([0, 0, 0.5, 0.5], [0.6, 0.6, 1, 1]) === 0, "不沾边 → IoU=0");
+  ok(layout.boxIoU(null, [0, 0, 1, 1]) === 0, "null 框不炸（返回 0）");
+  ok(near(layout.boxArea([0.1, 0.2, 0.5, 0.7]), 0.4 * 0.5, 1e-9), "面积 = 宽 × 高");
+  ok(boxNear(layout.meanBox([[0, 0, 0.2, 0.2], [0.2, 0.2, 0.4, 0.4]]), [0.1, 0.1, 0.3, 0.3]),
+    "meanBox 取平均", JSON.stringify(layout.meanBox([[0, 0, 0.2, 0.2], [0.2, 0.2, 0.4, 0.4]])));
+  ok(layout.meanBox([]) === null, "没有框时 meanBox 给 null");
+}
+
+console.log("== 越界的框：推回画面内，但**不许裁** ==");
+{
+  const img = IMG0;
+  const b = layout.shiftInside([0.9, 0.9, 1.2, 1.2], img);
+  ok(b[0] >= 0 && b[1] >= 0 && b[2] <= 1 && b[3] <= 1, `越界的框被推回画面内 ${JSON.stringify(b)}`);
+  // 这条是 locate.mjs 第 6 条实测事故的钉子：裁会把区域压成一条缝，而"缝里找到了东西"= 假成功。
+  ok(near(b[2] - b[0], 0.3, 1e-9) && near(b[3] - b[1], 0.3, 1e-9),
+    "推回时**大小不变**（裁成一条缝就是假成功）", JSON.stringify(b));
+  const b2 = layout.shiftInside([-0.5, -0.5, 0.5, 0.5], img);
+  ok(deq(b2, [0, 0, 1, 1]),
+    "左上越界 → 也推回来（且保持原大小）", JSON.stringify(b2));
+}
+
+console.log("== 区域框校验：拒绝必须给得出理由（why） ==");
+{
+  const img = IMG0;
+  const spec = { minAspect: 1.2, maxAspect: 6, minArea: 0.004, maxArea: 0.75, pad: 0.015 };
+  const why = (raw, sp = spec) => layout.sanitizeBox(raw, sp, img).why;
+  ok(why(null) === "missing", "压根没答 → missing（与「答错被拒」必须能分开）");
+  ok(why(undefined) === "missing" && why("") === "unparsable", "null/未定义 → missing；空串 → unparsable");
+  ok(why("garbage") === "unparsable", "答了但看不懂 → unparsable");
+  ok(/^too_small/.test(why([0.1, 0.1, 0.11, 0.11])), `太小的框 → too_small（${why([0.1, 0.1, 0.11, 0.11])}）`);
+  ok(/^too_big/.test(why([0, 0, 1, 0.9])), "整屏那么大的框 → too_big");
+  ok(/^aspect_lo/.test(why([0.4, 0.4, 0.5, 0.9])), "太窄的竖条 → aspect_lo");
+  ok(/^aspect_hi/.test(why([0.1, 0.4, 0.9, 0.45])), "太扁的横条 → aspect_hi");
+  const rc = layout.sanitizeBox([0.2, 0.1, 0.4, 0.15], { clamp: [0, 0.5, 1, 1] }, img);
+  ok(rc.rejected && rc.why === "outside_clamp",
+    "整块落在 clamp 之外 → outside_clamp（不许把碎片伪装成合法框）");
+  // 面积按**外扩前**判：给一个离谱的小框配个大 pad，不许因此复活
+  ok(/^too_small/.test(layout.sanitizeBox([0.5, 0.5, 0.52, 0.52], { pad: 0.2 }, img).why),
+    "面积判在**外扩前**（小得离谱的框不能靠 pad 救活）");
+
+  const good = layout.sanitizeBox([0.3, 0.7, 0.8, 1.0], REGIONS.deck, img);
+  ok(!good.rejected && good.why === "ok", "合理的框 → 通过");
+  ok(good.box[0] < 0.3 && good.box[1] < 0.7 && near(good.box[3], 1, 1e-9),
+    "通过时按 pad **外扩**（宁大勿小）且仍在画面内", JSON.stringify(good.box));
+}
+
+console.log("== 解析模型输出：名字抖动容忍，答错的分得清 ==");
+{
+  const t1 = '```json\n{"regions":[{"name":"deck","box":[0.3,0.7,0.8,1.0]},'
+    + '{"name":"hudXp","box":[0.0,0.09,0.26,0.26]}]}\n```';
+  const r1 = layout.parseLayout(t1, SPECS, IMG0);
+  ok(r1.ok && !!r1.regions.deck && !!r1.regions.hudXp, "正常输出 → 两块都解析出来");
+  ok(r1.rejected.length === 0, `没有误判为 missing（${JSON.stringify(r1.rejected)}）`);
+  ok(r1.regions.deck[0] < 0.3 && r1.regions.deck[3] <= 1, "框经过外扩/收拢仍合法");
+
+  // 对象形式（`{"regions":{…}}`）
+  const r2 = layout.parseLayout({ regions: { deck: [0.3, 0.7, 0.8, 1.0] } }, SPECS, IMG0);
+  ok(r2.ok && !!r2.regions.deck, "regions 写成对象（name→box）也认");
+  ok(r2.rejected.some((x) => x.name === "hudXp" && x.why === "missing"),
+    "没答的区域记成 missing（不是静默忽略）");
+
+  // 名字抖动：模型常写成 DECK / hud_xp / "HUD XP"
+  // ⚠️ 每个名字配一个**对该区域合法**的框，否则测到的是几何判据、不是名字匹配
+  //    （第一版给两者共用一个框，结果被 clamp 拒掉 —— 卡组的物理范围是下半屏、HUD 是上半屏，
+  //     根本没有"两者都合法的框"）。
+  const DECK_BOX = [0.32, 0.70, 0.76, 0.98];
+  const HUD_BOX = [0.0, 0.09, 0.26, 0.26];
+  for (const [nm, want, box] of [
+    ["DECK", "deck", DECK_BOX], ["deck", "deck", DECK_BOX],
+    ["hud_xp", "hudXp", HUD_BOX], ["hud  xp", "hudXp", HUD_BOX], ["HudXp", "hudXp", HUD_BOX],
+  ]) {
+    const r = layout.parseLayout({ regions: [{ name: nm, box }] }, SPECS, IMG0);
+    ok(!!r.regions[want] && r.unknown.length === 0, `名字抖动「${nm}」被认出来`,
+      JSON.stringify({ regions: Object.keys(r.regions), unknown: r.unknown, rejected: r.rejected }));
+  }
+
+  const r3 = layout.parseLayout({ regions: [{ name: "inventory", box: [0.1, 0.1, 0.2, 0.2] }] }, SPECS, IMG0);
+  ok(!r3.ok && r3.unknown.includes("inventory"), "没登记过的名字 → unknown（不硬塞）");
+  ok(r3.rejected.length === SPECS.length, "两块都没答 → 都记 missing");
+
+  const r4 = layout.parseLayout({ regions: [{ name: "deck", box: null }] }, SPECS, IMG0);
+  ok(!r4.regions.deck && r4.rejected.some((x) => x.name === "deck" && x.why === "missing"),
+    "模型明确给 null → 归入 rejected/missing（它说「没看见」）");
+
+  const r5 = layout.parseLayout("模型今天不想输出 JSON", SPECS, IMG0);
+  ok(!r5.ok && deq(r5.regions, {}) && r5.rejected.length === SPECS.length
+    && r5.rejected.every((x) => x.why === "unparsable"),
+    "整段非 JSON → 每个区域都记 unparsable（不是静默给一个空的 rejected）",
+    JSON.stringify(r5.rejected));
+  // 不变式：每个区域要么在 regions 里、要么在 rejected 里（日志里这两种情况必须分得开）
+  const r6 = layout.parseLayout({ regions: [{ name: "deck", box: [0.3, 0.7, 0.8, 1.0] }] }, SPECS, IMG0);
+  ok(SPECS.every((s) => !!r6.regions[s.name] || r6.rejected.some((x) => x.name === s.name)),
+    "不变式：每个区域都能在 regions/rejected 里找到（不会有第三个下场）");
+}
+
+console.log("== 投票：单帧绝不采信 ==");
+{
+  const t = new layout.LayoutTracker({ need: 2, iou: 0.75 }).register(SPECS);
+  ok(t.sourceOf("deck") === "registry" && !t.usedModel("deck"),
+    "一次都没答过 → 用注册表兜底（source=registry）");
+  ok(deq(t.boxOf("deck"), REGIONS.deck.fallback), "兜底框 == 注册表里的 fallback");
+  ok(t.boxOf("nope") === null, "没登记的名字 → null（调用方保持自己的默认）");
+
+  const box = [0.32, 0.70, 0.76, 0.98];
+  const o1 = t.observe("deck", box);
+  ok(!o1.promoted && o1.votes === 1, "第 1 帧只算 1 票");
+  ok(t.sourceOf("deck") === "registry" && !t.usedModel("deck"),
+    "**单帧不采信** —— 一帧抽风就会给出偏移的框，只有投票能纠偏");
+  ok(deq(t.boxOf("deck"), REGIONS.deck.fallback), "这时给的仍然是兜底框");
+
+  const o2 = t.observe("deck", box);
+  ok(o2.promoted && o2.votes >= 2, "第 2 帧 IoU 一致 → 通过");
+  ok(t.sourceOf("deck") === "model" && t.usedModel("deck"), "通过之后才采信（source=model）");
+  ok(boxNear(t.boxOf("deck"), box, 1e-9), "采信的框 = 投票的平均值", JSON.stringify(t.boxOf("deck")));
+
+  // 稳住的框不许被单帧抽风带跑
+  t.observe("deck", [0.02, 0.02, 0.30, 0.20]);
+  ok(boxNear(t.boxOf("deck"), box, 1e-9), "已稳的框不会被一帧离谱框带跑");
+  ok(t.sourceOf("deck") === "model", "离谱帧也不会把已稳的框打回兜底");
+}
+
+console.log("== 视口变化：整份作废（不做等比缩放） ==");
+{
+  const t = new layout.LayoutTracker({ need: 1 }).register(SPECS);
+  t.setViewport([W0, H0]);
+  t.observe("deck", [0.32, 0.70, 0.76, 0.98]);
+  ok(t.sourceOf("deck") === "model", "先让它稳住（need=1）");
+  t.setViewport([1280, 720]);
+  ok(t.sourceOf("deck") === "registry", "视口一变 → 模型框整份作废，退回兜底");
+  ok(deq(t.boxOf("deck"), REGIONS.deck.fallback), "作废之后给的还是那个 fallback 常量");
+  ok(t.needsRefresh(), "作废之后会要求重新问一次模型");
+  t.setViewport([W0, H0]);
+  ok(t.sourceOf("deck") === "registry", "就算视口改回来也不复用（旧框已经丢了）");
+}
+
+console.log("== 闭环：模型框在框里认不出东西 → 撤掉重投 ==");
+{
+  const t = new layout.LayoutTracker({ need: 1, maxFails: 3 }).register(SPECS);
+  t.observe("deck", [0.32, 0.70, 0.76, 0.98]);
+  ok(t.sourceOf("deck") === "model", "先采信");
+  ok(t.reportOutcome("deck", true).stale === false, "闭环成功 → 不动它");
+  ok(t.reportOutcome("deck", null).fails === 1, "失败累计到 1");
+  ok(t.reportOutcome("deck", undefined).fails === 2, "失败累计到 2（假值一律算失败）");
+  const r = t.reportOutcome("deck", false);
+  ok(r.stale === true && r.fails >= 3, "连续 3 次失败 → 判 stale");
+  ok(t.sourceOf("deck") === "registry" && deq(t.boxOf("deck"), REGIONS.deck.fallback),
+    "stale 之后立刻退回兜底框（先保功能，再重投）");
+  ok(t.needsRefresh(), "并且要求重新问模型（攒新一轮票）");
+  ok(t.observe("deck", [0.32, 0.70, 0.76, 0.98]).promoted === true, "重投后能再次生效");
+  ok(t.reportOutcome("deck", false).stale === false,
+    "重新生效后 fails 从 0 重新数（不会一上手就 stale）");
+  // 兜底/未登记的区域被回报失败 → 必须是无害的 no-op，否则"没有模型"会把自己逼到 stale
+  const t2 = new layout.LayoutTracker({ need: 1, maxFails: 2 }).register(SPECS);
+  const before = JSON.stringify(t2.boxOf("hudXp"));
+  for (let k = 0; k < 5; k++) t2.reportOutcome("hudXp", false);
+  ok(JSON.stringify(t2.boxOf("hudXp")) === before && t2.sourceOf("hudXp") === "registry",
+    "还没采信过模型框时，回报失败是无害 no-op");
+}
+
+console.log("== 记忆体：落盘 / 读回 / 视口不匹配就作废 ==");
+{
+  const files = {};
+  const fakeFs = {
+    async readFile(p) { if (!(p in files)) throw new Error("ENOENT"); return files[p]; },
+    async writeFile(p, d) { files[p] = d; },
+  };
+  const P = "/tmp/ui-layout.json";
+  const a = new layout.LayoutTracker({ path: P, fs: fakeFs, need: 1, viewport: [W0, H0] }).register(SPECS);
+  await a.load();                                     // 第一次没有文件 → 正常
+  a.setViewport([W0, H0]);
+  a.observe("deck", [0.32, 0.70, 0.76, 0.98]);
+  a.noteAttempt();
+  ok(await a.save() === true && !!files[P], "有变化才写盘，且写得进去");
+  ok(JSON.parse(files[P]).attempts === 1, "问过几次也落盘（配额要靠它）");
+  ok(await a.save() === false, "没有新变化 → 不重复写盘（别每帧都写）");
+
+  const b = new layout.LayoutTracker({ path: P, fs: fakeFs, need: 1, viewport: [W0, H0] }).register(SPECS);
+  await b.load();
+  ok(b.sourceOf("deck") === "model" && b.state.attempts === 1, "重启读回：框和配额都还在");
+  ok(boxNear(b.boxOf("deck"), [0.32, 0.70, 0.76, 0.98], 1e-9), "读回的框与写的一致");
+
+  const c = new layout.LayoutTracker({ path: P, fs: fakeFs, need: 1, viewport: [1280, 720] }).register(SPECS);
+  await c.load();
+  ok(c.sourceOf("deck") === "registry", "落盘的视口与本次不同 → 整份作废（不许信任跨分辨率的框）");
+
+  const d = new layout.LayoutTracker({ path: "/tmp/none.json", fs: fakeFs, need: 1 }).register(SPECS);
+  await d.load();
+  ok(d.sourceOf("deck") === "registry", "没有落盘文件（首次运行）→ 正常走兜底");
+  ok(await d.save() === false, "没有 path/fs 之外的变化 → save 不炸");
+  const e = new layout.LayoutTracker({}).register(SPECS);
+  ok(e.path === null && (await e.load()) === e && (await e.save()) === false,
+    "完全不落盘也能用（测试/旁路场景）");
+}
+
+console.log("== 决定性性质：模型一次都没答对时，行为与「没有这一层」**逐字相同** ==");
+{
+  // ① 采信的框就是原常量（字面钉住，改常量会在这里红）
+  const t = new layout.LayoutTracker({ need: 99 }).register(SPECS);
+  ok(deq(t.boxOf("deck"), [0.30, 0.76, 0.78, 0.995]),
+    `deck 兜底框 == [0.30,0.76,0.78,0.995]（实际 ${JSON.stringify(t.boxOf("deck"))}）`);
+  ok(deq(t.boxOf("hudXp"), [0.0, 0.09, 0.26, 0.26]),
+    `hudXp 兜底框 == [0.0,0.09,0.26,0.26]（实际 ${JSON.stringify(t.boxOf("hudXp"))}）`);
+  ok(deq(t.boxOf("deck"), REGIONS.deck.fallback) && deq(t.boxOf("hudXp"), REGIONS.hudXp.fallback),
+    "注册表 fallback 与上面钉住的值一致（两边必须一起改）");
+}
+
+console.log("== 端到端：卡组挪了家 ==");
+{
+  // 真帧 1px 级实测的卡组几何（**独立写一份**，探测层要能自己认出来）
+  const REAL_ROWS = [
+    { cy: 724, x0: 716, pitch: 79.5, size: 69 },
+    { cy: 794, x0: 784.75, pitch: 56.5, size: 49 },
+  ];
+  const GRASS = [69, 154, 92];       // 真帧实测草色：饱和度 85 < 100，不会被当成「格」
+  const cells = (dy) => REAL_ROWS.flatMap((g, r) =>
+    Array.from({ length: 7 }, (_, i) => ({ cx: g.x0 + i * g.pitch, cy: g.cy + dy, size: g.size, r, i })));
+  const drawDeck = (dy) => {
+    const img = makeImg(W0, H0, GRASS);
+    for (const c of cells(dy)) {
+      rect(img, c.cx - c.size / 2, c.cy - c.size / 2, c.cx + c.size / 2, c.cy + c.size / 2, [16, 16, 16]);
+      // 底色必须是**权威表认得**的颜色：探测层只认「格」，readDeck 只认表内底色
+      const fill = (c.r === 0 && c.i === 0) ? [216, 216, 96] : [102, 47, 189];
+      rect(img, c.cx - c.size / 2 + 3, c.cy - c.size / 2 + 3, c.cx + c.size / 2 - 3, c.cy + c.size / 2 - 3, fill);
+    }
+    return img;
+  };
+  /** 这一帧的卡组「整块往上挪 dy 像素」之后，模型会给出来的那种粗框（宁大勿小，外扩 10px）。 */
+  const roiOf = (dy, pad = 10) => {
+    const cs = cells(dy);
+    const x0 = Math.min(...cs.map((c) => c.cx - c.size / 2));
+    const x1 = Math.max(...cs.map((c) => c.cx + c.size / 2));
+    const y0 = Math.min(...cs.map((c) => c.cy - c.size / 2));
+    const y1 = Math.max(...cs.map((c) => c.cy + c.size / 2));
+    return [(x0 - pad) / W0, (y0 - pad) / H0, (x1 + pad) / W0, (y1 + pad) / H0];
+  };
+
+  // ① 原位置：兜底常量带就该读得到（不回归）
+  const imgHome = drawDeck(0);
+  const homePlain = mon.readDeck(imgHome);
+  ok(homePlain.probed === true && homePlain.ok && homePlain.valid === 14,
+    `原位置的卡组：探测成功且 14 格全读到（valid=${homePlain.valid}, why=${homePlain.geoWhy}）`);
+  const homeRoi = mon.readDeck(imgHome, { roi: [0.30, 0.76, 0.78, 0.995] });   // 兜底当 roi 传进去
+  ok(homeRoi.probed === homePlain.probed && homeRoi.valid === homePlain.valid
+    && deq(homeRoi.geoBand, homePlain.geoBand),
+    "把兜底框当 roi 传进去 → 与不传**完全一致**（这就是「退化等价」的行为版证明）",
+    JSON.stringify([homeRoi.geoBand, homePlain.geoBand]));
+
+  // ② 挪到上面去（UI 改版 / 窗口比例变了都会这样）
+  const DY = -168;
+  const imgMoved = drawDeck(DY);
+  const plain = mon.readDeck(imgMoved);
+  ok(plain.probed === false && !plain.ok && plain.valid === 0,
+    `挪位后：常量带失手（probed=${plain.probed}, why=${plain.geoWhy}, valid=${plain.valid}）`);
+  ok(plain.geoRoi === false, "没给 roi → geoRoi=false（事件里能看出用的是常量带）");
+
+  const ROI = roiOf(DY);
+  const fixed = mon.readDeck(imgMoved, { roi: ROI });
+  ok(fixed.probed === true, `给上模型框 → 探测成功（why=${fixed.geoWhy}）`);
+  ok(fixed.valid === 14 && fixed.ok, `给上模型框 → 14 格全部读到（valid=${fixed.valid}）`);
+  ok(fixed.geoRoi === true, "geoRoi=true（事件里能看出这次用的是模型框）");
+  // 几何细节要看 deckGeometry 的返回值（readDeck 返回的 `rows` 是"每排找到几个"的统计）
+  const geo = mon.deckGeometry(imgMoved, { roi: ROI });
+  ok(geo.probed === true && geo.roi === true && geo.why === "probe",
+    `deckGeometry 也认（why=${geo.why}, roi=${geo.roi}）`);
+  const x0px = geo.rows?.[0] ? geo.rows[0].x0 * W0 : NaN;
+  ok(near(x0px, 716, 8), `首格中心仍归位到 716（实际 ${x0px.toFixed(1)}）`);
+  // band 是"四舍五入到整像素"之后再回到比例的，所以容差给到半个像素（1/1910 ≈ 5e-4）
+  ok(boxNear(geo.band, ROI, 0.002), "geoBand 就是这次用的那条带（排查靠它）", JSON.stringify(geo.band));
+  // 🔴 决定性的一条（2026-09-26 抓到过真 bug）：**采样用的 y 必须是探测到的 556，不能是旧常量 724**。
+  //    原来那句 `if (|y-常量y| > 0.4 格高) y = 常量y` 本意只是压掉横幅造成的 ≤6.5px 偏差，
+  //    但卡组真搬家时偏移必然远超 0.4 格 → 它把**正确的位置**硬拉回旧常量：band 显示换了新带、
+  //    读数却还是在老地方采样的 —— 整层形同虚设**且完全静默**。这条断言就是它的钉子。
+  const ypx = geo.rows?.[0] ? geo.rows[0].y * H0 : NaN;
+  ok(near(ypx, 556, 12), `采样 y 用的是探测到的位置（实际 ${ypx.toFixed(1)}，旧常量是 724）`,
+    "被常量吸回去的话这里会是 724 —— 搜索带换了、采样点没换，等于没生效");
+  const y1px = geo.rows?.[1] ? geo.rows[1].y * H0 : NaN;
+  ok(near(y1px, 626, 12), `下排采样 y 也跟着走（实际 ${y1px.toFixed(1)}，旧常量是 794）`);
+
+  // ③ 太窄的模型框必须被拒（缝探测装不下两排 → 必然 no_rows，还不如常量带）
+  const narrow = mon.readDeck(imgMoved, { roi: [0.30, 0.76, 0.35, 0.80] });
+  const nb = narrow.geoBand || [];
+  ok(narrow.geoRoi === false && near(nb[0], 0.30, 1e-6) && near(nb[1], 640 / H0, 1e-6),
+    `太窄的 roi 被拒 → 回落常量带（band=${JSON.stringify(narrow.geoBand)}）`);
+  ok(nb.length === 4 && plain.geoBand && plain.geoBand.length === 4,
+    "失败路径也带 band（否则事件里「到底用了哪条带」就成了谜）", JSON.stringify([nb, plain.geoBand]));
+
+  // ④ 走完整链路：没有它 → 读不到；模型答对一次 → 立刻恢复
+  const t = new layout.LayoutTracker({ need: 1, iou: 0.75 }).register(SPECS);
+  const before = mon.readDeck(imgMoved, { roi: t.boxOf("deck") });
+  ok(!before.ok && !before.probed && t.sourceOf("deck") === "registry",
+    "只有兜底框时：挪位帧读不到（= 今天线上遇到 UI 改版的样子）");
+  t.observe("deck", ROI);
+  const after = mon.readDeck(imgMoved, { roi: t.boxOf("deck") });
+  ok(after.ok && after.valid === 14 && t.sourceOf("deck") === "model",
+    "模型答对一次 → 同一帧立刻读到 14 格（这就是这一层存在的意义）");
+}
+
+console.log("== 端到端：经验条挪了家 ==");
+{
+  const GRASS = [69, 154, 92];
+  const drawBar = (img, x0, y0, w = 164, h = 18, ratio = 0.5) => {
+    const x1 = x0 + w, y1 = y0 + h;
+    rect(img, x0, y0, x1, y1, [16, 16, 16]);
+    const ix0 = x0 + 3, ix1 = x1 - 3, iy0 = y0 + 3, iy1 = y1 - 3;
+    rect(img, ix0, iy0, ix1, iy1, [16, 16, 16]);                       // 空槽
+    rect(img, ix0, iy0, ix0 + (ix1 - ix0) * ratio, iy1, [224, 208, 96]); // 黄填充
+    const mid = (ix0 + ix1) / 2;                                       // 等级文字（只占条高一部分）
+    rect(img, mid - 15, iy0 + (iy1 - iy0) * 0.2, mid + 15, iy0 + (iy1 - iy0) * 0.8, [224, 224, 224]);
+    return [x0, y0, x1, y1];
+  };
+
+  // ① 原位置（左上）：不传 roi 也要读得准（不回归）
+  const imgHome = makeImg(W0, H0, GRASS);
+  drawBar(imgHome, 114, 130, 164, 18, 0.5);
+  const h1 = mon.readXp(imgHome);
+  ok(h1.ok && near(h1.ratio, 0.5, 0.06), `原位置经验条：ratio=${h1.ok ? h1.ratio.toFixed(3) : h1.why}`);
+  const h2 = mon.readXp(imgHome, { roi: [0.0, 0.09, 0.26, 0.26] });
+  ok(h2.ok && near(h2.ratio, h1.ratio, 1e-9) && deq(h2.box, h1.box),
+    "把兜底框当 roi 传进去 → 读数与框**逐字一致**（退化等价的行为版证明）",
+    JSON.stringify([h2.box, h1.box]));
+
+  // ② 挪到右边去（不只是换条带：还越过了「中心必须在左 1/4」这条常量框的兜底判据）
+  const imgMoved = makeImg(W0, H0, GRASS);
+  drawBar(imgMoved, 1050, 505, 164, 18, 0.5);
+  const p1 = mon.readXp(imgMoved);
+  ok(!p1.ok && p1.why === "no_bar" && p1.roi === false,
+    `挪位后：常量框失手（why=${p1.why}）`);
+  const XP_ROI = [1040 / W0, 495 / H0, 1224 / W0, 533 / H0];
+  const p2 = mon.readXp(imgMoved, { roi: XP_ROI });
+  ok(p2.ok && near(p2.ratio, 0.5, 0.08),
+    `给上模型框 → 读到经验条且比例正确（ratio=${p2.ok ? p2.ratio.toFixed(3) : p2.why}）`);
+  ok(p2.roi === true && deq(p2.box, [1040, 495, 1224, 533]), "roi 生效时事件里能看到（box/roi 字段）",
+    JSON.stringify([p2.box, p2.roi]));
+  // 太小的 roi 不采信（经验条本身就要 5.5%~14% 宽，框比它还窄就没戏）
+  const p3 = mon.readXp(imgHome, { roi: [0.0, 0.09, 0.02, 0.10] });
+  ok(p3.roi === false && p3.ok === h1.ok, "太小的 roi 被拒 → 回落常量框（读数不变）");
+
+  // ③ 走完整链路
+  const t = new layout.LayoutTracker({ need: 1 }).register(SPECS);
+  ok(!mon.readXp(imgMoved, { roi: t.boxOf("hudXp") }).ok, "只有兜底框时：挪位帧读不到");
+  t.observe("hudXp", XP_ROI);
+  const after = mon.readXp(imgMoved, { roi: t.boxOf("hudXp") });
+  ok(after.ok && near(after.ratio, 0.5, 0.08), "模型答对一次 → 立刻读到经验条");
+}
+
+console.log("== 真机夹具：带 roi 与不带 roi 必须一致（夹具不在就跳过） ==");
+{
+  const real = `${S}/ego-game-daemon/fixtures/deck/deck-12slot-2026-09-22.png`;
+  if (existsSync(real)) {
+    const pixels = await import(`${S}/ego-browser-core/scripts/pixels.mjs`);
+    const img = pixels.decodePng(readFileSync(real));
+    const a = mon.readDeck(img);
+    const b = mon.readDeck(img, { roi: REGIONS.deck.fallback, minValid: 7 });
+    ok(a.probed === b.probed && a.valid === b.valid,
+      `真帧上「兜底框当 roi」与「不传 roi」结果一致（probed=${a.probed}, valid=${a.valid}）`,
+      JSON.stringify([a.geoWhy, b.geoWhy, a.geoBand, b.geoBand]));
+    ok(a.valid >= 9, `真帧仍然读到 ≥9 格（valid=${a.valid}）`);
+  } else console.log("  - 跳过：真机卡组夹具不存在");
+}
+
+console.log("== 接线：daemon 里这几根线一根都不能断（断了就是「功能静默失效」） ==");
+{
+  const src = readFileSync(`${S}/ego-game-daemon/scripts/daemon.mjs`, "utf8");
+  const has = (re, label, extra = "") => ok(re.test(src), label, extra);
+  has(/ego-ui-locate\/scripts\/layout\.mjs/, "导入 layout 模块");
+  has(/new uiLayoutMod\.LayoutTracker\(/, "装配 LayoutTracker");
+  has(/ui-layout\.json/, "落盘路径（重启后不用重新问）");
+  has(/regionSpecsFromDef\(/, "区域规格来自注册表（不写死在 daemon 里）");
+  has(/await layout\.load\(\)/, "启动时读回落盘的框");
+  has(/layout\.setViewport\(\[img\.width, img\.height\]\)/, "每帧同步视口（变了要作废）");
+  has(/layout\.state\.attempts = 0/, "**每次拉起重置配额**（否则问满 N 次之后这一层永久静默失效）");
+  has(/event: "ui_layout"/, "发 ui_layout 事件（这是唯一能看出「模型到底答了什么」的地方）");
+  has(/layout\.reportOutcome\(name, isOk\(a\)\)/, "闭环：把消费者的成败回报给 tracker");
+  has(/mon\.readXp\(img, \{ roi \}\)/, "readXp 走区域框");
+  has(/mon\.readDeck\(img, \{ learned: hudColors, roi \}\)/, "readDeck 走区域框");
+  has(/regionSrc/, "事件里带 regionSrc（一眼看出用的是模型框还是兜底框）");
+  has(/uiRegions: layout\.snapshot\(\)/, "汇总里带区域快照（排查用）");
+  // `readRegion` 的兜底必须**当帧**生效：模型框读不到时立刻用兜底框重读一次
+  has(/const fb = layout\.fallbackOf\(name\)/, "模型框当帧失败 → 立刻用兜底框重读一次");
+}
+
+console.log(`\n${fail === 0 ? "全部通过" : "有失败"}：${pass} 通过 / ${fail} 失败`);
+process.exit(fail === 0 ? 0 : 1);
