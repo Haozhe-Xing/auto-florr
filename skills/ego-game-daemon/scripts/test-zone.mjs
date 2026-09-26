@@ -31,8 +31,12 @@
 //   · 1790254662047-d97                   = 局内「花园」/ 泥地底（**旧判据在这里会塌**）
 //   · 1790303408202-d176                  = 局内「花园」/ 灰遮罩底（死亡页）
 //   · 1789301221265-d0                    = 1920×852 另一分辨率、没有区域名 → 必须 null
+//   · 1790148323753-d66                   = **葡语界面** `Jardim`（识别器 4/4、conf 全 1.00）
 // ⚠️ 新增局内夹具时注意：不要靠"文件名看着像局内"来判断 —— 下面那条
 //    「夹具集合里两种布局都存在」的断言才是真正的守门员。
+// 🔴 d66 那张的来历值得记住：它是**独立验证在线上真失败样本里挑出来的**，不是我自己挑的。
+//    它一上来就把我给"拉丁名"写的那把尺子证伪了（`cleanOcrText` 上限 5 字 → `Jardim` 被整条吃掉），
+//    还给出了另外两条误读样本（`ala do Crist` / `一Jardim`）。**自己挑的夹具挑不出自己的盲点。**
 
 import { readFileSync } from "node:fs";
 const ROOT = process.env.HOME + "/.workbuddy/skills";
@@ -50,6 +54,7 @@ const G1 = load("1790250576015-d26");    // 局内 花园 / 草地
 const G2 = load("1790254662047-d97");    // 局内 花园 / 泥地
 const G3 = load("1790303408202-d176");   // 局内 花园 / 灰遮罩
 const NO = load("1789301221265-d0");     // 无区域名（1920×852）
+const LD = load("1790148323753-d66");    // 葡语界面 Jardim（独立验证从线上真失败样本里挑的）
 
 let pass = 0, fail = 0, failed = [];
 const ok = (cond, m) => { if (cond) { pass++; } else { fail++; failed.push(m); console.log("  ✗ " + m); } };
@@ -175,6 +180,13 @@ ok((zsrc.match(/panelSides/g) || []).length >= 2, "面板边长是**一组候选
 ok(!/NAME_BOX\s*=/.test(zsrc), "不再导出单个写死的 NAME_BOX（旧写法只对标题页有效）");
 ok(!/MINIMAP_BOX\s*=/.test(zsrc), "不再导出单个写死的 MINIMAP_BOX（同上）");
 ok(!/inkThreshold/.test(zsrc), "不再有框内自适应阈值（名字的底随地图变，绝对判据才稳）");
+// 🔴 2026-09-26 独立验证在线上真帧上抓出来的真 bug 的守卫：区域名**不许**用卡名那套洗法。
+//    `cleanOcrText` 的上限是 5 个字符 → 葡语/英语界面的名字（Jardim / Garden / Crystal Room）
+//    会被整条丢掉 → 投票池空 → `why:"no_read"` → **静默退回模型（答 null）** →
+//    整层在非中文界面下失效。而界面语言会自己漂（见本 skill 的 MEMORY）→ 不是小众语言问题。
+//    先在源码里去注释再查，免得上面这段说明自己把断言带红。
+ok(!/\bcleanOcrText\b/.test(zsrc.replace(/\/\*[\s\S]*?\*\//g, " ").replace(/^[ \t]*\/\/.*$/gm, " ")),
+  "★ zone.mjs 一个字都不许用 cleanOcrText（它的 5 字上限会整条吃掉 Jardim/Garden）");
 // ★ 2026-09-26 加：送检框必须就是 zoneProbe 的原框，中间**不许有任何换算/外扩**。
 //   实测这一条是"好帧被读坏"的唯一原因：`readBoxesText` 内部已经按 6% 外扩到 76×17（刚好），
 //   外面再自己加一点就过头 —— 「花园」变光秃秃一个「花」、灰遮罩那张直接空白、+6 时「训练场」变「训练坳」。
@@ -205,10 +217,53 @@ ok(V([{ text: "花园3", conf: 1, scale: 3 }, { text: "花园", conf: 1, scale: 
   "带数字的读数被洗掉、不进票池");
 const win21 = V([
   { text: "花园", conf: 1, scale: 3 }, { text: "花园", conf: 1, scale: 4 },
-  { text: "花|", conf: 0.5, scale: 5 },
+  { text: "化区", conf: 0.5, scale: 5 },
 ]);
 ok(win21.name === "花园" && win21.agree === 2, "2:1 领先 → 采信多数那个（少数派进 votes 供审计）");
-ok(JSON.stringify(win21.votes) === JSON.stringify([["花园", 2], ["花|", 1]]), "votes 按票数降序，审计能直接看");
+ok(JSON.stringify(win21.votes) === JSON.stringify([["花园", 2], ["化区", 1]]), "votes 按票数降序，审计能直接看");
+ok(V([{ text: "花园", conf: 1, scale: 3 }, { text: "花园", conf: 1, scale: 4 },
+       { text: "花|", conf: 1, scale: 5 }]).agree === 2,
+  "「花|」这类混符号的读数**根本不进票池**（不是「少数派」，是不算数）");
+
+// ★ 洗区域名**不能**复用卡名那套 `cleanOcrText`（上限 5 个字符）。
+//   这条是 2026-09-26 独立验证在**线上真帧**上抓出来的真 bug：
+//   界面语言是葡语/英语时区域名 ≥6 字符（Jardim / Garden / Crystal Room），
+//   用 cleanOcrText 会被整条丢掉 → 投票池是空的 → why:"no_read" → 退回模型（而模型答 null）。
+//   实测那 20 张葡语帧**全部** fail，而识别器其实读得完全正确（Jardim 4/4、conf 全 1.00）。
+ok(Z.cleanZoneName("Jardim") === "Jardim" && Z.cleanZoneName("Jardin") === "Jardin",
+  "★ 6 字符的拉丁名不许被丢掉（Jardim / Jardin）");
+ok(Z.cleanZoneName("Garden") === "Garden" && Z.cleanZoneName("Crystal Room") === "Crystal Room",
+  "Garden / 带空格的 Crystal Room 都要留");
+ok(Z.cleanZoneName("Training Grounds") === "Training Grounds", "16 字符（最长的那一档）也要留");
+ok(Z.cleanZoneName("Training Grounds Extra") === null, "超过拉丁上限 → 丢掉（多半是把整句抄下来了）");
+// ★ 长度上限**分两把尺子**：汉字一行只排得下 5~6 个（名字行才 68px 宽），拉丁能排十几个。
+//   只用一个数会两头都错 —— 中文侧放进"整句提示"，拉丁侧挡掉将来更长的官方名。
+ok(Z.ZONE_NAME_MAX_CJK === 6 && Z.ZONE_NAME_MAX_LATIN === 18, "汉字 6 / 其余 18，两条上限分开");
+ok(Z.cleanZoneName("这是很长的一句话") === null,
+  "★ 一整句中文（8 个汉字）→ 丢掉：68px 里排不下 8 个汉字，那一定是读错了");
+ok(Z.cleanZoneName("蚂蚁地狱") === "蚂蚁地狱" && Z.cleanZoneName("下水道") === "下水道"
+  && Z.cleanZoneName("训练场") === "训练场", "中文 2~4 字的正常区域名全留（实测最长 4 字）");
+// ★ 误读护栏（2026-09-26 独立验证给的 3 条误读样本，其中 2 条能被下面这些规则挡住）
+ok(Z.cleanZoneName("ala do Crist") === null,
+  "★ 首字母小写 → 丢掉（`ala do Crist` ← `Sala do Cristal` 掉了 S）");
+ok(Z.cleanZoneName("jardim") === null, "全小写 → 丢掉（实测识别器给的一直是 `Jardim`，4 个倍率大小写一致）");
+ok(Z.cleanZoneName("一Jardim") === null, "★ 中英混排 → 丢掉（一个区域名不会混两种书写系统）");
+ok(Z.cleanZoneName("花园 Garden") === null, "同上，反着混也不许（改成过这一条之后）");
+ok(Z.cleanZoneName("Crystal Room") === "Crystal Room", "标题式的多词拉丁名照旧（首字母大写）");
+// ⚠️ 已知残留：这一条**故意钉住现状**，不是"通过"。它是 3 条误读里唯一挡不住的
+//    （`Jardim` 的 1 字之差、2 票一致），要修得靠"跟上一稳定名比相似度"那类有状态的判据 ——
+//    而那种判据自己有失败模式（相邻的合法新区域会被拒 → 退模型 → 匿名兜底）。
+//    将来真去修的时候，这条断言必须被**有意识地**改掉，别让它悄悄变绿。
+ok(Z.cleanZoneName("Jaedimnh") === "Jaedimnh",
+  "⚠️ 残留：`Jaedimnh`（Jardim 的误读，2 票）仍会被采信（3/107 ≈ 2.9% 这一类）");
+ok(Z.cleanZoneName("  Crystal   Room ") === "Crystal Room", "连续空白压成一个、首尾修掉（名字中间的不能删）");
+ok(Z.cleanZoneName("训练场") === "训练场" && Z.cleanZoneName("花园") === "花园", "中文照旧");
+ok(Z.cleanZoneName("花|") === null, "混进符号的丢掉（`cleanOcrText` 只挡括号和数字，`|` 会漏过去）");
+ok(Z.cleanZoneName("花园3") === null && Z.cleanZoneName("(花园)") === null, "带数字/括号 → 丢掉（蹭到旁边 UI）");
+ok(Z.cleanZoneName("") === null && Z.cleanZoneName(null) === null, "空/null → null（不炸）");
+// 端到端：4 个倍率都读对拉丁名时必须采信（修这个 bug 之前这里是 why:"no_read"）
+const latin = V([3, 4, 5, 6].map((s) => ({ text: "Jardim", conf: 1, scale: s })));
+ok(latin.name === "Jardim" && latin.agree === 4, "★ 拉丁名 4/4 票 → 采信（不是 no_read）");
 // 送检框（几何层，**不依赖识别器**）：不能自己外扩 —— 这条在任何机器上都跑
 {
   const rn = Z.readZoneName(G1);
@@ -226,6 +281,9 @@ if (!O.ocrAvailable()) {
     [G1, "1790250576015-d26", "花园", 298],
     [G2, "1790254662047-d97", "花园", 298],      // 泥地底（旧判据在这里会塌）
     [G3, "1790303408202-d176", "花园", 298],     // 死亡页灰遮罩
+    // ★ 拉丁界面（独立验证挑的）：它证明"识别器优先"不只对中文成立 ——
+    //   而修 `cleanZoneName` 之前这张是 100% fail 的（`Jardim` 6 字符被 5 字上限吃掉）。
+    [LD, "1790148323753-d66", "Jardim", 99],
   ];
   for (const [img, f, truth, side] of FRAMES) {
     const p = Z.zoneProbe(img);

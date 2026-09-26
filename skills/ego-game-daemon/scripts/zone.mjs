@@ -67,7 +67,7 @@ const pixels = await import(`${SKILLS_ROOT}/ego-browser-core/scripts/pixels.mjs`
 // 区域名改由**专用识别器**读（2026-09-26）。静态导入：同目录、只依赖 node 内置、无循环。
 // ⚠️ 别把 `SCALES` 抄一份常数进来 —— 它就是 `ocr.mjs` 那一组（3/4/5/6），
 //    两边分开维护迟早会漂（卡组认名的倍率组合是踩出来的，见 ocr.mjs 文件头 ①）。
-import { cleanOcrText, ocrAvailable, readBoxesText, SCALES as OCR_SCALES } from "./ocr.mjs";
+import { looksLikePrompt, ocrAvailable, readBoxesText, SCALES as OCR_SCALES } from "./ocr.mjs";
 
 /**
  * 小地图 / 区域名的几何（**归一化**，真帧实测见文件头）。
@@ -220,13 +220,91 @@ export const b64ToSig = (s) => new Uint8Array(Buffer.from(String(s), "base64"));
 export const ZONE_NAME_MIN_VOTES = 2;
 
 /**
+ * 区域名最多几个"字" —— **汉字和其他文字两条上限分开**。
+ *
+ * 来历：名字行只有 68px 宽（`readBoxesText` 外扩 6% 后 76px），13~14px 字号下一行**顶多排
+ * 5~6 个汉字**；拉丁字母窄得多，同样宽度能放到十几个。所以不能用一个数糊两者：
+ *   · 全汉字（含假名）：`ZONE_NAME_MAX_CJK = 6`（实测 florr 的中文区域名最长 3 个字：
+ *     花园 / 训练场 / 下水道 / 蚂蚁地狱）
+ *   · 其余（拉丁 / 混排 / 带空格）：`ZONE_NAME_MAX_LATIN = 18`
+ *     （`Crystal Room` 12、`Training Grounds` 16）
+ * 🔴 只用一个 16 的后果是**两头都错**：中文侧放进"识别器把一整句提示抄下来"的读数
+ *    （8 个汉字 ≤16 照样过，而汉字根本不可能在 68px 里排下 8 个 → 一定是读错了）；
+ *    拉丁侧又会把将来更长的官方区域名挡在外面。这一条是 2026-09-26 独立审查提出来的。
+ */
+export const ZONE_NAME_MAX_CJK = 6;
+export const ZONE_NAME_MAX_LATIN = 18;
+
+/** 区域名允许的字符：**任何语言的字母** + 空格 / 撇号 / 连字符 / 间隔号。 */
+const ZONE_NAME_RE = /^\p{L}[\p{L} '’·-]*$/u;
+
+/** 宽字符：汉字 / 假名 / 谚文。它们**没有大小写**，一行也排不下几个。 */
+const WIDE_CHAR_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
+/** 整条都是宽字符。 */
+const ALL_WIDE_RE = /^[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]+$/u;
+
+/**
+ * 洗一条区域名读数。**不能直接用 `ocr.cleanOcrText`** —— 它是给卡名写的，
+ * 卡名上限 5 个汉字，而区域名有**拉丁语系**的名字（这条是线上真帧抓出来的，见下）。
+ *
+ * 🔴 为什么不复用 `cleanOcrText`（2026-09-26 独立验证抓出来的真 bug）：
+ *   `cleanOcrText` 的 `MAX_NAME_LEN = 5` 会把 ≥6 个字符的名字**整条丢掉** →
+ *   `Jardim`(6) / `Jardin`(6) / `Garden`(6) / `Crystal Room`(12) / `Training Grounds`(16)
+ *   全部被判成"读不出来" → 投票池是空的 → `why:"no_read"` → 退回模型（而模型答 null）。
+ *   实测：20 张葡语界面的真帧**全部** fail，而同一批帧的识别器其实**读得完全正确**
+ *   （`Jardim` 4/4 倍率、conf 全 1.00）—— 也就是说这个 bug 让"已经修好的那条路"
+ *   在葡语/英语界面下**静默退回**到 86% 答 null 的旧行为。
+ *   ⚠️ 界面语言会自己漂（`florrio_lang`，见本 skill 的 MEMORY）—— 所以这不是"小众语言"问题，
+ *      是"某次重启后突然整层失效"的那种问题。
+ *
+ * 与 `cleanOcrText` 的其余差异（每一条都有实测样本，见各处行内注释）：
+ *   · **保留空格**（区域名可以是两个词），只把连续空白压成一个；
+ *   · **限字符集**：只留字母/空格/撇号/连字符/间隔号 —— 把「花|」这种"识别器把相邻 UI 的
+ *     边缘蹭进来"的读数丢在投票之外（`cleanOcrText` 只挡括号和数字，`|` 会漏过去）；
+ *   · **长度两把尺子**：全宽字符 6 / 其余 18（一行 68px 排不下更多）；
+ *   · **不许混书写系统**（一个区域名只有一种文字）；
+ *   · **首字母必须大写**（名字行是标题式印的）。
+ * ⚠️ 三条"误读护栏"来自独立验证给的 3 条误读样本，能挡住其中 2 条；剩下的 1 条
+ *    （`Jaedimnh`，`Jardim` 的 1 字之差且 2 票一致）**故意留着**，见 test-zone 里那条
+ *    "钉住现状"的断言与它的理由。
+ */
+export function cleanZoneName(t) {
+  if (!t) return null;
+  const s = String(t).replace(/\s+/g, " ").trim();
+  if (!s) return null;
+  if (looksLikePrompt(s)) return null;              // 带括号/数字 → 蹭到旁边 UI 了
+  if (!ZONE_NAME_RE.test(s)) return null;           // 只留"字"，别把符号带进票池
+
+  if (ALL_WIDE_RE.test(s)) {
+    // 宽字符一行只排得下 5~6 个（名字行才 68px）→ 超了就是把整句抄下来了
+    return s.length <= ZONE_NAME_MAX_CJK ? s : null;
+  }
+  // 🔴 一个区域名**不会混着两种书写系统**（线上见到的只有「训练场」/`Jardim` 这种单一种）。
+  //    混排一律当误读 —— 独立验证给的样本 `一Jardim` 就是识别器把左下角那一横读成了「一」。
+  if (WIDE_CHAR_RE.test(s)) return null;
+  // 🔴 名字行的字是**标题式**印的（`Jardim` / `Crystal Room` 首字母都大写），
+  //    而实测的误读样本里 `ala do Crist`（← `Sala do Cristal` 掉了 S）、`jardim` 全是小写开头。
+  //    ⚠️ 代价想清楚了：万一某语言的官方区域名真是小写开头，这条路会整层退回模型
+  //       —— 那是**旧行为**（拿 null 走匿名兜底），不记错账，可以接受。
+  //       依据：100/107 张真帧的正确读数**全部**首字母大写，误读样本 3 条里有 2 条栽在这条上。
+  if (!/^\p{Lu}/u.test(s)) return null;
+  return s.length <= ZONE_NAME_MAX_LATIN ? s : null;
+}
+
+/**
  * ★ 多尺度投票：区域名是哪几个字。
  *
- * 与 `ocr.voteSlots`（卡名）刻意分开的两个差异：
- *   ① **用 `cleanOcrText` 洗**：区域名不含数字，而 `./区域名` 这类读数里的符号/数字
- *      基本都是识别器把旁边的 UI 蹭进来了 —— 洗掉比留着强（卡名那边不能洗，卡名本身可能带数字）。
- *   ② **不给单票开后门**（理由见上）。所以判定是"票数 ≥ minVotes **且** 严格领先"。
+ * 与 `ocr.voteSlots`（卡名）刻意分开的三个差异：
+ *   ① **用 `cleanZoneName` 洗**（不是 `cleanOcrText`）：理由见上，长度上限与字符集都不同，
+ *      而且区域名不含数字，`./区域名` 这类读数里的符号基本都是蹭进来的。
+ *   ② **保留空格**：`Crystal Room` 是一个名字，不是两个。
+ *   ③ **不给单票开后门**（理由见上）。所以判定是"票数 ≥ minVotes **且** 严格领先"。
  *      平票 = 自相矛盾 → 返回 null 交给模型，绝不"按字典序挑一个"。
+ *
+ * ⚠️ 已知未处理的边界：**大小写变体算两个不同的名字**（`Jardin` 与 `jardin` 会各记一票、
+ *    平票 → weak_vote → 退模型）。实测识别器在 4 个倍率上给的大小写是**一致的**
+ *    （`Jardim` 4/4），所以暂时没做大小写折叠 —— 如果哪天真出现平票，先看 `reads` 再决定，
+ *    别凭感觉加 `toLowerCase`（折叠之后"返回哪种写法"又是个没有依据的选择）。
  *
  * @param {{text:string|null, conf?:number, scale?:number}[]} reads 每个倍率一条读数
  * @returns {{name:string|null, votes:[string,number][], agree:number, conf:number, scales:number[], why:string|null}}
@@ -234,7 +312,7 @@ export const ZONE_NAME_MIN_VOTES = 2;
 export function voteZoneName(reads, { minVotes = ZONE_NAME_MIN_VOTES } = {}) {
   const tally = new Map();
   for (const r of reads || []) {
-    const t = cleanOcrText(r && r.text);
+    const t = cleanZoneName(r && r.text);
     if (!t) continue;
     if (!tally.has(t)) tally.set(t, { name: t, votes: 0, conf: 0, scales: [] });
     const v = tally.get(t);
