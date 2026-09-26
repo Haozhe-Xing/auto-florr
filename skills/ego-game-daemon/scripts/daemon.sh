@@ -64,10 +64,22 @@ HUD="on"
 HUD_MS=""
 # 区域分类（模型先把 UI 分块）。⚠️ 这里是**单轮** daemon.sh 的默认，无人值守挂机由
 # autopilot.sh 拼参数，那边顶部那组赋值才是真正生效的默认值（见 autopilot.sh 的说明）。
+#
+# 🔴 2026-09-26 调性变更（玩家定调）：**这一层要"少问、问大"**。
+#   区域分类是全流程唯一**允许慢**的一次调用（它只决定"去哪儿找"，不影响出手时机），
+#   所以用弱模型问 8 次，不如用强模型问 2 次。实测（tools/probe-region-layout.mjs，
+#   4 张已验证局内帧）：
+#     qwen2.5vl:3b   → deck 0/4，框的方差极大（右侧细条 / 顶部整行 / 右半屏），7~10s
+#     qwen3.5-122b   → deck 4/4 覆盖真值 0.98，hudXp 4/4，14~18s
+#   所以 REGION_PROVIDER 默认指向 providers.json 里的 `local-region`（122B），
+#   REGION_RETRY / REGION_MAX 留空 = 用 daemon.mjs 的默认（**10 分钟一次、每次最多 2 问**）。
+#   想退回"每步决策那个模型"：`--region-provider local-tailscale`（或 `none`，= 走主 provider）。
 REGION_CLASSIFY="on"
 REGION_VOTES=""
 REGION_RETRY=""
 REGION_MAX=""
+REGION_PROVIDER="local-region"
+REGION_TIMEOUT=""
 FORCE=false
 GUIDES=""
 
@@ -102,6 +114,8 @@ while [ $# -gt 0 ]; do
     --region-votes) REGION_VOTES="$2"; shift 2 ;;
     --region-retry) REGION_RETRY="$2"; shift 2 ;;
     --region-max) REGION_MAX="$2"; shift 2 ;;
+    --region-provider) REGION_PROVIDER="$2"; shift 2 ;;
+    --region-timeout) REGION_TIMEOUT="$2"; shift 2 ;;
     --guides) GUIDES=on; shift ;;
     -h|--help)
       echo "usage: daemon.sh <game> [--minutes M] [--steps N] [--model M] [--provider P] [--api URL]"
@@ -113,6 +127,7 @@ while [ $# -gt 0 ]; do
       echo "                  [--loadout on|off] [--loadout-every MS] [--petal-stats on|off] [--reflect on|off] [--force]"
       echo "                  [--afk on|off] [--hud on|off] [--hud-ms MS]"
       echo "                  [--region-classify on|off] [--region-votes N] [--region-retry MS] [--region-max N]"
+      echo "                  [--region-provider NAME] [--region-timeout MS]"
       echo ""
       echo "  --region-classify on  区域分类：让模型先把画面切几个**大块**（卡组栏、左上 HUD），"
       echo "                 像素识别只在块内做。默认 on —— 写死的搜索带一旦碰上 UI 改版就会"
@@ -120,7 +135,13 @@ while [ $# -gt 0 ]; do
       echo "                 采信顺序是 模型稳票 → 注册表 fallback（就是原来那段常量）→ 旧默认，"
       echo "                 所以模型一次都没答对时行为与关闭这一层完全相同。"
       echo "                 --region-votes N 要连续几帧 IoU 一致才采信（默认 2）。"
-      echo "                 --region-retry MS 重试间隔（默认 90000）、--region-max N 每次运行最多问几次（默认 8）。"
+      echo "                 --region-retry MS 重试间隔（默认 600000）、--region-max N 每次运行最多问几次（默认 2）。"
+      echo "                 为什么这么低频：这是全流程**唯一允许慢**的一次调用（只决定"去哪儿找"），"
+      echo "                 用弱模型问 8 次不如用强模型问 2 次。实测 3b 给 deck 的框 0/4 命中且方差极大，"
+      echo "                 122B 4/4 覆盖真值（14~18s）。"
+      echo "                 --region-provider NAME 单独给这一层指定 providers.json 里的条目（默认 local-region"
+      echo "                 = qwen3.5-122b）。传 none 则走主 provider（每步决策那个模型）。"
+      echo "                 --region-timeout MS 单次超时（默认 0 = 用默认值；大模型慢就想放大这里）。"
       echo ""
       echo "  --afk on       自动解除游戏的挂机检测（AFK Check：把圆球沿灰色通道拖到圆环）。"
       echo "                 默认 on —— 不解除就会被踢下线，挂着也是白挂。"
@@ -252,11 +273,19 @@ console.log(JSON.stringify(await runDaemon({
   // ---- 区域分类（模型先把 UI 分块，像素只在块内做细活）----
   // ⚠️ 见上面那条说明：**新增 cfg 项必须在这里透传**，否则永远是 undefined。
   //    "off" 关掉整层（退回写死的常量带）；其余任何值都当开启。0 表示"用 daemon.mjs 的默认"
-  //    （daemon.mjs 里那三处是 `> 0 ? … : 默认`，别改成 `??`，否则 0 会被当成"每帧都问"）。
+  //    （daemon.mjs 里那三处是「> 0 ? … : 默认」，别改成「??」，否则 0 会被当成"每帧都问"）。
+  //    🔴 本文件是**未加引号的 heredoc**（cat > XXX <<EOF）：正文里的**反引号会被 shell
+  //       当命令替换执行**（曾经的「> 0 ? … : 默认」就是这样被吃掉的，还会往 stderr 吐
+  //       "?: command not found"）。所以这里的注释**一律不许出现反引号**，用「」代替。
   regionClassify: $(q "${REGION_CLASSIFY:-on}"),
   regionVotes: ${REGION_VOTES:-0},
   regionRetryMs: ${REGION_RETRY:-0},
   regionMaxAttempts: ${REGION_MAX:-0},
+  // 区域分类单独用的模型条目名。空串 = 与主 provider 相同（走 router）。
+  // ⚠️ "不指定"只能靠哨兵值表达：受限 shell 的 :- 会把空串也换成默认值，所以"退回主
+  //    provider"要显式传 none / off / -（daemon.mjs 三个都认）。
+  regionProvider: $(q "${REGION_PROVIDER:-local-region}"),
+  regionTimeout: ${REGION_TIMEOUT:-0},
   stopFile: $(q "$RUNS/STOP"),
   logFile: $(q "$LOG"),
 }), null, 2));

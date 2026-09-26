@@ -239,6 +239,34 @@ export async function runDaemon(cfg) {
   layout.state.attempts = 0;
   let layoutAskedAt = 0;                 // 上一次真的问了模型是什么时候（节流用）
 
+  // 区域分类可以**单独用一个更强的模型**（2026-09-26 用户定调：「降低使用频率，提高模型大小」）。
+  //
+  // 为什么这一次调用值得换模型：它是全流程里**唯一**允许慢的调用 ——
+  //   一轮 60 分钟只问 `regionMaxAttempts` 次（默认 2 次，间隔 `regionRetryMs`），
+  //   而主决策链每一步都要等模型（那才是 122B 被移出池子的原因：106s/次 + 全局 429 放大器）。
+  //   实测 3b 定位区域 **0~1/4 正确、方差极大**（`tools/probe-region-layout.mjs` 量出来的），
+  //   靠投票永远攒不够票 —— 与其用弱模型问 8 次，不如用强模型问 2 次。
+  //
+  // ⚠️ 走单独的 provider 就是**隔离**：这条慢路绝不会占用主决策链的并发额度。
+  //    名字解析不到就**回落主 provider**（并且要说出来，不许静默降级成"用错模型还看不出来"）。
+  //    `none` / `off` / `-` = 显式要求"不指定"（走主 provider）。为什么需要这个：
+  //    daemon.sh 那一侧用 `${REGION_PROVIDER:-local-region}` 生成 cfg，受限 shell 的 `:-`
+  //    **会把空串也换成默认值** —— 所以"我要退回主 provider"只能靠一个非空哨兵值表达。
+  const regionProviderRaw = String(cfg.regionProvider || "").trim();
+  const regionProviderName = /^(none|off|-)$/i.test(regionProviderRaw) ? "" : regionProviderRaw;
+  let regionProvider = cfg.provider;
+  let regionProviderNote = "same-as-decide";
+  if (regionProviderName) {
+    try {
+      const p = await vlm.resolveProvider(regionProviderName);
+      regionProvider = { ...p, key: cfg.provider.key };   // key 只走内存，不从 providers.json 读
+      regionProviderNote = p.model;
+    } catch (e) {
+      regionProviderNote = `resolve_failed:${regionProviderName}`;
+      await emit({ event: "ui_layout_provider", ok: false, want: regionProviderName, error: String(e.message || e) });
+    }
+  }
+
   // 「连接中」可能持续很久（用户确认过），耐心值从 registry 的 timing 取，不够就兜底
   const loadingWaitMs = cfg.loadingWaitMs || def.timing?.connectMs || 25000;
   const afterStartMs = cfg.afterStartMs || def.timing?.afterStartMs || 20000;
@@ -1222,8 +1250,15 @@ export async function runDaemon(cfg) {
       // ⚠️ 用 `> 0 ? … : 默认` 而不是 `?? 默认`：daemon.sh 会把没设的项**透传成 0**
       //    （字符串插值只能给具体值），而 `0 ?? 90000` 是 0 → 变成"每帧都问一次模型"。
       //    本文件其它数值型开关也都是这个写法，别改成 ??。
-      const regionRetryMs = Number(cfg.regionRetryMs) > 0 ? Number(cfg.regionRetryMs) : 90000;
-      const regionMaxAttempts = Number(cfg.regionMaxAttempts) > 0 ? Number(cfg.regionMaxAttempts) : 8;
+      // 🔴 默认值按"低频 + 大模型"定（2026-09-26 用户定调）：**2 次 / 10 分钟**。
+      //    实测 3b 的答案方差极大，问 8 次和问 2 次的期望收益一样（都是攒不够票），
+      //    但 8 次里有一半是把调用烧在"注定攒不够票"的尝试上；换大模型后单次更贵，
+      //    更不该用次数去换质量。想调回去就传 --region-max / --region-retry。
+      const regionRetryMs = Number(cfg.regionRetryMs) > 0 ? Number(cfg.regionRetryMs) : 600000;
+      const regionMaxAttempts = Number(cfg.regionMaxAttempts) > 0 ? Number(cfg.regionMaxAttempts) : 2;
+      // 大模型单次可能 100s+，超时必须能单独放大（不然会被 45s 默认值掐死 →
+      // 表现为"每次都失败"，看着像模型不可用）
+      const regionTimeoutMs = Number(cfg.regionTimeout) > 0 ? Number(cfg.regionTimeout) : 0;
       const ensureUiLayout = async () => {
         if (cfg.regionClassify === "off" || !layout.names.length) return;
         layout.setViewport([img.width, img.height]);
@@ -1234,8 +1269,11 @@ export async function runDaemon(cfg) {
         layoutAskedAt = now;
         layout.noteAttempt();
         try {
-          const r = await uiLayoutMod.proposeLayout(vlm, cfg.provider, b64, layout.specList, img, {
+          const r = await uiLayoutMod.proposeLayout(vlm, regionProvider, b64, layout.specList, img, {
             context: def.ui?.regionsContext || "",
+            // 换了大模型就**绕开决策链的路由**（router）直连：那个 router 是给每步决策调的，
+            // 它不认识这个大模型，让它参与只会引入新的失败面。
+            callOpts: { router: !regionProviderName, ...(regionTimeoutMs > 0 ? { timeoutMs: regionTimeoutMs } : {}) },
           });
           // 🔴 把**这一帧实际观察到的框**也记下来（2026-09-26 线上教训）：只记 `got` 的名字时，
           //    "deck 连着答对两次却一直 `votes:0`"完全没法解释 —— 是两帧的框对不上（IoU 不够），
@@ -1251,6 +1289,9 @@ export async function runDaemon(cfg) {
             //    事件里会是 `got: []`, `rejected: [{…unparsable}]` —— 恒 true 的话，"模型没答好"
             //    与"答了但一个都没被采信"在日志里就分不开了。`asked` 用来对账收没收到全。
             event: "ui_layout", i, src: "model", ok: !!r.ok, asked: layout.names.length,
+            // ⚠️ 记下**是哪个模型答的**：区域分类允许单独用大模型（见 regionProvider），
+            //    不记这个字段就没法回答"这次烂答案是小模型还是大模型给的"，改配置等于盲改。
+            model: regionProvider.model, providerNote: regionProviderNote,
             viewport: [img.width, img.height],
             got: Object.keys(r.regions), rejected: r.rejected, unknown: r.unknown,
             observed,
