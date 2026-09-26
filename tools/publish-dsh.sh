@@ -12,10 +12,9 @@
 #       SKILL.md, references/           ← overlay/
 #       scripts/                        ← overlay/scripts（3 个 dsh 原生入口）
 #                                       + shim/ 生成的转发壳（10 个便利脚本）
-#       vendor/                         ← 从仓库 skills/ 拷来的 5 个 skill
-#         ego-browser-core/scripts/core.mjs      ← **原样**（ego-browser 后端，见下）
-#         ego-browser-core/scripts/core-pure.mjs ← core.mjs 的副本 + 一行 RUNS_DIR 补丁
-#         ego-game-daemon/ ego-game-registry/ ego-vlm-decide/ ego-ui-locate/
+#       vendor/                         ← 从仓库 skills/ 拷来的 6 个 skill
+#         ego-browser-core/scripts/core.mjs      ← 原样 + 就地补一行 RUNS_DIR（见下）
+#         ego-game-daemon/ ego-game-registry/ ego-vlm-decide/ ego-ui-locate/ petal-census/
 #
 # 🔴 别再往 vendor 里塞"另一套后端"了。2026-09-26 之前这里塞过一个 Playwright 版
 #    core.mjs（+ pw-page.mjs）去**覆盖** skills/ 拷来的 core.mjs，等于把整套能力层
@@ -62,7 +61,7 @@ echo "发布目标：$DEST"
 [ -n "$DRY" ] && echo "（--dry-run：不写盘）"
 mkdir -p "$DEST" 2>/dev/null || fail "建不了目标目录"
 
-# ── 1. vendor：5 个 skill 全量镜像 ────────────────────────────────────────────
+# ── 1. vendor：6 个 skill 全量镜像 ────────────────────────────────────────────
 step "vendor：从 skills/ 镜像 $VENDOR_SKILLS"
 mkdir -p "$DEST/vendor"
 for s in $VENDOR_SKILLS; do
