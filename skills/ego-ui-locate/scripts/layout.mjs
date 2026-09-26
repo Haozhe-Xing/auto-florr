@@ -216,6 +216,9 @@ export function buildLayoutPrompt(specs, { context = "" } = {}) {
     "",
     "规则：",
     "· 坐标一律 0..1 的相对值，[左, 上, 右, 下]，左上角是 [0,0,0,0]、右下角是 [1,1,1,1]。",
+    // 🔴 实测模型会混着报像素（真帧探针里答过 `[669,709,1147,806]`）。代码虽然能按 >1.5 猜回来，
+    //    但"猜"总有不中的时候，不如在提示词里说死。
+    "· 数字写 **0~1 的小数**（像 0.35），**不要报像素**（像 670）。",
     "· 这是**搜索范围**，不是元素本身 —— **宁可画大一点**，但别大到把整个屏幕都框进去。",
     "· 框要**包住整个区域**（比如一排槽位要把一整排都框进去，不是框其中一格）。",
     "· 画面里**没有**这个区域（例如面板没打开、不在对局中）就填 null。",
@@ -226,10 +229,61 @@ export function buildLayoutPrompt(specs, { context = "" } = {}) {
     '· "name" 必须**逐字照抄**上面列出的名字（区分大小写），不要改写、不要翻译、不要自己编，'
       + "也不要把本说明里的任何文字当成区域名。",
     "· 每个区域都要出现在 JSON 里：认得出就给框，认不出就把它的 box 填 null（别省略这一项）。",
+    // 🔴 紧凑输出（真帧探针实测）：3b 会带 ```json 围栏 + 缩进，写满 512 token 被**截断**，
+    //    整份 JSON 就废了（原话停在 `{...,"box":[0,415,1043,535]}`）。一行紧凑 JSON 能省掉
+    //    大半 token，是"别被截断"最便宜的解法。
+    "· **紧凑输出**：整个回复就是**一行** JSON —— 不要换行、不要缩进、不要 ``` 围栏、不要任何解释。",
     context ? "\n补充：" + context : "",
     "",
-    '只输出 JSON，不要解释：{"regions":[{"name":"<区域名>","box":[x0,y0,x1,y1]}, …]}',
+    '只输出 JSON：{"regions":[{"name":"<区域名>","box":[x0,y0,x1,y1]}, …]}',
   ].filter(Boolean).join("\n");
+}
+
+/**
+ * 抢救式解析：从**被截断**的回复里把"已经写完整的那几项"抠出来。
+ *
+ * 实测原话（真帧探针 2026-09-26）：`{"regions":[{"name":"deck","box":[0,415,1043,535]}`
+ * —— 整份 JSON 是坏的，但 deck 那一项**已经完整写出来了**。3b 习惯带 ```json 围栏 + 缩进，
+ * 512 token 很容易写满；整个丢掉等于白问一轮。
+ */
+export function salvagePairs(text) {
+  const out = [];
+  const re = /"name"\s*:\s*"([^"]*)"\s*,\s*"box"\s*:\s*(\[[^\]]*\])/g;
+  let m;
+  while ((m = re.exec(String(text || "")))) {
+    try { out.push({ name: m[1], box: JSON.parse(m[2]) }); } catch { /* 数组本身也残缺 → 跳过 */ }
+  }
+  return out;
+}
+
+/**
+ * 把模型的回复整理成 `[{name, box}]`。**要容忍四种形状**（都是真帧探针实测见过的）：
+ *   ① `{"regions":[{"name":…,"box":[…]}]}` ← 提示词要求的那种
+ *   ② `{"regions":{"deck":[…]}}`           ← 按名字给框
+ *   ③ 裸数组 `[{"name":"deck","box":[…"]}]` ← 最常见的跑偏
+ *   ④ 只答一个区域时直接给 `{"name":"deck","box":[…]}`
+ * ③④ 曾经被整条丢掉：实测有一次模型**答对了**（像素坐标 `[669,709,1147,806]` → 归一后
+ * `[0.350,0.842,0.600,0.957]`，正落在卡组栏上），却因为外面套的是 `[]` 而不是 `{"regions":[]}`
+ * 被记成 `missing`。**形状不对 ≠ 答案不对**，能救就救。
+ * 全都不成立时才走 `salvagePairs`（截断的回复）。
+ */
+export function layoutItems(text) {
+  const s = typeof text === "string" ? text : "";
+  let obj = null;
+  if (text && typeof text === "object") obj = text;
+  else if (s) {
+    const m = s.match(/\{[\s\S]*\}/) || s.match(/\[[\s\S]*\]/);
+    if (m) { try { obj = JSON.parse(m[0]); } catch { obj = null; } }
+  }
+  const clean = (a) => (Array.isArray(a) ? a : []).filter((x) => x && typeof x === "object");
+  let list = clean(Array.isArray(obj) ? obj : null);
+  if (!list.length && obj && (obj.name || obj.box)) list = [obj];
+  if (!list.length && obj?.regions) {
+    list = clean(Array.isArray(obj.regions) ? obj.regions
+      : Object.entries(obj.regions).map(([name, box]) => ({ name, box })));
+  }
+  if (!list.length) list = salvagePairs(s);
+  return list;
 }
 
 /**
@@ -237,14 +291,10 @@ export function buildLayoutPrompt(specs, { context = "" } = {}) {
  * @returns { regions:{name:box}, rejected:[{name,why}], unknown:[name], ok:boolean }
  */
 export function parseLayout(text, specs, img, opts = {}) {
-  let obj = null;
-  if (text && typeof text === "object") obj = text;
-  else {
-    const m = String(text || "").match(/\{[\s\S]*\}/);
-    if (m) { try { obj = JSON.parse(m[0]); } catch { obj = null; } }
-  }
   const out = { regions: {}, rejected: [], unknown: [], ok: false };
-  if (!obj) {
+  const list = layoutItems(text);
+
+  if (!list.length) {
     // ⚠️ 整段没解析出 JSON 也要**如实把每个区域列进 rejected**：否则日志里 `rejected: []`
     //    与"模型答了但全被拒"长得一模一样，而这两件事的处置完全不同（前面那种要查提示词/
     //    模型，后面那种要查几何判据）。不变式：**每个区域要么在 regions 里，要么在 rejected 里**。
@@ -252,10 +302,6 @@ export function parseLayout(text, specs, img, opts = {}) {
     return out;
   }
 
-  const list = Array.isArray(obj.regions) ? obj.regions
-    : (obj.regions && typeof obj.regions === "object"
-      ? Object.entries(obj.regions).map(([name, box]) => ({ name, box }))
-      : []);
   const byName = new Map(specs.map((s) => [s.name, s]));
   // 名字大小写/空格抖动容忍：模型经常把 "hudXp" 写成 "hud_xp" / "HUD XP"
   const canon = (s) => String(s || "").toLowerCase().replace(/[^a-z0-9]/g, "");
@@ -285,7 +331,9 @@ export async function proposeLayout(vlm, provider, b64, specs, img, opts = {}) {
   if (typeof text === "string") {
     try { json = vlm.extractJson ? vlm.extractJson(text) : JSON.parse(text); } catch { json = null; }
   }
-  const parsed = parseLayout(json, specs, img, opts);
+  // ⚠️ `json ?? text`：extractJson 抛错时（回复被 max_tokens 截断，括号不闭合）json 是 null，
+  //    这时把**原话**交给 parseLayout —— 它能从残缺文本里抢救出已经写完整的那几项（见 salvagePairs）。
+  const parsed = parseLayout(json ?? text, specs, img, opts);
   return { ...parsed, prompt, text };
 }
 
