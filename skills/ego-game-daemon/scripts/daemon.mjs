@@ -1237,7 +1237,14 @@ export async function runDaemon(cfg) {
           const r = await uiLayoutMod.proposeLayout(vlm, cfg.provider, b64, layout.specList, img, {
             context: def.ui?.regionsContext || "",
           });
-          for (const [name, box] of Object.entries(r.regions)) layout.observe(name, box);
+          // 🔴 把**这一帧实际观察到的框**也记下来（2026-09-26 线上教训）：只记 `got` 的名字时，
+          //    "deck 连着答对两次却一直 `votes:0`"完全没法解释 —— 是两帧的框对不上（IoU 不够），
+          //    还是压根没投进去？两种原因的处理方式完全不同，而当时的日志一个都答不了。
+          const observed = {};
+          for (const [name, box] of Object.entries(r.regions)) {
+            const v = layout.observe(name, box);
+            observed[name] = { box: box.map((n) => +n.toFixed(4)), votes: v.votes, promoted: v.promoted };
+          }
           await layout.save();
           await emit({
             // ⚠️ `ok` 要跟着**解析结果**走（`r.ok`），不能恒为 true：模型整段没输出 JSON 时
@@ -1246,6 +1253,10 @@ export async function runDaemon(cfg) {
             event: "ui_layout", i, src: "model", ok: !!r.ok, asked: layout.names.length,
             viewport: [img.width, img.height],
             got: Object.keys(r.regions), rejected: r.rejected, unknown: r.unknown,
+            observed,
+            // 模型的原话（截断）。没它就只能在"unparsable / missing / unknown"三个词之间猜 ——
+            // 而这三者的处置分别是改格式约束、改提示词、防自造名字，猜错方向等于白改一轮。
+            raw: String(r.text ?? "").slice(0, 200),
             regions: layout.snapshot().regions,
           });
         } catch (e) {

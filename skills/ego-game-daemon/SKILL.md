@@ -212,8 +212,10 @@ $N ~/.workbuddy/skills/ego-game-daemon/scripts/test-dashboard.mjs #  12（告警
 > 光跑离线那套闸门是**不够**的 —— 必须再跑一次 `test-startpage-live.mjs`（见下文
 > 「改提示词后怎么做行为验证」）。2026-09-22 就是这么发现"旧提示词下模型给垃圾 startAt"的。
 >
-> `regress-gate.sh` 是**离线**那 17 套的一键入口（全绿才准重启/发版）；最近新增的两套是
-> `test-ocr`（专用文字识别层，2026-09-25）与 `test-sidetasks`（旁路任务队列）。
+> `regress-gate.sh` 是**离线**那 18 套的一键入口（全绿才准重启/发版）；最近新增的两套是
+> `test-ocr`（专用文字识别层，2026-09-25）与 `test-layout`（区域分类层，2026-09-26，
+> 见 `ego-ui-locate/scripts/layout.mjs` —— 模型先把 UI 切成大块，`probeDeck` / `readXp`
+> 支持用那块当搜索带 `opts.roi`，开关 `--region-classify on|off`，默认 on）。
 > **-live 类故意不在里面**（要真模型、会抖）。
 
 ⚠️ **要真截图的测试必须用 `assets/` 里钉死的基准图，不能 `pick()` 最新一张。**
@@ -221,6 +223,13 @@ $N ~/.workbuddy/skills/ego-game-daemon/scripts/test-dashboard.mjs #  12（告警
 于是"抖动后能校正回来"这条断言**持续报红**，看着像吸附坏了、其实是图不对。
 现在 `test-locate` 优先用 `assets/fixture-ingame.png`；没有基准图时会先判"这张图是不是对局画面"，
 不是就**跳过**（并提示去补基准图），绝不误报。
+
+**同款又犯了一次，这次是 `test-ocr`（2026-09-26）**：它的 ⑤ 节挑"最新的 3 张 png"，
+而运行中的 daemon 往同一个目录里狂写 `*-d.png` 通用调试帧（实测 5.9 万张，且常常就是最新的），
+那些帧**根本没有卡组格栅** → 命中率掉到 50~64% → 闸门持续红 **`test-ocr`，而 `ocr.mjs` 一个字没改**。
+修法：**按帧名**挑（`TALENT_FRAMES = talent-open / talent-before / talent-after`，各取最新一张），
+挑不到就跳过。⚠️ 别用 `slice(0,3)` 挑"最新"—— 一条会因为"目录里刚好多存了几张别的帧"而红的断言，
+红着红着就没人看了，还会挡住真正的回归。
 
 **硬规矩：新 bug 必须先补一条回归测试再合。** 这不是流程洁癖 ——
 定位层那两个修复（区域为空时 `found` 字段缺失、天赋颜色判据只抓到已分配节点）
