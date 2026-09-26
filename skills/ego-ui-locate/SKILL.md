@@ -147,6 +147,7 @@ metadata:
 |---|---|
 | `toNormBox` / `sanitizeBox` | 归一化 + 校验（越界**平移不许裁**；拒了必须给得出 `why`） |
 | `buildLayoutPrompt` / `parseLayout` / `proposeLayout` | 一次问出全部区域；名字抖动容忍 |
+| `layoutItems` / `salvagePairs` | 容忍模型的四种形状（含裸数组 / 只答一个区域）；并把**被 max_tokens 截断**的回复里已写完整的项救回来 |
 | `boxIoU` / `boxContain` / `boxAgree` / `unionBox` | 判"两帧报的是不是**同一块**"：IoU 够近，**或一个基本盖住另一个**；合并用**外接框** |
 | `LayoutTracker` | 多帧投票（`need` 票 + 上面那套判据）+ 落盘 `ui-layout.json` + 视口变化整份作废 + 闭环 stale |
 | `meanBox` | **只作对照用**（证明"均值会把区域切一半"），生产路径不走它 |
@@ -161,6 +162,19 @@ metadata:
 采信顺序 **模型稳票 → 注册表 `fallback`（就是调用方原来写死的常量）→ null**，所以"模型一次都没
 答对"时行为与没有这一层完全相同 —— 这是它能安全上线的唯一理由（`ego-game-daemon/scripts/
 test-layout.mjs` 里钉死了这条）。开关在 daemon 侧：`--region-classify on|off`（默认 on）。
+
+### 改这一层之前先跑 `tools/probe-region-layout.mjs`（2026-09-26 立）
+拿**真帧**跑真 VLM，把模型**真答出来的框**打出来，并用新旧两套判据各投一遍票。
+别再靠"等线上下一轮"—— `ui_layout` 事件只记名字（`got:["deck"]`），
+"答对了却 `votes:0`" 这种问题在事件里查不动，而探针第一次跑就量出三个坑：
+**形状不对 ≠ 答案不对**（裸数组 + 像素坐标的好答案被记成 missing）、
+**被 max_tokens 截断**（整份 JSON 坏了但某项已写完整）、
+**粗框的"假成功"**（`readDeck` 在 roi 里探不到会静默回落常数 → `ok=true`/14 格，
+唯一破绽是 `probed=false`）。三条都值得先量再改。
+
+⚠️ 3b 给的框普遍**过粗**（动不动就"下半屏"），promoted 之后基本会被闭环判 stale 退回兜底 ——
+所以这一层**在常量还准的今天几乎不改变行为**，它的价值只在 UI 真挪家的那一天。
+这是设计如此（退化等价），别指望它"提升当前读数质量"。
 
 ## 学习缓存有两道"自我证伪"的闸（2026-09-18 用真机事故换来的）
 
