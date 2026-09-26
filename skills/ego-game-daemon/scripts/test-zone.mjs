@@ -298,5 +298,69 @@ if (!O.ocrAvailable()) {
   ok(rNo.name === null && rNo.why === "no_name_row", "没有区域名的帧（1920×852）→ null（no_name_row），不硬猜");
 }
 
+// ── ⑧ 区域层给的 minimap 框：模型 + 代码投票（2026-09-26 用户定调）──
+//
+// 为什么这一节全是**离线**的（一个模型都不调）：这条通道的卖点是「模型答错 → 退化成本层不存在」，
+//   而"答错"这件事**不需要真模型来演示** —— 喂一个不合格的框进去，看它落不落回写死候选，
+//   就等于把"模型再糟也能过"钉住了。真模型的命中率另说（见 zone.mjs 里 zoneProbe 的注释）。
+console.log("⑧ 区域层 minimap 框（模型 + 代码投票）");
+// 注册表里那条 `minimap.fallback` 就是**面板本身**的框（y1 = 面板底边 317，不是 335）。
+//   用它当"模型框"喂进去，推出的名字行必须与写死的大候选**逐像素相同** ——
+//   这就是"退化等价"的根据：模型一次都没答对时，这一层等于没写。
+const ZFALLBACK = JSON.parse(readFileSync(`${ROOT}/ego-game-registry/games.json`, "utf8"))
+  .games?.["florr.io"]?.ui?.regions?.minimap?.fallback;
+ok(Array.isArray(ZFALLBACK) && ZFALLBACK.length === 4, "注册表里读得到 minimap 的 fallback");
+{
+  const derived = Z.nameRowFor(G1, ZFALLBACK);
+  ok(derived.join() === "1706,320,1774,335",
+    `★ 喂注册表 fallback 推出的名字行 == 写死的大候选 [1706,320,1774,335]（得到 ${derived.join()}）`);
+}
+// ① 合格 → 选它，`src` 要能说出是谁给的
+{
+  const p = Z.zoneProbe(G1, { panelBox: ZFALLBACK });
+  ok(!!p && p.src === "model", "★ 合格 → 采信模型框，且 src='model'");
+  ok(!!p && p.box.join() === pG1.box.join(),
+    `采信的框 = 常量候选（得到 ${p && p.box.join()}）`);
+}
+// ② 落空 → 自动回落写死候选。这是"模型答错代价为 0"的唯一证明。
+{
+  // 下边界往**上**偏 30px：推出来的行跑到面板里面去了（白底，没字）
+  const off = [ZFALLBACK[0], ZFALLBACK[1], ZFALLBACK[2], ZFALLBACK[3] - 30 / 842];
+  const p = Z.zoneProbe(G1, { panelBox: off });
+  ok(!!p && p.src === "candidate" && p.box.join() === pG1.box.join(),
+    "★ 不合格 → 落回写死候选（src='candidate'，框一个像素都没变）");
+  // 反向也钉一下：偏太多不是"框漂了一点"，是**根本没有墨迹** → 闸直接挡掉
+  ok(!!Z.inkMask(G1, Z.nameRowFor(G1, off)) === false, "偏 30px 的名字行在真帧上根本没有墨迹");
+}
+// ③ 偏差 1px 仍在容差里（真模型给的框不可能是整数像素，太严会把它全挡掉）
+{
+  const off = [ZFALLBACK[0], ZFALLBACK[1], ZFALLBACK[2], ZFALLBACK[3] + 1 / 842];
+  const p = Z.zoneProbe(G1, { panelBox: off });
+  ok(!!p && p.src === "model", "★ y1 偏 1px 仍采信（真模型框不落在整数像素上）");
+}
+// ④ 不传 panelBox = 今天的行为（逐字不变）。逐帧对比，不能只试一张。
+{
+  const frames = [T1, T2, TD, G1, G2, G3, NO, LD];
+  const same = frames.every((f) => {
+    const a = Z.zoneProbe(f), b = Z.zoneProbe(f, { panelBox: null });
+    const ta = Z.zoneTracker({ sameMin: 0.92 }), tb = Z.zoneTracker({ sameMin: 0.92 });
+    const ra = ta.push(f), rb = tb.push(f, { panelBox: null });
+    return JSON.stringify(a) === JSON.stringify(b) && JSON.stringify(ra) === JSON.stringify(rb);
+  });
+  ok(same, "★ 不传 panelBox 时 zoneProbe / zoneTracker 的结果与**今天逐字相同**（8 张真帧全过）");
+}
+// ⑤ daemon 的接线契约：四条线少一条这条通道就悄悄不通（离线能查，别等线上看日志）
+{
+  const src = readFileSync(`${ROOT}/ego-game-daemon/scripts/daemon.mjs`, "utf8");
+  const has = (re, m) => ok(re.test(src), m);
+  has(/const ZONE_REGION = "minimap"/, "daemon 认得区域层的 minimap 是哪一条");
+  has(/const panelBox = layout\.sourceOf\(ZONE_REGION\) === "model" \? layout\.boxOf\(ZONE_REGION\) : null/,
+    "★ 只有**模型真答对过**才把 panelBox 传下去（无条件传 = 每帧顶着 model 的名 + 闭环记假成功）");
+  has(/if \(p\.src === "model"\) layout\.reportOutcome\(ZONE_REGION, true\)/,
+    "★ 采信了模型框才记成功（记反 = 好框被扣票、坏框被放过去）");
+  has(/boxSrc: p\.src/, "★ zone_named 事件带 boxSrc（否则分不清「名字读错」还是「框给错」）");
+  has(/zoneTracker\.push\(img, \{ panelBox \}\)/, "★ 名字行的探测把 panelBox 传下去了");
+}
+
 console.log(`\n通过 ${pass} / 失败 ${fail}`);
 if (failed.length) { console.log("失败项：\n - " + failed.join("\n - ")); process.exit(1); }
