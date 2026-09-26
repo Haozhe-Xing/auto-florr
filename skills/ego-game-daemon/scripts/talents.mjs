@@ -410,7 +410,12 @@ export async function allocateTalents(page, def, core, opts = {}) {
   //   ⇒ 点错了按钮"这条判据**恒真**：每次读数抖动都会被冤枉成"按钮点错了"，`reportMiss`
   //   还会把**正确**的缓存坐标删掉（2026-09-22 线上实测：连续 5 轮读数抖动 → 连冤 5 次 +
   //   缓存被删 + 每轮白开一次面板、那几点一分没花）。
-  const img = g.img;
+  // ⚠️ `let` 而不是 `const`：下面"长按之后重新截图"那几处会把它换掉（`img = g.img`）。
+  //    写成 `const` 的后果不是"少一次更新"，而是**每次长按都抛 `Assignment to constant variable.`**
+  //    → 整个天赋流程在第一次按压时结束、`allocated` 恒为 0 —— 而 `grab`/`nodeFill` 那些
+  //    纯函数测试**照不到这一行**（2026-09-26 才发现：3 份线上日志的 `talents_fail` 全是这个错）。
+  //    test-talents.mjs 末尾有一条按函数切正文的静态检查专门盯这类"跨行重新赋值"。
+  let img = g.img;
   const askRegion = () => findOn(page, core, { ...ctx, img, b64: g.b64 }, "talentNodes", {});
   // 记下"一共看到几个可点节点"，否则日志里只有一句"没节点可点"，
   // 分不清是"树里真没有"还是"判据没抓到"——这两种情况的排查方向完全相反。
