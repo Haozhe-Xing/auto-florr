@@ -762,6 +762,41 @@ export function parseLevelText(s) {
   return m ? Number(m[1]) : null;
 }
 
+/**
+ * 这条读数有没有**右边界证据** —— 数字串后面紧跟着一个非数字。
+ * `28级` ✓ / `20$` ✓ / `203` ✗ / `2132` ✗ / `①13` ✗ / `Lv 28` ✗ / `""` ✗
+ *
+ * 为什么需要它（2026-09-26 逐帧像素实测；上一版没有这道判据，代价是**整轮等级记账被污染**）：
+ *   等级那一行是 `NN级`，而**「级」这个像素字会被识别器当成数字吃掉** —— 实测
+ *   `20级`→`203`/`204`（3 帧）、`11级`→`113`/`1135`（2 帧）、`21级`→`214`（1 帧）：
+ *   误读的形状是**真值 + 一个粘连的尾数字**，而且三档倍率会犯同一个错（多倍率投票挡不住）。
+ *   危险在于"真值 20 被读成 204"在数值上与真正的 204 级**无法区分**，而它比真值大一个数量级，
+ *   于是旧代码的"跳级就算重新对齐"会把它当真值写进基线 → 之后所有真实读数（20…28）都变成"回退"
+ *   而被拒 → **等级记账整轮卡死**（升级曲线、`lastLevelUpAt` 排期、`bestLevel` 全废）。
+ *
+ * 唯一能区分两者的东西：**识别器有没有看见数字的右边界**（那个「级」）。
+ * 看见了（读成 `级` / `$` / `：` 都算）→ 数字到哪儿结束是确定的，位数可信；
+ * 只吐出一串纯数字 → 很可能把「级」也当成了数字，位数不可信。
+ *
+ * ⚠️ 这是**证据强弱**，不是硬性门槛：万一界面语言被切成英文（等级行变成 `Lv 28`），
+ *    所有票都不带证据 —— 那时退回"按票数排"的旧次序，由记账层的护栏（`LEVEL_RESYNC_MAX`）兜住，
+ *    宁可少用一次识别器，也不能凭空拒掉全部读数。
+ */
+export function levelReadClosed(text) {
+  // `(?=\D)` = 后面那个字符不是数字。数字串在末尾（后面没字符）、或后面还是数字 → 没有右边界证据。
+  return /\d{1,3}(?=\D)/.test(String(text ?? ""));
+}
+
+/**
+ * 「重新对齐」允许的最大跳幅。
+ *
+ * 真值跳级的成因只有一个：**中间有几步没读到**（面板挡住经验条 / 那几帧没凑够票）——
+ * 那是以"级"为单位的个位数。而实测的**误读**跳幅是 +183 / +184 / +194（`20级` 被读成 `203`/`204`），
+ * 两者差两个数量级，所以一个 5 级的上界就能干净切开，不必引入别的机制。
+ * 超过上界的跳级 = "这条读数不可信"，**基线不动**（而不是跟着它跑到三位数去）。
+ */
+export const LEVEL_RESYNC_MAX = 5;
+
 /** 参与投票的放大倍率。原始字高只有 13~14px；6~10 倍都读得出，但**各倍率会犯不同的错**。 */
 export const LEVEL_SCALES = [6, 8, 10];
 
@@ -796,10 +831,11 @@ export const LEVEL_SCALES = [6, 8, 10];
  * @param {number[]} o.barBox 经验条框（`readXp().barBox`）
  * @param {number|null} o.prev 上一个已采信的等级（用于单调过滤 + 单票"没变"例外）
  * @returns {{ok:boolean, level:number|null, box:number[]|null, votes:number[][], reads:string[],
- *            agree:number, single:boolean, unchanged:boolean, why:string|null}}
+ *            agree:number, single:boolean, closed:number, unchanged:boolean, why:string|null}}
+ *   `closed` = 采信的那个值里，**带右边界证据**（见 `levelReadClosed`）的票数。
  */
 export function readLevel(img, { barBox, prev = null, scales = LEVEL_SCALES, bin } = {}) {
-  const miss = (why) => ({ ok: false, level: null, box: null, votes: [], reads: [], agree: 0, single: false, unchanged: false, why });
+  const miss = (why) => ({ ok: false, level: null, box: null, votes: [], reads: [], agree: 0, single: false, closed: 0, unchanged: false, why });
   if (!Array.isArray(barBox) || barBox.length !== 4) return miss("no_bar_box");
   const box = levelBox(barBox);
   const raw = ocrMod.readBoxesText(img, [{ id: "lvl", box }], pixels, { scales, bin }).get("lvl") || [];
@@ -807,12 +843,17 @@ export function readLevel(img, { barBox, prev = null, scales = LEVEL_SCALES, bin
   for (const r of raw) {
     const n = parseLevelText(r.text);
     if (n == null) continue;
-    if (!tally.has(n)) tally.set(n, { num: n, votes: 0, conf: 0 });
+    if (!tally.has(n)) tally.set(n, { num: n, votes: 0, conf: 0, closed: 0 });
     const t = tally.get(n);
     t.votes += 1;
     t.conf = Math.max(t.conf, r.conf);
+    // 这一票有没有"数字到哪儿结束"的证据（「级」被当成数字吃掉的票没有）。
+    if (levelReadClosed(r.text)) t.closed += 1;
   }
-  let ranked = [...tally.values()].sort((a, b) => (b.votes - a.votes) || (b.conf - a.conf) || (a.num - b.num));
+  // 排序：**先看证据，再看票数**。带右边界证据的票说明识别器认得那个「级」、数字位数可信；
+  // 只吐纯数字的票可能多带一个粘连的尾数字（`20级`→`203`）。实测中"证据"这一档能干净分开
+  // `20$`(有证据) 与 `203`/`204`(无证据)，而两者的票数往往还是后者多。
+  let ranked = [...tally.values()].sort((a, b) => (b.closed - a.closed) || (b.votes - a.votes) || (b.conf - a.conf) || (a.num - b.num));
   if (prev != null) {
     // 全被滤掉时保留原样：宁可报"弱票"（上层退回模型）也不要凭空造一个值出来。
     const notLower = ranked.filter((t) => t.num >= prev);
@@ -826,8 +867,63 @@ export function readLevel(img, { barBox, prev = null, scales = LEVEL_SCALES, bin
   return {
     ok, level: ok ? top.num : null, box, reads,
     votes: ranked.map((t) => [t.num, t.votes]),
-    agree: top.votes, single: top.votes === 1, unchanged,
+    agree: top.votes, single: top.votes === 1, closed: top.closed, unchanged,
     why: ok ? null : "weak_vote",
+  };
+}
+
+/**
+ * ★ **读数的选择**（纯函数，离线可测）：两个来源该用哪一个。
+ *
+ * 常规是"识别器优先、模型兜底"（`ocr != null ? ocr : model`）。但有一个例外必须挡：
+ *
+ *   **还没有基线（`from == null`）+ 读数是三位数 + 没有右边界证据 + 模型也不认这个数**。
+ *   这是"真值 20 被读成 204"的**唯一致命入口** —— 有基线时它会以"跳级"的形式被记账层拦下
+ *   （见 `LEVEL_RESYNC_MAX`），可**一开始就没有基线**时没有任何东西能指出它在撒谎：
+ *   它会被当成"本轮的起始等级"写进 `startLevel` / `bestLevel` / `prevLevel`，从此真实读数
+ *   （20…28）全部变成"回退"被拒 → 整轮等级记账卡死。
+ *   这里退回模型：模型虽然会犯 8→3 的错（43%），但它不会把「级」吃成数字，**量级**是可信的。
+ *   （模型也是 `null` 时干脆不建基线 —— 宁可少记，不可记错。）
+ *
+ * @returns {{level:number|null, src:"ocr"|"model"|"none", suspect:boolean}}
+ */
+export function pickLevelRead({ ocr = null, model = null, closed = 0, from = null } = {}) {
+  if (ocr != null) {
+    if (from == null && ocr >= 100 && !closed && model !== ocr) {
+      return { level: model, src: model == null ? "none" : "model", suspect: true };
+    }
+    return { level: ocr, src: "ocr", suspect: false };
+  }
+  return { level: model, src: model == null ? "none" : "model", suspect: false };
+}
+
+/**
+ * ★ **记账策略**（纯函数，离线可测）：一次读数该记成什么。
+ *
+ * florr 的等级只会一级一级涨，所以"升级"必须是 `to === from + 1`。这条护栏 2026-09-19 就加了
+ * （当时挡的是"页面跑偏到别的网页上读 HUD"，出现了 `0→8`、`1→9` 这种物理上不可能的跳级），
+ * 但 2026-09-26 才补上"**区分读数来自谁**"以及"**跳幅上界**"两件事 —— 因为真值改由识别器提供后：
+ *   · `src="ocr"` 的跳级 = 中间有几步没读到 → 按新值**重新对齐**（`action:"resync"`）；
+ *   · `src="model"` 的跳级 = 模型噪声 → 保持原判（`action:"reject"`）；
+ *   · 跳幅超过 `maxJump`（实测误读是 +183~+194，真漏读是个位数）→ **即便来自识别器也是 reject**。
+ *
+ * @returns {{action:"none"|"init"|"same"|"step"|"resync"|"reject", level:number|null, why:string|null}}
+ *   `init` = 还没有基线，这条读数用来建立基线（不记事件）；
+ *   `same` = 与基线相同（不记事件、不诊断）；`step` = +1 升级；
+ *   `resync` / `reject` = 非 +1 的两条出路。
+ */
+export function classifyLevelRead({ from = null, seen = null, src = "ocr", maxJump = LEVEL_RESYNC_MAX } = {}) {
+  if (seen == null) return { action: "none", level: null, why: null };
+  if (from == null) return { action: "init", level: seen, why: null };
+  if (seen === from) return { action: "same", level: seen, why: null };
+  if (seen === from + 1) return { action: "step", level: seen, why: null };
+  const up = seen > from;
+  if (up && src === "ocr" && seen - from <= maxJump) return { action: "resync", level: seen, why: null };
+  return {
+    action: "reject", level: seen,
+    why: up
+      ? `跳级 ${from}→${seen}（正常只 +1${src === "ocr" && seen - from > maxJump ? `，跳幅超过 ${maxJump} —— 不是漏读，是误读` : "，说明画面里没有可信的游戏 HUD"}）`
+      : `读数回退 ${from}→${seen}（等级只增不减，这个读数不可信）`,
   };
 }
 

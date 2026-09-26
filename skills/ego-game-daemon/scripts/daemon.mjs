@@ -591,6 +591,12 @@ export async function runDaemon(cfg) {
     steps: 0, deaths: 0, respawns: 0, restarts: 0, antiIdle: 0, ingameSteps: 0,
     afkSeen: 0, afkSolved: 0, afkFails: 0, afkReadyClicks: 0,
     startLevel: null, bestLevel: null, lastLevel: null,
+    // 等级读数改由识别器提供后新增的记账字段（同批 Edit 覆盖过一次，见上方计数器注释）：
+    //   barBox = 经验条框（等级数字画在它**正中**，所以缓存一次就够；readHud 每次读到条的刷新它）；
+    //   levelSeen / levelSeenSrc = 上一次**采信过的**读数与它的来源（`ocr`/`model`）—— 排障先看这两个；
+    //   levelReads / levelWeakLogged = 三档倍率的原始读数串 + "已经记过一次弱票"的标记
+    //   （只在"读法变了"或"第一次读不出"时写日志，否则每步都刷屏）。
+    levelSeen: null, levelSeenSrc: null, levelReads: null, levelWeakLogged: false, barBox: null,
     xpPct: null, xpStartPct: null, xpSamples: 0, xpSeries: [],
     deckChanges: 0, deck: null, deckSig: null,
     deathCauses: {},
@@ -773,6 +779,17 @@ export async function runDaemon(cfg) {
   // HUD 报出"不可能跳级"（不是 +1）而被拒掉的次数。见下方 level_up 分支的长注释：
   // >0 就是"这一轮读到的等级数字不可信"的硬证据，比事后看曲线猜要可靠得多。
   let levelRejects = 0;
+  // 等级读数改由识别器提供后的记账计数（判据见 monitor.readLevel / LEVEL_RESYNC_MAX）。单位都是"次"：
+  //   tried/ok/miss/err = 识别器试过 / 读到 / 读不出 / 抛异常；
+  //   mismatch = 识别器与模型读数不一致；resyncs = 真值跳级重新对齐；
+  //   suspects = "还没有基线 + 三位数 + 没有右边界证据 + 模型不认"被退回模型的次数。
+  //
+  // ⚠️ 这几个变量 2026-09-26 曾经**声明丢失**（同一批里两次 Edit 相互覆盖，见用户级 MEMORY.md）：
+  //    局内每步的 `levelOcrTried += 1` 抛 `ReferenceError`，被外面的 try 吞掉、catch 里
+  //    `levelOcrErrors += 1` 再抛一次 → 整步失败。而当时 229 项源码级断言 + 18 套离线闸门**全绿**
+  //    （它们一行都不执行这段代码）。现在 test-layout.mjs 有一条"累加变量必须在本文件声明过"的静态检查盯着它。
+  let levelOcrTried = 0, levelOcrOk = 0, levelOcrMiss = 0, levelOcrErrors = 0;
+  let levelModelMismatch = 0, levelResyncs = 0, levelSuspects = 0;
   // 「模型判 loading 但画面明明是局内」被覆盖掉、免掉一轮长等的次数（判据见 hudBarFrac）。
   // 粗略收益 = loadingOverrides × loadingWaitMs —— 这是事后复核"这次改动到底值多少"的硬数字。
   let loadingOverrides = 0;
@@ -1682,6 +1699,9 @@ export async function runDaemon(cfg) {
     // 后面所有基于它的判断都白做。
     // 所以真值改由**专用识别器**读，模型读数降级成兜底（识别器没编/关掉时）与对照。
     let ocrLevel = null;
+    // `closed` = 这条读数里有几票带"数字右边界证据"（识别器认出了那个「级」）。见 monitor.levelReadClosed：
+    // 它决定"还没有基线时的三位数"能不能被采信 —— `20级` 被读成 `204` 正是"没有右边界证据"的形状。
+    let lvClosed = 0;
     if (levelOcrOn && action.screen === "ingame") {
       try {
         // 锚点 = 经验条（等级数字画在它**正中**）。条不会动，所以缓存一次就够；
@@ -1693,6 +1713,7 @@ export async function runDaemon(cfg) {
         if (run.barBox) {
           const lv = mon.readLevel(img, { barBox: run.barBox, prev: prevLevel });
           levelOcrTried += 1;
+          lvClosed = lv.closed || 0;
           if (lv.ok) { ocrLevel = lv.level; levelOcrOk += 1; } else { levelOcrMiss += 1; }
           // 留痕只在"读法变了"或"读不出"时：这张数字每帧读到的都是同一串，每步都记会把日志淹掉。
           const reads = (lv.reads || []).join(" ");
@@ -1717,8 +1738,21 @@ export async function runDaemon(cfg) {
     // 真值优先；识别器这一帧没有可信读数时才用模型的（**退化等价**：没编识别器、或 `--level-ocr off`
     // 时，行为与本改动前完全一致）。注意 `parseLevelText` 也吃模型那侧：实测 3b 多数时候回的是
     // **字符串** `"14级"`（一份日志 99 次），旧代码用 `typeof === "number"` 把它整个静默丢掉了。
-    const seen = ocrLevel != null ? ocrLevel : modelLevel;
-    const seenSrc = ocrLevel != null ? "ocr" : "model";
+    // ⚠️ 唯一的例外（本轮第二个实证，代价是**整轮等级记账卡死**）：**还没有基线** + 三位数 +
+    //    没有右边界证据 + 模型也不认这个数 → 退回模型。有基线时"真值 20 被读成 204"会以"跳级"
+    //    的形式被记账层拦下（`LEVEL_RESYNC_MAX`：实测误读是 +183~+194，真漏读是个位数），
+    //    但**一开始就没有基线**时没有任何东西能指出它在撒谎：它会被写进 `startLevel`/`bestLevel`/
+    //    `prevLevel`，之后所有真实读数（20…28）全部变成"回退"被拒。模型虽然会犯 8→3 的错（43%），
+    //    但它**不会把「级」吃成数字**，量级可信 —— 两害相权取其轻。
+    const pick = mon.pickLevelRead({ ocr: ocrLevel, model: modelLevel, closed: lvClosed, from: prevLevel });
+    if (pick.suspect) {
+      levelSuspects += 1;
+      await emit({ event: "level_ocr_suspect", i, ocr: ocrLevel, model: modelLevel, closed: lvClosed,
+                   reads: run.levelReads, total: levelSuspects,
+                   why: "还没有基线，而这条三位数读数没有右边界证据、模型也不认它 —— 退回模型" });
+    }
+    const seen = pick.level;
+    const seenSrc = pick.src;
     if (ocrLevel != null && modelLevel != null && ocrLevel !== modelLevel) {
       levelModelMismatch += 1;
       // 这类分歧每步都会发生（模型把 28 读成 23）→ 只记前 20 次，够看出来就行。
@@ -1730,9 +1764,10 @@ export async function runDaemon(cfg) {
     if (seen != null) {
       // ⚠️ `run.lastLevel` **只在这个读数被采信时才写**（旧代码是无条件写的）：一次 `28→14` 的
       //    误读会把曲线上的等级悄悄改小，比"少记一次升级"更难被发现。
-      if (run.startLevel == null) run.startLevel = seen;
-      if (lifeStartLevel == null) lifeStartLevel = seen;   // 本条命第一次看到等级，作为起点
-      if (run.bestLevel == null || seen > run.bestLevel) run.bestLevel = seen;
+      // ⚠️ 三个"本轮的起点/最佳"字段**只在读数被采信时**才写（下面 `if (!reject)` 里）。
+      //    旧代码把它们放在合理性校验之前**无条件**写 —— 于是**一次误读就能把"本轮最佳等级"
+      //    抬到三位数**（历史日志里 `bestLevel=151`、`709` 就是这么来的），而且它会一直留在
+      //    summary 与经验曲线里，事后没人能判断那个数字是真是假。
       // ★ 合理性校验：florr 的等级只会**一级一级**涨，所以"升级"必须满足 to === from + 1。
       //
       // 为什么要在记账处拦一道（2026-09-19 实测，代价是一个假结论）：
@@ -1749,15 +1784,20 @@ export async function runDaemon(cfg) {
       //      · `src="model"`（识别器不可用）→ 保持原判：当噪声拒掉（`level_up_rejected`）。
       //    另加一路"读数变小"：同一账号等级**只增不减**，变小必然是不可信读数 —— 旧代码没拦它，
       //    于是一次 `28→14` 的误读会把 `run.lastLevel` 悄悄改小，升级曲线跟着错。
-      const from = prevLevel;                    // ★ 先留一份旧值：下面会推进 prevLevel
-      const levelStepOk = from != null && seen === from + 1;
-      const levelJump = from != null && seen > from + 1;
-      const levelBack = from != null && seen < from;
-      // 真值跳级 = **重新对齐**（唯一被采信的"非 +1"路径）；其余非 +1 一律拒收。
-      const resync = levelJump && seenSrc === "ocr";
-      const reject = (levelJump || levelBack) && !resync;
+      // 记账策略抽成一个纯函数（`monitor.classifyLevelRead`）—— 抽出来的理由不是好看，而是
+      // **"一次误读污染整轮"这条链只有抽成纯函数才能用离线真帧复现**（纯函数测试照不到这里）。
+      // 它返回 5 种动作：init / same / step / resync / reject（判据全在那边，这里只做副作用）。
+      const from = prevLevel;                    // ★ 先留一份旧值：下面会推进基线
+      const cls = mon.classifyLevelRead({ from, seen, src: seenSrc });
+      const resync = cls.action === "resync";
+      const reject = cls.action === "reject";
+      const levelStepOk = cls.action === "step";
+      const rejectWhy = cls.why;
       if (!reject) {
-        // 只有**采信过的**读数才推进基线、才写进 run —— 被拒的值不参与任何后续判断。
+        // 只有**采信过的**读数才推进基线、才写进 run（含"本轮的起点/最佳"）—— 被拒的值不参与任何后续判断。
+        if (run.startLevel == null) run.startLevel = seen;
+        if (lifeStartLevel == null) lifeStartLevel = seen;   // 本条命第一次看到等级，作为起点
+        if (run.bestLevel == null || seen > run.bestLevel) run.bestLevel = seen;
         prevLevel = seen;
         run.lastLevel = seen;
         run.levelSeenSrc = seenSrc;
@@ -1783,10 +1823,9 @@ export async function runDaemon(cfg) {
         // 被拒的读数**不推进 prevLevel、也不写 run.lastLevel** —— 基线只跟着"采信过的值"走。
         await emit({
           event: "level_up_rejected", i, from, to: seen, src: seenSrc,
-          why: levelBack
-            ? `读数回退 ${from}→${seen}（等级只增不减，这个读数不可信）`
-            : `跳级 ${from}→${seen}（正常只 +1，说明画面里没有可信的游戏 HUD）`,
-          total: levelRejects,
+          // `why` 与跳幅都来自 classifyLevelRead。实测两种成因的跳幅相差两个数量级
+          // （误读 +183~+194 / 真漏读个位数），所以 `jump` 这个字段让日志一眼就能分开它们。
+          why: rejectWhy, jump: from != null ? seen - from : null, total: levelRejects,
         });
         // 这是 4 份日志里出现最多的错误（66 次/4 轮），而它的成因只有推测（"屏幕跑偏了"）。
         // 在这里问一句"这一帧到底是什么"，就能把推测变成证据 —— 且不改变任何行为。
@@ -1799,7 +1838,10 @@ export async function runDaemon(cfg) {
         // "升到 5 级时经验条才走了 3%"这种异常说明读数或对局有问题，事后能查。
         // 升级记到"在哪个区域升的"（面板据此出"各区域收益"）
         if (zoneBeforeLeave || zoneCurrent) zoneLedger.bump("levelUps", zoneBeforeLeave || zoneCurrent);
-        await emit({ event: "level_up", from: prevLevel, to: seen, lifeMs, xpPct: run.xpPct, zone: zoneBeforeLeave || zoneCurrent });
+        // ⚠️ `from` 必须是上面那份**旧值快照**，不能写 `prevLevel`：基线在本段之前就被推进成 `seen` 了，
+        //    写 `prevLevel` 会得到 `from === to === seen`（"21 级升到 21 级"）—— 旧代码正是这么写的，
+        //    所以历史上所有 `level_up` 事件都看不出"从几级升上来的"。`from` 是同一函数里的局部快照，安全。
+        await emit({ event: "level_up", from, to: seen, lifeMs, xpPct: run.xpPct, zone: zoneBeforeLeave || zoneCurrent });
         lastLevelUpAt = Date.now();
         // 升级 = 刚拿到天赋点 —— 下一步立刻去点掉，比干等轮询更准、也更及时。
         // （置 0 让下面的 interval 判定立即成立；真正执行完会由 talentRetryMs 重新排期）
@@ -1808,7 +1850,7 @@ export async function runDaemon(cfg) {
         // 不代表这一轮还会卡，不清零的话 busy 档一旦熔断就再也回不来了。
         talentBusyStreak = 0;
         // 升级速度是策略层的另一个核心信号：记下"从 X 级升到 Y 级花了多久"
-        await know.recordLevelUp(key, { runId, from: prevLevel, to: seen, lifeMs });
+        await know.recordLevelUp(key, { runId, from, to: seen, lifeMs });
       }
     }
     // HUD 进度监控：等级（经验条）+ 花瓣（卡组）。坏了不能拖垮游玩，所以整段兜住。
@@ -2588,12 +2630,14 @@ export async function runDaemon(cfg) {
     // HUD 读出来的"不可能跳级"被拒了几次。>0 = 画面上没有真游戏 HUD 的强证据。
     levelRejects,
     // 等级识别的对账表（见记账块）：`tried/ok/miss` = 识别器这一轮的表现，
-    // `mismatch` = "识别器 vs 模型读数不一致"的次数，`resyncs` = 真值跳级重新对齐的次数。
+    // `mismatch` = "识别器 vs 模型读数不一致"的次数，`resyncs` = 真值跳级重新对齐的次数，
+    // `suspects` = "还没有基线 + 三位数 + 无右边界证据 + 模型不认它"被退回模型的次数
+    //   （识别器把「级」当数字吃时的止损；>0 = 拦下过一次"本可污染整轮"的读数）。
     // 判"这一轮的等级数还可不可信"现在看这几个数字；以前只有一个 `levelRejects`，
     // 它把"模型读错了"和"画面跑偏了"混成一个数，看不出该往哪边修。
     levelOcr: {
       tried: levelOcrTried, ok: levelOcrOk, miss: levelOcrMiss, err: levelOcrErrors,
-      mismatch: levelModelMismatch, resyncs: levelResyncs,
+      mismatch: levelModelMismatch, resyncs: levelResyncs, suspects: levelSuspects,
     },
     // 「判 loading 但画面明明是局内」被覆盖了几次（判据见 hudBarFrac）。
     // >0 说明这一轮 loading 里有大量误判，覆盖直接省掉了 loadingOverrides × loadingWaitMs 的白等。
