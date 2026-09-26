@@ -11,15 +11,9 @@ dsh（DeepSeek Harness）的「nuro-sama 式电脑自主控制」能力。**本�
   - ⚠️ 原候选 `dsh-ego-browser`（ego lite）经实测**与 dsh `0.1.2-rc.1` 不兼容**，已弃用（见方案 §12.1）。
 - **不建 WorkBuddy 定时任务；功能/定时需求一律做成 dsh 插件** ——
   目标是**项目可以在没有 WorkBuddy 的情况下运行**。凡是运行期能力，源码与实现都放在本仓库/dsh 侧，
-  不要写成对 `~/.workbuddy/...` 的转发脚本。按此原则自建的插件见 `extras/dsh/florr-guides/`（抓攻略）
-  与 `extras/dsh/florr-watchdog/`（进程级看门狗）。
-- **本仓库的文档线已并入专家包** `web-game-autoplay` 的 `docs/dsh-deploy/`（保持相对链接），
-  并随专家包发布到 GitHub `auto-florr`。本仓库保留为文档线的本地副本。
+  不要写成对 `~/.workbuddy/...` 的转发脚本。首个按此原则自建的插件见 `plugins/dsh-florr-guides/`。
 
 ## 架构
-> 📐 **当前真实运行的架构**（分层、一次决策的完整链路、设计原则、`skills/` 与 `~/.workbuddy/skills/` 的同步方式）
-> 见 **[ARCHITECTURE.md](ARCHITECTURE.md)**。下面这张表是 dsh 电脑控制方案最初的设计分层，保留作历史记录。
-
 | 层 | 组件 | 作用 |
 |---|---|---|
 | 规划/推理 | `qwen3.5-122b`（本地端点） | 决定下一步动作；**同时可直接看图** |
@@ -36,19 +30,15 @@ dsh（DeepSeek Harness）的「nuro-sama 式电脑自主控制」能力。**本�
 README.md                              本文件
 LICENSE                                MIT
 dsh-nuro-computer-control-plan.md      完整方案/架构/可行性/风险（含 §12 实测修正）
-dsh-interface-spec.md                  dsh 插件接口规范
-florr-loading-tls-diagnosis.md         「卡 loading」TLS 排障记录
 docs/DEPLOY.md                         从 0 部署指南（核心）
 docs/PLUGINS.md                        插件清单与说明
 config/settings.yaml.example           dsh 配置样例（token 走环境变量）
 config/ego-browser.config.yaml.example 浏览器插件配置样例（legacy：ego-browser 已弃用）
-extras/dsh/florr-guides/               dsh 插件：定期抓 florr 攻略写入知识库（自包含 · 自带定时 · 不依赖 WorkBuddy）
-extras/dsh/florr-watchdog/             dsh 插件：进程级看门狗，挂机整体死掉时拉起（自包含 · 自带定时）
+plugins/dsh-florr-guides/              dsh 插件：定期抓 florr 攻略写入知识库（自包含 · 自带定时 · 不依赖 WorkBuddy）
 scripts/deploy-vlm.sh                  部署 VLM
 scripts/vision-probe.py                视觉能力验证
 scripts/install-plugins.sh             插件安装一键脚本
 scripts/github-api-push.py             经 api.github.com 推送（本机 github.com:443 被代理拦，git push 会 502）
-                                       ⚠️ 默认 merge 模式；--replace-tree 会删掉未列出的远端文件
 ```
 
 ## 关键事实（实测）
