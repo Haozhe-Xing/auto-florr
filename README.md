@@ -17,6 +17,9 @@ dsh（DeepSeek Harness）的「nuro-sama 式电脑自主控制」能力。**本�
   并随专家包发布到 GitHub `auto-florr`。本仓库保留为文档线的本地副本。
 
 ## 架构
+> 📐 **当前真实运行的架构**（分层、一次决策的完整链路、设计原则、`skills/` 与 `~/.workbuddy/skills/` 的同步方式）
+> 见 **[ARCHITECTURE.md](ARCHITECTURE.md)**。下面这张表是 dsh 电脑控制方案最初的设计分层，保留作历史记录。
+
 | 层 | 组件 | 作用 |
 |---|---|---|
 | 规划/推理 | `qwen3.5-122b`（本地端点） | 决定下一步动作；**同时可直接看图** |
