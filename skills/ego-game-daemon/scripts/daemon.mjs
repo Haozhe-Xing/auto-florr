@@ -1404,6 +1404,32 @@ export async function runDaemon(cfg) {
           }));
           if (rec) rec.names = slots;
           gameStats.petals = { at: new Date().toISOString(), runId, slots };
+          // ── 颜色的向量空间：**从认出来的卡牌身上长锚点**（2026-09-27 用户定调）──
+          //   一条观测 =（这一格的底色向量 + 卡名 + 稀有度 + 图标指纹）。卡名来自"看那张卡"
+          //   （识别器读字 / 模型看卡图），颜色来自像素，两边在同一格对齐 —— 于是
+          //   "什么颜色对应什么稀有度"是**从卡牌数据里长出来的**，不是人写的枚举。
+          //   进门要过两道闸（见 colorvec.anchorsFromCards）：① 必须认出是哪张卡（否则
+          //   图标色会混进来当底色）；② 同一条"颜色+卡名+稀有度"要见过 ≥2 次。
+          //   ⚠️ 落事件：长了几条、拒了几条、拒的原因，一眼能看出"颜色空间有没有在长"。
+          const anchorCards = slots
+            .filter((s) => s.bg && s.name && s.stable)
+            .map((s) => ({ bg: mon.vecOfHex(s.bg), rarity: s.rarity, name: s.name, icon: s.icon, stable: s.stable }))
+            .filter((c) => c.bg);
+          const anchorRes = anchorCards.length
+            ? mon.mergeCardAnchors(anchorCards)
+            : { added: 0, rejected: [], n: mon.anchorSnapshot().length };
+          if (anchorRes.added) {
+            await emit({
+              event: "color_anchors", added: anchorRes.added, n: anchorRes.n,
+              cards: anchorCards.slice(0, 6).map((c) => `${c.name}:${c.rarity}`),
+            });
+          }
+          if (anchorRes.rejected.length) {
+            await emit({
+              event: "color_anchor_rejected", n: anchorRes.rejected.length,
+              why: anchorRes.rejected.slice(0, 6).map((r) => `${r.why}${r.got ? `(${r.got}≠${r.want})` : ""}`),
+            });
+          }
           await emit({
             event: "petal_names", slots, learned: learnedN,
             votes: round.votes, refined: round.refined, conflicts: round.conflicts || [],
