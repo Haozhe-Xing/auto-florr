@@ -43,6 +43,27 @@ const flat = normalizePlan({ aim: [0.3, 0.8], attack: { name: "工蚁", at: [0.4
 check("省掉 target 层也能整出来（跑偏形状②）", flat?.target?.aim?.[0] === 0.3 && flat?.attack?.name === "工蚁", JSON.stringify(flat));
 check("attack/collect 缺席 → null 字段而不是报错", normalizePlan({ target: { aim: [0.5, 0.5] } })?.attack === null);
 
+// ── [1b] talent / bag：是否点天赋 / 是否查看背包（2026-09-27 交给决策模型）──
+console.log("[1b] talent/bag 决策：want 必须是布尔，猜的一律不认");
+const withTb = normalizePlan({
+  target: { aim: [0.5, 0.5] },
+  talent: { want: true, why: "还有 3 点没花" },
+  bag: { want: false, why: "刚查过" },
+});
+check("talent.want=true + 原因保留", withTb?.talent?.want === true && withTb?.talent?.why === "还有 3 点没花", JSON.stringify(withTb?.talent));
+check("bag.want=false 保留", withTb?.bag?.want === false && withTb?.bag?.why === "刚查过", JSON.stringify(withTb?.bag));
+check("want 写成 \"yes\"（字符串）→ 不表态", normalizePlan({ target: { aim: [0.5, 0.5] }, talent: { want: "yes" } })?.talent === null);
+check("want 写成 1（数字）→ 不表态", normalizePlan({ target: { aim: [0.5, 0.5] }, bag: { want: 1 } })?.bag === null);
+check("talent/bag 缺席 → null（不表态）", normalizePlan({ target: { aim: [0.5, 0.5] } })?.talent === null);
+check("只有 want 没有 why 也认", normalizePlan({ target: { aim: [0.5, 0.5] }, talent: { want: false } })?.talent?.want === false);
+check("want 缺失只有 why → 不表态", normalizePlan({ target: { aim: [0.5, 0.5] }, talent: { why: "x" } })?.talent === null);
+
+// 注入块要把表态写给操控层（它接下来几帧会看到面板叠上来，得知道那是计划安排的）
+const blkTb = planBlock(withTb);
+check("计划块写明「要去点天赋」", blkTb.includes("要去") && blkTb.includes("点天赋"), blkTb);
+check("计划块写明「不要去查看背包」+ 原因", blkTb.includes("不要去") && blkTb.includes("查看背包") && blkTb.includes("刚查过"), blkTb);
+check("没有表态时不写这两行", !planBlock(normalizePlan({ target: { aim: [0.5, 0.5] } })).includes("点天赋"));
+
 // ── [2] planBlock：每步注入的那段文本 ─────────────────────────────────────
 console.log("[2] planBlock：三节齐全、优先级与保命让位写明白");
 const blk = planBlock(ok, 1000_000, { madeAt: 1000_000 - 45_000 });
@@ -83,6 +104,12 @@ has(/工蚁/, "把头号死因给进去", prompt);
 has(/上一份计划/, "把上一份计划给进去（可延续可推翻）", prompt);
 has(/保守求生|刚复活重建/, "保守打法时的特殊交代（远离威胁）", prompt);
 has(/null/, "没有合适目标时允许填 null（不许编）", prompt);
+// talent / bag 的规则要说清楚（这是决策模型新接的两件事）
+has(/talent\.want/, "问的是「要不要去点天赋」", prompt);
+has(/bag\.want/, "问的是「要不要去查看背包」", prompt);
+has(/天赋点/, "把天赋点余量给进去当背景", prompt);
+has(/查看背包/, "把背包多久没看给进去当背景", prompt);
+has(/批准去做|安全/, "说清 want=true 只批准、安全时机由操控层把关", prompt);
 
 // ── [5] 接线契约：daemon 与 decide 的防回潮 ───────────────────────────────
 console.log("[5] 接线契约（daemon.mjs / decide.mjs / daemon.sh）");
@@ -104,6 +131,14 @@ has(/--plan-every\)/, "daemon.sh 认得 --plan-every", shSrc);
 const stratIdx = decideSrc.indexOf("if (opts.strategy) L.push");
 const planIdx = decideSrc.indexOf("if (opts.plan) L.push");
 check("plan 块在 strategy 块之后", stratIdx >= 0 && planIdx > stratIdx, `strategy@${stratIdx} plan@${planIdx}`);
+// 决策模型新接的两件事（2026-09-27）：表态要真的拦在动作前面
+has(/talent\.want === false/, "talent.want=false 拦住天赋块", dsrc);
+has(/bag\.want === false/, "bag.want=false 拦住背包块", dsrc);
+has(/source: "planner"/, "被计划拦下的事件要标 source=planner（排障时能分清谁拦的）", dsrc);
+has(/talentPoints: lastTalentPoints/, "把天赋点余量喂给规划层", dsrc);
+has(/bagMsSince: lastBagAt/, "把背包新鲜度喂给规划层", dsrc);
+has(/lastTalentPoints = r\.points/, "面板读到的点数回写进账", dsrc);
+has(/lastBagAt = Date\.now\(\)/, "翻过背包要记账", dsrc);
 
 console.log(`\n结果: ${pass} 通过 / ${fail} 失败`);
 process.exit(fail ? 1 : 0);
