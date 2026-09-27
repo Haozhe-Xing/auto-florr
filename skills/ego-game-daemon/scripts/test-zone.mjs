@@ -32,8 +32,15 @@
 //   · 1790303408202-d176                  = 局内「花园」/ 灰遮罩底（死亡页）
 //   · 1789301221265-d0                    = 1920×852 另一分辨率、没有区域名 → 必须 null
 //   · 1790148323753-d66                   = **葡语界面** `Jardim`（识别器 4/4、conf 全 1.00）
+//   · 1790477864429-d5                    = ★ **当代（2026-09-26 起）UI 的局内帧**「花园」
 // ⚠️ 新增局内夹具时注意：不要靠"文件名看着像局内"来判断 —— 下面那条
 //    「夹具集合里两种布局都存在」的断言才是真正的守门员。
+//
+// 🔴 上面那三张"局内"帧（d26 / d97 / d176）其实是**旧 UI**（局内大面板 298px）；
+//    2026-09-26 起局内也换成 99px 小面板了，而这三张**测试照样全绿** ——
+//    也就是说测试把"局内 = 大面板"这条**已经过期**的认知保护了下来（详见 zone.mjs 文件头）。
+//    所以 2026-09-26 补了 d5 这张**当代局内帧**，几何断言从此**同时钉两代 UI**：
+//    少了它，下一次 UI 换代仍旧没人会发现。
 // 🔴 d66 那张的来历值得记住：它是**独立验证在线上真失败样本里挑出来的**，不是我自己挑的。
 //    它一上来就把我给"拉丁名"写的那把尺子证伪了（`cleanOcrText` 上限 5 字 → `Jardim` 被整条吃掉），
 //    还给出了另外两条误读样本（`ala do Crist` / `一Jardim`）。**自己挑的夹具挑不出自己的盲点。**
@@ -52,7 +59,8 @@ const T2 = load("1789804054661-d2");     // 标题页 训练场（另一时刻�
 const TD = load("1789591464833-d189");   // 标题页 训练场 + 灰遮罩
 const G1 = load("1790250576015-d26");    // 局内 花园 / 草地
 const G2 = load("1790254662047-d97");    // 局内 花园 / 泥地
-const G3 = load("1790303408202-d176");   // 局内 花园 / 灰遮罩
+const G3 = load("1790303408202-d176");   // 局内 花园 / 灰遮罩（**旧 UI** 大面板 298）
+const G4 = load("1790477864429-d5");     // ★ 局内 花园 / **当代 UI**（小面板 99，2026-09-26 起）
 const NO = load("1789301221265-d0");     // 无区域名（1920×852）
 const LD = load("1790148323753-d66");    // 葡语界面 Jardim（独立验证从线上真失败样本里挑的）
 
@@ -62,11 +70,19 @@ const ok = (cond, m) => { if (cond) { pass++; } else { fail++; failed.push(m); c
 // ── ① 几何：两套布局必须各选各的候选 ──
 console.log("① 几何（两套布局）");
 const pT1 = Z.zoneProbe(T1), pT2 = Z.zoneProbe(T2), pG1 = Z.zoneProbe(G1), pG2 = Z.zoneProbe(G2), pG3 = Z.zoneProbe(G3);
+const pG4 = Z.zoneProbe(G4);      // ★ 当代 UI 的局内帧（下面那组断言是 2026-09-26 补的）
 const pTD = Z.zoneProbe(TD);      // 灰遮罩那张也要探得到（否则"换了但没换"也测不出来）
 const pNO = Z.zoneProbe(NO);
-ok(!!pG1 && pG1.side === 298, "局内帧选到「大候选」（side=298）");
-ok(!!pG1 && pG1.box[1] === 320, `局内名字框的 y 在面板下方（实测 320，得到 ${pG1 && pG1.box[1]}）`);
-ok(pG1 && pG1.box[0] === 1706 && pG1.box[2] === 1774, "局内名字框横向覆盖面板中轴（[1706,1774]）");
+ok(!!pG1 && pG1.side === 298, "旧 UI 的局内帧选到「大候选」（side=298）");
+ok(!!pG1 && pG1.box[1] === 320, `旧 UI 局内名字框的 y 在面板下方（实测 320，得到 ${pG1 && pG1.box[1]}）`);
+ok(pG1 && pG1.box[0] === 1706 && pG1.box[2] === 1774, "旧 UI 局内名字框横向覆盖面板中轴（[1706,1774]）");
+// ★★ 当代 UI（2026-09-26 起）：**局内也变成小面板** —— 这三句是这次"UI 换代"唯一的守门员。
+//    少了它们，"局内 = 大面板"这条过期认知会被旧夹具一路保护下去（见文件头）。
+ok(!!pG4 && pG4.side === 99, `★ 当代 UI 的局内帧选到「小候选」（side=99，得到 ${pG4 && pG4.side}）`);
+ok(!!pG4 && pG4.box.join() === "1806,121,1874,136",
+  `★ 当代局内名字框 = [1806,121,1874,136]（得到 ${pG4 && pG4.box.join()}）`);
+ok(!!Z.inkMask(G4, Z.zoneBoxes(G4)[0].name) === false,
+  "★ 当代局内帧上，旧的大候选名字行**没有墨迹**（所以它不会误选 —— 0/40 实测的证据）");
 ok(!!pT1 && pT1.side === 99, "标题页帧选到「小候选」（side=99）");
 ok(!!pT1 && pT1.box[1] === 121, `标题页名字框的 y 在面板下方（实测 121，得到 ${pT1 && pT1.box[1]}`);
 ok(pNO === null, "没有区域名的帧（1920×852）→ zoneProbe 返回 null");
@@ -79,8 +95,9 @@ ok(bx0.name[2] - bx0.name[0] === bx1.name[2] - bx1.name[0]
 ok(bx0.name[2] - bx0.name[0] === 68 && bx0.name[3] - bx0.name[1] === 15,
   `名字框实测尺寸 68×15 @1910×842（得到 ${bx0.name[2] - bx0.name[0]}×${bx0.name[3] - bx0.name[1]}）`);
 // 夹具集合本身必须两种布局都有（防止"只留一种布局的夹具"重演）
-const kinds = [Z.zoneProbe(T1), Z.zoneProbe(G1)].map((p) => (p ? p.side : null));
-ok(kinds.includes(298) && kinds.includes(99), "夹具集合里局内帧与标题页帧都存在（两种布局都覆盖）");
+const kinds = [Z.zoneProbe(T1), Z.zoneProbe(G1), Z.zoneProbe(G4)].map((p) => (p ? p.side : null));
+ok(kinds.includes(298) && kinds.includes(99),
+  "夹具集合里**两代 UI 的局内帧**与标题页帧都存在（旧 298 / 当代 99 / 标题页 99 全覆盖）");
 
 // ── ② 像素签名 ──
 console.log("② 像素签名");
@@ -89,6 +106,14 @@ ok(Z.sigSim(pG1.sig, pG2.sig) >= 0.92, `同名字跨背景 IoU ≥ 0.92（草地
 ok(Z.sigSim(pG1.sig, pG3.sig) >= 0.92, `同名字跨背景 IoU ≥ 0.92（草地 vs 灰底，实测 ${Z.sigSim(pG1.sig, pG3.sig).toFixed(3)}）`);
 ok(Z.sigSim(pG2.sig, pG3.sig) >= 0.92, `同名字跨背景 IoU ≥ 0.92（泥地 vs 灰底，实测 ${Z.sigSim(pG2.sig, pG3.sig).toFixed(3)}）`);
 ok(Z.sigSim(pT1.sig, pT2.sig) >= 0.92, `标题页同名字 IoU ≥ 0.92（实测 ${Z.sigSim(pT1.sig, pT2.sig).toFixed(3)}）`);
+// ★ 跨 UI 换代（2026-09-26 补）：同一个「花园」在两代 UI 下的指纹 IoU 只有 **0.63** ——
+//   **低于 sameMin(0.92)**，于是换代那一下会被判成"变了" → 重新读一次名字。
+//   这个方向是**刻意**的：判错只是多读一次，绝不会把旧 UI 记下的名字套到新 UI 上。
+//   同时它仍显著高于"异名"（0.23）—— 说明掩码比的是字本身，不是比位置。
+ok(Z.sigSim(pG1.sig, pG4.sig) < 0.92,
+  `★ 跨 UI 换代同名 IoU < sameMin(0.92) → 换代会被判"变了"重读（实测 ${Z.sigSim(pG1.sig, pG4.sig).toFixed(3)}）`);
+ok(Z.sigSim(pG1.sig, pG4.sig) > Z.sigSim(pT1.sig, pG4.sig) + 0.2,
+  `★ 跨 UI 换代同名 IoU 仍显著高于异名（${Z.sigSim(pG1.sig, pG4.sig).toFixed(3)} vs ${Z.sigSim(pT1.sig, pG4.sig).toFixed(3)}）`);
 // 跨名字的 IoU 实测 0.234~0.617（最差的一对是"灰遮罩压暗的花园" vs "标题页训练场"），
 // 所以上界取 0.7 —— 离同名字的 0.92 还有一倍余量，但**别调到 0.9 附近**，那会开始误合并。
 const cross = [Z.sigSim(pG1.sig, pT1.sig), Z.sigSim(pG1.sig, pT2.sig), Z.sigSim(pG2.sig, pT2.sig), Z.sigSim(pG3.sig, pT1.sig)];
@@ -281,6 +306,7 @@ if (!O.ocrAvailable()) {
     [G1, "1790250576015-d26", "花园", 298],
     [G2, "1790254662047-d97", "花园", 298],      // 泥地底（旧判据在这里会塌）
     [G3, "1790303408202-d176", "花园", 298],     // 死亡页灰遮罩
+    [G4, "1790477864429-d5", "花园", 99],        // ★ 当代 UI 的局内帧（小面板）
     // ★ 拉丁界面（独立验证挑的）：它证明"识别器优先"不只对中文成立 ——
     //   而修 `cleanZoneName` 之前这张是 100% fail 的（`Jardim` 6 字符被 5 字上限吃掉）。
     [LD, "1790148323753-d66", "Jardim", 99],
@@ -304,43 +330,78 @@ if (!O.ocrAvailable()) {
 //   而"答错"这件事**不需要真模型来演示** —— 喂一个不合格的框进去，看它落不落回写死候选，
 //   就等于把"模型再糟也能过"钉住了。真模型的命中率另说（见 zone.mjs 里 zoneProbe 的注释）。
 console.log("⑧ 区域层 minimap 框（模型 + 代码投票）");
-// 注册表里那条 `minimap.fallback` 就是**面板本身**的框（y1 = 面板底边 317，不是 335）。
-//   用它当"模型框"喂进去，推出的名字行必须与写死的大候选**逐像素相同** ——
+// 注册表里那条 `minimap.fallback` 就是**面板本身**的框（y1 = 面板底边 118）。
+//   用它当"模型框"喂进去，推出的名字行必须与写死的**小候选**逐像素相同 ——
 //   这就是"退化等价"的根据：模型一次都没答对时，这一层等于没写。
+//
+// 🔴 2026-09-26 这条差点变成假绿：fallback 原先是 `[1591,20,1889,317]`（**旧 UI 的大面板**），
+//    而它派生出来的面积闸 `minArea: 0.02` 让 122B 每次答对（框与真值逐像素吻合）
+//    却 100% 被 `too_small` 拒掉 —— 模型没错、代码没错，**错的是"下限从哪个真值推出来的"**。
+//    现在 fallback = 真值 `[1793,20,1889,118]`，下面这条断言把"喂进去 == 写死候选"钉住。
+//    ⚠️ 别把它当成"退化等价"的证明（它刚错过一整代 UI）—— 真正的等价由
+//    "`panelBox` 为 null 时一个候选都不加"保证，见第 ④ 小节的 8 帧逐字对比。
 const ZFALLBACK = JSON.parse(readFileSync(`${ROOT}/ego-game-registry/games.json`, "utf8"))
   .games?.["florr.io"]?.ui?.regions?.minimap?.fallback;
 ok(Array.isArray(ZFALLBACK) && ZFALLBACK.length === 4, "注册表里读得到 minimap 的 fallback");
 {
-  const derived = Z.nameRowFor(G1, ZFALLBACK);
-  ok(derived.join() === "1706,320,1774,335",
-    `★ 喂注册表 fallback 推出的名字行 == 写死的大候选 [1706,320,1774,335]（得到 ${derived.join()}）`);
+  const derived = Z.nameRowFor(G4, ZFALLBACK);
+  ok(derived.join() === "1806,121,1874,136",
+    `★ 喂注册表 fallback 推出的名字行 == 写死的小候选 [1806,121,1874,136]（得到 ${derived.join()}）`);
+  // 反证：这条等式**只**对当代 UI 成立 —— 拿旧 UI 的大面板框喂进去，推出的行不在当代帧上
+  const old = [1591 / 1910, 20 / 842, 1889 / 1910, 317 / 842];
+  ok(!!Z.inkMask(G4, Z.nameRowFor(G4, old)) === false,
+    "★ 反证：旧 UI 的大面板 fallback 推出的名字行，在当代帧上没有墨迹（不会被误采信）");
 }
 // ① 合格 → 选它，`src` 要能说出是谁给的
 {
-  const p = Z.zoneProbe(G1, { panelBox: ZFALLBACK });
+  const p = Z.zoneProbe(G4, { panelBox: ZFALLBACK });
   ok(!!p && p.src === "model", "★ 合格 → 采信模型框，且 src='model'");
-  ok(!!p && p.box.join() === pG1.box.join(),
+  ok(!!p && p.box.join() === pG4.box.join(),
     `采信的框 = 常量候选（得到 ${p && p.box.join()}）`);
 }
 // ② 落空 → 自动回落写死候选。这是"模型答错代价为 0"的唯一证明。
 {
-  // 下边界往**上**偏 30px：推出来的行跑到面板里面去了（白底，没字）
-  const off = [ZFALLBACK[0], ZFALLBACK[1], ZFALLBACK[2], ZFALLBACK[3] - 30 / 842];
-  const p = Z.zoneProbe(G1, { panelBox: off });
-  ok(!!p && p.src === "candidate" && p.box.join() === pG1.box.join(),
+  // 下边界往**下**偏 30px：推出来的行落到面板外的世界底色上（真·没字）。
+  //
+  // ⚠️ 2026-09-26：这条原来是**往上**偏 30px，理由是"跑到面板里面，白底没字"。
+  //    该理由在**新 UI 上不成立** —— 新面板只有 99px 高、里面是迷宫，白块占比
+  //    **0.270** 恰好落在墨迹闸 [0.04, 0.35] 之内 → 负样本反而**过闸**了（见下面 ②′）。
+  //    实测往上偏 −60/−45/−30 = 0.148 / 0.141 / 0.270，**全过**；往下偏 +30/+60 才是真没墨。
+  //    → 负样本改用往下偏：它是"模型把下边界报低了"这个真实错误方向的代表。
+  const off = [ZFALLBACK[0], ZFALLBACK[1], ZFALLBACK[2], ZFALLBACK[3] + 30 / 842];
+  const p = Z.zoneProbe(G4, { panelBox: off });
+  ok(!!p && p.src === "candidate" && p.box.join() === pG4.box.join(),
     "★ 不合格 → 落回写死候选（src='candidate'，框一个像素都没变）");
   // 反向也钉一下：偏太多不是"框漂了一点"，是**根本没有墨迹** → 闸直接挡掉
-  ok(!!Z.inkMask(G1, Z.nameRowFor(G1, off)) === false, "偏 30px 的名字行在真帧上根本没有墨迹");
+  ok(!!Z.inkMask(G4, Z.nameRowFor(G4, off)) === false, "往下偏 30px 的名字行在真帧上根本没有墨迹");
+}
+// ②′ 🔴 **已知洞**（2026-09-26 发现，钉住现状 —— 别把它读成"已修"）：
+//     墨迹闸只回答"这一行**有没有像字的墨**"，**不回答"位置对不对"**。
+//     实测当代帧上把 y1 往上偏 30px → 推出来的行落进小地图迷宫，白块占比 0.270 → **照样过闸**，
+//     于是 `src` 会是 `model` 而框是错的。
+//     为什么先不改：这条路的**下游还有两道闸** —— ① `readZoneName` 要 OCR ≥2 票且领先才采信
+//     （迷宫不会给出 2 票一致的名字 → `no_read`/`weak_vote`）；② daemon 的闭环
+//     `if (p.src === "model") layout.reportOutcome(ZONE_REGION, true)` 只在**真的读出名字**时才记成功，
+//     读不出就撤掉这条框。所以错框的后果是"多问一次模型"，**不是记错账**。
+//     ⚠️ 真要堵，方向是给掩码加"像不像字"的判据（笔画宽度 / 横向连段长度：迷宫是大块实心、字是细笔画），
+//        不是去调 [0.04, 0.35] 这两个数 —— 调数只是把这个洞挪到别的偏移量上。
+{
+  const off = [ZFALLBACK[0], ZFALLBACK[1], ZFALLBACK[2], ZFALLBACK[3] - 30 / 842];
+  const m = Z.inkMask(G4, Z.nameRowFor(G4, off));
+  ok(!!m && m.ratio > 0.2 && m.ratio < 0.35,
+    `★ 已知洞：往上偏 30px 落在迷宫里仍过闸（占比 ${m ? m.ratio.toFixed(3) : "null"}）—— 现状如此，见上方注释`);
+  ok(!!Z.zoneProbe(G4, { panelBox: off }) && Z.zoneProbe(G4, { panelBox: off }).src === "model",
+    "★ 已知洞：上面那个错框会被当成 model 框采信（靠下游 OCR 投票 + 闭环兜住）");
 }
 // ③ 偏差 1px 仍在容差里（真模型给的框不可能是整数像素，太严会把它全挡掉）
 {
   const off = [ZFALLBACK[0], ZFALLBACK[1], ZFALLBACK[2], ZFALLBACK[3] + 1 / 842];
-  const p = Z.zoneProbe(G1, { panelBox: off });
+  const p = Z.zoneProbe(G4, { panelBox: off });
   ok(!!p && p.src === "model", "★ y1 偏 1px 仍采信（真模型框不落在整数像素上）");
 }
 // ④ 不传 panelBox = 今天的行为（逐字不变）。逐帧对比，不能只试一张。
 {
-  const frames = [T1, T2, TD, G1, G2, G3, NO, LD];
+  const frames = [T1, T2, TD, G1, G2, G3, G4, NO, LD];
   const same = frames.every((f) => {
     const a = Z.zoneProbe(f), b = Z.zoneProbe(f, { panelBox: null });
     const ta = Z.zoneTracker({ sameMin: 0.92 }), tb = Z.zoneTracker({ sameMin: 0.92 });
