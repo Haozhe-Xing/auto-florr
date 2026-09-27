@@ -222,9 +222,13 @@ export function anchorsFromCards(cards, {
     if ((seen.get(k) || 0) < minSeen) { rejected.push({ bg: c.bg, why: "seen_once", seen: seen.get(k) || 0 }); continue; }
     const key = `${quantId(c.bg)}|${c.rarity}`;
     if (out.some((a) => a.key === key)) continue;
+    // 序数（换装排序用）：自己没带就从**同标签的已有锚点**继承。
+    //   一个新标签（从没见过的第 9 档）没有序数 → `rankOf` 给 -1 → **不参与"换更高的"决策**。
+    //   这是故意的：颜色认出来了可以用，但**不知道它比谁高**时就别拿它做升级判断。
+    const inherited = c.rank ?? out.find((a) => a.label === c.rarity)?.rank;
     const cand = {
       key, vec: vecOf(c.bg), label: c.rarity,
-      rank: c.rank, src: c.src || "card", seen: Number(c.count) || 1,
+      rank: inherited, src: c.src || "card", seen: Number(c.count) || 1,
       icon: c.icon || null, name: c.name || null,
     };
     const r = mergeAnchor(out, cand, { minMargin });

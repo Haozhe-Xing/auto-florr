@@ -852,6 +852,17 @@ export async function runDaemon(cfg) {
   // 单帧比较会在打架时疯狂误报"卡组变了"。投票 + 连续确认之后，实测真机 8 帧零误报。
   const hudEveryMs = cfg.hudEveryMs ?? 4000;
   const hudColorsPath = `${core.RUNS_DIR}/hud-colors.json`;
+  // 颜色向量空间的**长出来的锚点**（2026-09-27）：跨 run 持久化，否则重启就退回种子锚点，
+  // "越跑越全"等于没说。装载时**重过一遍准入闸**（盘上的老锚点可能与后来新长的打架）。
+  const colorAnchorsPath = `${core.RUNS_DIR}/hud-color-anchors.json`;
+  const anchorsLoaded = await mon.loadAnchors(colorAnchorsPath, fs);
+  if (anchorsLoaded.card || anchorsLoaded.dropped?.length) {
+    await emit({
+      event: "color_anchors_loaded", card: anchorsLoaded.card, n: anchorsLoaded.n,
+      dropped: (anchorsLoaded.dropped || []).slice(0, 6).map((r) => r.why),
+      overflow: anchorsLoaded.overflow || 0, why: anchorsLoaded.why || null,
+    });
+  }
   let hudAt = 0;
   let hudTracker = mon.deckTracker();
   let hudColors = await mon.loadColors(hudColorsPath, fs).catch(() => ({}));
@@ -1419,8 +1430,11 @@ export async function runDaemon(cfg) {
             ? mon.mergeCardAnchors(anchorCards)
             : { added: 0, rejected: [], n: mon.anchorSnapshot().length };
           if (anchorRes.added) {
+            // 落盘：失败要看得见（这个项目栽过太多次"写失败被 try{}catch{} 吞掉"）。
+            const sv = await mon.saveAnchors(colorAnchorsPath, fs);
             await emit({
               event: "color_anchors", added: anchorRes.added, n: anchorRes.n,
+              saved: sv.ok, savedN: sv.n, saveWhy: sv.why || null,
               cards: anchorCards.slice(0, 6).map((c) => `${c.name}:${c.rarity}`),
             });
           }

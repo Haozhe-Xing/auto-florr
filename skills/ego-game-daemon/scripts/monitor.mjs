@@ -715,6 +715,59 @@ export function anchorSnapshot() {
   return anchorsFor().map((a) => ({ label: a.label, rank: a.rank, src: a.src, vec: a.vec, name: a.name || null }));
 }
 
+/** 只导出**从卡牌长出来**的那部分（种子锚点在代码里，不用落盘）。 */
+export function cardAnchors() {
+  return _extraAnchors.map((a) => ({ vec: a.vec, label: a.label, rank: a.rank, src: a.src, name: a.name || null, icon: a.icon || null, seen: a.seen || 1 }));
+}
+
+/** 锚点集上限：只卡"长出来的"那部分，种子锚点不算。防止跑几个月把文件撑爆、也防止查询变慢。 */
+export const MAX_CARD_ANCHORS = 400;
+
+/**
+ * 把落盘的锚点装回内存。
+ *
+ * 🔴 **装回去的时候要重新过一遍准入闸** —— 盘上的文件是上一轮写的，但
+ *   ① 它可能被人手改过；② 更现实的是：**以前写进去的时候向量空间里还没有后来那些锚点**，
+ *   于是"当时不冲突"的一条，现在可能跟别的锚点打架了。重过一遍闸，冲突的直接丢掉。
+ *   ⚠️ 这里 `requireCard:false`：卡名那一关它早就过了（没有卡身份的压根写不进来），
+ *      但**向量那一关必须重跑**，那才是要紧的。
+ *
+ * @returns {{n:number, dropped:Array}} `dropped` 带 `why`，落事件里看得见
+ */
+export function loadCardAnchors(rows) {
+  // 盘上的字段名是**存下来**的形状（`vec` / `label`），`anchorsFromCards` 吃的是
+  // **观测**的形状（`bg` / `rarity`）—— 在这里转一道，别让两套字段名各自漂移。
+  const asCards = (rows || []).map((r) => ({
+    bg: r.vec, rarity: r.label, name: r.name, icon: r.icon, count: r.seen, rank: r.rank, src: r.src || "card",
+  }));
+  const r = cv.anchorsFromCards(asCards, {
+    anchors: RARITY_ANCHORS, requireCard: false, minSeen: 1,
+  });
+  let list = r.anchors.filter((a) => a.src !== "seed");
+  // 超上限就丢**最早**的（数组的头） —— 新看到的配色比很久以前的老变体更有用。
+  let overflow = 0;
+  if (list.length > MAX_CARD_ANCHORS) { overflow = list.length - MAX_CARD_ANCHORS; list = list.slice(overflow); }
+  _extraAnchors.length = 0;
+  for (const a of list) _extraAnchors.push(a);
+  _anchorsCache = null;
+  return { n: anchorsFor().length, card: _extraAnchors.length, dropped: r.rejected, overflow };
+}
+
+/** 读盘（`fs` 由调用方注入，跟 `loadColors` 一个写法）。 */
+export async function loadAnchors(path, fs) {
+  try {
+    const rows = JSON.parse(await fs.readFile(path, "utf8"));
+    return Array.isArray(rows) ? loadCardAnchors(rows) : { n: anchorsFor().length, card: 0, dropped: [], overflow: 0, why: "not_array" };
+  } catch { return { n: anchorsFor().length, card: 0, dropped: [], overflow: 0, why: "no_file" }; }
+}
+
+/** 写盘。只写**长出来的**那部分（种子锚点在代码里，写进去只会让两份真相打架）。 */
+export async function saveAnchors(path, fs) {
+  const rows = cardAnchors();
+  try { await fs.writeFile(path, JSON.stringify(rows, null, 1)); return { ok: true, n: rows.length }; }
+  catch (e) { return { ok: false, n: rows.length, why: String(e?.code || e?.message || e) }; }
+}
+
 // ---------------------------------------------------------------- 经验条
 
 /**
