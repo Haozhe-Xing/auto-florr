@@ -240,6 +240,12 @@ export function buildPrompt(def, opts = {}) {
   // 而前面那些是长期规则。实测把即时指令放在最后，模型执行得更坚决。
   if (opts.strategy) L.push("", opts.strategy);
 
+  // 作战计划（2026-09-27：决策层 122B 低频制定，每步注入 —— 玩家定的节奏）。
+  // 放在策略指令**之后**：计划比打法更具体（具体到一个坐标、一个目标名），
+  // 越靠后执行得越坚决。计划块内部自带「danger>=0.7 保命仍最高优先」的让位条款，
+  // 所以放最后不会压过安全护栏。
+  if (opts.plan) L.push("", opts.plan);
+
   return L.join("\n");
 }
 

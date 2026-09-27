@@ -25,6 +25,7 @@ const mon = await import(`${SCRIPTS_DIR}/monitor.mjs`);
 // 专用文字识别（macOS Vision）：读卡名用。装不上也不影响跑 —— ocrAvailable() 为假就整条跳过。
 const ocr = await import(`${SCRIPTS_DIR}/ocr.mjs`);
 const { ReloadGate, loadingKickoffMs } = await import(`${SCRIPTS_DIR}/reload-gate.mjs`);
+const planner = await import(`${SCRIPTS_DIR}/planner.mjs`);
 const { createSideQueue } = await import(`${SCRIPTS_DIR}/sidetasks.mjs`);
 
 const fs = await import("node:fs/promises");
@@ -421,6 +422,12 @@ export async function runDaemon(cfg) {
   let lastLevelUpAt = null;         // 上次升级时刻；本条命还没升过级就等于本条命起点
   const deathAt = [];               // 死亡时刻表，用来算"近期死亡次数"
   let strategyBlock = "";
+  // —— 作战计划（planner.mjs）：决策层 122B 低频定，操控层每步注入 ——
+  //  at = 计划制定/上次尝试的时刻（兼当失败退避）；life/mode = 计划归属的命与打法，
+  //  换了任何一个都要重定（旧计划是给上一具尸体/旧打法定的）。
+  let planState = { plan: null, at: 0, life: -1, mode: null, planText: "" };
+  let lastScreen = null;        // 上一步模型报的 screen：只有确认在局内才谈得上"目标地点"
+  let lastStrategyRes = null;   // 上一步的策略结果（给规划提示词当背景：当前打法 + 原因）
   const strategyHistory = [];       // 本局依次用过哪些打法（收尾汇报用）
 
   // ---- 进阶功能：自动换装（选卡）----
@@ -996,6 +1003,7 @@ export async function runDaemon(cfg) {
         strategyHistory.push(res.mode);
       }
       strategyBlock = strategy.buildStrategyBlock({ ...res, mode: activeMode, label: strategy.MODE_LABEL[activeMode] });
+      lastStrategyRes = res;   // 规划层要拿"当前打法 + 为什么"当背景（planner.buildPlannerPrompt）
     }
 
     // 每步开头按需重钉视口：塌了就补一发，正常则什么都不做（只多一次 info()，本来也躲不掉）。
@@ -1764,11 +1772,61 @@ export async function runDaemon(cfg) {
     try {
       // 把准星画在截图上再问模型 —— 它才看得见"自己现在指在哪"，从而校准坐标
       const sp = await shotPix();
+
+      // ── 作战计划（决策层 → 操控层，2026-09-27）─────────────────────────────
+      // 玩家定调：**决策这种频率不高的都用 122B**。这一层每 ~3 分钟问一次（换命/换打法会提前），
+      // 定出「目标地点 / 优先攻击 / 优先收集」，然后**每一步**都注入操控提示词（3B 会把
+      // 几步没再提的目标忘掉，所以每步都注入，哪怕内容没变）。
+      // ⚠️ 这是一次**阻塞调用**（15~20s，和区域分类同款代价）；只有上一帧确认在局内才问。
+      //    失败不清空旧计划、且把 lastAttemptAt 顶到现在 —— 否则失败会在**每一步**都重试，
+      //    把 122B 打成常驻阻塞（regionMaxAttempts 那个教训在这里同样适用）。
+      if (cfg.planner !== false && lastScreen === "ingame") {
+        const pNow = Date.now();
+        const wantPlan = planner.shouldReplan({
+          plan: planState.plan, lastPlanAt: planState.at, lastAttemptAt: planState.at,
+          planLife: planState.life, planMode: planState.mode,
+          lifeStartAt, mode: activeMode, now: pNow,
+        }, { everyMs: cfg.planEveryMs });
+        if (wantPlan) {
+          const pt0 = Date.now();
+          try {
+            const planTimeout = Number(cfg.planTimeoutMs) > 0 ? Number(cfg.planTimeoutMs)
+              : (regionTimeoutMs > 0 ? regionTimeoutMs : 90000);
+            const raw = await vlm.call(regionProvider, sp.b64, planner.buildPlannerPrompt({
+              level: run.lastLevel,
+              modeLabel: lastStrategyRes?.label,
+              modeReason: lastStrategyRes?.reason,
+              topCause: knowledgeSummary?.topCause,
+              lastPlanText: planState.planText || "",
+            }), { router: false, timeoutMs: planTimeout });
+            const plan = planner.normalizePlan(JSON.parse(vlm.extractJson(String(raw || ""))));
+            if (!plan) throw new Error("plan shape invalid");
+            planState = {
+              plan, at: Date.now(), life: lifeStartAt, mode: activeMode,
+              planText: planner.planBlock(plan, Date.now(), { madeAt: Date.now() }),
+            };
+            await emit({
+              event: "plan", i, model: regionProvider.model, ms: Date.now() - pt0,
+              target: plan.target, attack: plan.attack, collect: plan.collect,
+            });
+          } catch (err) {
+            // 失败：旧计划照旧生效（如果有），只是把下次尝试推迟一个周期 —— 别每步都撞 122B。
+            planState.at = Date.now();
+            await emit({ event: "plan_error", i, ms: Date.now() - pt0, error: String(err.message || err).slice(0, 160) });
+          }
+        }
+      }
+
       vlmMeta = null;
       action = await vlm.decide(cfg.provider, withCursor(sp.img, sp.b64, cursorAt), def, {
-        knowledge: knowledgeBlock, strategy: strategyBlock, cursorAt,
+        knowledge: knowledgeBlock, strategy: strategyBlock,
+        // 作战计划每步都注入（玩家定的节奏）：哪怕内容没变也要再提一遍 ——
+        // 3B 会在几步之内把没再提的目标忘掉。只有上一帧确认在局内才注入。
+        plan: lastScreen === "ingame" ? planner.planBlock(planState.plan, Date.now(), { madeAt: planState.at }) : "",
+        cursorAt,
         onMeta: (m) => { vlmMeta = m; },
       });
+      lastScreen = action?.screen || null;
       consecutiveFail = 0;
       // 死亡结算页兜底（dsh 视觉模型复核确认）：决策模型偶尔把死亡页误判成 ingame/loading，
       // 于是对着结算页按住左键乱打或空等。用纯像素"绿「继续」+灰「关闭」"配对纠正，

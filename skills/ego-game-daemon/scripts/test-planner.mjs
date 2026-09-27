@@ -1,0 +1,109 @@
+// ego-game-daemon / test-planner.mjs —— 作战计划层（决策层 → 操控层）的回归测试。
+//
+// 为什么要有：规划判错**不会报错**，只会让整局跑偏 —— 一份形状不对的计划会被
+// 操控层拿去执行一个整个刷新周期（3 分钟）；一个"失败就立刻重试"的节奏会把
+// 122B 打成常驻阻塞（区域分类那层已经交过一次学费）。全部答案已知，纯 Node 就能跑。
+//
+// 跑法：node test-planner.mjs
+
+import {
+  DEFAULT_PLAN_EVERY_MS, buildPlannerPrompt, normalizePlan, planBlock, shouldReplan,
+} from "./planner.mjs";
+import { readFileSync } from "node:fs";
+
+let pass = 0, fail = 0;
+function check(name, cond, extra = "") {
+  if (cond) { pass++; console.log(`  ✓ ${name}`); }
+  else { fail++; console.log(`  ✗ ${name} ${extra}`); }
+}
+const has = (re, name, src) => check(name, re.test(src), `没找到 /${re.source}/`);
+
+const GOOD = {
+  target: { aim: [0.5, 0.4], desc: "右上有怪群" },
+  attack: { name: "红色甲虫", at: [0.7, 0.4] },
+  collect: { name: "紫色花瓣", at: [0.6, 0.7] },
+};
+
+// ── [1] normalizePlan：形状不对一律 null ──────────────────────────────────
+console.log("[1] normalizePlan：好形状放行，坏形状一律 null（绝不猜）");
+const ok = normalizePlan(structuredClone(GOOD));
+check("合法计划通过", !!ok && Array.isArray(ok.target.aim), JSON.stringify(ok));
+check("aim 数值原样保留", ok?.target?.aim?.[0] === 0.5 && ok?.target?.aim?.[1] === 0.4, JSON.stringify(ok?.target?.aim));
+check("attack 保留名字与坐标", ok?.attack?.name === "红色甲虫" && ok?.attack?.at?.[0] === 0.7, JSON.stringify(ok?.attack));
+check("collect 保留", !!ok?.collect, JSON.stringify(ok?.collect));
+
+check("缺 aim → null", normalizePlan({ attack: GOOD.attack }) === null);
+check("aim 出界（1.5）→ 整条拒收，不夹回来", normalizePlan({ target: { aim: [1.5, 0.2] } }) === null);
+check("aim 出界（负数）→ 整条拒收", normalizePlan({ target: { aim: [-0.2, 0.2] } }) === null);
+check("临界 1.0 / 0.0 合法", normalizePlan({ target: { aim: [1, 0] } })?.target?.aim?.join(",") === "1,0");
+check("坐标写像素（>1.5）→ null", normalizePlan({ target: { aim: [669, 709] } }) === null);
+check("非对象输入 → null", normalizePlan(null) === null && normalizePlan("x") === null);
+// ② 形状：target 那层被省掉（真模型跑偏见过）
+const flat = normalizePlan({ aim: [0.3, 0.8], attack: { name: "工蚁", at: [0.4, 0.5] } });
+check("省掉 target 层也能整出来（跑偏形状②）", flat?.target?.aim?.[0] === 0.3 && flat?.attack?.name === "工蚁", JSON.stringify(flat));
+check("attack/collect 缺席 → null 字段而不是报错", normalizePlan({ target: { aim: [0.5, 0.5] } })?.attack === null);
+
+// ── [2] planBlock：每步注入的那段文本 ─────────────────────────────────────
+console.log("[2] planBlock：三节齐全、优先级与保命让位写明白");
+const blk = planBlock(ok, 1000_000, { madeAt: 1000_000 - 45_000 });
+check("有目标地点那行", blk.includes("目标地点") && blk.includes("[0.50, 0.40]"), blk);
+check("有优先攻击那行（带名字与位置）", blk.includes("优先攻击") && blk.includes("红色甲虫") && blk.includes("[0.70, 0.40]"), blk);
+check("有优先收集那行", blk.includes("优先收集") && blk.includes("紫色花瓣"), blk);
+check("标了计划年龄（45 秒前）", blk.includes("45 秒前"), blk);
+check("写了与打法指令的优先关系", blk.includes("冲突时按计划来"), blk);
+check("写了保命让位条款（danger>=0.7 仍最高）", blk.includes("保命预判仍然最高优先"), blk);
+check("没有计划 → 空串（操控层行为与今天完全一致）", planBlock(null) === "" && planBlock({ target: { aim: null } }) === "");
+
+const blkNoSub = planBlock(normalizePlan({ target: { aim: [0.5, 0.5], desc: "先探探" } }));
+check("attack/collect 缺席时只省那一节、不写「无」", !blkNoSub.includes("优先攻击") && !blkNoSub.includes("优先收集") && blkNoSub.includes("目标地点"), blkNoSub);
+
+// ── [3] shouldReplan：别拿 122B 当心跳 ────────────────────────────────────
+console.log("[3] shouldReplan：到期/换命/换打法触发，刚试过先冷静");
+const now = 10_000_000;
+const fresh = { plan: GOOD, lastPlanAt: now - 60_000, lastAttemptAt: now - 60_000, planLife: 100, planMode: "farm", lifeStartAt: 100, mode: "farm", now };
+check("新鲜计划 + 同命同打法 → 不重规划", shouldReplan(fresh) === false);
+check("超过 3 分钟 → 重规划", shouldReplan({ ...fresh, lastPlanAt: now - DEFAULT_PLAN_EVERY_MS - 1, lastAttemptAt: now - DEFAULT_PLAN_EVERY_MS - 1 }) === true);
+check("换命（死亡重开）→ 重规划", shouldReplan({ ...fresh, lifeStartAt: 200 }) === true);
+check("换打法 → 重规划", shouldReplan({ ...fresh, mode: "explore" }) === true);
+check("没有计划 → 重规划", shouldReplan({ ...fresh, plan: null }) === true);
+// ⓪ 档：刚试过（哪怕失败）先冷静 —— 否则失败会在每一步都重试 122B
+check("刚试过 10 秒（哪怕该换命）→ 先不重试", shouldReplan({ ...fresh, lifeStartAt: 200, lastAttemptAt: now - 10_000 }) === false);
+check("试过 70 秒后恢复触发", shouldReplan({ ...fresh, lifeStartAt: 200, lastAttemptAt: now - 70_000 }) === true);
+check("everyMs 可调（1 分钟节奏下 70 秒就算到期）", shouldReplan({ ...fresh, lastPlanAt: now - 70_000, lastAttemptAt: now - 70_000 }, { everyMs: 60_000 }) === true);
+
+// ── [4] 提示词：把踩过的坑写进规则里 ──────────────────────────────────────
+console.log("[4] buildPlannerPrompt：坐标说死 0..1、只许一行 JSON、带现状背景");
+const prompt = buildPlannerPrompt({ level: 12, modeLabel: "换区域探索", modeReason: "已经 90 秒没升级", topCause: "工蚁", lastPlanText: "目标地点 [0.5,0.5]" });
+has(/0\.\.1/, "坐标范围说明存在", prompt);
+has(/不要报像素|不要.*像素/, "明说不要像素（122B 也混着报过像素）", prompt);
+has(/一行紧凑 JSON/, "只许一行紧凑 JSON（防 max_tokens 截断）", prompt);
+has(/接下来几分钟/, "强调计划的时效是几分钟（不是这一秒）", prompt);
+has(/换区域探索/, "把当前打法给进去", prompt);
+has(/工蚁/, "把头号死因给进去", prompt);
+has(/上一份计划/, "把上一份计划给进去（可延续可推翻）", prompt);
+has(/保守求生|刚复活重建/, "保守打法时的特殊交代（远离威胁）", prompt);
+has(/null/, "没有合适目标时允许填 null（不许编）", prompt);
+
+// ── [5] 接线契约：daemon 与 decide 的防回潮 ───────────────────────────────
+console.log("[5] 接线契约（daemon.mjs / decide.mjs / daemon.sh）");
+const dsrc = readFileSync(new URL("./daemon.mjs", import.meta.url), "utf8");
+const decideSrc = readFileSync(new URL("../../ego-vlm-decide/scripts/decide.mjs", import.meta.url), "utf8");
+const shSrc = readFileSync(new URL("./daemon.sh", import.meta.url), "utf8");
+has(/planner\.shouldReplan\(/, "daemon 每步问 shouldReplan", dsrc);
+has(/planner\.normalizePlan\(/, "daemon 拿回答先 normalizePlan（形状不对就扔）", dsrc);
+has(/planner\.planBlock\(planState\.plan/, "操控提示词每步注入计划块", dsrc);
+has(/plan: lastScreen === "ingame"/, "只有上一帧确认在局内才注入/规划", dsrc);
+has(/planState\.at = Date\.now\(\)/, "失败把 lastAttempt 顶到现在（退避一档，别每步撞 122B）", dsrc);
+has(/event: "plan"/, "计划要发事件（可观测）", dsrc);
+has(/event: "plan_error"/, "失败也要发事件", dsrc);
+has(/opts\.plan\) L\.push\("", opts\.plan\)/, "decide.mjs 在策略块之后渲染计划块", decideSrc);
+has(/planner: \$\(\[ "\$PLANNER"/, "daemon.sh 透传 planner 开关", shSrc);
+has(/planEveryMs: \$\{PLAN_EVERY/, "daemon.sh 透传 planEveryMs", shSrc);
+has(/--plan-every\)/, "daemon.sh 认得 --plan-every", shSrc);
+// 防回潮：计划块必须渲染在策略块**之后**（越靠后执行越坚决），且不能把策略块顶掉
+const stratIdx = decideSrc.indexOf("if (opts.strategy) L.push");
+const planIdx = decideSrc.indexOf("if (opts.plan) L.push");
+check("plan 块在 strategy 块之后", stratIdx >= 0 && planIdx > stratIdx, `strategy@${stratIdx} plan@${planIdx}`);
+
+console.log(`\n结果: ${pass} 通过 / ${fail} 失败`);
+process.exit(fail ? 1 : 0);
