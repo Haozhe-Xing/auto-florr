@@ -724,7 +724,10 @@ console.log("== 接线：daemon 里这几根线一根都不能断（断了就是
   has(/const okA = isOk\(a\)/, "先算 okA（模型框这一次到底算不算成功）");
   has(/a\?\.probed !== false/, "模型框成功要额外要求 probed 没被证伪（readXp 无此字段，不受影响）");
   has(/mon\.readXp\(img, \{ roi \}\)/, "readXp 走区域框");
-  has(/mon\.readDeck\(img, \{ learned: hudColors, roi \}\)/, "readDeck 走区域框");
+  // （2026-09-27：`learned: hudColors` 那个「色号→稀有度」字典已删除，只剩 `roi`。
+  //   删它的理由见 monitor.mjs 里那段 —— 它没有任何反对意见的来源，形状上是"越跑越准"、
+  //   实际上是"越跑越脏"。替代物是 colorvec 的锚点。）
+  has(/mon\.readDeck\(img, \{ roi \}\)/, "readDeck 走区域框");
   has(/regionSrc/, "事件里带 regionSrc（一眼看出用的是模型框还是兜底框）");
   has(/uiRegions: layout\.snapshot\(\)/, "汇总里带区域快照（排查用）");
   // 🔴 诊断字段（2026-09-26 线上教训）：只记 `got` 的名字时，「答对了却 votes:0」无从解释。
