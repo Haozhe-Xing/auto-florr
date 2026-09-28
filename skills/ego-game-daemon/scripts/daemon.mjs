@@ -26,6 +26,7 @@ const mon = await import(`${SCRIPTS_DIR}/monitor.mjs`);
 const ocr = await import(`${SCRIPTS_DIR}/ocr.mjs`);
 const { ReloadGate, loadingKickoffMs } = await import(`${SCRIPTS_DIR}/reload-gate.mjs`);
 const planner = await import(`${SCRIPTS_DIR}/planner.mjs`);
+const instruct = await import(`${SCRIPTS_DIR}/instruct.mjs`);
 const { createSideQueue } = await import(`${SCRIPTS_DIR}/sidetasks.mjs`);
 
 const fs = await import("node:fs/promises");
@@ -431,6 +432,13 @@ export async function runDaemon(cfg) {
   let lastScreen = null;        // 上一步模型报的 screen：只有确认在局内才谈得上"目标地点"
   let lastStrategyRes = null;   // 上一步的策略结果（给规划提示词当背景：当前打法 + 原因）
   const strategyHistory = [];       // 本局依次用过哪些打法（收尾汇报用）
+  // —— 玩家指令（instruct.mjs）：dsh 对话 → 决策模型的写方向 ——
+  //  玩家在外面看着画面，可以随时插一句"去沙漠刷""别捡 Rose 了"；daemon 每步取一次，
+  //  注入提示词最末尾，并回写状态（面板/CLI 看得到"已生效"回执）。
+  //  ⚠️ 指令有 TTL（默认 3 分钟）：过期自动失效，避免一条忘了撤的话把模型永久拧住。
+  const instructDir = instruct.instructDir(core.RUNS_DIR, key);
+  let instructBlock = "";
+  const instructTtlMs = Number(cfg.instructTtlMs) || instruct.DEFAULT_TTL_MS;
 
   // ---- 进阶功能：自动换装（选卡）----
   // 用户划的边界：**合成交给玩家，选哪 5 张上场交给 dsh**。
@@ -1823,12 +1831,31 @@ export async function runDaemon(cfg) {
         }
       }
 
+      // ---- 玩家指令：每步取一次（pending→active / active→过期收尾） ----
+      // 取指令失败绝不能拖垮决策：这里出任何岔子都当作"没有指令"，照旧跑。
+      try {
+        const ins = instruct.take(instructDir, { now: Date.now(), ttlMs: instructTtlMs });
+        instructBlock = instruct.block(ins.rec, Date.now(), ins.rec?.ttlMs || instructTtlMs);
+        if (ins.kind === "activated" || ins.kind === "expired") {
+          await emit({
+            event: "instruct", i, state: ins.kind === "activated" ? "active" : "expired",
+            id: ins.rec?.id || null, text: ins.rec?.text || null,
+            ttlMs: ins.rec?.ttlMs || instructTtlMs,
+          });
+        }
+      } catch (err) {
+        instructBlock = "";
+        await emit({ event: "instruct_error", i, error: String(err.message || err).slice(0, 160) });
+      }
+
       vlmMeta = null;
       action = await vlm.decide(cfg.provider, withCursor(sp.img, sp.b64, cursorAt), def, {
         knowledge: knowledgeBlock, strategy: strategyBlock,
         // 作战计划每步都注入（玩家定的节奏）：哪怕内容没变也要再提一遍 ——
         // 3B 会在几步之内把没再提的目标忘掉。只有上一帧确认在局内才注入。
         plan: lastScreen === "ingame" ? planner.planBlock(planState.plan, Date.now(), { madeAt: planState.at }) : "",
+        // 玩家指令放最末尾（越靠后执行越坚决）；块内自带保命让位条款。
+        instruct: instructBlock,
         cursorAt,
         onMeta: (m) => { vlmMeta = m; },
       });
