@@ -51,7 +51,14 @@ QUIET=0
 #     ③ 闭环 —— 模型框在框里认不出东西就撤掉退回常量。
 #   上线当天它就抓到两个"整层形同虚设"的真 bug（见本 skill 的 MEMORY/日志）：
 #     采信了模型框、却把探测到的位置又吸回旧常量；以及贴着搜索带边缘的假缝让两排缝数对不上。
-SUITES=(test-talents test-loadout test-afk test-monitor test-strategy test-daemon test-knowledge test-review test-prompts test-dashboard test-zone test-petalstats test-petalnames test-reflection test-sidetasks test-ocr test-layout test-colorvec test-planner "$HOME/.workbuddy/skills/petal-census/scripts/test-petal-census")
+# test-tab = dsh 侧边栏「挂机面板」tab 插件（18 套，2026-09-28 新增，相对路径条目）。
+#   它钉的是两条**静默**性质：① tab 契约 —— registerTab 的字段名拼错不报错，只是 tab
+#   不出现；sandbox 少了 allow-same-origin 会让面板 fetch 落到不透明源 → 整页白屏。
+#   ② 安装器幂等 + 旧块迁移 —— 同一个 Loader 条目 id 出现两次是 'duplicate loader
+#   entry id'，**dsh 直接起不来**（launchd 还会反复重试），所以早先手工装的那套旧标记
+#   必须是「迁移」而不是「再插一条」。用临时副本验证，不动真身 ~/.dsh。
+#   ⚠️ 这条走相对路径：只在仓库里跑得到（extras/ 不随技能分发），装到技能目录时是 SKIP。
+SUITES=(test-talents test-loadout test-afk test-monitor test-strategy test-daemon test-knowledge test-review test-prompts test-dashboard test-zone test-petalstats test-petalnames test-reflection test-sidetasks test-ocr test-layout test-colorvec test-planner "$HOME/.workbuddy/skills/petal-census/scripts/test-petal-census" ../../../extras/dsh/florr-dashboard/test-tab)
 
 pass=0; fail=0; failed_names=()
 for s in "${SUITES[@]}"; do

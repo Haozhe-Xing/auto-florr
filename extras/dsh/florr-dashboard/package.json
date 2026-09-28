@@ -1,0 +1,33 @@
+{
+  "name": "dsh-florr-dashboard",
+  "version": "1.1.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "description": "dsh 侧边栏 tab「挂机面板」：把 florr.io 挂机实时面板（http://127.0.0.1:8787/）以内嵌 iframe 渲染成固定侧边栏 tab。⚠️ 只把包拷进 node_modules 不生效 —— 必须同时在 ~/.dsh/profiles/web/cordis.patch.yml 注册为 Loader 条目（install.py 会做）。",
+  "main": "./lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./client": "./lib/client.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web"
+    }
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "florr",
+    "dashboard",
+    "sidebar"
+  ]
+}

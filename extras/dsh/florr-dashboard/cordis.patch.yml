@@ -1,0 +1,12 @@
+# dsh-florr-dashboard —— 把本包注册成一个 dsh Loader 条目。
+#
+# ⚠️ 只把包拷进 ~/.dsh/profiles/web/node_modules/ 是**不生效**的：
+#    dsh-web 的 @deepseek-ai/dsh-client-modules 只扫描「已启用的 Loader 条目」。
+#    条目来源 = dsh.profile.bundles 层栈 ＋ 用户补丁层 cordis.patch.yml 里 insert 的条目。
+#    install.py 会把下面这段 insert 写进 ~/.dsh/profiles/web/cordis.patch.yml。
+#
+# 这个插件只贡献 tab UI —— 面板进程本身由 dsh 技能的 sidebar.sh 拉起，
+# 所以这里不需要任何 config 字段。
+- insert:
+    - id: florr-dashboard
+      name: dsh-florr-dashboard
