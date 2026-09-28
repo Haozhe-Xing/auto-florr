@@ -6,6 +6,6 @@ await page.mouse.click(1035, 444, { label: "start game" });
 await page.waitForTimeout(8000);
 
 const shot = await page.screenshot({
-  path: (process.env.HOME || "") + "/WorkBuddy/2026-09-13-15-36-12/florr-runs/ego-started.png",
+  path: (process.env.EGO_RUNS_DIR || "florr-runs")/ego-started.png",
 });
 console.log(JSON.stringify({ screenshot: shot }, null, 2));

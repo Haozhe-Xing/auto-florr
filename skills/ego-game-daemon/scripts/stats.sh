@@ -11,8 +11,7 @@ PY=""
 for c in python3 /usr/bin/python3 /opt/homebrew/bin/python3; do
   if command -v "$c" >/dev/null 2>&1; then PY="$c"; break; fi
 done
-[ -z "$PY" ] && [ -x "$HOME/.workbuddy/binaries/python/versions/3.13.12/bin/python3" ] \
-  && PY="$HOME/.workbuddy/binaries/python/versions/3.13.12/bin/python3"
+[ -z "$PY" ] && PY="$(command -v python3)"
 [ -z "$PY" ] && { echo "找不到 python3" >&2; exit 1; }
 
 exec "$PY" "$SELF_DIR/stats.py" "$@"

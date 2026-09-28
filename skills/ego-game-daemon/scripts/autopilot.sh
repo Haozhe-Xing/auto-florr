@@ -18,8 +18,8 @@
 set -uo pipefail
 
 SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-RUNS="${HOME}/.workbuddy/ego-game-runs"
-NODE="${NODE:-$HOME/.workbuddy/binaries/node/versions/22.22.2-3/bin/node}"
+RUNS="${EGO_RUNS_DIR:-${HOME}/.workbuddy/ego-game-runs}"
+NODE="${NODE:-$(command -v node)}"
 
 GAME=""
 TOTAL=480          # 总时长（分钟）

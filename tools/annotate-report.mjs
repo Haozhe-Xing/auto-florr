@@ -15,7 +15,8 @@ import fs from "node:fs";
 const argv = process.argv.slice(2);
 const exportTo = (() => { const i = argv.indexOf("--export"); const v = i >= 0 ? argv[i + 1] : null; return v || null; })();
 const rest = argv.filter((a) => a !== "--export" && a !== exportTo);
-const p = rest.find((a) => !a.startsWith("--")) || `${process.env.HOME}/.workbuddy/ego-game-runs/deck-annotations.jsonl`;
+const { SKILLS_DIR, RUNS_DIR } = await import("../lib/ego-paths.mjs");
+const p = rest.find((a) => !a.startsWith("--")) || `${RUNS_DIR}/deck-annotations.jsonl`;
 if (!fs.existsSync(p)) { console.log(`没有 ${p}`); process.exit(1); }
 const rows = fs.readFileSync(p, "utf8").split("\n").filter((l) => l.trim())
   .map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
@@ -58,7 +59,7 @@ if (exportTo) {
   // 所以算出来的与当时喂进去的是同一份。
   let promptText = rows.find((r) => r.prompt)?.prompt || "";
   if (!promptText) {
-    const S = `${process.env.HOME}/.workbuddy/skills`;
+    const S = SKILLS_DIR;
     const layout = await import(`${S}/ego-ui-locate/scripts/layout.mjs`);
     const { registry, resolveGame } = await import(`${S}/ego-game-registry/scripts/registry.mjs`);
     const { def } = resolveGame(await registry(), "florr.io");

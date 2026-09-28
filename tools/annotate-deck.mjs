@@ -29,8 +29,9 @@ import fs from "node:fs";
 import path from "node:path";
 
 const HOME = process.env.HOME || "";
-const S = `${HOME}/.workbuddy/skills`;
-const RUNS = `${HOME}/.workbuddy/ego-game-runs`;
+const { SKILLS_DIR, RUNS_DIR } = await import("../lib/ego-paths.mjs");
+const S = SKILLS_DIR;
+const RUNS = RUNS_DIR;
 const FRAME_DIR = `${RUNS}/florr.io`;
 
 const layout = await import(`${S}/ego-ui-locate/scripts/layout.mjs`);

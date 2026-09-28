@@ -11,9 +11,10 @@
 # 地址栏会直接拒绝 localhost / 127.0.0.1。它的 `browserAllowedLoopback` 就是白名单，
 # 默认空 —— 不加这一条，面板在侧边栏里根本打不开。
 set -u
+. "$(dirname "${BASH_SOURCE[0]}")/../../../../lib/ego-paths.sh"
 
 S="$(cd "$(dirname "$0")" && pwd)"
-REAL="${HOME}/.workbuddy/skills/ego-game-daemon/scripts"
+REAL="$EGO_SKILLS_DIR/ego-game-daemon/scripts"
 PORT="${1:-8787}"
 PATCH="${HOME}/.dsh/profiles/web/cordis.patch.yml"
 
@@ -24,7 +25,7 @@ if [ ! -f "$REAL/dashboard.sh" ]; then
 fi
 URL="$(bash "$REAL/dashboard.sh" florr.io "$PORT" 2>&1 | grep -o 'http://127\.0\.0\.1:[0-9]*/' | head -1)"
 if [ -z "${URL:-}" ]; then
-  echo "面板没起来，看日志： ${HOME}/.workbuddy/ego-game-runs/dashboard.log" >&2
+  echo "面板没起来，看日志： ${EGO_RUNS_DIR}/dashboard.log" >&2
   exit 1
 fi
 echo "面板： $URL"

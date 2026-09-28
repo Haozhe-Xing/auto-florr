@@ -8,7 +8,7 @@
 # （上一版就是这么误报的：进程其实已经死了，脚本却说关不掉）。
 set -u
 PORT="${1:-8787}"
-RUNS="${HOME}/.workbuddy/ego-game-runs"
+RUNS="${EGO_RUNS_DIR:-${HOME}/.workbuddy/ego-game-runs}"
 META="$RUNS/dashboard.json"
 URL="http://127.0.0.1:$PORT/"
 

@@ -1,5 +1,5 @@
 const { parseAction, extractJson } = await import(
-  (process.env.HOME || "") + "/.workbuddy/skills/ego-vlm-decide/scripts/decide.mjs"
+  decodeURIComponent(new URL("./decide.mjs", import.meta.url).pathname)
 );
 
 let pass = 0;

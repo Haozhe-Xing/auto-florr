@@ -9,5 +9,5 @@
 set -u
 S="$(cd "$(dirname "$0")" && pwd)"
 NODE="$(command -v node || true)"
-[ -z "$NODE" ] && NODE=$HOME/.workbuddy/binaries/node/versions/22.22.2-3/bin/node
+[ -z "$NODE" ] && NODE="$(command -v node)"
 exec "$NODE" "$S/lookup.mjs" "$@"

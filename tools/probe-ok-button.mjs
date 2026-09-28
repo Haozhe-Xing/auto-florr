@@ -5,7 +5,8 @@
 //
 // 用法：ego-browser nodejs < probe-ok-button.mjs
 const HOME = process.env.HOME || "";
-const S = `${HOME}/.workbuddy/skills`;
+const { SKILLS_DIR } = await import("../lib/ego-paths.mjs");
+const S = SKILLS_DIR;
 const fsp = await import("node:fs/promises");
 const core = await import(`${S}/ego-browser-core/scripts/core.mjs`);
 const P = await import(`${S}/ego-browser-core/scripts/pixels.mjs`);

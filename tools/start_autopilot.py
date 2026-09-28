@@ -7,6 +7,8 @@
 """
 import os, re, subprocess, sys
 
+REPO = os.environ.get("EGO_REPO") or os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+
 home = os.path.expanduser("~")
 zshrc = open(os.path.join(home, ".zshrc"), encoding="utf-8", errors="ignore").read()
 m = re.search(r"LOCAL_API_KEY\s*=\s*[\"']?([^\s\"']+)[\"']?", zshrc)
@@ -17,7 +19,7 @@ env = dict(os.environ)
 env["LOCAL_API_KEY"] = m.group(1)
 env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:" + env.get("PATH", "")
 
-runs = os.path.join(home, ".workbuddy/ego-game-runs")
+runs = os.environ.get("EGO_RUNS_DIR") or os.path.join(REPO, "florr-runs")
 os.makedirs(runs, exist_ok=True)
 
 # ⚠️ 必须先清掉 STOP 标记。
@@ -34,7 +36,7 @@ if os.path.exists(stop):
 log = open(os.path.join(runs, "autopilot.log"), "a", buffering=1)
 
 cmd = [
-    os.path.expanduser("~/.workbuddy/skills/ego-game-daemon/scripts/autopilot.sh"),
+    os.path.join(REPO, "skills/ego-game-daemon/scripts/autopilot.sh"),
     "florr.io",
     # 总时长（分钟）可用命令行覆盖： start_autopilot.py 240
     "--total", str(int(sys.argv[1]) if len(sys.argv) > 1 else 380),

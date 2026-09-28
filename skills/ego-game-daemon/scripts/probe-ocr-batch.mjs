@@ -11,7 +11,7 @@ const ocr = await import(`${SKILLS_ROOT}/ego-game-daemon/scripts/ocr.mjs`);
 
 const arg = (n, d) => { const i = process.argv.indexOf(n); return i >= 0 && process.argv[i + 1] ? process.argv[i + 1] : d; };
 const n = Number(arg("--n", "12"));
-const dir = arg("--dir", path.join(os.homedir(), ".workbuddy/ego-game-runs/florr.io"));
+const dir = arg("--dir", path.join(process.env.EGO_RUNS_DIR || path.join(os.homedir(), ".workbuddy", "ego-game-runs"), "florr.io"));
 const scales = arg("--scales", ocr.SCALES.join(",")).split(",").map(Number).filter(Boolean);
 const minVotes = Number(arg("--min-votes", "2"));
 

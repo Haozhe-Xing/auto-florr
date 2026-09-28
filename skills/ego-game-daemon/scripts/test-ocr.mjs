@@ -104,7 +104,7 @@ eq(m3.slots.length, 1, "只留下 OCR 那一格");
 
 // ── ⑤ 真帧命中率（可选：有存档帧才算）───────────────────────────
 section("⑤ 真帧命中率（存档帧存在时才跑）");
-const dir = path.join(os.homedir(), ".workbuddy/ego-game-runs/florr.io");
+const dir = path.join(process.env.EGO_RUNS_DIR || path.join(os.homedir(), ".workbuddy", "ego-game-runs"), "florr.io");
 // 🔴 必须**按帧名**挑，不能挑"最新的 3 张"（2026-09-26 踩到）：
 //    存档目录里数量最大、也最常最新的一批是 `*-d.png`（通用调试帧，实测 5.9 万张），
 //    它们**根本没有卡组格栅**，于是这条断言会在 50%~64% 上下随机红掉 —— 而 ocr.mjs 一个字没改。

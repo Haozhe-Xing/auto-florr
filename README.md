@@ -13,11 +13,16 @@ dsh（DeepSeek Harness）的「nuro-sama 式电脑自主控制」能力。**本�
   目标是**项目可以在没有 WorkBuddy 的情况下运行**。凡是运行期能力，源码与实现都放在本仓库/dsh 侧，
   不要写成对 `~/.workbuddy/...` 的转发脚本。按此原则自建的插件见 `extras/dsh/florr-guides/`（抓攻略）
   与 `extras/dsh/florr-watchdog/`（进程级看门狗）。
+- **路径解析只有一个入口**：`lib/ego-paths.mjs`（Node）与 `lib/ego-paths.sh`（shell）。
+  技能目录默认就是仓库自带的 `skills/`（**不再拼 `~/.workbuddy/skills`**），运行数据默认 `florr-runs/`；
+  技能内部则一律**相对自身**定位兄弟技能，所以 `skills/` 被拷到哪里都能用。
+  想改位置就用环境变量，不用改代码：`EGO_SKILLS_DIR` / `EGO_RUNS_DIR` / `EGO_STATE_PATH`
+  / `EGO_NODE` / `EGO_PY` / `EGO_REPO`。
 - **本仓库的文档线已并入专家包** `web-game-autoplay` 的 `docs/dsh-deploy/`（保持相对链接），
   并随专家包发布到 GitHub `auto-florr`。本仓库保留为文档线的本地副本。
 
 ## 架构
-> 📐 **当前真实运行的架构**（分层、一次决策的完整链路、设计原则、`skills/` 与 `~/.workbuddy/skills/` 的同步方式）
+> 📐 **当前真实运行的架构**（分层、一次决策的完整链路、设计原则、路径解析与 `skills/` 的可选同步方式）
 > 见 **[ARCHITECTURE.md](ARCHITECTURE.md)**。下面这张表是 dsh 电脑控制方案最初的设计分层，保留作历史记录。
 
 | 层 | 组件 | 作用 |

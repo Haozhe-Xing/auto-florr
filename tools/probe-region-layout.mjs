@@ -16,7 +16,8 @@ import path from "node:path";
 import os from "node:os";
 
 const HOME = process.env.HOME || "";
-const S = `${HOME}/.workbuddy/skills`;
+const { SKILLS_DIR, RUNS_DIR } = await import("../lib/ego-paths.mjs");
+const S = SKILLS_DIR;
 const layout = await import(`${S}/ego-ui-locate/scripts/layout.mjs`);
 const pixels = await import(`${S}/ego-browser-core/scripts/pixels.mjs`);
 const mon = await import(`${S}/ego-game-daemon/scripts/monitor.mjs`);
@@ -39,7 +40,7 @@ const { def } = resolveGame(reg, "florr.io");
 const SPECS = layout.regionSpecsFromDef(def);
 console.log(`区域规格 ${SPECS.length} 个：${SPECS.map((s) => s.name).join(", ")}`);
 
-const dir = `${HOME}/.workbuddy/ego-game-runs/florr.io`;
+const dir = `${RUNS_DIR}/florr.io`;
 let shots = process.argv.slice(2);
 if (!shots.length) {
   shots = fs.readdirSync(dir)

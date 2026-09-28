@@ -7,7 +7,7 @@ await page.goto("https://florr.io/", { waitUntil: "domcontentloaded" });
 await page.waitForTimeout(15000); // allow Cloudflare JS challenge to settle
 
 const shot = await page.screenshot({
-  path: (process.env.HOME || "") + "/WorkBuddy/2026-09-13-15-36-12/florr-runs/ego-probe.png",
+  path: (process.env.EGO_RUNS_DIR || "florr-runs")/ego-probe.png",
 });
 
 console.log(
