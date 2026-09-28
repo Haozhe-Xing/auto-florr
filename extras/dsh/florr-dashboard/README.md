@@ -12,7 +12,19 @@ bash install.sh --uninstall  # 卸载（摘条目 + 包挪到 .bak-<时间戳>�
 ```
 
 装完 dsh **不用重启**（profile 是 `patchReload: live`，新增条目数秒内热生效）。
-用法：右侧栏 → 「+」→ **挂机面板**。
+
+用法（⚠️ 顺序不能反）：
+
+1. **先打开一个会话**（点开一个历史会话，或选工作区新建）。
+   没有会话时 better-sidebar 只在右上角渲染两个**禁用**的开关按钮，右侧栏整个不出现
+   —— tab 是会话级的（源码 `Sidebar.tsx` 的 `noSession` 分支：
+   `state === undefined || sessionId === undefined` 时只渲染 disabled 的 toggle cluster）。
+2. 点右上角两个图标里**靠右**那个（侧栏图标）→ 右侧栏展开。
+3. tab 条最右端的 **「+」→ 挂机面板**。
+
+「+」菜单列出所有已注册且未禁用的 tab（`buildNewTabOptions` = `getTabs()` 过滤
+`!hidden && isTabEnabled(id)`，按 `order` 升序）。本 tab `order: 50`、未隐藏、
+无 `available` 门槛，所以一定会出现在菜单里 —— 前提只有上面第 1 步那一个。
 
 ## 两件事都要做，缺一不可
 
