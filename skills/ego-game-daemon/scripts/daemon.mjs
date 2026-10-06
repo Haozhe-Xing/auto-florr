@@ -2232,7 +2232,20 @@ export async function runDaemon(cfg) {
       //  ① 立刻停手：提示词已要求 danger 超阈值时 hold=0，但模型常有"再打一下"的惯性，
       //     这里强制归零 —— 贪刀是主要死因之一，而游戏加载慢，死一次的代价不低。
       //  ② 连续高危累加 dangerStreak，交给策略层绕过 90 秒滞回立刻转"保守求生"。
-      const dangerNow = Number(action.danger) || 0;
+      const dangerRaw = Number(action.danger) || 0;
+      let dangerNow = dangerRaw;
+      // betterflorr 画布直读等级（run.bf.level）是「当前真实等级」的权威来源：
+      // 若该区已 overleveled（等级远超区的攻击上限），VLM 把平凡怪误读成高危是已知现象，
+      // 这种危险度必须压为 0，否则会陷入「蚜虫判 0.7 → 永久后撤」的死循环。
+      const bfLv = run.bf && typeof run.bf.level === "number" ? run.bf.level : null;
+      if (bfLv != null && zoneCurrent != null && action.screen === "ingame" && dangerRaw >= hazardDanger) {
+        if (zones.isOverleveledForZone(bfLv, zoneCurrent)) {
+          dangerNow = 0;
+          await emit({ event: "hazard_suppressed", i, danger: dangerRaw, threat: action.threat,
+            level: bfLv, zone: zoneCurrent,
+            why: "overleveled：betterflorr 数据闸门判定 VLM 误读（平凡怪），危险度压为 0" });
+        }
+      }
       // 非 ingame 画面（死亡页/菜单/加载）谈不上危险，别把上一命的危险度带过来
       lastDanger = action.screen === "ingame" ? dangerNow : 0;
       if (action.screen === "ingame" && dangerNow >= hazardDanger) {
