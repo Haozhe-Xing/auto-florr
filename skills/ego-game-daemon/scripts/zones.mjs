@@ -190,6 +190,17 @@ export function isOverleveledForZone(level, zoneRaw) {
   return zoneStatus(lv, id) === "overleveled";
 }
 
+/**
+ * 2026-10-04：一个区域名是否「具体」（应推进 zoneCurrent）。
+ * 匿名记账名（区域#1 / 区域#N，OCR/VLM 失败的兜底）normalize 后返回 null → 不算具体区域，
+ * 绝不能拿它覆盖 zoneCurrent —— 否则 overleveled 危险闸门会因 zoneCurrent 抖到区域#N 而失效。
+ * null / 空串 / 区域#N → false；花园 / 沙漠 / 任何真区域别名 → true。
+ */
+export function isConcreteZone(raw) {
+  if (raw == null) return false;
+  return normalizeZoneName(raw) != null;
+}
+
 /** 按当前等级把目录分三堆。 */
 export function zonesForLevel(level) {
   const fit = [], overleveled = [], locked = [], unknown = [];

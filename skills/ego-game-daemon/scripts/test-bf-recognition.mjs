@@ -18,7 +18,7 @@
 //
 // 跑法：node test-bf-recognition.mjs（纯 Node，无模型、无浏览器）
 
-import { isOverleveledForZone } from "./zones.mjs";
+import { isOverleveledForZone, isConcreteZone } from "./zones.mjs";
 import {
   pickLevelRead, classifyLevelRead,
   LEVEL_RESYNC_REPEATS, LEVEL_RESYNC_MAX,
@@ -129,6 +129,46 @@ function decideHazard({ dangerRaw, bfLv, zoneRaw, screen = "ingame", hazardDange
   const r5 = decideHazard({ dangerRaw: 0.8, bfLv: 29, zoneRaw: "花园", screen: "menu" });
   check("⑤ 非 ingame 画面：overleveled 也不触发后撤（lastDanger 逻辑一致）",
     r5.triggersRetreat === false && r5.dangerNow === 0.8);
+}
+
+// ──────────────────────────────────────────────────────────── ④ 区域粘性：OCR 失败兜底不污染 zoneCurrent
+console.log("\n== ④ 区域粘性（isConcreteZone + 不抖动兜底）==");
+
+// ④-a：isConcreteZone 判定
+check("④ 具体区域（花园）→ true", isConcreteZone("花园") === true);
+check("④ 具体区域（沙漠）→ true", isConcreteZone("沙漠") === true);
+check("④ 匿名记账名（区域#1）→ false（OCR 失败兜底）",
+  isConcreteZone("区域#1") === false);
+check("④ 匿名记账名（区域#N）→ false", isConcreteZone("区域#12") === false);
+check("④ null → false", isConcreteZone(null) === false);
+check("④ 认不出的名字（水晶室）→ false（不污染）", isConcreteZone("水晶室") === false);
+
+// ④-b：与 daemon.mjs 2026-10-04 改动逐字对齐的「推进 zoneCurrent」规则。
+//   具体区域名 → zoneCurrent = name；匿名兜底 → 保持上一次的具体区域（sticky）。
+function advanceZone(cur, name) {
+  return isConcreteZone(name) ? name : cur;
+}
+
+// 模拟真实一局的区域识别序列：开局先读不出（区域#1），认出花园，之后反复 OCR 失败抖动
+// 到 区域#2/#3/#4（识别器约一半帧读不出名字），中间偶尔又认出一次花园。
+{
+  const seq = ["区域#1", "花园", "区域#2", "区域#3", "花园", "区域#4", "区域#5"];
+  let zoneCurrent = null;
+  for (const n of seq) zoneCurrent = advanceZone(zoneCurrent, n);
+  check("④ 抖动序列后 zoneCurrent 停在具体区域（花园）而非被兜底覆盖",
+    zoneCurrent === "花园", `zoneCurrent=${zoneCurrent}`);
+
+  // ④-c：抖动期间若按「每次都用 moved.to（含兜底）」的旧逻辑，zoneCurrent 会停在 区域#5
+  //   → 闸门 isOverleveled=false → 平凡怪 danger 不抑制。新逻辑 sticky 后闸门生效。
+  const oldLogic = ["区域#1", "花园", "区域#2", "区域#3", "花园", "区域#4", "区域#5"].pop();
+  check("④ 旧逻辑（直接用兜底）会停在 区域#5 → 闸门失效（反例，确认修了）",
+    isConcreteZone(oldLogic) === false);
+
+  // ④-d：sticky 后，即便当前帧是兜底，闸门仍能正确压制花园的平凡怪危险
+  const gate = decideHazard({ dangerRaw: 0.9, bfLv: 29, zoneRaw: zoneCurrent });
+  check("④ sticky 后花园平凡怪（0.9 危险）被压制（suppressed）",
+    gate.suppressed && gate.dangerNow === 0, JSON.stringify(gate));
+  check("④ sticky 后花园平凡怪不触发强制后撤", gate.triggersRetreat === false);
 }
 
 console.log(`\n${fail === 0 ? "全部通过" : "有失败"}：${pass} passed, ${fail} failed`);

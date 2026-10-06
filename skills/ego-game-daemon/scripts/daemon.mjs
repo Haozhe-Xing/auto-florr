@@ -2038,10 +2038,18 @@ export async function runDaemon(cfg) {
       if (asked) zoneNamedAt = now;
 
       const moved = zoneLedger.tick(name);
-      if (name) zoneBeforeLeave = name;   // 死亡时画面已经是结算页，得靠它记"死在哪个区域"
+      // ★ 2026-10-04 修：zoneCurrent 只对「具体区域名」推进，绝不接受 OCR/VLM 失败的匿名记账名
+      //   （区域#N）。原因：overleveled 危险闸门靠 zoneCurrent 判定「bot 是否在该区等级过高」，
+      //   而花园的识别器约一半帧读不出名字 → zoneCurrent 长期抖到 区域#N → 闸门永远 isOverleveled=false
+      //   → 平凡怪（工蚁/瓢虫/幼蚁）的 VLM 误读把 danger 顶到 0.7+ → hazard_avoid 永久后撤死循环。
+      //   具体区域名才推进；匿名兜底保留在 ledger（供 zone map 统计）但绝不污染 zoneCurrent。
+      if (zones.isConcreteZone(name)) {
+        zoneBeforeLeave = name;           // 死亡时画面已经是结算页，得靠它记"死在哪个区域"
+        if (moved && moved.to) zoneCurrent = moved.to;
+      }
       if (moved && moved.to) {
-        zoneCurrent = moved.to;
-        await emit({ event: "zone_enter", i, from: moved.from, to: moved.to, zones: zoneLedger.export().length });
+        await emit({ event: "zone_enter", i, from: moved.from, to: moved.to,
+          zones: zoneLedger.export().length, sticky: !zones.isConcreteZone(name) });
       }
       return name;
     };
