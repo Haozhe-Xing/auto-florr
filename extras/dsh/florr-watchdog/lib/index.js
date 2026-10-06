@@ -5,20 +5,19 @@
 //   · dsh-self-heal.sh（launchd）只管 dsh 本体，不管 florr；
 //   · florr-autoplay 的脚本里没有 watchdog 角色。
 // 之前这一步是 **WorkBuddy 的每小时自动化**在做 —— 按用户决议"运行期功能写成 dsh 插件、
-// 项目要能脱离 WorkBuddy 运行"，这块搬到 dsh 侧来。
+// 项目要能脱离 WorkBuddy 运行"，这块搬到 dsh 侧来（用户 2026-10 拍板：rsi-selfrun-watch
+// 必须用 dsh，不再依赖 WorkBuddy）。
 //
-// 设计约束：只用 Node 内置能力（child_process / fs / os / path），**不 import 任何 WorkBuddy 的脚本或包**。
-// 唯一的外部路径是"拉起哪个脚本"，默认按 dsh 侧 → WorkBuddy 侧的顺序找（见 resolveAutopilot）。
+// 设计约束：只用 Node 内置能力（child_process / fs / os / path），**不 import 任何 WorkBuddy 的脚本或包**，
+// 也**不再保留任何 ~/.workbuddy 侧兜底路径**——迁移已完成，留着只会让看门狗误判旧的 WorkBuddy
+// 运行目录为可拉起目标。唯一的外部路径是"拉起哪个脚本"，只认 dsh 侧（见 resolveAutopilot）。
+// 默认看护 **RSI 路**（~/.dsh/florr-runs-rsi）：基线 lane（~/.dsh/florr-runs）已被 DISABLED+STOP
+// 双锁，按"只跑 rsi"约束，看门狗永远只应看护 RSI 路（见 resolveRunsDir）。
 //
-// 判活分**强/弱两级证据**（pid 文件历史上长期是过期值，所以不能只看它）：
-//   强证据（任一成立 → 健康，绝不重复拉起）：
-//     · autopilot.pid / daemon.pid 存活
-//     · 进程表里能查到 autopilot.sh / daemon.sh（pid 文件撒谎时的兜底）
-//   弱证据（只在 staleSec 窗口内算数）：最新 daemon-*.log 刚被改写
-//     —— 留着它只为覆盖"进程刚起、pid 文件尚未落盘"的那几百毫秒。
-// 为什么弱证据窗口必须小：实测 staleSec=420s + 5 分钟巡检，会让"已经死透的挂机"
-// 最长 7 分钟仍被判健康，白等一轮。现在 150s 足够覆盖启动竞态，又不误判。
-// 只有「无强证据」且「日志超过 staleSec 没动」且「没有 STOP 标记」→ 才拉起。
+// 判活（照搬那条被实战验证过的口径，且能容忍**过期的 pid 文件**）：
+//   autopilot.pid / daemon.pid 任一存活  → 健康，绝不重复拉起（不跟 autopilot 自己的卡死处理抢）
+//   或 最新 daemon-*.log 在 staleSec 内被改写 → 也健康（pid 文件常常是旧的/错的，日志才是实况）
+//   只有「两个 pid 都死」且「日志超过 staleSec 没动」且「没有 STOP 标记」→ 才拉起
 //
 // 状态/日志：~/.dsh/dsh-florr-watchdog/（status.json + run.log，ASCII 标记便于 grep）
 
@@ -28,18 +27,23 @@ import os from "node:os";
 import path from "node:path";
 
 const TAG = "[dsh-florr-watchdog]";
-const VERSION = "1.1.1"; // 升版时改这里 —— 启动日志里有它，用来确认新代码真的被加载了
+const VERSION = "1.2.0"; // 升版时改这里 —— 启动日志里有它，用来确认新代码真的被加载了
 
 const DEFAULTS = {
   enabled: true,
   game: "florr.io",
-  intervalMinutes: 3,      // 巡检间隔（一次巡检只是几个 stat + 两个 pgrep，便宜）
-  staleSec: 150,           // 「日志新鲜」这个弱证据的有效窗口（详见文件头判活说明）
+  intervalMinutes: 5,      // 巡检间隔
+  staleSec: 420,           // 最新日志超过这么久没动 → 视为不健康
   initialDelaySec: 60,     // dsh 启动后首次巡检延迟
   cooldownSec: 600,        // 两次拉起之间的最短间隔（防抖动）
-  totalMinutes: 1440,      // 拉起时给 autopilot 的总时长（全天）
-  // 拉起时附带的参数 —— 必须和正常跑的配置一致，否则会静默降级（例如丢掉 --loadout on）
-  extraArgs: ["--round", "60", "--talents", "on", "--afk", "on", "--hud", "on", "--loadout", "on"],
+  totalMinutes: 999999,    // 拉起时给 autopilot 的总时长（自运行 = 近乎无限；崩溃重拉交给看门狗自己）
+  // 拉起时附带的参数 —— 必须和 rsi-selfrun.sh 的 RSI 配置**逐字一致**，否则会静默降级
+  // （例如丢掉 --region-classify / --ui-probe 这种 RSI 本体开关）。autopilot.sh 对未知开关
+  // 直接 exit 2，所以这里只传它认的。
+  extraArgs: ["--round", "60", "--loadout", "off", "--talents", "on", "--petal-stats", "off",
+              "--bag-inventory", "on", "--reflect", "on", "--afk", "on", "--hud", "on",
+              "--region-classify", "on", "--region-provider", "local-region",
+              "--doctor", "on", "--ui-probe", "on", "--ui-probe-keys", "obs,stance,field"],
   runsDir: "",             // 空 = 自动解析
   autopilotScript: "",     // 空 = 自动解析
   // —— 凭据注入 ——
@@ -56,28 +60,22 @@ const stateDir = () => path.join(os.homedir(), ".dsh", "dsh-florr-watchdog");
 
 /**
  * 运行目录（pid 文件、daemon-*.log、STOP 都在这里）。
- *   1) 显式配置；2) EGO_RUNS_DIR；3) `~/.workbuddy/ego-game-runs` 已存在 → 用它；
- *   4) 否则 `~/.dsh/florr-runs`。
- * 只是**数据路径**，不构成对 WorkBuddy 运行的依赖。
+ *   1) 显式配置；2) EGO_RUNS_DIR；3) 否则默认 **RSI 路** `~/.dsh/florr-runs-rsi`。
+ * 基线 lane（~/.dsh/florr-runs）已被 DISABLED+STOP 双锁，按"只跑 rsi"约束不再看护它。
+ * 彻底去掉 `~/.workbuddy/ego-game-runs` 回退——那是迁移前 WorkBuddy 时代的产物，留着会让
+ * 看门狗误判旧的 WorkBuddy 运行目录为可拉起目标（且那个目录现在本机仍存在，等于默认指错路）。
  */
 async function resolveRunsDir(cfg) {
   if (cfg.runsDir) return cfg.runsDir;
   if (process.env.EGO_RUNS_DIR) return process.env.EGO_RUNS_DIR;
-  const wb = path.join(os.homedir(), ".workbuddy", "ego-game-runs");
-  try {
-    await fs.access(wb);
-    return wb;
-  } catch {
-    return path.join(os.homedir(), ".dsh", "florr-runs");
-  }
+  return path.join(os.homedir(), ".dsh", "florr-runs-rsi");
 }
 
-/** 拉起哪个 autopilot：先找 dsh 侧 skill，再退回 WorkBuddy 侧。 */
+/** 拉起哪个 autopilot：只认 dsh 侧 skill（不再保留 WorkBuddy 侧兜底）。 */
 async function resolveAutopilot(cfg) {
   if (cfg.autopilotScript) return cfg.autopilotScript;
   const cands = [
     path.join(os.homedir(), ".dsh", "skills", "florr-autoplay", "scripts", "autopilot.sh"),
-    path.join(os.homedir(), ".workbuddy", "skills", "ego-game-daemon", "scripts", "autopilot.sh"),
   ];
   for (const c of cands) {
     try {
@@ -289,17 +287,13 @@ export function apply(ctx, config = {}) {
       const mtime = await newestLogMtime(runs);
       const ageSec = mtime ? Math.round((now - mtime) / 1000) : Infinity;
 
-      // 强证据 = 明确有活着的挂机；弱证据 = 日志刚动过（只覆盖启动竞态）
-      const strongAlive = aliveAp || aliveD || procAlive;
-      const freshEnough = ageSec <= cfg.staleSec;
-
-      // 有强证据，或日志在窗口内还新鲜 → 健康（不跟 autopilot 自己的卡死处理抢）
-      if (strongAlive || freshEnough) {
+      // 任一 pid 活着，或进程表里有，或日志还新鲜 → 健康（不跟 autopilot 自己的卡死处理抢）
+      if (aliveAp || aliveD || procAlive || ageSec <= cfg.staleSec) {
         const why = aliveAp || aliveD
           ? `pid alive (autopilot=${apPid}:${aliveAp}, daemon=${dPid}:${aliveD})`
           : procAlive
             ? `process alive via pgrep (autopilot=${nAp}, daemon=${nD})`
-            : `log fresh (${ageSec}s <= ${cfg.staleSec}s, no pid/proc match yet)`;
+            : `log fresh (${ageSec}s)`;
         await logLine(ctx, `check trigger=${trigger} -> healthy (${why})`);
         await writeState({ ...st, checks: (st.checks || 0) + 1, lastCheckAt: new Date().toISOString(),
                            lastResult: "healthy", detail: why, logAgeSec: ageSec,
@@ -320,7 +314,7 @@ export function apply(ctx, config = {}) {
 
       const script = await resolveAutopilot(cfg);
       if (!script) {
-        await logLine(ctx, "unhealthy but no autopilot.sh found (dsh 侧 / WorkBuddy 侧都没有)");
+        await logLine(ctx, "unhealthy but no autopilot.sh found (dsh 侧 skill 路径下没有)");
         await writeState({ ...st, checks: (st.checks || 0) + 1, lastCheckAt: new Date().toISOString(),
                            lastResult: "unhealthy-no-script", logAgeSec: ageSec });
         return;
