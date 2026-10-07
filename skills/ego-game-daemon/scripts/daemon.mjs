@@ -445,6 +445,7 @@ export async function runDaemon(cfg) {
   const strategy = await import("./strategy.mjs");
   const rl = await import("./rl.mjs");        // 定量强化学习层（奖励 + 安全钉死 Bandit）
   const zones = await import("./zones.mjs");  // 地图/区域目录（给操控层注入"当前区域"上下文）
+  const zonenav = await import("./zonenav.mjs");  // 区域迁移导航（overleveled 时强制走出当前区）
   // 知识块每次刷新有成本（读文件 + 聚合），不必每步都重算
   const knowledgeEveryMs = cfg.knowledgeEveryMs ?? 60000;
   let knowledgeAt = 0;
@@ -690,6 +691,13 @@ export async function runDaemon(cfg) {
   let zoneAt = 0;
   let zoneNamedAt = 0;
   let zoneCurrent = null;       // 当前区域名（null = 还没认出来）
+  // ---- 区域迁移导航（2026-10-07）----
+  // 决策层已经会判出「29 级在花园是 overleveled、该搬去沙漠」，但 3B **走不出去**：
+  // 它要么原地待机，要么被下面的 anti-idle 随机打向中心附近（半径 0.32、每步换方向）。
+  // 这里补一层：进入迁移后**连续多步把 aim 顶到同一方向的边缘**，让角色一路走出边界，
+  // 直到 zoneCurrent 变成另一个具体区域才收工。纯逻辑在 zonenav.mjs（有离线套件）。
+  let zoneNav = null;           // 当前迁移计划（null = 没在迁移）
+  let zoneNavAttempt = 0;       // 第几次尝试（超时/放弃后换下一个罗盘方向）
   let zoneCalls = 0;            // 这一轮**为认区域**问了模型几次（识别器优先之后 = 兜底次数，成本可见）
   // ---- 区域名识别器的对账表（2026-09-26 加：识别器优先，模型只在识别器读不出时兜底）----
   // 🔴 声明必须与用处**同批**落地：这几个计数器曾经"只有使用没有声明"过一次（见 levelOcr 那段的注释），
@@ -3539,6 +3547,37 @@ export async function runDaemon(cfg) {
       }
     }
 
+    // ── 区域迁移导航（2026-10-07）─────────────────────────────────────────
+    // 决策层（buildZoneHint / focus 强推 level）已经会判出"在花园等级过高、该搬去沙漠"，
+    // 但 3B 走不出去：aim 贴中心站着不动，或只被下面的 anti-idle 随机打向中心附近
+    // （半径 0.32、每步换方向 ⇒ 在中心打转，永远到不了边界）。
+    // 这里**连续多步把 aim 顶到同一方向的边缘**，让角色一路走出去，直到 zoneCurrent
+    // 变成另一个具体区域才收工。兜底：非 ingame / 危险过高立刻放弃，绝不困住 bot。
+    if (!zoneNav && action.screen === "ingame") {
+      const navLv = run.lastLevel ?? (run.bf && typeof run.bf.level === "number" ? run.bf.level : null);
+      zoneNav = zonenav.planExit({ level: navLv, zoneRaw: zoneCurrent, attempt: zoneNavAttempt });
+      if (zoneNav) {
+        await emit({ event: "zone_nav_start", i, from: zoneNav.fromZone, fromId: zoneNav.fromId,
+          target: zoneNav.target?.id, dir: zoneNav.dirKey, attempt: zoneNav.attempt,
+          maxSteps: zoneNav.maxSteps });
+      }
+    }
+    if (zoneNav?.active) {
+      const navDanger = Number(action.danger) || 0;
+      if (zonenav.shouldAbort(zoneNav, { danger: navDanger, screen: action.screen })) {
+        await emit({ event: "zone_nav_abort", i, from: zoneNav.fromZone, target: zoneNav.target?.id,
+          danger: navDanger, screen: action.screen, step: zoneNav.step });
+        zoneNavAttempt += 1;
+        zoneNav = null;
+      } else {
+        action.aim = zonenav.exitAim(zoneNav);
+        action.note = `${action.note} [区域迁移：往${zoneNav.dirLabel}走，离开${zoneNav.fromName}去${zoneNav.target?.name}]`.trim();
+        centerStreak = 0;   // 迁移中不算"原地空转"，别让 anti-idle 把方向又随机掉
+        await emit({ event: "zone_nav_step", i, step: zoneNav.step, dir: zoneNav.dirKey,
+          target: zoneNav.target?.id });
+      }
+    }
+
     // 空转保护：角色居中类游戏里，aim 贴着中心 = 站着不动。
     // 模型有很强的"原地待机"倾向（实测连续 21 步全给 [0.5,0.5]），
     // 而原地不动既不长经验、也躲不开怪，所以连续贴中心就强制随机改向探索。
@@ -3569,6 +3608,25 @@ export async function runDaemon(cfg) {
       const [x, y] = await core.at(page, action.aim[0], action.aim[1]);
       await page.mouse.move(x, y, { label: (action.note || "aim").slice(0, 40) });
       cursorAt = [action.aim[0], action.aim[1]];   // 记下准星位置，下一步给模型当参照
+    }
+
+    // 迁移推进：区域变成**另一个具体区域**= 穿过边界，收工；走到步数上限 = 换方向重试。
+    // 放在 aim 落盘之后 —— zoneCurrent 是旁路任务异步更新的，这里读到的就是最新值。
+    if (zoneNav?.active) {
+      const adv = zonenav.advance(zoneNav, { zoneRaw: zoneCurrent });
+      if (adv.arrived) {
+        await emit({ event: "zone_nav_done", i, from: zoneNav.fromZone, to: zoneCurrent,
+          target: zoneNav.target?.id, steps: adv.plan?.step, dir: zoneNav.dirKey });
+        zoneNav = null;
+        zoneNavAttempt = 0;      // 成功出去，方向计数归零（下次迁移从头试）
+      } else if (adv.timedOut) {
+        await emit({ event: "zone_nav_timeout", i, from: zoneNav.fromZone,
+          target: zoneNav.target?.id, steps: adv.plan?.step, dir: zoneNav.dirKey });
+        zoneNavAttempt += 1;     // 这个方向走不通，下一步换下一个罗盘方向
+        zoneNav = null;
+      } else {
+        zoneNav = adv.plan;
+      }
     }
     if (action.hold > 0) {
       await page.mouse.down(); // down/up 不接受 label

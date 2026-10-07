@@ -1,0 +1,136 @@
+// ego-game-daemon / zonenav.mjs
+//
+// 2026-10-07：「区域迁移导航」—— 让 bot **真的走出**当前区域，而不只是"知道该走"。
+//
+// 背景（为什么要这个模块）：
+//   决策层（zones.mjs 的 buildZoneBlock / buildZoneHint + focus 强推 level）已经能正确判出
+//   「在 29 级的花园是 overleveled、该搬到沙漠」。但 3B 操控层**走不出去**：实测 4 次重启 +
+//   4 种提示措辞，bot 始终 `zone_enter` 只有花园、xpPct 恒 0.424 不涨。
+//
+//   根因（读 daemon.mjs 的移动实现得出）：
+//     · 移动是**鼠标跟随**：`action.aim` → `core.at()` → `page.mouse.move()`，角色朝准星走。
+//     · 模型有极强的"原地待机"倾向（实测连续 21 步全给 [0.5,0.5]）。
+//     · 现有的 anti-idle（daemon.mjs:3547）只在**贴中心**时才改向，且半径只有 **0.32**、
+//       方向**每步随机**（`Math.random()*2π`）⇒ 在中心附近打转，**永远到不了地图边缘**。
+//
+//   所以这里补一层：进入"迁移行走"状态后，**连续多步强制把 aim 顶到地图边缘的同一方向**，
+//   让角色一路走出去，直到 `zoneCurrent` 变了（= 穿过边界）才收工。
+//
+// 设计约束：
+//   · 纯函数、无副作用、不碰浏览器 —— 逻辑全可离线测（test-zonenav.mjs）。
+//   · 只在**确实 overleveled** 时才启动（复用 zones.mjs 的判定，口径与决策层完全一致）。
+//   · 有兜底：步数上限、危险度上限、非 ingame 立刻放弃，绝不能把 bot 困在"一直往外走"。
+//   · 方向按 attempt 轮转（8 个罗盘方向）：一个方向走不通，下一次换另一个方向重试。
+
+import { isOverleveledForZone, isConcreteZone, nearestFitZone, normalizeZoneName, zoneById } from "./zones.mjs";
+
+/** 8 个罗盘方向：attempt 递增时依次尝试，保证重试能覆盖不同的地图边缘。 */
+export const EXIT_DIRS = [
+  { key: "E", label: "右", ang: 0 },
+  { key: "SE", label: "右下", ang: Math.PI / 4 },
+  { key: "S", label: "下", ang: Math.PI / 2 },
+  { key: "SW", label: "左下", ang: (3 * Math.PI) / 4 },
+  { key: "W", label: "左", ang: Math.PI },
+  { key: "NW", label: "左上", ang: (5 * Math.PI) / 4 },
+  { key: "N", label: "上", ang: (3 * Math.PI) / 2 },
+  { key: "NE", label: "右上", ang: (7 * Math.PI) / 4 },
+];
+
+export const NAV_DEFAULTS = {
+  // 一个方向最多走多少步。决策间隔中位 ~10s ⇒ 90 步 ≈ 15 分钟，足够横穿一片区。
+  maxSteps: 90,
+  // aim 顶到**离中心多远**（归一化距离：**最大值 0.5 = 屏幕边缘**）。
+  // 0.45 = 贴着边缘走（到边距离的 90%）—— 必须明显大于 anti-idle 的 0.32，
+  // 否则还是在中心附近打转、到不了边界。
+  // 🔴 不能取 0.5：正贴边角会点进 UI（面板/小地图），且光标会被夹在视口里。
+  radius: 0.45,
+  // 迁移途中 danger 到这个数就放弃（先保命，别为了搬家送掉一条命）。
+  dangerAbort: 0.85,
+};
+
+const clamp01 = (v) => Math.min(0.97, Math.max(0.03, Number(v) || 0));
+
+/**
+ * 规划一次"离开当前区域"的行走。
+ *
+ * @returns 迁移计划；不需要迁移 / 条件不足 → null（调用方据此不动 aim，保持原行为）。
+ */
+export function planExit({ level, zoneRaw, attempt = 0, opts = {} } = {}) {
+  const maxSteps = opts.maxSteps ?? NAV_DEFAULTS.maxSteps;
+  const radius = opts.radius ?? NAV_DEFAULTS.radius;
+
+  // 等级或区域认不出来 → 不规划（宁可不走，也不瞎走）。
+  if (level == null || !isConcreteZone(zoneRaw)) return null;
+  // 核心闸门：**只有 overleveled 才值得搬家**（与决策层 buildZoneHint 同口径）。
+  if (!isOverleveledForZone(level, zoneRaw)) return null;
+
+  const fromId = normalizeZoneName(zoneRaw);
+  const target = nearestFitZone(level, fromId);
+  // 没有可去的适配区，或"最适合的区就是脚下这片" → 不必走。
+  if (!target || target.id === fromId) return null;
+
+  const k = ((Number(attempt) || 0) % EXIT_DIRS.length + EXIT_DIRS.length) % EXIT_DIRS.length;
+  const dir = EXIT_DIRS[k];
+  const from = zoneById(fromId);
+
+  return {
+    active: true,
+    step: 0,
+    attempt: Number(attempt) || 0,
+    fromZone: String(zoneRaw),
+    fromId,
+    fromName: from?.name ?? String(zoneRaw),
+    target: { id: target.id, name: target.name },
+    dirKey: dir.key,
+    dirLabel: dir.label,
+    angle: dir.ang,
+    radius,
+    maxSteps,
+  };
+}
+
+/**
+ * 当前这一步该把准星顶到哪 —— 一个**固定方向上的远点**。
+ * 连续多步返回同一个点，角色才会一路朝那个方向走出去（这正是 anti-idle 做不到的地方：
+ * 它每步随机换方向）。
+ */
+export function exitAim(plan) {
+  if (!plan?.active) return null;
+  return [
+    clamp01(0.5 + plan.radius * Math.cos(plan.angle)),
+    clamp01(0.5 + plan.radius * Math.sin(plan.angle)),
+  ];
+}
+
+/**
+ * 走完一步后推进状态。
+ * @returns { plan, arrived, timedOut }
+ *   arrived  —— zoneCurrent 变成了**另一个具体区域** ⇒ 穿过边界了，收工。
+ *   timedOut —— 这个方向走到步数上限还没出去 ⇒ 换下一个方向重试。
+ */
+export function advance(plan, { zoneRaw = null } = {}) {
+  if (!plan?.active) return { plan: null, arrived: false, timedOut: false };
+  const next = { ...plan, step: plan.step + 1 };
+
+  // 只在"具体区域名"上判定到达（与 zoneCurrent 的推进口径一致）：
+  // 匿名记账名（区域#N）不能算到达，否则 OCR 一抖就误判"已经出去了"。
+  if (isConcreteZone(zoneRaw) && String(zoneRaw) !== String(plan.fromZone)) {
+    return { plan: { ...next, active: false }, arrived: true, timedOut: false };
+  }
+  if (next.step >= plan.maxSteps) {
+    return { plan: { ...next, active: false }, arrived: false, timedOut: true };
+  }
+  return { plan: next, arrived: false, timedOut: false };
+}
+
+/**
+ * 是否该放弃这次迁移。绝不能让 bot 卡在"一直往外走"：
+ *   · 不在局内（死了 / loading / menu）→ 放弃；
+ *   · 危险度过高 → 先保命。
+ */
+export function shouldAbort(plan, { danger = 0, screen = "" } = {}) {
+  if (!plan?.active) return false;
+  if (screen && String(screen) !== "ingame") return true;
+  if (Number(danger) >= NAV_DEFAULTS.dangerAbort) return true;
+  return false;
+}

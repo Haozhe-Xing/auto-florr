@@ -108,7 +108,7 @@ QUIET=0
 #     抽不到就 null；② 服务端协议**没有** level/rarity/inventory/xp 字段（别再去协议里翻，
 #     也别把"协议没这字段"当 bug 修）；③ `preventMultiLoginStatus` 是唯一能自动发现"被顶号"
 #     的协议消息 —— 正好对应「不要开两个 florr」那条硬约束的自检口。
-SUITES=(test-talents test-talenttree test-loadout test-afk test-monitor test-strategy test-rl test-xp test-zones test-focus test-policy test-daemon test-knowledge test-review test-prompts test-dashboard test-zone test-petalstats test-baginventory test-petalnames test-reflection test-sidetasks test-ocr test-layout test-colorvec test-planner test-instruct test-autopilot test-ops test-cfgknobs test-flagalign test-noworkbuddy test-bfstandard test-bf-recognition test-bfread "../../petal-census/scripts/test-petal-census" ../../../extras/dsh/florr-dashboard/test-tab)
+SUITES=(test-talents test-talenttree test-loadout test-afk test-monitor test-strategy test-rl test-xp test-zones test-zonenav test-focus test-policy test-daemon test-knowledge test-review test-prompts test-dashboard test-zone test-petalstats test-baginventory test-petalnames test-reflection test-sidetasks test-ocr test-layout test-colorvec test-planner test-instruct test-autopilot test-ops test-cfgknobs test-flagalign test-noworkbuddy test-bfstandard test-bf-recognition test-bfread "../../petal-census/scripts/test-petal-census" ../../../extras/dsh/florr-dashboard/test-tab)
 
 pass=0; fail=0; failed_names=()
 for s in "${SUITES[@]}"; do
