@@ -702,7 +702,7 @@ export async function runDaemon(cfg) {
   // null → 区域迁移导航永不触发 → bot 卡在 0-XP 区。这里加一条"不依赖区域名"的兜底：
   // run.xpPct 连续冻结（没创新高）超过阈值 → 判定卡在 0-XP 区 → 按等级强制搬迁。
   let maxXpPct = null;          // 见过的最高 xpPct —— 任何进展都会刷新
-  let lastXpProgressAt = 0;     // 上次 xpPct 创新高的时刻
+  let lastXpProgressAt = Date.now();  // 上次"有任何进展"的时刻（升级/换花瓣/XP 创新高都算）；开局即现在，8 分钟无进展倒计时从启动算
   let xpFreezeMs = 0;           // 距上次进展的时长
   let xpGainingNow = false;      // 本帧 xpPct 是否创了新高（喂给 advance 作到达信号）
   const STUCK_RELOCATE_MS = cfg.stuckRelocateMs ?? 8 * 60 * 1000;  // 8 分钟 XP 不动 → 强制搬迁
@@ -1935,6 +1935,7 @@ export async function runDaemon(cfg) {
         // **先发事件、再记账**。反过来试过：记账那句抛异常会把事件一起吞掉，
         // 于是"卡组确实变了"这件事在日志里彻底消失（真机第 34 步踩到）。事件是信号，
         // 记账是衍生品 —— 信号永远不该因为衍生品出错而丢失。
+        lastXpProgressAt = Date.now();   // 换花瓣也算进展：刷新"卡死"基线，避免误判强制搬迁
         await emit({ event: "petal_change", i, diff, level: run.lastLevel, rarityCounts: deck.rarityCounts,
                      ...deckCount, vector: st.to });
         const rec = { at: new Date().toISOString(), runId, level: run.lastLevel, diff, from: st.from, to: st.to,
@@ -2605,6 +2606,7 @@ export async function runDaemon(cfg) {
         // ⚠️ `from` 必须是上面那份**旧值快照**，不能写 `prevLevel`：基线在本段之前就被推进成 `seen` 了，
         //    写 `prevLevel` 会得到 `from === to === seen`（"21 级升到 21 级"）—— 旧代码正是这么写的，
         //    所以历史上所有 `level_up` 事件都看不出"从几级升上来的"。`from` 是同一函数里的局部快照，安全。
+        lastXpProgressAt = Date.now();   // 升级是最强进展信号：刷新"卡死"基线
         await emit({ event: "level_up", from, to: seen, lifeMs, xpPct: run.xpPct, zone: zoneBeforeLeave || zoneCurrent });
         lastLevelUpAt = Date.now();
         // 升级 = 刚拿到天赋点 —— 下一步立刻去点掉，比干等轮询更准、也更及时。
@@ -3569,15 +3571,19 @@ export async function runDaemon(cfg) {
     const pctNow = typeof run.xpPct === "number" ? run.xpPct : null;
     xpGainingNow = false;
     if (pctNow != null) {
-      // 任何进展（xpPct 创新高）都刷新基线；否则累计冻结时长。
-      // 用"创新高"而非"相等"判定冻结：死亡/升级会让 pct 回落，但不算进展，计时继续走。
+      // 任何进展（xpPct 创新高）都刷新基线；用"创新高"而非"相等"判定冻结：
+      // 死亡/升级会让 pct 回落，但不算进展，计时继续走。
       if (maxXpPct == null || pctNow > maxXpPct + 1e-4) {
         maxXpPct = pctNow;
         lastXpProgressAt = Date.now();
         xpGainingNow = true;
       }
-      xpFreezeMs = Date.now() - lastXpProgressAt;
     }
+    // 🔴 关键：xpFreezeMs 必须**无条件**累计，不能只写在 `if (pctNow != null)` 里。
+    //   实测 XP 条读不到（bot 在死亡循环里来不及采样 HUD）时 run.xpPct 恒为 null，
+    //   若只在 xp 可读时累计冻结，则冻结计时永远停在 0 → 强制搬迁永不触发 → 卡死无解。
+    //   现在即使 xp 全 null，只要 8 分钟没有任何进展（升级/换花瓣/XP 涨）就按等级强制走出去。
+    xpFreezeMs = Date.now() - lastXpProgressAt;
     if (!zoneNav && action.screen === "ingame") {
       const navLv = run.lastLevel ?? (run.bf && typeof run.bf.level === "number" ? run.bf.level : null);
       // 强制搬迁：认不出区域、但等级已知且 XP 冻结太久 → 按等级挑一个 fit 区走出去。
