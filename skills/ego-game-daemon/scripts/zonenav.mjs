@@ -61,12 +61,23 @@ export function planExit({ level, zoneRaw, attempt = 0, opts = {} } = {}) {
   const maxSteps = opts.maxSteps ?? NAV_DEFAULTS.maxSteps;
   const radius = opts.radius ?? NAV_DEFAULTS.radius;
 
-  // 等级或区域认不出来 → 不规划（宁可不走，也不瞎走）。
-  if (level == null || !isConcreteZone(zoneRaw)) return null;
-  // 核心闸门：**只有 overleveled 才值得搬家**（与决策层 buildZoneHint 同口径）。
-  if (!isOverleveledForZone(level, zoneRaw)) return null;
+  if (level == null) return null;
 
-  const fromId = normalizeZoneName(zoneRaw);
+  const concrete = isConcreteZone(zoneRaw);
+
+  if (!opts.force) {
+    // 正常路径：必须认得出具体区域 + 确实 overleveled（2026-10-04 闸门，保住 hazard 不失效）
+    if (!concrete) return null;
+    if (!isOverleveledForZone(level, zoneRaw)) return null;
+  } else {
+    // 强制路径（2026-10-09）：区域识别彻底失效（只剩匿名 区域#N）、zoneCurrent 永远为 null，
+    // 但 betterflorr 等级 + run.xpPct 冻结证明 bot 卡在 0-XP 区。此时不依赖区域名：
+    // · 认得出区域且明明没 overleveled → 不该强制搬（保住正常路径语义）；
+    // · 其余（认不出 / 认得出但 overleveled）→ 按等级直接挑"当前等级最适合的区"作去向。
+    if (concrete && !isOverleveledForZone(level, zoneRaw)) return null;
+  }
+
+  const fromId = normalizeZoneName(zoneRaw);   // 匿名/缺失 → null（nearestFitZone 退化为全局最佳）
   const target = nearestFitZone(level, fromId);
   // 没有可去的适配区，或"最适合的区就是脚下这片" → 不必走。
   if (!target || target.id === fromId) return null;
@@ -79,16 +90,17 @@ export function planExit({ level, zoneRaw, attempt = 0, opts = {} } = {}) {
     active: true,
     step: 0,
     attempt: Number(attempt) || 0,
-    fromZone: String(zoneRaw),
-    fromId,
-    fromName: from?.name ?? String(zoneRaw),
+    fromZone: String(zoneRaw ?? "未知区域"),
+    fromId: fromId ?? "unknown",
+    fromName: from?.name ?? String(zoneRaw ?? "未知区域"),
     target: { id: target.id, name: target.name },
     dirKey: dir.key,
     dirLabel: dir.label,
     angle: dir.ang,
     radius,
     maxSteps,
-    // 🔴 迁移计划全部来自 overleveled，危险度是"假高"（决策层已 hazard_suppressed）。
+    forced: !!opts.force,
+    // 🔴 迁移计划全部来自 overleveled / 强制搬迁（卡在 0-XP 区 = 边缘危险是假高）。
     // 带 ignoreDanger=true，让 shouldAbort 跳过危险度检查，否则 bot 永远跨不过区边界。
     ignoreDanger: true,
   };
@@ -113,11 +125,17 @@ export function exitAim(plan) {
  *   arrived  —— zoneCurrent 变成了**另一个具体区域** ⇒ 穿过边界了，收工。
  *   timedOut —— 这个方向走到步数上限还没出去 ⇒ 换下一个方向重试。
  */
-export function advance(plan, { zoneRaw = null } = {}) {
+export function advance(plan, { zoneRaw = null, xpGaining = false } = {}) {
   if (!plan?.active) return { plan: null, arrived: false, timedOut: false };
   const next = { ...plan, step: plan.step + 1 };
 
-  // 只在"具体区域名"上判定到达（与 zoneCurrent 的推进口径一致）：
+  // 强制路径（区域名失效）：到达信号改为"XP 开始涨"（betterflorr 等级 + run.xpPct 权威），
+  // 不再依赖区域名变化（匿名 区域#N 永远变不出具体名）。至少走 1 步才判定，
+  // 避免首帧陈旧读数把"本就在 farm 区"误判成刚到达而立刻收工。
+  if (xpGaining && next.step >= 1) {
+    return { plan: { ...next, active: false }, arrived: true, timedOut: false };
+  }
+  // 正常路径：只在"具体区域名"上判定到达（与 zoneCurrent 的推进口径一致）：
   // 匿名记账名（区域#N）不能算到达，否则 OCR 一抖就误判"已经出去了"。
   if (isConcreteZone(zoneRaw) && String(zoneRaw) !== String(plan.fromZone)) {
     return { plan: { ...next, active: false }, arrived: true, timedOut: false };

@@ -698,6 +698,14 @@ export async function runDaemon(cfg) {
   // 直到 zoneCurrent 变成另一个具体区域才收工。纯逻辑在 zonenav.mjs（有离线套件）。
   let zoneNav = null;           // 当前迁移计划（null = 没在迁移）
   let zoneNavAttempt = 0;       // 第几次尝试（超时/放弃后换下一个罗盘方向）
+  // 2026-10-09：区域名识别彻底失效（只剩匿名 区域#N）→ zoneCurrent 永远 null → planExit 永返回
+  // null → 区域迁移导航永不触发 → bot 卡在 0-XP 区。这里加一条"不依赖区域名"的兜底：
+  // run.xpPct 连续冻结（没创新高）超过阈值 → 判定卡在 0-XP 区 → 按等级强制搬迁。
+  let maxXpPct = null;          // 见过的最高 xpPct —— 任何进展都会刷新
+  let lastXpProgressAt = 0;     // 上次 xpPct 创新高的时刻
+  let xpFreezeMs = 0;           // 距上次进展的时长
+  let xpGainingNow = false;      // 本帧 xpPct 是否创了新高（喂给 advance 作到达信号）
+  const STUCK_RELOCATE_MS = cfg.stuckRelocateMs ?? 8 * 60 * 1000;  // 8 分钟 XP 不动 → 强制搬迁
   let zoneCalls = 0;            // 这一轮**为认区域**问了模型几次（识别器优先之后 = 兜底次数，成本可见）
   // ---- 区域名识别器的对账表（2026-09-26 加：识别器优先，模型只在识别器读不出时兜底）----
   // 🔴 声明必须与用处**同批**落地：这几个计数器曾经"只有使用没有声明"过一次（见 levelOcr 那段的注释），
@@ -3547,19 +3555,43 @@ export async function runDaemon(cfg) {
       }
     }
 
-    // ── 区域迁移导航（2026-10-07）─────────────────────────────────────────
+    // ── 区域迁移导航（2026-10-07 / 2026-10-09）─────────────────────────────
     // 决策层（buildZoneHint / focus 强推 level）已经会判出"在花园等级过高、该搬去沙漠"，
     // 但 3B 走不出去：aim 贴中心站着不动，或只被下面的 anti-idle 随机打向中心附近
     // （半径 0.32、每步换方向 ⇒ 在中心打转，永远到不了边界）。
     // 这里**连续多步把 aim 顶到同一方向的边缘**，让角色一路走出去，直到 zoneCurrent
     // 变成另一个具体区域才收工。兜底：非 ingame / 危险过高立刻放弃，绝不困住 bot。
+    //
+    // 2026-10-09：区域识别彻底失效（只剩匿名 区域#N）→ zoneCurrent 永远 null → planExit 永返回
+    // null → 导航永不触发 → bot 卡在 0-XP 区。加一条"不依赖区域名"的兜底：用 betterflorr 等级
+    // + run.xpPct（权威）检测"XP 连续冻结"，冻结超阈值就按等级强制搬迁（nearestFitZone(level,null)
+    // 直接挑当前等级最适合的区作去向）。到达信号也改用"XP 开始涨"，不再等区域名变化。
+    const pctNow = typeof run.xpPct === "number" ? run.xpPct : null;
+    xpGainingNow = false;
+    if (pctNow != null) {
+      // 任何进展（xpPct 创新高）都刷新基线；否则累计冻结时长。
+      // 用"创新高"而非"相等"判定冻结：死亡/升级会让 pct 回落，但不算进展，计时继续走。
+      if (maxXpPct == null || pctNow > maxXpPct + 1e-4) {
+        maxXpPct = pctNow;
+        lastXpProgressAt = Date.now();
+        xpGainingNow = true;
+      }
+      xpFreezeMs = Date.now() - lastXpProgressAt;
+    }
     if (!zoneNav && action.screen === "ingame") {
       const navLv = run.lastLevel ?? (run.bf && typeof run.bf.level === "number" ? run.bf.level : null);
-      zoneNav = zonenav.planExit({ level: navLv, zoneRaw: zoneCurrent, attempt: zoneNavAttempt });
+      // 强制搬迁：认不出区域、但等级已知且 XP 冻结太久 → 按等级挑一个 fit 区走出去。
+      // 正常路径（zoneCurrent 是具体区且 overleveled）仍走 planExit 的常规闸门。
+      const forced = navLv != null && xpFreezeMs >= STUCK_RELOCATE_MS;
+      zoneNav = zonenav.planExit({ level: navLv, zoneRaw: zoneCurrent, attempt: zoneNavAttempt,
+        opts: forced ? { force: true } : {} });
       if (zoneNav) {
         await emit({ event: "zone_nav_start", i, from: zoneNav.fromZone, fromId: zoneNav.fromId,
           target: zoneNav.target?.id, dir: zoneNav.dirKey, attempt: zoneNav.attempt,
-          maxSteps: zoneNav.maxSteps });
+          maxSteps: zoneNav.maxSteps, forced: zoneNav.forced,
+          reason: zoneNav.forced
+            ? `XP 冻结 ${Math.round(xpFreezeMs / 1000)}s，区域识别失效，按等级强制搬迁去 ${zoneNav.target?.name}`
+            : undefined });
       }
     }
     if (zoneNav?.active) {
@@ -3615,7 +3647,7 @@ export async function runDaemon(cfg) {
     // 迁移推进：区域变成**另一个具体区域**= 穿过边界，收工；走到步数上限 = 换方向重试。
     // 放在 aim 落盘之后 —— zoneCurrent 是旁路任务异步更新的，这里读到的就是最新值。
     if (zoneNav?.active) {
-      const adv = zonenav.advance(zoneNav, { zoneRaw: zoneCurrent });
+      const adv = zonenav.advance(zoneNav, { zoneRaw: zoneCurrent, xpGaining: xpGainingNow });
       if (adv.arrived) {
         await emit({ event: "zone_nav_done", i, from: zoneNav.fromZone, to: zoneCurrent,
           target: zoneNav.target?.id, steps: adv.plan?.step, dir: zoneNav.dirKey });

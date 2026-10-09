@@ -107,5 +107,33 @@ check("⑤ 但屏幕非 ingame 仍放弃（真死了要保命）",
 check("⑤ 显式 ignoreDanger 选项同样生效",
   shouldAbort(p29, { danger: 0.95, screen: "ingame", ignoreDanger: true }) === false);
 
+// ─────────────────────────────────── ⑥ 2026-10-09 强制搬迁（区域名识别失效兜底）
+console.log("\n== ⑥ 强制搬迁（force）：区域名失效时按等级走出去 ==");
+
+check("⑥ 等级缺失 + force → null（等级是强制搬迁唯一硬依据）",
+  planExit({ level: null, zoneRaw: null, opts: { force: true } }) === null);
+check("⑥ 匿名区 + force → 产出计划（不再因 zoneRaw 非具体而 null）",
+  !!planExit({ level: 29, zoneRaw: "区域#3", opts: { force: true } }));
+const pf = planExit({ level: 29, zoneRaw: null, opts: { force: true } });
+check("⑥ 等级 29 + 区域缺失 + force → 产出计划", !!pf);
+check("⑥ 强制计划 target 是具体 fit 区（nearestFitZone(level,null)）",
+  pf && typeof pf.target?.id === "string" && pf.target.id.length > 0 && pf.target.id !== "unknown",
+  `target=${pf?.target?.id}`);
+check("⑥ 强制计划 forced=true / ignoreDanger=true",
+  pf && pf.forced === true && pf.ignoreDanger === true);
+check("⑥ 强制计划 fromId 回退为 unknown（区域名缺失）",
+  pf && pf.fromId === "unknown" && pf.fromZone === "未知区域");
+check("⑥ 认得出且没 overleveled 的区（29 级在丛林）→ 不强制搬（保住正常路径语义）",
+  planExit({ level: 29, zoneRaw: "丛林", opts: { force: true } }) === null);
+
+// 到达信号改用 XP 上涨（不依赖区域名变化）
+const advG = advance(pf, { zoneRaw: "区域#9", xpGaining: true });
+check("⑥ 强制计划：XP 开始涨 → arrived（不依赖区域名）", advG.arrived === true);
+const advNo = advance(pf, { zoneRaw: "区域#9", xpGaining: false });
+check("⑥ 强制计划：XP 仍冻结 → 未到达未超时（继续走）",
+  advNo.arrived === false && advNo.timedOut === false && advNo.plan?.step === 1);
+check("⑥ 强制计划走到具体区（沙漠≠未知区域）→ arrived（正常路径也生效）",
+  advance(pf, { zoneRaw: "沙漠" }).arrived === true);
+
 console.log(`\n==== 测试完成：pass=${pass} fail=${fail} ====`);
 if (fail > 0) process.exitCode = 1;
