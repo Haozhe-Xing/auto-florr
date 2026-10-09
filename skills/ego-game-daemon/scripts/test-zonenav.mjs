@@ -97,5 +97,15 @@ check("⑤ 危险阈值取自 NAV_DEFAULTS",
 check("⑤ 计划已结束 → 不谈放弃",
   shouldAbort({ ...p29, active: false }, { danger: 1, screen: "dead" }) === false);
 
+// 🔴 2026-10-09 修正：overleveled 迁移计划 ignoreDanger=true，边缘假高危险不应让 bot 卡在边界内
+check("⑤ 迁移计划 ignoreDanger：危险飙到 0.9 也不放弃（否则永远跨不过区边界）",
+  shouldAbort(p29, { danger: 0.9, screen: "ingame", ignoreDanger: p29.ignoreDanger }) === false);
+check("⑤ 迁移计划 ignoreDanger：危险到 1.0 仍不放弃",
+  shouldAbort(p29, { danger: 1.0, screen: "ingame", ignoreDanger: p29.ignoreDanger }) === false);
+check("⑤ 但屏幕非 ingame 仍放弃（真死了要保命）",
+  shouldAbort(p29, { danger: 0.95, screen: "dead", ignoreDanger: p29.ignoreDanger }) === true);
+check("⑤ 显式 ignoreDanger 选项同样生效",
+  shouldAbort(p29, { danger: 0.95, screen: "ingame", ignoreDanger: true }) === false);
+
 console.log(`\n==== 测试完成：pass=${pass} fail=${fail} ====`);
 if (fail > 0) process.exitCode = 1;

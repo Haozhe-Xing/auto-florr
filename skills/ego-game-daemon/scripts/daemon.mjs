@@ -3564,7 +3564,9 @@ export async function runDaemon(cfg) {
     }
     if (zoneNav?.active) {
       const navDanger = Number(action.danger) || 0;
-      if (zonenav.shouldAbort(zoneNav, { danger: navDanger, screen: action.screen })) {
+      // ignoreDanger：迁移计划全部来自 overleveled，边缘危险是假高（决策层已 hazard_suppressed），
+      // 若按原始危险度放弃会被卡在区边界、永远跨不过去。只保留"非 ingame"兜底。
+      if (zonenav.shouldAbort(zoneNav, { danger: navDanger, screen: action.screen, ignoreDanger: zoneNav.ignoreDanger })) {
         await emit({ event: "zone_nav_abort", i, from: zoneNav.fromZone, target: zoneNav.target?.id,
           danger: navDanger, screen: action.screen, step: zoneNav.step });
         zoneNavAttempt += 1;

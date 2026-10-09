@@ -44,7 +44,9 @@ export const NAV_DEFAULTS = {
   // 否则还是在中心附近打转、到不了边界。
   // 🔴 不能取 0.5：正贴边角会点进 UI（面板/小地图），且光标会被夹在视口里。
   radius: 0.45,
-  // 迁移途中 danger 到这个数就放弃（先保命，别为了搬家送掉一条命）。
+  // 危险度上限：仅对"非 overleveled 的兜底"有意义。overleveled 迁移计划带 ignoreDanger=true，
+  // shouldAbort 会跳过这一档（见下方说明），否则 bot 一走到区边缘（危险度飙到 0.9~1.0）就被卡在
+  // 边界内、永远跨不过去，结果卡在 0-XP 区里 8+ 小时不升级。
   dangerAbort: 0.85,
 };
 
@@ -86,6 +88,9 @@ export function planExit({ level, zoneRaw, attempt = 0, opts = {} } = {}) {
     angle: dir.ang,
     radius,
     maxSteps,
+    // 🔴 迁移计划全部来自 overleveled，危险度是"假高"（决策层已 hazard_suppressed）。
+    // 带 ignoreDanger=true，让 shouldAbort 跳过危险度检查，否则 bot 永远跨不过区边界。
+    ignoreDanger: true,
   };
 }
 
@@ -126,11 +131,15 @@ export function advance(plan, { zoneRaw = null } = {}) {
 /**
  * 是否该放弃这次迁移。绝不能让 bot 卡在"一直往外走"：
  *   · 不在局内（死了 / loading / menu）→ 放弃；
- *   · 危险度过高 → 先保命。
+ *   · 危险度过高 → 先保命（**除非 plan.ignoreDanger**：overleveled 迁移时边缘危险是假高，跳过）。
+ *
+ * @param ignoreDanger 显式覆盖：为 true 时只按"非 ingame"兜底，不因为危险度放弃。
+ *   调用方（daemon.mjs）传入 plan.ignoreDanger 即可——所有迁移计划都 overleveled，故恒为 true。
  */
-export function shouldAbort(plan, { danger = 0, screen = "" } = {}) {
+export function shouldAbort(plan, { danger = 0, screen = "", ignoreDanger = false } = {}) {
   if (!plan?.active) return false;
   if (screen && String(screen) !== "ingame") return true;
+  if (ignoreDanger) return false; // overleveled 迁移：不因为边缘假高危险放弃（由调用方显式传入）
   if (Number(danger) >= NAV_DEFAULTS.dangerAbort) return true;
   return false;
 }
