@@ -612,6 +612,7 @@ export async function runDaemon(cfg) {
   // 和天赋一样的"短重试"思路：失败时别把计时器推满一整轮，30s 后再来
   const loadoutRetryMs = cfg.loadoutRetryMs ?? 30000;
   let lastLoadoutAt = 0;
+  let rlDecisionNo = 0;       // 强化学习/反局部最优：单调步计数，供 chooseMode 周期性强制探索
   let loadoutTotal = 0;
   let loadoutWaiting = false;   // 已经提示过"在等新的一条命"，避免每步都刷日志
 
@@ -1217,7 +1218,9 @@ export async function runDaemon(cfg) {
     if (cfg.strategy !== false) {
       const now = Date.now();
       // 强化学习：Bandit 在 farm↔explore 间 ε-greedy 选一个建议（样本不足时 enough=false → 不偏置）
-      const rlChoice = rlState ? rl.chooseMode(rlState, { minN: rlMinN, eps: rlEps }) : null;
+      // decisionNo 单调递增，供反局部最优的"周期性强制探索"命中（绕过贪心锁死，硬破局部最优）
+      rlDecisionNo += 1;
+      const rlChoice = rlState ? rl.chooseMode(rlState, { minN: rlMinN, eps: rlEps, decisionNo: rlDecisionNo }) : null;
       const res = strategy.decideStrategy({
         now,
         lifeMs: now - lifeStartAt,
@@ -1245,6 +1248,12 @@ export async function runDaemon(cfg) {
       // 强化学习：把"哪种打法奖励更高"这句定量结论拼进策略块（提示词末位 = 注意力最强）
       const rlHint = rlState ? rl.describeReward(rlState, { minN: rlMinN }) : null;
       if (rlHint) strategyBlock += "\n" + rlHint;
+      // 提醒 RSI 主动审视并调整卡组（进入新区域 / 距上次自动换装接近一个周期时触发）
+      const deckReminder = strategy.deckReviewReminder({
+        mode: activeMode, now, lastLoadoutAt,
+        loadoutEveryMs: cfg.loadoutEveryMs ?? 240000,
+      });
+      if (deckReminder) strategyBlock += "\n" + deckReminder;
       lastStrategyRes = res;   // 规划层要拿"当前打法 + 为什么"当背景（planner.buildPlannerPrompt）
     }
 

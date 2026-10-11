@@ -13,6 +13,8 @@
 // 这个文件全是纯函数，不碰浏览器、不碰文件：策略判错会让整局跑偏，
 // 必须能脱离真实环境单测。
 
+import { rlBiasMode } from "./rl.mjs";   // 强化学习偏置（安全钉死：只动 farm，不碰安全模式）
+
 export const MODES = ["farm", "explore", "cautious", "rebuild"];
 
 export const MODE_LABEL = {
@@ -43,6 +45,29 @@ export function baselineLevelMs(summary, level) {
 }
 
 /**
+ * 「升一级大约要多久」的**代表值**，供 rl.deathGamma 折算死亡的时间口径。
+ *
+ * 为什么不直接用上面的 baselineLevelMs：那个函数是给**停滞判定**用的，要求"就近等级 +
+ * 样本够（n>=2）"。折算死亡代价不需要这么精确 —— 任何等级段的一级时长都是**数量级**
+ * 正确的时间基准。实测踩到过：等级 27 在经验库里只有 1 个样本（n=1），baselineLevelMs
+ * 因此返回 null，γ 被兜底成 1 —— 而 γ=1 恰恰等于"死亡 ≈ 丢一级"那条被推翻的旧假设。
+ * 于是这里在就近取不到时，退到**按样本量加权的所有合格等级段的中位数**。
+ * 纯函数、可单测。
+ */
+export function representativeLevelMs(summary) {
+  const speeds = summary?.levelSpeed || {};
+  const rows = Object.entries(speeds)
+    .map(([k, v]) => ({ level: Number(k), n: Number(v?.n) || 0, ms: Number(v?.medianMs) }))
+    .filter((r) => Number.isFinite(r.level) && Number.isFinite(r.ms) && r.ms > 0 && r.n >= 2)
+    .sort((a, b) => a.ms - b.ms);
+  if (!rows.length) return null;
+  const total = rows.reduce((s, r) => s + r.n, 0);
+  let acc = 0;
+  for (const r of rows) { acc += r.n; if (acc * 2 >= total) return r.ms; }
+  return rows[rows.length - 1].ms;
+}
+
+/**
  * 决定当前该用哪种打法。
  *
  * @param state {
@@ -63,7 +88,7 @@ export function baselineLevelMs(summary, level) {
  *   minDwellMs,      // 最短驻留时间，防止模式来回抖（默认 90 秒）
  * }
  */
-export function decideStrategy(state, summary, opts = {}) {
+export function decideStrategy(state, summary, opts = {}, rl = null) {
   const {
     stallFactor = 1.6,
     stallFloorMs = 300000,
@@ -94,10 +119,12 @@ export function decideStrategy(state, summary, opts = {}) {
     reason = "模型报告即将死亡（危险度超阈值），立即转保守求生";
   } else if (lifeMs > 0 && lifeMs < rebuildMs) {
     mode = "rebuild";
-    reason = `刚复活 ${Math.round(lifeMs / 1000)} 秒，还很脆`;
+    reason = `刚复活 ${Math.round(lifeMs / 1000)} 秒，还在往刷怪区归位`
+      + `（复活的代价是归位时间、不是等级：实测死亡不掉等级、PVE 也不掉花瓣）`;
   } else if (recentDeaths >= deathThreshold) {
     mode = "cautious";
-    reason = `最近 ${Math.round(deathWindowMs / 60000)} 分钟内死了 ${recentDeaths} 次`;
+    reason = `最近 ${Math.round(deathWindowMs / 60000)} 分钟内死了 ${recentDeaths} 次`
+      + `（死本身不掉等级，但每次要白停约 46 秒：结算+复活+走回刷怪区）`;
   } else if (stalled) {
     mode = "explore";
     reason = base
@@ -107,6 +134,17 @@ export function decideStrategy(state, summary, opts = {}) {
 
   // 滞回：除非新判定是"更紧急"的（rebuild/cautious），否则不打断刚生效的模式。
   // 不加这个会出现"explore→farm→explore"每一步都在抖，指令互相打架。
+
+  // —— 强化学习偏置（安全钉死）——
+  // 仅当策略层没触发任何安全/停滞条件（mode 仍是 farm 默认）时，才用 Bandit 的 chooseMode
+  // 结果在 farm↔explore 间择优覆盖；cautious/rebuild/imminentDanger/stall 一律不动（保命优先）。
+  // rl 为 null / 样本不足（enough=false）/ 非 explore 建议 → 保持原启发式。
+  const biased = rlBiasMode(mode, rl);
+  if (biased !== mode) {
+    mode = biased;
+    reason = `强化学习（Bandit）：「${MODE_LABEL[mode]}」累计奖励更高，提前切换打法`;
+  }
+
   const urgent = mode === "rebuild" || mode === "cautious";
   const tooSoon = activeMode && now - modeSince < minDwellMs;
   let switched = false;
@@ -159,16 +197,20 @@ export function directivesFor(mode, summary) {
   switch (mode) {
     case "rebuild":
       return [
-        "刚复活，装备和血量都是最弱的时候 —— 这一阶段的目标是**先站起来**，不是刷怪。",
-        "朝敌人最少的方向移动，优先捡地上掉落的花瓣；血条不满就绝不要贴脸。",
-        `遇到${topPhrase || "任何敌人"}先绕开走，等捡到装备、血回满再进攻。`,
+        "刚复活在出生点：**等级和花瓣都没有损失**（实测死亡不掉等级、PVE 也不掉花瓣），"
+          + "丢掉的是位置 —— 出生点通常离刷怪区很远。",
+        "这一阶段的目标只有一个：**把位置补回来**。朝上一条命在打的方向持续移动，尽快回到怪群里。",
+        `路上遇到${topPhrase || "任何敌人"}照样按住左键打，不要为了\"稳妥\"空跑到目的地 —— 空跑就是白停。`,
       ];
     case "cautious":
       return [
-        "最近死得太频繁了，**这一阶段以活下来为唯一目标**，等级可以慢一点。",
-        "只打落单、且等级不高于自己的敌人；同时看到两只以上就立刻后撤，边退边打。",
+        `最近死得太频繁了。死本身不掉等级，但每次死亡要白停约 46 秒（结算+点继续+载回对局+走回刷怪区），`
+          + "这么死下去等于一直在原地踏步。",
+        "所以问题不是\"等级会归零\"，而是**当前的打法跟这片区域不匹配**："
+          + "只打落单、且等级不高于自己的敌人，把死亡频率压下来。",
         `看到${topPhrase || "强敌"}直接绕开，不要试探、不要"打一下看看"。`,
-        "血条降到一半以下立即朝空旷方向撤离，不要贪那最后一下。",
+        "血条降到一半以下就边退边打；但退到怪少的地方要**继续打**，不要一路退出这片区域"
+          + "（退出去重找怪，又是一次 46 秒量级的浪费）。",
       ];
     case "explore":
       return [
@@ -201,6 +243,45 @@ export function buildStrategyBlock(result) {
   for (const d of result.directives) L.push(`- ${d}`);
   L.push("**这几条优先于上面的通用策略**；两者冲突时按这里的来。");
   return L.join("\n");
+}
+
+// ---------------------------------------------------------------- 卡组提醒
+
+/**
+ * 提醒 RSI 主动审视并调整卡组（装备）。
+ *
+ * ⚠️ **只是一条提示词里的提醒，永远不改变模式、不碰任何安全语义**：
+ * 真正换卡组的动作仍由 daemon 的 autoEquip（cfg.loadout）按 loadoutEveryMs 周期性执行。
+ * 这里负责在「模型最容易忽略」的时机点一句，让决策模型把「背包里有没有更好的卡」纳入考量。
+ *
+ * 触发条件（任一即提醒，避免每步刷屏）：
+ *   · 刚进入新区域（mode==="explore"）→ 新区的威胁谱可能不同，卡组该跟着换；
+ *   · 距上次自动换装已接近一个周期（now − lastLoadoutAt ≥ deckReviewRemindMs）
+ *     → 提醒「这段时间捡到的更强花瓣该换上了」。
+ * 其余时候不提醒（保持提示词精简）。
+ *
+ * @returns {string|null} 提醒文案；不触发时返回 null（调用方据此决定是否拼进提示词）。
+ */
+export function deckReviewReminder({
+  mode, now, lastLoadoutAt,
+  loadoutEveryMs = 240000, deckReviewRemindMs = null,
+} = {}) {
+  // 进入新区域：威胁谱可能变了，卡组该适配新区（如高爆发区优先保命卡）
+  if (mode === "explore") {
+    return "**卡组提醒**：你刚进入新区域，威胁谱可能和之前不同 —— 主动审视卡组是否适配本区"
+      + "（高爆发怪/玩家多的区，优先保证 1~2 张保命/治疗卡），别一直用同一副配置。";
+  }
+  // 距上次自动换装已接近一个周期：提醒把这段时间捡到的更强花瓣换上
+  const remindMs = Number.isFinite(deckReviewRemindMs) && deckReviewRemindMs > 0
+    ? deckReviewRemindMs
+    : Math.round((Number.isFinite(loadoutEveryMs) && loadoutEveryMs > 0 ? loadoutEveryMs : 240000) * 0.75);
+  const since = Number.isFinite(lastLoadoutAt) && lastLoadoutAt > 0 && Number.isFinite(now)
+    ? now - lastLoadoutAt : Infinity;
+  if (since >= remindMs) {
+    return "**卡组提醒**：距上次自动换装已接近一个周期，如果这段时间捡到了明显更强的花瓣"
+      + "（更高稀有度、或更克当前威胁），主动换上，别一直用旧卡组。";
+  }
+  return null;
 }
 
 // ---------------------------------------------------------------- 策略成效评估
