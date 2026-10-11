@@ -1,0 +1,20 @@
+{
+  "$comment": "VLM 网关（OpenAI 兼容）配置。key **不写在这里** —— 由调用方从环境变量 LOCAL_API_KEY 注入。分享插件前请把 api 换成对方自己的网关地址。",
+  "default": "local-tailscale",
+  "providers": {
+    "local-tailscale": {
+      "api": "http://openmac-studio.taila46635.ts.net:3000/v1",
+      "model": "qwen2.5vl:3b",
+      "maxTokens": 512,
+      "models": ["qwen2.5vl:3b"],
+      "notes": "**每步决策**用的模型：必须能在单步预算内返回。qwen2.5vl:3b（本地 ollama）实测 7~31s。已移除 qwen3.5-122b、muse-glimmer（llama.cpp，capabilities 只有 completion，不看图）、gemma4:latest（无 vision）。⚠️ 122B 不是被否决了，是**不该走每步决策这条路** —— 它现在挂在下面 `local-region` 上，只服务「区域分类」那个一轮才问 2 次的调用。"
+    },
+    "local-region": {
+      "api": "http://openmac-studio.taila46635.ts.net:3000/v1",
+      "model": "qwen3.5-122b",
+      "maxTokens": 512,
+      "models": ["qwen3.5-122b"],
+      "notes": "**只给区域分类用**（daemon 的 --region-provider，默认就指这里）。2026-09-26 用 tools/probe-region-layout.mjs 在 4 张真局内帧上实测：定位卡组栏 **4/4 盖住真值（覆盖 0.98）**、耗时 14~18s；同一个探针上 qwen2.5vl:3b 是 **0/4**（嵌套数组、负坐标、宽高比离谱）。为什么敢用大的：这一次调用是全流程里唯一允许慢的 —— 一轮 60 分钟只问 2 次（regionMaxAttempts）、间隔 10 分钟（regionRetryMs），而且走**独立的 provider 条目**（隔离在决策链的并发额度之外，不会重演「122B 变全局 429 放大器」那件事）。"
+    }
+  }
+}

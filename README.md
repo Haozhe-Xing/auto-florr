@@ -36,6 +36,15 @@ dsh（DeepSeek Harness）的「nuro-sama 式电脑自主控制」能力。**本�
 ## 从 0 部署
 详见 **[docs/DEPLOY.md](docs/DEPLOY.md)** —— 含前置、安装 dsh、配置模型端点、部署 VLM、安装插件、授权、端到端验证、崩溃重建流程。
 
+## florr.io 无人值守挂机（florr-autoplay）
+
+本仓库同时收录 **florr.io 浏览器挂机自动驾驶** 技能 `florr-autoplay`：RSI 强化学习 + 策略状态机 + 卡组自动管理 + betterflorr 识别兜底，跑在 dsh 的 `florr-autoplay` 技能里，由 ego-browser（ego lite）驱动浏览器。
+
+> **另一个 agent 想直接把它跑起来**：见 **[SETUP.md](SETUP.md)** —— 克隆后 `bash florr-autoplay/install.sh` 即可装好，含环境配置、运行命令与硬约束清单。
+
+它与本仓库的 dsh-nuro-control 电脑控制能力**互不依赖**，可单独部署。
+
+
 ## 目录
 ```
 README.md                              本文件
