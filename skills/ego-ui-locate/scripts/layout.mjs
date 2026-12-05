@@ -17,8 +17,10 @@
 // 三道闸（少一道就会引入"看起来在工作、其实读错位置"的新坑）：
 //   ① **几何**：框必须在画面内、面积/长宽比合理、外扩后仍不越界（越界要平移回来，不许裁 ——
 //      裁会把区域压成一条缝，而"缝里找到了东西"几乎总是假成功，见 locate.mjs 第 6 条）；
-//   ② **多帧投票**：同一个区域要连续 `need` 帧报出互相 IoU ≥ `iou` 的框才算稳
-//      （单帧模型抽风就会给出一个偏移的框，投票是唯一便宜的纠偏手段）；
+//   ② **多帧投票**：同一个区域要连续 `need` 帧报出"同一个块"的框才算稳。判"同一个块"是
+//      `boxAgree`：**IoU 够近，或一个基本盖住另一个**（`boxContain`）—— 只卡 IoU 会把
+//      "只框了一排 / 框了两排"这种**都对**的答案判成不一致，票永远攒不够（线上实测踩过，
+//      见 boxContain 的注释）。合并用**外接框**，不用均值（均值会切掉区域，见 mergeBoxes）；
 //   ③ **闭环**：真正说了算的是**消费者在框里到底识别出东西没有** —— 探卡组探到几排、
 //      读经验条读没读到。连续失败 `maxFails` 次就把这一块判 `stale`，重新走一轮投票。
 //
@@ -39,6 +41,8 @@ export const DEFAULT_PAD = 0.015;
 /** 区域框的最小 / 最大面积（占画面比例）：挡住"整屏一个框"和"一个小点"。 */
 export const MIN_AREA = 0.004;
 export const MAX_AREA = 0.75;
+/** 判"两帧报的是同一块区域"时，"小的那个被大的那个盖住多少"的阈值。见 boxContain。 */
+export const DEFAULT_CONTAIN = 0.8;
 
 /** 把 0..1 之外的值当像素坐标换回比例。模型偶尔会混着报。 */
 function toNorm(v, span) {
@@ -84,6 +88,42 @@ export function boxIoU(a, b) {
 
 /** 面积（比例²）。 */
 export const boxArea = (b) => (b ? Math.max(0, b[2] - b[0]) * Math.max(0, b[3] - b[1]) : 0);
+
+/**
+ * 一个框盖住另一个框的比例（交 / 小者面积）。1 = 小的完全落在大的里。
+ *
+ * 🔴 **判"同一块区域"不能只看 IoU**（2026-09-26 线上实测逼出来的）：
+ *   这一层的框是**搜索范围**，本来就粗（见文件头）。卡组栏有上下两排，模型这次只框住下面那排、
+ *   下次框住两排 —— 这两个答案**都是对的**，但 IoU 只有 0.37，于是**永远攒不够票**。
+ *   线上原样：`deck` 连着答对两次仍 `votes:0` → `ui-layout.json` 里 `regions:{}`、`attempts:4`
+ *   → 整层一直走注册表兜底，**等于没生效**（而日志上看只是"模型不太行"，非常容易误判）。
+ *   所以判据改成"**谁盖住谁**"：小框基本上落在大框里，就算同一个区域。
+ */
+export function boxContain(a, b) {
+  if (!a || !b) return 0;
+  const ix = Math.max(0, Math.min(a[2], b[2]) - Math.max(a[0], b[0]));
+  const iy = Math.max(0, Math.min(a[3], b[3]) - Math.max(a[1], b[1]));
+  const m = Math.min(boxArea(a), boxArea(b));
+  return m > 0 ? (ix * iy) / m : 0;
+}
+
+/** 两个框算不算同一块区域：IoU 够近，或者一个基本盖住另一个。 */
+export function boxAgree(a, b, { iou = 0.75, contain = DEFAULT_CONTAIN } = {}) {
+  // ⚠️ 这两个阈值传 0 是**关掉**那条判据（不是"门槛 0"）：门槛 0 对任意两个框都成立
+  //    （IoU 和 contain 都恒 ≥ 0），那等于把投票闸整个拆掉 —— 而且是静默拆掉。
+  if (iou > 0 && boxIoU(a, b) >= iou) return true;
+  if (contain > 0 && boxContain(a, b) >= contain) return true;
+  return false;
+}
+
+/** 若干框的最小外接框（区域投票的合并方式）。空表 → null。 */
+export const unionBox = (bs) =>
+  (bs && bs.length)
+    ? [
+        Math.min(...bs.map((b) => b[0])), Math.min(...bs.map((b) => b[1])),
+        Math.max(...bs.map((b) => b[2])), Math.max(...bs.map((b) => b[3])),
+      ]
+    : null;
 
 /** 平均若干框（用于把投票通过的几个框合成一个）。 */
 export const meanBox = (bs) =>
@@ -180,6 +220,12 @@ export function buildLayoutPrompt(specs, { context = "" } = {}) {
     "· 框要**包住整个区域**（比如一排槽位要把一整排都框进去，不是框其中一格）。",
     "· 画面里**没有**这个区域（例如面板没打开、不在对局中）就填 null。",
     "· 拿不准也填 null —— 填错比留空代价大得多。",
+    // 🔴 name 必须**逐字**照抄（2026-09-26 线上实测）：3b 小模型会把上面那句话本身当成区域名
+    //    回回来（`unknown: ["固定不动的 UI 区域"]`），也会只答其中一个区域。名字一旦对不上，
+    //    答案就只能整条丢掉 —— 所以宁可把话说死。
+    '· "name" 必须**逐字照抄**上面列出的名字（区分大小写），不要改写、不要翻译、不要自己编，'
+      + "也不要把本说明里的任何文字当成区域名。",
+    "· 每个区域都要出现在 JSON 里：认得出就给框，认不出就把它的 box 填 null（别省略这一项）。",
     context ? "\n补充：" + context : "",
     "",
     '只输出 JSON，不要解释：{"regions":[{"name":"<区域名>","box":[x0,y0,x1,y1]}, …]}',
@@ -256,10 +302,11 @@ export async function proposeLayout(vlm, provider, b64, specs, img, opts = {}) {
  */
 export class LayoutTracker {
   constructor({ path = null, fs = null, viewport = null, need = 2, iou = 0.75,
-                maxFails = 6, ttlMs = 6 * 3600 * 1000 } = {}) {
+                contain = DEFAULT_CONTAIN, maxFails = 6, ttlMs = 6 * 3600 * 1000 } = {}) {
     this.path = path; this.fs = fs;
     this.viewport = viewport;
-    this.need = need; this.iou = iou; this.maxFails = maxFails; this.ttlMs = ttlMs;
+    this.need = need; this.iou = iou; this.contain = contain;
+    this.maxFails = maxFails; this.ttlMs = ttlMs;
     this.specs = new Map();     // name → spec（含 fallback）
     this.state = { v: 1, viewport, regions: {}, attempts: 0, lastAt: 0 };
     this.pending = new Map();   // name → [box…]
@@ -313,18 +360,39 @@ export class LayoutTracker {
     return this.specs.get(name)?.fallback ? "registry" : "none";
   }
 
+  /** 两帧报的框算不算"同一块区域"（IoU 够近，或一个基本盖住另一个）。 */
+  sameRegion(a, b) { return boxAgree(a, b, { iou: this.iou, contain: this.contain }); }
+
+  /**
+   * 把投票通过的几个框合成一个。
+   *
+   * ⚠️ 用**外接框**，不用均值：均值会把"只框下面一排 vs 框住两排"这种答案平均掉 → 正好**切掉
+   *    真区域的一半**，而"裁"是这一层明令禁止的（文件头第 ① 条，代价是"缝里找到东西"的假成功）。
+   *    宁可大一点：大只是扫慢几十毫秒，切了就是**静默读错位置**。
+   * 兜底：外接框大过头（超过该区域自己的 maxArea）就退回**面积居中**的那一个真实答案 ——
+   *    挡住"一串缓慢变形的答案被外接成一个大饼"。
+   */
+  mergeBoxes(agree, name) {
+    const u = unionBox(agree);
+    if (!u) return null;
+    const maxArea = this.specs.get(name)?.maxArea ?? MAX_AREA;
+    if (boxArea(u) <= maxArea) return u;
+    const sorted = [...agree].sort((x, y) => boxArea(x) - boxArea(y));
+    return sorted[Math.floor(sorted.length / 2)];
+  }
+
   /** 投一帧的票。返回 { promoted, votes }。 */
   observe(name, box) {
     if (!box || !this.specs.has(name)) return { promoted: false, votes: 0 };
     const arr = this.pending.get(name) || [];
     arr.push(box);
-    const agree = arr.filter((b) => boxIoU(b, box) >= this.iou);
+    const agree = arr.filter((b) => this.sameRegion(b, box));
     const keep = agree.length >= Math.max(2, Math.ceil(this.need / 2)) ? agree : arr.slice(-this.need * 2);
     this.pending.set(name, keep);
     const votes = agree.length;
     if (votes >= this.need) {
       const cur = this.state.regions[name];
-      const box2 = meanBox(agree);
+      const box2 = this.mergeBoxes(agree, name);
       // 已经稳了就只是"再确认一次"，不要每帧都改框（改框会让下游的 ROI 抖动）
       this.state.regions[name] = {
         box: cur && (cur.votes || 0) >= this.need ? cur.box : box2,

@@ -88,6 +88,23 @@ console.log("== 提示词：只问「哪一大块」，而且要它宁大勿小 
   ok(/填 null/.test(p), "点明没有 / 拿不准就填 null");
   ok(/"name"/.test(p) && /regions/.test(p), "输出格式要求按 name 对号入座（不用编号问法）");
   ok(p.includes("这是对局中的一帧"), "额外上下文被带进提示词");
+
+  // 🔴 线上实测（2026-09-26）逼出来的两条，缺一条模型就答不对：
+  //    一次 `unknown:["固定不动的 UI 区域"]`（3b 把提示词里那句话当区域名抄回来了）、
+  //    一次只答了 deck、hudXp 直接 omitted（`rejected:[{why:"missing"}]`）。
+  //    名字对不上 = 整条答案作废，所以这两句是**功能性的**，不是修辞，必须钉住。
+  ok(/逐字照抄/.test(p), "必须要求 name 逐字照抄（否则模型会自造区域名 → 整条被拒）");
+  ok(/不要改写|不要翻译/.test(p), "把「别改写/别翻译」说死（3b 会顺手把 deck 译成中文）");
+  ok(/不要.*本说明.*区域名/.test(p), "明确禁止把说明文字本身当成区域名（实测 token 级踩过）");
+  ok(/每个区域都要出现/.test(p) && /别省略/.test(p),
+    "要求每个区域都出现（否则模型只答它最有把握的那个，其余全 missing）");
+  // 反面：不能出现"逐字照抄"却漏掉真正的名单 —— name 和 desc 都还得在
+  ok(namesOf(p).length >= SPECS.length, "逐字照抄那句话没有把真正的名单挤掉");
+}
+
+// 提示词里实际列出了几个区域名（用于上面那条反面断言）
+function namesOf(p) {
+  return SPECS.map((s) => s.name).filter((n) => p.includes(n));
 }
 
 console.log("== 框的归一化与几何 ==");
@@ -119,6 +136,30 @@ console.log("== 框的归一化与几何 ==");
   ok(boxNear(layout.meanBox([[0, 0, 0.2, 0.2], [0.2, 0.2, 0.4, 0.4]]), [0.1, 0.1, 0.3, 0.3]),
     "meanBox 取平均", JSON.stringify(layout.meanBox([[0, 0, 0.2, 0.2], [0.2, 0.2, 0.4, 0.4]])));
   ok(layout.meanBox([]) === null, "没有框时 meanBox 给 null");
+
+  // ---- 「谁盖住谁」与「外接」：区域框是粗的，这两条才是判同一块区域的正确判据 ----
+  ok(near(layout.boxContain([0, 0, 0.5, 1], [0, 0, 1, 1]), 1, 1e-9),
+    "小框整个落在大框里 → contain=1（哪怕 IoU 只有 0.5）");
+  ok(near(layout.boxContain([0, 0, 0.5, 0.5], [0.5, 0.5, 1, 1]), 0, 1e-9), "只有角上碰到 → contain=0");
+  ok(layout.boxContain(null, [0, 0, 1, 1]) === 0, "null 框不炸");
+  // 真值 = florr 卡组栏（上排 + 下排）。两种**都对**的模型答案：
+  const BOTH = [0.30, 0.76, 0.78, 0.995];   // 框住两排
+  const ONE = [0.30, 0.76, 0.78, 0.88];     // 只框住下排
+  ok(layout.boxIoU(BOTH, ONE) < 0.75,
+    `「一排」vs「两排」IoU 只有 ${layout.boxIoU(BOTH, ONE).toFixed(2)}（<0.75）—— 只卡 IoU 就会把它们判成不一致`);
+  ok(layout.boxAgree(BOTH, ONE), "但按 boxAgree 它们是**同一块区域**（一个盖住另一个）");
+  ok(!layout.boxAgree(BOTH, [0.02, 0.02, 0.30, 0.20]), "相隔十万八千里的两块 → 不一致");
+  // ⚠️ 阈值传 0 = **关掉**这条判据（不是"门槛 0"）。写成 `||` 的旧写法时，contain=0 会让任意两框
+  //    都算一致 —— 投票闸静默失效，而且从外面完全看不出来。
+  ok(!layout.boxAgree([0, 0, 0.5, 0.5], [0.6, 0.6, 1, 1], { iou: 0, contain: 0 }),
+    "两个阈值都传 0 → 两条判据都关掉，不沾边的框仍然不一致（不是「恒一致」）");
+  ok(layout.boxAgree([0, 0, 0.5, 1], [0, 0, 1, 1], { iou: 0, contain: 0.8 }),
+    "单独用 contain 也成立（iou 关掉时）");
+
+  ok(boxNear(layout.unionBox([[0, 0, 0.2, 0.2], [0.1, 0.5, 0.3, 0.9]]), [0, 0, 0.3, 0.9]),
+    "unionBox = 最小外接框", JSON.stringify(layout.unionBox([[0, 0, 0.2, 0.2], [0.1, 0.5, 0.3, 0.9]])));
+  ok(boxNear(layout.unionBox([BOTH, ONE]), BOTH), "两排 vs 一排 → 外接回两排（盖住的那个赢）");
+  ok(layout.unionBox([]) === null, "空表 → null");
 }
 
 console.log("== 越界的框：推回画面内，但**不许裁** ==");
@@ -226,12 +267,61 @@ console.log("== 投票：单帧绝不采信 ==");
   const o2 = t.observe("deck", box);
   ok(o2.promoted && o2.votes >= 2, "第 2 帧 IoU 一致 → 通过");
   ok(t.sourceOf("deck") === "model" && t.usedModel("deck"), "通过之后才采信（source=model）");
-  ok(boxNear(t.boxOf("deck"), box, 1e-9), "采信的框 = 投票的平均值", JSON.stringify(t.boxOf("deck")));
+  ok(boxNear(t.boxOf("deck"), box, 1e-9), "采信的框 = 投票合成的框（两帧一样 → 就是它）",
+    JSON.stringify(t.boxOf("deck")));
 
   // 稳住的框不许被单帧抽风带跑
   t.observe("deck", [0.02, 0.02, 0.30, 0.20]);
   ok(boxNear(t.boxOf("deck"), box, 1e-9), "已稳的框不会被一帧离谱框带跑");
   ok(t.sourceOf("deck") === "model", "离谱帧也不会把已稳的框打回兜底");
+}
+
+// 🔴 这一节对应 2026-09-26 的线上实测事故：deck **连着答对两次**却一直 `votes:0`，
+//    整层静默停在注册表兜底（看起来只是"模型不太行"，实际是判据错了）。
+console.log("== 粗框投票：卡 IoU 会让「两次都对」永远攒不够票（线上事故复现） ==");
+{
+  // 线上那两帧的形态：一次框住两排、一次只框住下排 —— 两个答案**都对**
+  const BOTH = [0.30, 0.76, 0.78, 0.995];
+  const ONE = [0.30, 0.76, 0.78, 0.88];
+
+  // 旧判据（只卡 IoU）下的行为：把两个正确的答案判成不一致
+  const old = new layout.LayoutTracker({ need: 2, iou: 0.75, contain: 0 });
+  old.register(SPECS);
+  old.observe("deck", BOTH);
+  const o = old.observe("deck", ONE);
+  ok(!o.promoted && o.votes === 1,
+    `只卡 IoU → 两次**都答对**却永远只算 1 票（votes=${o.votes}）—— 这就是线上那个 votes:0`);
+
+  // 现在的判据：同一块区域 → 通过，且合成的是**外接框**（盖住真区域）
+  const t = new layout.LayoutTracker({ need: 2 }).register(SPECS);
+  t.observe("deck", BOTH);
+  const p = t.observe("deck", ONE);
+  ok(p.promoted && p.votes === 2, "按 boxAgree → 两次答对就通过了");
+  ok(t.sourceOf("deck") === "model", "于是真的用上模型框（source=model）");
+  ok(boxNear(t.boxOf("deck"), BOTH), `合成的是外接框（两排），不是均值 —— ${JSON.stringify(t.boxOf("deck"))}`);
+  // 均值会切掉下半排：真区域下沿 0.995，均值只有 0.9375 → 卡组第二排读不到
+  const avg = layout.meanBox([BOTH, ONE]);
+  ok(avg[3] < 0.96 && t.boxOf("deck")[3] > 0.99,
+    `均值会把框切到 ${avg[3].toFixed(3)}（真区域到 0.995）→ 正是"裁"这个禁止动作；外接框保住了 0.995`);
+
+  // 不沾边的两块 → 构不成一致，不会被外接成一个大饼
+  const spec = { name: "fake", fallback: [0, 0, 1, 1], pad: 0, maxArea: 0.06 };
+  const t2 = new layout.LayoutTracker({ need: 2 }).register([spec]);
+  t2.observe("fake", [0, 0, 0.2, 0.2]);
+  const q = t2.observe("fake", [0.5, 0.5, 0.7, 0.7]);
+  ok(!q.promoted, "两块不沾边的框不会被外接成一个大饼");
+  ok(deq(t2.boxOf("fake"), [0, 0, 1, 1]), "它退回注册表兜底");
+
+  // 外接框的兜底闸：两个各自合法的框，外接起来可能远超该区域的 maxArea
+  //（0.6×0.1 与 0.1×0.6 外接成 0.6×0.6 = 0.36，是 maxArea 的 6 倍）→ 必须退回真实答案
+  const t3 = new layout.LayoutTracker({ need: 2 }).register([spec]);
+  const flat = [0, 0, 0.6, 0.1], tall = [0, 0, 0.1, 0.6];
+  const m = t3.mergeBoxes([flat, tall], "fake");
+  ok(layout.boxArea(m) <= 0.06 + 1e-9 && (deq(m, flat) || deq(m, tall)),
+    `外接大过头 → 退回面积居中的**真实答案**（实际面积 ${layout.boxArea(m).toFixed(3)}），不是合成出来的大饼`);
+  // 正常情况（外接仍在 maxArea 内）必须真的取外接 —— 这是"盖住真区域"的保证
+  ok(boxNear(t3.mergeBoxes([[0, 0, 0.2, 0.05], [0, 0.04, 0.2, 0.09]], "fake"), [0, 0, 0.2, 0.09]),
+    "外接没超标时照常取最小外接框");
 }
 
 console.log("== 视口变化：整份作废（不做等比缩放） ==");
@@ -490,6 +580,10 @@ console.log("== 接线：daemon 里这几根线一根都不能断（断了就是
   has(/mon\.readDeck\(img, \{ learned: hudColors, roi \}\)/, "readDeck 走区域框");
   has(/regionSrc/, "事件里带 regionSrc（一眼看出用的是模型框还是兜底框）");
   has(/uiRegions: layout\.snapshot\(\)/, "汇总里带区域快照（排查用）");
+  // 🔴 诊断字段（2026-09-26 线上教训）：只记 `got` 的名字时，「答对了却 votes:0」无从解释。
+  has(/observed/, "ui_layout 事件带 observed：这一帧实际投进去的框 + 票数 + 有没有过闸");
+  has(/promoted/, "observed 里带 promoted（分得清「票不够」和「压根没投进去」）");
+  has(/raw: String\(r\.text/, "事件带模型原话（截断）—— 否则 unparsable / missing / unknown 只能猜");
   // `readRegion` 的兜底必须**当帧**生效：模型框读不到时立刻用兜底框重读一次
   has(/const fb = layout\.fallbackOf\(name\)/, "模型框当帧失败 → 立刻用兜底框重读一次");
   // ⚠️ 数值型开关必须用 `> 0 ? … : 默认`（daemon.sh 用字符串插值只能给具体值，没设的项会

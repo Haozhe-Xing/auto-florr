@@ -1,6 +1,6 @@
 // test-ocr.mjs — 专用文字识别（ocr.mjs）的回归。**全离线**：不装识别器、不碰网络也能跑。
 // 覆盖：文本清洗 / 取最优文本 / 多尺度投票（含单票高门槛例外）/ 与模型读数的合并 /
-//       真帧命中率（有存档帧时才算，没帧就跳过并说明）。
+//       真帧命中率（有存档帧时才算，按**帧名**挑固定三种状态，没帧就跳过并说明）。
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
@@ -105,13 +105,22 @@ eq(m3.slots.length, 1, "只留下 OCR 那一格");
 // ── ⑤ 真帧命中率（可选：有存档帧才算）───────────────────────────
 section("⑤ 真帧命中率（存档帧存在时才跑）");
 const dir = path.join(os.homedir(), ".workbuddy/ego-game-runs/florr.io");
-const frames = fs.existsSync(dir)
+// 🔴 必须**按帧名**挑，不能挑"最新的 3 张"（2026-09-26 踩到）：
+//    存档目录里数量最大、也最常最新的一批是 `*-d.png`（通用调试帧，实测 5.9 万张），
+//    它们**根本没有卡组格栅**，于是这条断言会在 50%~64% 上下随机红掉 —— 而 ocr.mjs 一个字没改。
+//    一条会因为"目录里刚好多存了几张别的帧"而红的断言，红着红着就没人看了（还会挡住真正的回归），
+//    所以这里把帧名钉死成"确定有格栅"的三种状态。
+const TALENT_FRAMES = ["talent-open", "talent-before", "talent-after"];
+const allPng = fs.existsSync(dir)
   ? fs.readdirSync(dir).filter((f) => f.endsWith(".png") && !f.includes("latest"))
     .map((f) => ({ f: path.join(dir, f), m: fs.statSync(path.join(dir, f)).mtimeMs }))
-    .sort((a, b) => b.m - a.m).slice(0, 3).map((x) => x.f)
   : [];
+// 每种状态各取**最新**的那一张（同名帧会存很多份，旧的没必要跑）
+const frames = TALENT_FRAMES
+  .map((tag) => allPng.filter((x) => x.f.endsWith(`-${tag}.png`)).sort((a, b) => b.m - a.m)[0]?.f)
+  .filter(Boolean);
 if (!frames.length) {
-  console.log("  · 没有存档帧 → 跳过（不算失败）");
+  console.log(`  · 没有存档的卡组帧（找过 ${TALENT_FRAMES.join(" / ")}）→ 跳过（不算失败）`);
 } else if (!ocr.ocrAvailable()) {
   console.log("  · 识别器未安装 → 跳过（不算失败）");
 } else {

@@ -139,6 +139,29 @@ metadata:
 + 动作封装（`findOn` / `clickTarget` / `holdTarget` / `panelOpen` / `reportMiss` / `makeContext` /
 `loadCacheFrom` / `correctPoint` / `cacheStats`）。
 
+`scripts/layout.mjs`（2026-09-26）：**区域分类** —— 和上面那条路是**两件事，别混**。
+找**元素**要精确到像素（模型绝对框能偏 500px，所以 locate 要二分）；找**区域**（一整条卡组栏、
+一整块 HUD）的框**本来就该是粗的**，它只是"搜索范围"，精确边界由像素在范围内自己找 —— 所以
+这里**不二分**，模型报的粗框直接可用（前提是包住了真区域，见 `DEFAULT_PAD` 宁大勿小）。
+| 导出 | 作用 |
+|---|---|
+| `toNormBox` / `sanitizeBox` | 归一化 + 校验（越界**平移不许裁**；拒了必须给得出 `why`） |
+| `buildLayoutPrompt` / `parseLayout` / `proposeLayout` | 一次问出全部区域；名字抖动容忍 |
+| `boxIoU` / `boxContain` / `boxAgree` / `unionBox` | 判"两帧报的是不是**同一块**"：IoU 够近，**或一个基本盖住另一个**；合并用**外接框** |
+| `LayoutTracker` | 多帧投票（`need` 票 + 上面那套判据）+ 落盘 `ui-layout.json` + 视口变化整份作废 + 闭环 stale |
+| `meanBox` | **只作对照用**（证明"均值会把区域切一半"），生产路径不走它 |
+
+🔴 **判"同一块区域"不能只卡 IoU**（2026-09-26 线上事故）：这一层的框是粗的，模型一次只框住下排、
+一次框住两排 —— **两个答案都对**，但 IoU 只有 0.37 < 0.75 → `observe` 永远只算 1 票 →
+`deck` 连着答对两次仍是 `votes:0`，整层**静默停在注册表兜底**（日志上只像"模型不太行"，极易误判）。
+所以判据是 `boxAgree`（IoU **或** `boxContain ≥ 0.8`），合并用 `unionBox` —— 用均值会把
+"两排 vs 一排"平均掉，正好**切掉下半排**，而"裁"是这个模块明令禁止的动作。
+⚠️ 阈值传 `0` 是**关掉**那条判据，不是"门槛 0"（门槛 0 对任意两框都成立 = 静默拆掉投票闸）。
+
+采信顺序 **模型稳票 → 注册表 `fallback`（就是调用方原来写死的常量）→ null**，所以"模型一次都没
+答对"时行为与没有这一层完全相同 —— 这是它能安全上线的唯一理由（`ego-game-daemon/scripts/
+test-layout.mjs` 里钉死了这条）。开关在 daemon 侧：`--region-classify on|off`（默认 on）。
+
 ## 学习缓存有两道"自我证伪"的闸（2026-09-18 用真机事故换来的）
 
 **事故**：`ui-cache.json` 把 florr.io 的「天赋按钮」学成了「成就」奖杯、
