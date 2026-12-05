@@ -56,11 +56,8 @@ python3 tools/push-via-api.py --sync-tree --message "..."   # 按「本地 HEAD 
    脚本里有守卫：先比「本地 HEAD 的树」和「远端 HEAD 的树」，一致就直接收工。
    ⚠️ 但树只在"远端没有多余文件"时才相等 —— 远端若另有文件，守卫不触发，
    这时请改用 `--sync-tree`。
-3. **推完不要指望 `git fetch` 能同步回来**（同样连不上 github.com，前台还会卡到 SIGTERM/exit 137）。
+3. **推完不要指望 `git fetch` 能同步回来**（同样连不上 github.com）。
    本地 `origin/main` 就让它过期着，反正脚本每次都从 API 读远端 HEAD。
-   ⚠️ 别想用 `git update-ref refs/remotes/origin/main <新sha>` 手工对齐 —— 那个 sha 只存在于远端，
-   本地没有对象，必报 `trying to write ref ... with nonexistent object`。要对齐只能 `git fetch`，
-   而它在这台机器上连不上。脚本末尾那句「跑 git fetch origin main」是**劝退用的，照做只会卡死**。
 
 ## 推完怎么验（别只看脚本说成功）
 
