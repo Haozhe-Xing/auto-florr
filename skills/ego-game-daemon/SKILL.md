@@ -218,6 +218,13 @@ $N ~/.workbuddy/skills/ego-game-daemon/scripts/test-dashboard.mjs #  12（告警
 > 支持用那块当搜索带 `opts.roi`，开关 `--region-classify on|off`，默认 on）。
 > **-live 类故意不在里面**（要真模型、会抖）。
 
+🔴 **`readRegion` 判"模型框这一帧成不成"必须带上 `probed !== false`**（2026-09-26 真帧实测）：
+`readDeck` 在 roi 里探不到卡组时会**静默回落静态常数**，照样 `ok=true` / 读出 14 格 ——
+于是一个"框住半屏、压根没框到卡组"的粗框会被记成**假成功**，闭环从此再也纠不动它
+（等 UI 真改版那天它还会假装在工作）。实测那个粗框在 4 张局内帧上全是 `probed=false` 而 `valid=14`。
+`readXp` 没有这个字段，不受影响。改完想复现/量化，跑 `tools/probe-region-layout.mjs`（真帧 + 真 VLM，
+新旧判据各投一遍票），别靠等线上下一轮 —— `ui_layout` 事件只记名字，`votes:0` 在事件里查不动。
+
 ⚠️ **要真截图的测试必须用 `assets/` 里钉死的基准图，不能 `pick()` 最新一张。**
 2026-09-17 踩到：`pick()` 取的是"最新截图"，而卡住那轮把最新截图刷成了「连接中……」画面，
 于是"抖动后能校正回来"这条断言**持续报红**，看着像吸附坏了、其实是图不对。
