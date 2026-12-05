@@ -29,9 +29,8 @@ import fs from "node:fs";
 import path from "node:path";
 
 const HOME = process.env.HOME || "";
-const { SKILLS_DIR, RUNS_DIR } = await import("../lib/ego-paths.mjs");
-const S = SKILLS_DIR;
-const RUNS = RUNS_DIR;
+const S = `${HOME}/.workbuddy/skills`;
+const RUNS = `${HOME}/.workbuddy/ego-game-runs`;
 const FRAME_DIR = `${RUNS}/florr.io`;
 
 const layout = await import(`${S}/ego-ui-locate/scripts/layout.mjs`);
@@ -154,7 +153,6 @@ for (let k = 0; k < todo.length; k++) {
       throw new Error("调用失败：" + String(e.message || e).slice(0, 140));
     }
     rec.ms = Date.now() - t0;
-    rec.prompt = prompt;   // 微调的输入侧。**提示词全程不变**，记一份在每条上，导出时不用再复算
     rec.completion = String(text ?? "").replace(/```(?:json)?/g, "").trim();
 
     // ③ 解析：**只认提示词要求的那一种形状**。歪的（裸数组 / 围栏 / 被截断）一律丢弃不 salvage，
