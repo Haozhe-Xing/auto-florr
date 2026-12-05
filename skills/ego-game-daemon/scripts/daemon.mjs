@@ -1277,8 +1277,14 @@ export async function runDaemon(cfg) {
         const model = layout.boxOf(name);
         const used = layout.usedModel(name);
         const a = fn(model);
-        if (isOk(a) || !used) {
-          layout.reportOutcome(name, isOk(a));
+        // 🔴 模型框"这一帧算成功"必须意味着**读数真的来自这个框**（2026-09-26 真帧实测）：
+        //    `readDeck` 在 roi 里探不到卡组时会**静默回落静态常数**，照样读出 14 格 →
+        //    于是一个"框住半屏、压根没框到卡组"的粗框会被记成成功，闭环从此再也纠不动它
+        //    （`probed:false` 是唯一的破绽；实测那个粗框在 4 张局内帧上全是 probed=false 而 valid=14）。
+        //    readXp 没有 probed 字段 → 对它无影响。
+        const okA = isOk(a) && (!used || a?.probed !== false);
+        if (okA || !used) {
+          layout.reportOutcome(name, okA);
           return { ...a, regionSrc: used ? "model" : layout.sourceOf(name) };
         }
         const fb = layout.fallbackOf(name);

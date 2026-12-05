@@ -86,6 +86,10 @@ console.log("== 提示词：只问「哪一大块」，而且要它宁大勿小 
   ok(/搜索范围/.test(p) && /宁可画大一点/.test(p), "点明「这是搜索范围、宁大勿小」");
   ok(/包住整个区域/.test(p), "点明要包住整个区域（不是框其中一格）");
   ok(/填 null/.test(p), "点明没有 / 拿不准就填 null");
+  // 🔴 真帧探针实测逼出来的两条（不是修辞，缺一条就白问一轮）
+  ok(/紧凑输出/.test(p) && /不要换行/.test(p) && /围栏/.test(p),
+    "要求紧凑输出：3b 带缩进/围栏写满 512 token 会被**截断**，整份 JSON 就废了");
+  ok(/不要报像素/.test(p), "明确禁止报像素（实测模型一半的回复用像素坐标）");
   ok(/"name"/.test(p) && /regions/.test(p), "输出格式要求按 name 对号入座（不用编号问法）");
   ok(p.includes("这是对局中的一帧"), "额外上下文被带进提示词");
 
@@ -214,6 +218,39 @@ console.log("== 解析模型输出：名字抖动容忍，答错的分得清 =="
   ok(r2.ok && !!r2.regions.deck, "regions 写成对象（name→box）也认");
   ok(r2.rejected.some((x) => x.name === "hudXp" && x.why === "missing"),
     "没答的区域记成 missing（不是静默忽略）");
+
+  // 🔴 形状容忍（2026-09-26 真帧探针逼出来的）：**形状不对 ≠ 答案不对**。
+  //    实测那次模型答的 `[669,709,1147,806]` 归一后是 [0.350,0.842,0.600,0.957]，
+  //    正落在卡组栏上（真值 x0.375~0.666 / y0.859~1.0），却因为外面套着 `[]` 被整条丢掉。
+  const shapes = [
+    ['裸数组', '[{"name":"deck","box":[0.32,0.70,0.76,0.98]}]'],
+    ['只答一个区域（不套 regions）', '{"name":"deck","box":[0.32,0.70,0.76,0.98]}'],
+    ['裸数组 + 像素坐标', '[{"name":"deck","box":[669,709,1147,806]}]'],
+  ];
+  for (const [label, txt] of shapes) {
+    const r = layout.parseLayout(txt, SPECS, IMG0);
+    ok(!!r.regions.deck, `${label} → 仍能解析出 deck（${JSON.stringify(r.rejected)}）`);
+  }
+  // 像素坐标那一例要落在正确位置（不是只"没被拒"）。
+  // ⚠️ 用**中心**比，不用四边：外扩（pad）只改大小不改中心，所以这条不受卡组那个区域
+  //    自己的 pad 取值影响（实测 deck 的 pad 是 0.02，不是默认的 0.015 —— 第一版按四边比，
+  //    偏差正好等于 pad，假红）。
+  const pxR = layout.parseLayout('[{"name":"deck","box":[669,709,1147,806]}]', SPECS, IMG0);
+  const cb = [(pxR.regions.deck[0] + pxR.regions.deck[2]) / 2, (pxR.regions.deck[1] + pxR.regions.deck[3]) / 2];
+  ok(near(cb[0], 0.475, 0.003) && near(cb[1], 0.900, 0.003),
+    `像素坐标被换算到正确位置（中心 ${cb.map((v) => v.toFixed(3)).join("/")}，期望 0.475/0.900）`);
+
+  // 被 max_tokens **截断**的回复：整份 JSON 是坏的，但已写完整的那一项要救回来
+  const trunc = '```json\n{"regions":[{"name":"deck","box":[0,415,1043,535]}';
+  const rt = layout.parseLayout(trunc, SPECS, IMG0);
+  ok(!!rt.regions.deck, `截断的回复仍救回 deck（${JSON.stringify(rt.rejected)}）`);
+  ok(rt.rejected.some((x) => x.name === "hudXp" && x.why === "missing"),
+    "截断里没写到的区域照样如实记 missing");
+  // 连一项都没写全 → 才认输
+  const rt2 = layout.parseLayout('{"regions":[{"name":"deck","box":[0,415,1', SPECS, IMG0);
+  ok(!rt2.ok && rt2.rejected.every((x) => x.why === "unparsable"),
+    "一项都没写完整 → unparsable（不许假装解析成功）");
+  ok(!layout.salvagePairs("没有 JSON").length, "salvagePairs 对纯文本给空表（不炸）");
 
   // 名字抖动：模型常写成 DECK / hud_xp / "HUD XP"
   // ⚠️ 每个名字配一个**对该区域合法**的框，否则测到的是几何判据、不是名字匹配
@@ -498,6 +535,17 @@ console.log("== 端到端：卡组挪了家 ==");
   const after = mon.readDeck(imgMoved, { roi: t.boxOf("deck") });
   ok(after.ok && after.valid === 14 && t.sourceOf("deck") === "model",
     "模型答对一次 → 同一帧立刻读到 14 格（这就是这一层存在的意义）");
+
+  // ⑤ 🔴 "假成功"的破绽（2026-09-26 真帧实测）：模型常给一个**只框住半屏、压根没框到卡组**
+  //    的粗框（实测 [0.03,0.50,1.0,0.87]，而卡组在 y 0.86~1.0）。这种框在 roi 里探不到卡组
+  //    → readDeck **静默回落静态常数** → 照样读出 14 格、`ok=true`。
+  //    读数本身没错（是常数救的），但"这个框成了"是**假成功** —— 闭环从此再也纠不动它，
+  //    等 UI 真改版那天它还会假装在工作。唯一的破绽就是 `probed:false`。
+  const loose = mon.readDeck(imgHome, { roi: [0.03, 0.50, 1.0, 0.87] });
+  ok(loose.valid === 14 && loose.ok === true && loose.probed === false,
+    `没框到卡组的粗框照样 ok=true / 14 格（这就是假成功），只有 probed=false 能识破`
+    + `（valid=${loose.valid} probed=${loose.probed}）`);
+  ok(loose.geoWhy === "no_two_aligned_rows", `并如实报出失败原因（geoWhy=${loose.geoWhy} geoRoi=${loose.geoRoi}）`);
 }
 
 console.log("== 端到端：经验条挪了家 ==");
@@ -575,7 +623,10 @@ console.log("== 接线：daemon 里这几根线一根都不能断（断了就是
   has(/layout\.setViewport\(\[img\.width, img\.height\]\)/, "每帧同步视口（变了要作废）");
   has(/layout\.state\.attempts = 0/, "**每次拉起重置配额**（否则问满 N 次之后这一层永久静默失效）");
   has(/event: "ui_layout"/, "发 ui_layout 事件（这是唯一能看出「模型到底答了什么」的地方）");
-  has(/layout\.reportOutcome\(name, isOk\(a\)\)/, "闭环：把消费者的成败回报给 tracker");
+  has(/layout\.reportOutcome\(name, okA\)/, "闭环：把消费者的成败回报给 tracker（回报的是判过的 okA）");
+  // 🔴 模型框"成功"必须意味着读数真的来自这个框，否则粗框的**假成功**会被记成好（见 ⑤ 节）
+  has(/const okA = isOk\(a\)/, "先算 okA（模型框这一次到底算不算成功）");
+  has(/a\?\.probed !== false/, "模型框成功要额外要求 probed 没被证伪（readXp 无此字段，不受影响）");
   has(/mon\.readXp\(img, \{ roi \}\)/, "readXp 走区域框");
   has(/mon\.readDeck\(img, \{ learned: hudColors, roi \}\)/, "readDeck 走区域框");
   has(/regionSrc/, "事件里带 regionSrc（一眼看出用的是模型框还是兜底框）");
