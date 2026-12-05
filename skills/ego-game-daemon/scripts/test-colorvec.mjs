@@ -176,5 +176,69 @@ console.log("⑥ monitor 接线与源码契约");
   hasNot(/for \(const \{ name, refs \} of RARITY_TABLE\)/, "按名字遍历档位的写法已经不存在");
 }
 
+// ── ⑦ 落盘：跨 run 持久化 ──
+console.log("⑦ 落盘（重启不退回种子锚点）");
+{
+  const P = "/tmp/hud-color-anchors.json";
+  const store = {};
+  const fsStub = {
+    readFile: async (p) => { if (!(p in store)) { const e = new Error("ENOENT"); e.code = "ENOENT"; throw e; } return store[p]; },
+    writeFile: async (p, txt) => { store[p] = txt; },
+  };
+  const two = [{ bg: hex("#9614be"), rarity: "史诗", name: "刺", stable: true },
+               { bg: hex("#9614be"), rarity: "史诗", name: "刺", stable: true }];
+
+  mon.loadCardAnchors([]);                                  // 先清空，从干净状态开始
+  ok(cv.identify(hex("#9614be"), mon.anchorSnapshot()).label === null, "清空后 #9614be 认不出（种子锚点里没有它）");
+  const r = mon.mergeCardAnchors(two);
+  ok(r.added === 1, `长出 1 条锚点（得到 ${r.added}）`);
+  const sv = await mon.saveAnchors(P, fsStub);
+  ok(sv.ok && sv.n === 1, `★ 落盘成功，只写**长出来的**那部分（${sv.n} 条，种子锚点不写）`);
+  const onDisk = JSON.parse(store[P]);
+  ok(onDisk.length === 1 && onDisk[0].name === "刺", "★ 盘上记着这条锚点是**从哪张卡**长出来的");
+
+  mon.loadCardAnchors([]);                                  // 模拟重启
+  const ld = await mon.loadAnchors(P, fsStub);
+  ok(ld.card === 1 && ld.dropped.length === 0, `★ 重启后装回 ${ld.card} 条，0 条被闸挡掉`);
+  ok(cv.identify(hex("#9614be"), mon.anchorSnapshot()).label === "史诗",
+    "★ ★ 重启后照样认得出「史诗」—— 不落盘的话这一条就是假的");
+  ok(cv.rankOf("史诗", mon.anchorSnapshot()) === 3, `序数从同标签的锚点继承（史诗=${cv.rankOf("史诗", mon.anchorSnapshot())}）`);
+
+  // 🔴 盘上的文件被污染 → 装载时**重过一遍准入闸**，冲突的直接丢
+  store[P] = JSON.stringify([
+    { vec: hex("#9614be"), label: "史诗", rank: 3, src: "card", name: "刺" },
+    { vec: hex("#6020b0"), label: "普通", rank: 0, src: "card", name: "刺" },   // ← 污染的形状
+  ]);
+  mon.loadCardAnchors([]);
+  const ld2 = await mon.loadAnchors(P, fsStub);
+  ok(ld2.dropped.length === 1 && ld2.dropped[0].why === "conflicts",
+    `★ 盘上被污染的那条装载时被闸挡掉（${ld2.dropped[0]?.why}）—— 落盘不等于免检`);
+  ok(cv.identify(hex("#6020b0"), mon.anchorSnapshot()).label === "史诗", "污染没生效：#6020b0 仍是「史诗」");
+  // 文件不存在 / 不是数组 → 不炸，退回种子锚点
+  mon.loadCardAnchors([]);
+  const ld3 = await mon.loadAnchors("/tmp/不存在的文件.json", fsStub);
+  ok(ld3.why === "no_file" && ld3.card === 0, "文件不存在 → 退回种子锚点，不抛异常");
+}
+{
+  // 上限：只卡"长出来的"那部分，防止跑几个月把文件撑爆
+  const many = [];
+  // ⚠️ 405 条必须是 **405 个不同的量化 id**：量化步长 8，所以坐标要按 8 跳；
+  //    第一次写的时候坐标挨太近（+1），405 条被去重成 12 条 —— 上限那条断言就假绿了。
+  for (let i = 0; i < 405; i++) many.push({ vec: [8 + (i % 31) * 8, 4 + Math.floor(i / 31) * 8, 5], label: "传说", rank: 4, src: "card", name: "假卡" + i });
+  const r = mon.loadCardAnchors(many);
+  ok(r.card === mon.MAX_CARD_ANCHORS, `★ 405 条 → 截到上限 ${mon.MAX_CARD_ANCHORS}（得到 ${r.card}）`);
+  ok(r.overflow === 5 && mon.RARITY_ANCHORS.length === 23, `溢出 ${r.overflow} 条，种子锚点 ${mon.RARITY_ANCHORS.length} 条一条没丢`);
+  mon.loadCardAnchors([]);
+}
+{
+  const src = readFileSync(`${ROOT}/ego-game-daemon/scripts/daemon.mjs`, "utf8");
+  const has = (re, m) => ok(re.test(src), m);
+  has(/const colorAnchorsPath = `\$\{core\.RUNS_DIR\}\/hud-color-anchors\.json`/, "daemon 有独立的锚点落盘路径");
+  has(/await mon\.loadAnchors\(colorAnchorsPath, fs\)/, "★ daemon 启动时**装载**锚点（否则重启就退回种子）");
+  has(/mon\.saveAnchors\(colorAnchorsPath, fs\)/, "★ daemon 长出锚点后**落盘**");
+  has(/event: "color_anchors_loaded"/, "装载结果落事件（装了几条 / 丢了几条，一眼看得见）");
+  has(/saveWhy: sv\.why \|\| null/, "落盘失败要说出来（不许被 try/catch 吞掉）");
+}
+
 console.log(`\n${fail === 0 ? "全部通过" : "有失败"}：${pass} 通过 / ${fail} 失败`);
 if (fail) { console.log("失败项："); failed.forEach((m) => console.log("  · " + m)); process.exit(1); }
