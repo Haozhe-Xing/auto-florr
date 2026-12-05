@@ -17,10 +17,8 @@
 // 三道闸（少一道就会引入"看起来在工作、其实读错位置"的新坑）：
 //   ① **几何**：框必须在画面内、面积/长宽比合理、外扩后仍不越界（越界要平移回来，不许裁 ——
 //      裁会把区域压成一条缝，而"缝里找到了东西"几乎总是假成功，见 locate.mjs 第 6 条）；
-//   ② **多帧投票**：同一个区域要连续 `need` 帧报出"同一个块"的框才算稳。判"同一个块"是
-//      `boxAgree`：**IoU 够近，或一个基本盖住另一个**（`boxContain`）—— 只卡 IoU 会把
-//      "只框了一排 / 框了两排"这种**都对**的答案判成不一致，票永远攒不够（线上实测踩过，
-//      见 boxContain 的注释）。合并用**外接框**，不用均值（均值会切掉区域，见 mergeBoxes）；
+//   ② **多帧投票**：同一个区域要连续 `need` 帧报出互相 IoU ≥ `iou` 的框才算稳
+//      （单帧模型抽风就会给出一个偏移的框，投票是唯一便宜的纠偏手段）；
 //   ③ **闭环**：真正说了算的是**消费者在框里到底识别出东西没有** —— 探卡组探到几排、
 //      读经验条读没读到。连续失败 `maxFails` 次就把这一块判 `stale`，重新走一轮投票。
 //
@@ -41,8 +39,6 @@ export const DEFAULT_PAD = 0.015;
 /** 区域框的最小 / 最大面积（占画面比例）：挡住"整屏一个框"和"一个小点"。 */
 export const MIN_AREA = 0.004;
 export const MAX_AREA = 0.75;
-/** 判"两帧报的是同一块区域"时，"小的那个被大的那个盖住多少"的阈值。见 boxContain。 */
-export const DEFAULT_CONTAIN = 0.8;
 
 /** 把 0..1 之外的值当像素坐标换回比例。模型偶尔会混着报。 */
 function toNorm(v, span) {
@@ -88,42 +84,6 @@ export function boxIoU(a, b) {
 
 /** 面积（比例²）。 */
 export const boxArea = (b) => (b ? Math.max(0, b[2] - b[0]) * Math.max(0, b[3] - b[1]) : 0);
-
-/**
- * 一个框盖住另一个框的比例（交 / 小者面积）。1 = 小的完全落在大的里。
- *
- * 🔴 **判"同一块区域"不能只看 IoU**（2026-09-26 线上实测逼出来的）：
- *   这一层的框是**搜索范围**，本来就粗（见文件头）。卡组栏有上下两排，模型这次只框住下面那排、
- *   下次框住两排 —— 这两个答案**都是对的**，但 IoU 只有 0.37，于是**永远攒不够票**。
- *   线上原样：`deck` 连着答对两次仍 `votes:0` → `ui-layout.json` 里 `regions:{}`、`attempts:4`
- *   → 整层一直走注册表兜底，**等于没生效**（而日志上看只是"模型不太行"，非常容易误判）。
- *   所以判据改成"**谁盖住谁**"：小框基本上落在大框里，就算同一个区域。
- */
-export function boxContain(a, b) {
-  if (!a || !b) return 0;
-  const ix = Math.max(0, Math.min(a[2], b[2]) - Math.max(a[0], b[0]));
-  const iy = Math.max(0, Math.min(a[3], b[3]) - Math.max(a[1], b[1]));
-  const m = Math.min(boxArea(a), boxArea(b));
-  return m > 0 ? (ix * iy) / m : 0;
-}
-
-/** 两个框算不算同一块区域：IoU 够近，或者一个基本盖住另一个。 */
-export function boxAgree(a, b, { iou = 0.75, contain = DEFAULT_CONTAIN } = {}) {
-  // ⚠️ 这两个阈值传 0 是**关掉**那条判据（不是"门槛 0"）：门槛 0 对任意两个框都成立
-  //    （IoU 和 contain 都恒 ≥ 0），那等于把投票闸整个拆掉 —— 而且是静默拆掉。
-  if (iou > 0 && boxIoU(a, b) >= iou) return true;
-  if (contain > 0 && boxContain(a, b) >= contain) return true;
-  return false;
-}
-
-/** 若干框的最小外接框（区域投票的合并方式）。空表 → null。 */
-export const unionBox = (bs) =>
-  (bs && bs.length)
-    ? [
-        Math.min(...bs.map((b) => b[0])), Math.min(...bs.map((b) => b[1])),
-        Math.max(...bs.map((b) => b[2])), Math.max(...bs.map((b) => b[3])),
-      ]
-    : null;
 
 /** 平均若干框（用于把投票通过的几个框合成一个）。 */
 export const meanBox = (bs) =>
@@ -194,46 +154,6 @@ export function regionSpecsFromDef(def) {
     .map(([name, v]) => ({ name, ...v }));
 }
 
-/**
- * 把某个区域的框**写进 def 的副本**，交给"把 def 当唯一数据源"的子系统
- * （`def.talents.node.box` / `def.loadout.petalStatsBox` 都是这么读的）。
- *
- * 为什么做成"改副本"而不是给每个子系统加参数：退化等价由**构造**保证 ——
- * 没有模型票时传进来的 `box` 就是注册表里那条 fallback，也就是调用方今天在用的那串常量，
- * 写回去等于什么都没写；而一旦有票，写进去的就是模型那一块。
- *
- * ⚠️ 返回新对象，**绝不就地改 def**：def 还要给同一帧里的其它步骤用，
- *    就地改会让"这一帧用的是模型框还是兜底框"变成跨调用的隐藏状态。
- *
- * @param pick (normalizedBox) → 要合并进 def 的一层补丁；返回 null = 这次不改（原样返回 def）
- */
-export function defWithRegionBox(def, pick, box) {
-  if (!def || !pick || !box) return def;
-  const patch = pick([...box]);
-  return patch ? { ...def, ...patch } : def;
-}
-
-/** 不写 `group` 的区域默认属于这一组（= 老行为：所有区域一起问）。 */
-export const DEFAULT_GROUP = "ingame";
-
-/**
- * 区域属于哪一组。**分组不是为了省 token，是为了分开"什么时候可能答对"**。
- *
- * 背景（2026-09-26，为"把写死的面板搜索框纳入区域层"做准备时读代码发现的坑）：
- *   `ensureUiLayout` 的闸门是 `needsRefresh()` + `state.attempts < regionMaxAttempts`（默认 **2**），
- *   两个都是**全局量**。而面板类区域（天赋节点 / 背包面板 / 花瓣详情）**只在面板开着的那一帧
- *   才可能被模型答对** —— 游戏里绝大部分时间它们不在屏幕上。于是：
- *     · `needsRefresh()` 永远为真（那个区域永远没有票）→ 每 `regionRetryMs` 就问一次；
- *     · 两次之后 `attempts` 撞到上限 → **从此再也不问**，连局内那两组也跟着停。
- *   表现正是这一层最怕的那种："看着接上了、实际从没生效过"，而且日志里只有 `attempts: 2`。
- *   所以面板区域必须**有自己的组、自己的闸门、在被打开的时机问**（见 daemon 的
- *   `ensurePanelRegion`），不能混进局内那一次提问里。
- *
- * 分组对**既有调用方零影响**：`needsRefresh()` 不传组时仍然遍历全部区域（逐字等于旧实现），
- * 而现在注册的区域全都不带 `group`，也就是全在 `ingame` 这一组里。
- */
-export const groupOf = (spec) => spec?.group || DEFAULT_GROUP;
-
 // ---------------------------------------------------------------- 提示词
 
 /**
@@ -256,74 +176,14 @@ export function buildLayoutPrompt(specs, { context = "" } = {}) {
     "",
     "规则：",
     "· 坐标一律 0..1 的相对值，[左, 上, 右, 下]，左上角是 [0,0,0,0]、右下角是 [1,1,1,1]。",
-    // 🔴 实测模型会混着报像素（真帧探针里答过 `[669,709,1147,806]`）。代码虽然能按 >1.5 猜回来，
-    //    但"猜"总有不中的时候，不如在提示词里说死。
-    "· 数字写 **0~1 的小数**（像 0.35），**不要报像素**（像 670）。",
     "· 这是**搜索范围**，不是元素本身 —— **宁可画大一点**，但别大到把整个屏幕都框进去。",
     "· 框要**包住整个区域**（比如一排槽位要把一整排都框进去，不是框其中一格）。",
     "· 画面里**没有**这个区域（例如面板没打开、不在对局中）就填 null。",
     "· 拿不准也填 null —— 填错比留空代价大得多。",
-    // 🔴 name 必须**逐字**照抄（2026-09-26 线上实测）：3b 小模型会把上面那句话本身当成区域名
-    //    回回来（`unknown: ["固定不动的 UI 区域"]`），也会只答其中一个区域。名字一旦对不上，
-    //    答案就只能整条丢掉 —— 所以宁可把话说死。
-    '· "name" 必须**逐字照抄**上面列出的名字（区分大小写），不要改写、不要翻译、不要自己编，'
-      + "也不要把本说明里的任何文字当成区域名。",
-    "· 每个区域都要出现在 JSON 里：认得出就给框，认不出就把它的 box 填 null（别省略这一项）。",
-    // 🔴 紧凑输出（真帧探针实测）：3b 会带 ```json 围栏 + 缩进，写满 512 token 被**截断**，
-    //    整份 JSON 就废了（原话停在 `{...,"box":[0,415,1043,535]}`）。一行紧凑 JSON 能省掉
-    //    大半 token，是"别被截断"最便宜的解法。
-    "· **紧凑输出**：整个回复就是**一行** JSON —— 不要换行、不要缩进、不要 ``` 围栏、不要任何解释。",
     context ? "\n补充：" + context : "",
     "",
-    '只输出 JSON：{"regions":[{"name":"<区域名>","box":[x0,y0,x1,y1]}, …]}',
+    '只输出 JSON，不要解释：{"regions":[{"name":"<区域名>","box":[x0,y0,x1,y1]}, …]}',
   ].filter(Boolean).join("\n");
-}
-
-/**
- * 抢救式解析：从**被截断**的回复里把"已经写完整的那几项"抠出来。
- *
- * 实测原话（真帧探针 2026-09-26）：`{"regions":[{"name":"deck","box":[0,415,1043,535]}`
- * —— 整份 JSON 是坏的，但 deck 那一项**已经完整写出来了**。3b 习惯带 ```json 围栏 + 缩进，
- * 512 token 很容易写满；整个丢掉等于白问一轮。
- */
-export function salvagePairs(text) {
-  const out = [];
-  const re = /"name"\s*:\s*"([^"]*)"\s*,\s*"box"\s*:\s*(\[[^\]]*\])/g;
-  let m;
-  while ((m = re.exec(String(text || "")))) {
-    try { out.push({ name: m[1], box: JSON.parse(m[2]) }); } catch { /* 数组本身也残缺 → 跳过 */ }
-  }
-  return out;
-}
-
-/**
- * 把模型的回复整理成 `[{name, box}]`。**要容忍四种形状**（都是真帧探针实测见过的）：
- *   ① `{"regions":[{"name":…,"box":[…]}]}` ← 提示词要求的那种
- *   ② `{"regions":{"deck":[…]}}`           ← 按名字给框
- *   ③ 裸数组 `[{"name":"deck","box":[…"]}]` ← 最常见的跑偏
- *   ④ 只答一个区域时直接给 `{"name":"deck","box":[…]}`
- * ③④ 曾经被整条丢掉：实测有一次模型**答对了**（像素坐标 `[669,709,1147,806]` → 归一后
- * `[0.350,0.842,0.600,0.957]`，正落在卡组栏上），却因为外面套的是 `[]` 而不是 `{"regions":[]}`
- * 被记成 `missing`。**形状不对 ≠ 答案不对**，能救就救。
- * 全都不成立时才走 `salvagePairs`（截断的回复）。
- */
-export function layoutItems(text) {
-  const s = typeof text === "string" ? text : "";
-  let obj = null;
-  if (text && typeof text === "object") obj = text;
-  else if (s) {
-    const m = s.match(/\{[\s\S]*\}/) || s.match(/\[[\s\S]*\]/);
-    if (m) { try { obj = JSON.parse(m[0]); } catch { obj = null; } }
-  }
-  const clean = (a) => (Array.isArray(a) ? a : []).filter((x) => x && typeof x === "object");
-  let list = clean(Array.isArray(obj) ? obj : null);
-  if (!list.length && obj && (obj.name || obj.box)) list = [obj];
-  if (!list.length && obj?.regions) {
-    list = clean(Array.isArray(obj.regions) ? obj.regions
-      : Object.entries(obj.regions).map(([name, box]) => ({ name, box })));
-  }
-  if (!list.length) list = salvagePairs(s);
-  return list;
 }
 
 /**
@@ -331,10 +191,14 @@ export function layoutItems(text) {
  * @returns { regions:{name:box}, rejected:[{name,why}], unknown:[name], ok:boolean }
  */
 export function parseLayout(text, specs, img, opts = {}) {
+  let obj = null;
+  if (text && typeof text === "object") obj = text;
+  else {
+    const m = String(text || "").match(/\{[\s\S]*\}/);
+    if (m) { try { obj = JSON.parse(m[0]); } catch { obj = null; } }
+  }
   const out = { regions: {}, rejected: [], unknown: [], ok: false };
-  const list = layoutItems(text);
-
-  if (!list.length) {
+  if (!obj) {
     // ⚠️ 整段没解析出 JSON 也要**如实把每个区域列进 rejected**：否则日志里 `rejected: []`
     //    与"模型答了但全被拒"长得一模一样，而这两件事的处置完全不同（前面那种要查提示词/
     //    模型，后面那种要查几何判据）。不变式：**每个区域要么在 regions 里，要么在 rejected 里**。
@@ -342,6 +206,10 @@ export function parseLayout(text, specs, img, opts = {}) {
     return out;
   }
 
+  const list = Array.isArray(obj.regions) ? obj.regions
+    : (obj.regions && typeof obj.regions === "object"
+      ? Object.entries(obj.regions).map(([name, box]) => ({ name, box }))
+      : []);
   const byName = new Map(specs.map((s) => [s.name, s]));
   // 名字大小写/空格抖动容忍：模型经常把 "hudXp" 写成 "hud_xp" / "HUD XP"
   const canon = (s) => String(s || "").toLowerCase().replace(/[^a-z0-9]/g, "");
@@ -371,9 +239,7 @@ export async function proposeLayout(vlm, provider, b64, specs, img, opts = {}) {
   if (typeof text === "string") {
     try { json = vlm.extractJson ? vlm.extractJson(text) : JSON.parse(text); } catch { json = null; }
   }
-  // ⚠️ `json ?? text`：extractJson 抛错时（回复被 max_tokens 截断，括号不闭合）json 是 null，
-  //    这时把**原话**交给 parseLayout —— 它能从残缺文本里抢救出已经写完整的那几项（见 salvagePairs）。
-  const parsed = parseLayout(json ?? text, specs, img, opts);
+  const parsed = parseLayout(json, specs, img, opts);
   return { ...parsed, prompt, text };
 }
 
@@ -390,11 +256,10 @@ export async function proposeLayout(vlm, provider, b64, specs, img, opts = {}) {
  */
 export class LayoutTracker {
   constructor({ path = null, fs = null, viewport = null, need = 2, iou = 0.75,
-                contain = DEFAULT_CONTAIN, maxFails = 6, ttlMs = 6 * 3600 * 1000 } = {}) {
+                maxFails = 6, ttlMs = 6 * 3600 * 1000 } = {}) {
     this.path = path; this.fs = fs;
     this.viewport = viewport;
-    this.need = need; this.iou = iou; this.contain = contain;
-    this.maxFails = maxFails; this.ttlMs = ttlMs;
+    this.need = need; this.iou = iou; this.maxFails = maxFails; this.ttlMs = ttlMs;
     this.specs = new Map();     // name → spec（含 fallback）
     this.state = { v: 1, viewport, regions: {}, attempts: 0, lastAt: 0 };
     this.pending = new Map();   // name → [box…]
@@ -411,25 +276,6 @@ export class LayoutTracker {
 
   /** 规格表（按登记顺序），给 proposeLayout 用。 */
   get specList() { return [...this.specs.values()]; }
-
-  /** 某个组里的区域名（按登记顺序）。`group` 省略 = 全部（= 旧行为）。 */
-  namesIn(group = null) {
-    if (group == null) return this.names;
-    return this.specList.filter((s) => groupOf(s) === group).map((s) => s.name);
-  }
-
-  /** 某个组的规格表（直接当 `proposeLayout` 的 `specs` 用 —— **一次只问一组**）。 */
-  specsIn(group = null) {
-    if (group == null) return this.specList;
-    return this.specList.filter((s) => groupOf(s) === group);
-  }
-
-  /** 有哪些组（按登记顺序去重）。调用方拿它遍历。 */
-  groups() {
-    const out = [];
-    for (const s of this.specList) { const g = groupOf(s); if (!out.includes(g)) out.push(g); }
-    return out;
-  }
 
   /** 注册表兜底框（= 调用方原来写死的那段常量）。 */
   fallbackOf(name) {
@@ -467,39 +313,18 @@ export class LayoutTracker {
     return this.specs.get(name)?.fallback ? "registry" : "none";
   }
 
-  /** 两帧报的框算不算"同一块区域"（IoU 够近，或一个基本盖住另一个）。 */
-  sameRegion(a, b) { return boxAgree(a, b, { iou: this.iou, contain: this.contain }); }
-
-  /**
-   * 把投票通过的几个框合成一个。
-   *
-   * ⚠️ 用**外接框**，不用均值：均值会把"只框下面一排 vs 框住两排"这种答案平均掉 → 正好**切掉
-   *    真区域的一半**，而"裁"是这一层明令禁止的（文件头第 ① 条，代价是"缝里找到东西"的假成功）。
-   *    宁可大一点：大只是扫慢几十毫秒，切了就是**静默读错位置**。
-   * 兜底：外接框大过头（超过该区域自己的 maxArea）就退回**面积居中**的那一个真实答案 ——
-   *    挡住"一串缓慢变形的答案被外接成一个大饼"。
-   */
-  mergeBoxes(agree, name) {
-    const u = unionBox(agree);
-    if (!u) return null;
-    const maxArea = this.specs.get(name)?.maxArea ?? MAX_AREA;
-    if (boxArea(u) <= maxArea) return u;
-    const sorted = [...agree].sort((x, y) => boxArea(x) - boxArea(y));
-    return sorted[Math.floor(sorted.length / 2)];
-  }
-
   /** 投一帧的票。返回 { promoted, votes }。 */
   observe(name, box) {
     if (!box || !this.specs.has(name)) return { promoted: false, votes: 0 };
     const arr = this.pending.get(name) || [];
     arr.push(box);
-    const agree = arr.filter((b) => this.sameRegion(b, box));
+    const agree = arr.filter((b) => boxIoU(b, box) >= this.iou);
     const keep = agree.length >= Math.max(2, Math.ceil(this.need / 2)) ? agree : arr.slice(-this.need * 2);
     this.pending.set(name, keep);
     const votes = agree.length;
     if (votes >= this.need) {
       const cur = this.state.regions[name];
-      const box2 = this.mergeBoxes(agree, name);
+      const box2 = meanBox(agree);
       // 已经稳了就只是"再确认一次"，不要每帧都改框（改框会让下游的 ROI 抖动）
       this.state.regions[name] = {
         box: cur && (cur.votes || 0) >= this.need ? cur.box : box2,
@@ -534,20 +359,12 @@ export class LayoutTracker {
     return { stale: false, fails: r.fails };
   }
 
-  /**
-   * 现在该不该重新问模型。`group` 省略 = 看**全部**区域（逐字等于旧实现，别改这段语义）。
-   *
-   * ⚠️ 传了 `group` 时只按**那一组**的区域判 —— 这是让"只在面板开着时才能答对的区域"
-   *    不把局内那两组拖死的关键（理由见 `groupOf` 的注释）。注意 TTL 那一条仍是**全局**的
-   *    （`state.lastAt` 每次提问都刷新）：同一次提两组时会互相压住对方的 TTL 分支。
-   *    这是有意的 —— 那个分支的语义是"太久没问过了就去问一次"，而刚问过就是"不欠这一次"。
-   */
-  needsRefresh(group = null) {
-    const names = this.namesIn(group);
-    if (!names.length) return false;
+  /** 现在该不该重新问模型。 */
+  needsRefresh() {
+    if (!this.specs.size) return false;
     const now = Date.now();
     if (!this.state.lastAt || now - this.state.lastAt > this.ttlMs) return true;
-    for (const name of names) {
+    for (const name of this.specs.keys()) {
       const r = this.state.regions[name];
       // 从没稳稳认出来过 → 需要；认出来过但现在票不足（被判 stale）→ 需要
       if (!r || (r.votes || 0) < this.need) return true;
@@ -555,24 +372,7 @@ export class LayoutTracker {
     return false;
   }
 
-  /**
-   * 记一次提问。`group` 传了就同时记**这一组自己的**配额（`attemptsIn(group)`）。
-   *
-   * 为什么必须分开记：配额是"最多问几次"的成本闸，而面板类区域几乎永远问不出票 ——
-   * 混成一个计数器的话，它会把配额耗光，局内那两组再也拿不到机会（详见 `groupOf`）。
-   */
-  noteAttempt(group = null) {
-    this.state.attempts = (this.state.attempts || 0) + 1;
-    if (group != null) {
-      if (!this.state.groupAttempts) this.state.groupAttempts = {};
-      this.state.groupAttempts[group] = (this.state.groupAttempts[group] || 0) + 1;
-    }
-    this.state.lastAt = Date.now();
-    this.dirty = true;
-  }
-
-  /** 某一组已经问了几次（没记过 → 0）。 */
-  attemptsIn(group) { return (this.state.groupAttempts || {})[group] || 0; }
+  noteAttempt() { this.state.attempts = (this.state.attempts || 0) + 1; this.state.lastAt = Date.now(); this.dirty = true; }
 
   snapshot() {
     const regions = {};
@@ -593,12 +393,8 @@ export class LayoutTracker {
     try {
       const raw = JSON.parse(await this.fs.readFile(this.path, "utf8"));
       if (raw && raw.v === 1 && raw.regions) {
-        // ⚠️ `groupAttempts` 必须一起读回来（2026-09-26 加）：配额是"最多问几次"的成本闸，
-        //    丢一次就等于重启后配额复活 —— 而面板类区域恰恰是"重启后还想再试一次"的那种，
-        //    丢了它就会变成"每次重启都白问两轮"。
         this.state = { v: 1, viewport: raw.viewport || null, regions: raw.regions || {},
-                       attempts: raw.attempts || 0, lastAt: raw.lastAt || 0,
-                       groupAttempts: raw.groupAttempts || {} };
+                       attempts: raw.attempts || 0, lastAt: raw.lastAt || 0 };
         // 落盘的视口与本次不同 → 作废（不要信任跨分辨率的框）
         if (this.viewport && raw.viewport && (raw.viewport[0] !== this.viewport[0] || raw.viewport[1] !== this.viewport[1])) {
           this.state.regions = {};

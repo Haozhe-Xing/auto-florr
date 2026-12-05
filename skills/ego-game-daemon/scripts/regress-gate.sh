@@ -37,7 +37,14 @@ QUIET=0
 #   专用识别器（macOS Vision）的读数必须压过模型的读数、读全时一次模型都不许调、
 #   无识别器时行为与旧版一致。这些都是**静默**规则 —— 破了不会报错，只会让名字重新变糊，
 #   所以必须有离线断言兜着。真识别器缺失时它自己会跳过真帧那一段（不算失败）。
-SUITES=(test-talents test-loadout test-afk test-monitor test-strategy test-daemon test-knowledge test-review test-prompts test-dashboard test-zone test-petalstats test-petalnames test-reflection test-sidetasks test-ocr "$HOME/.workbuddy/skills/petal-census/scripts/test-petal-census")
+# test-layout = 区域分类层（18 套，2026-09-26 新增，用户点题"UI 改变导致像素错位"）。
+#   模型先把画面切成几个大块，像素识别只在块内做。它钉的是三条**性质**：
+#     ① 退化等价 —— 模型一次都没答对时，采信的框逐字等于原来那段写死的常量；
+#     ② 不许半途采信 —— 单帧/抽风帧/跨视口的框都不能生效；
+#     ③ 闭环 —— 模型框在框里认不出东西就撤掉退回常量。
+#   上线当天它就抓到两个"整层形同虚设"的真 bug（见本 skill 的 MEMORY/日志）：
+#     采信了模型框、却把探测到的位置又吸回旧常量；以及贴着搜索带边缘的假缝让两排缝数对不上。
+SUITES=(test-talents test-loadout test-afk test-monitor test-strategy test-daemon test-knowledge test-review test-prompts test-dashboard test-zone test-petalstats test-petalnames test-reflection test-sidetasks test-ocr test-layout "$HOME/.workbuddy/skills/petal-census/scripts/test-petal-census")
 
 pass=0; fail=0; failed_names=()
 for s in "${SUITES[@]}"; do

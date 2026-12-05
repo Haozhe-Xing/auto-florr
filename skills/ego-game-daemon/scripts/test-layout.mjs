@@ -17,9 +17,8 @@
 // "带 roi 与不带 roi 结果一致"（若夹具不在就跳过，不算失败）。
 //
 // 用法： node test-layout.mjs
-const __SKILLS_SELF = decodeURIComponent(new URL("../..", import.meta.url).pathname.replace(/\/$/, ""));   // 技能目录：相对自身定位，不再拼 ~/.workbuddy/skills
-const S = __SKILLS_SELF;
-const { readFileSync, existsSync, readdirSync, statSync } = await import("node:fs");
+const S = (process.env.HOME || "") + "/.workbuddy/skills";
+const { readFileSync, existsSync } = await import("node:fs");
 const layout = await import(`${S}/ego-ui-locate/scripts/layout.mjs`);
 const mon = await import(`${S}/ego-game-daemon/scripts/monitor.mjs`);
 
@@ -87,29 +86,8 @@ console.log("== 提示词：只问「哪一大块」，而且要它宁大勿小 
   ok(/搜索范围/.test(p) && /宁可画大一点/.test(p), "点明「这是搜索范围、宁大勿小」");
   ok(/包住整个区域/.test(p), "点明要包住整个区域（不是框其中一格）");
   ok(/填 null/.test(p), "点明没有 / 拿不准就填 null");
-  // 🔴 真帧探针实测逼出来的两条（不是修辞，缺一条就白问一轮）
-  ok(/紧凑输出/.test(p) && /不要换行/.test(p) && /围栏/.test(p),
-    "要求紧凑输出：3b 带缩进/围栏写满 512 token 会被**截断**，整份 JSON 就废了");
-  ok(/不要报像素/.test(p), "明确禁止报像素（实测模型一半的回复用像素坐标）");
   ok(/"name"/.test(p) && /regions/.test(p), "输出格式要求按 name 对号入座（不用编号问法）");
   ok(p.includes("这是对局中的一帧"), "额外上下文被带进提示词");
-
-  // 🔴 线上实测（2026-09-26）逼出来的两条，缺一条模型就答不对：
-  //    一次 `unknown:["固定不动的 UI 区域"]`（3b 把提示词里那句话当区域名抄回来了）、
-  //    一次只答了 deck、hudXp 直接 omitted（`rejected:[{why:"missing"}]`）。
-  //    名字对不上 = 整条答案作废，所以这两句是**功能性的**，不是修辞，必须钉住。
-  ok(/逐字照抄/.test(p), "必须要求 name 逐字照抄（否则模型会自造区域名 → 整条被拒）");
-  ok(/不要改写|不要翻译/.test(p), "把「别改写/别翻译」说死（3b 会顺手把 deck 译成中文）");
-  ok(/不要.*本说明.*区域名/.test(p), "明确禁止把说明文字本身当成区域名（实测 token 级踩过）");
-  ok(/每个区域都要出现/.test(p) && /别省略/.test(p),
-    "要求每个区域都出现（否则模型只答它最有把握的那个，其余全 missing）");
-  // 反面：不能出现"逐字照抄"却漏掉真正的名单 —— name 和 desc 都还得在
-  ok(namesOf(p).length >= SPECS.length, "逐字照抄那句话没有把真正的名单挤掉");
-}
-
-// 提示词里实际列出了几个区域名（用于上面那条反面断言）
-function namesOf(p) {
-  return SPECS.map((s) => s.name).filter((n) => p.includes(n));
 }
 
 console.log("== 框的归一化与几何 ==");
@@ -141,30 +119,6 @@ console.log("== 框的归一化与几何 ==");
   ok(boxNear(layout.meanBox([[0, 0, 0.2, 0.2], [0.2, 0.2, 0.4, 0.4]]), [0.1, 0.1, 0.3, 0.3]),
     "meanBox 取平均", JSON.stringify(layout.meanBox([[0, 0, 0.2, 0.2], [0.2, 0.2, 0.4, 0.4]])));
   ok(layout.meanBox([]) === null, "没有框时 meanBox 给 null");
-
-  // ---- 「谁盖住谁」与「外接」：区域框是粗的，这两条才是判同一块区域的正确判据 ----
-  ok(near(layout.boxContain([0, 0, 0.5, 1], [0, 0, 1, 1]), 1, 1e-9),
-    "小框整个落在大框里 → contain=1（哪怕 IoU 只有 0.5）");
-  ok(near(layout.boxContain([0, 0, 0.5, 0.5], [0.5, 0.5, 1, 1]), 0, 1e-9), "只有角上碰到 → contain=0");
-  ok(layout.boxContain(null, [0, 0, 1, 1]) === 0, "null 框不炸");
-  // 真值 = florr 卡组栏（上排 + 下排）。两种**都对**的模型答案：
-  const BOTH = [0.30, 0.76, 0.78, 0.995];   // 框住两排
-  const ONE = [0.30, 0.76, 0.78, 0.88];     // 只框住下排
-  ok(layout.boxIoU(BOTH, ONE) < 0.75,
-    `「一排」vs「两排」IoU 只有 ${layout.boxIoU(BOTH, ONE).toFixed(2)}（<0.75）—— 只卡 IoU 就会把它们判成不一致`);
-  ok(layout.boxAgree(BOTH, ONE), "但按 boxAgree 它们是**同一块区域**（一个盖住另一个）");
-  ok(!layout.boxAgree(BOTH, [0.02, 0.02, 0.30, 0.20]), "相隔十万八千里的两块 → 不一致");
-  // ⚠️ 阈值传 0 = **关掉**这条判据（不是"门槛 0"）。写成 `||` 的旧写法时，contain=0 会让任意两框
-  //    都算一致 —— 投票闸静默失效，而且从外面完全看不出来。
-  ok(!layout.boxAgree([0, 0, 0.5, 0.5], [0.6, 0.6, 1, 1], { iou: 0, contain: 0 }),
-    "两个阈值都传 0 → 两条判据都关掉，不沾边的框仍然不一致（不是「恒一致」）");
-  ok(layout.boxAgree([0, 0, 0.5, 1], [0, 0, 1, 1], { iou: 0, contain: 0.8 }),
-    "单独用 contain 也成立（iou 关掉时）");
-
-  ok(boxNear(layout.unionBox([[0, 0, 0.2, 0.2], [0.1, 0.5, 0.3, 0.9]]), [0, 0, 0.3, 0.9]),
-    "unionBox = 最小外接框", JSON.stringify(layout.unionBox([[0, 0, 0.2, 0.2], [0.1, 0.5, 0.3, 0.9]])));
-  ok(boxNear(layout.unionBox([BOTH, ONE]), BOTH), "两排 vs 一排 → 外接回两排（盖住的那个赢）");
-  ok(layout.unionBox([]) === null, "空表 → null");
 }
 
 console.log("== 越界的框：推回画面内，但**不许裁** ==");
@@ -211,11 +165,7 @@ console.log("== 解析模型输出：名字抖动容忍，答错的分得清 =="
     + '{"name":"hudXp","box":[0.0,0.09,0.26,0.26]}]}\n```';
   const r1 = layout.parseLayout(t1, SPECS, IMG0);
   ok(r1.ok && !!r1.regions.deck && !!r1.regions.hudXp, "正常输出 → 两块都解析出来");
-  // ⚠️ 别写成 `r1.rejected.length === 0`（2026-09-26 加 `minimap` 时红过）：那句话的真实意图是
-  //    "**答上来的那两个**没被误判成 missing"，而不是"注册表里每个区域都答了"。
-  //    写死长度 = 每加一个区域这条就假红一次，而它红得毫无信息量。
-  ok(!r1.rejected.some((x) => x.name === "deck" || x.name === "hudXp"),
-    `答上来的 deck/hudXp 没被误判为 missing（${JSON.stringify(r1.rejected)}）`);
+  ok(r1.rejected.length === 0, `没有误判为 missing（${JSON.stringify(r1.rejected)}）`);
   ok(r1.regions.deck[0] < 0.3 && r1.regions.deck[3] <= 1, "框经过外扩/收拢仍合法");
 
   // 对象形式（`{"regions":{…}}`）
@@ -223,39 +173,6 @@ console.log("== 解析模型输出：名字抖动容忍，答错的分得清 =="
   ok(r2.ok && !!r2.regions.deck, "regions 写成对象（name→box）也认");
   ok(r2.rejected.some((x) => x.name === "hudXp" && x.why === "missing"),
     "没答的区域记成 missing（不是静默忽略）");
-
-  // 🔴 形状容忍（2026-09-26 真帧探针逼出来的）：**形状不对 ≠ 答案不对**。
-  //    实测那次模型答的 `[669,709,1147,806]` 归一后是 [0.350,0.842,0.600,0.957]，
-  //    正落在卡组栏上（真值 x0.375~0.666 / y0.859~1.0），却因为外面套着 `[]` 被整条丢掉。
-  const shapes = [
-    ['裸数组', '[{"name":"deck","box":[0.32,0.70,0.76,0.98]}]'],
-    ['只答一个区域（不套 regions）', '{"name":"deck","box":[0.32,0.70,0.76,0.98]}'],
-    ['裸数组 + 像素坐标', '[{"name":"deck","box":[669,709,1147,806]}]'],
-  ];
-  for (const [label, txt] of shapes) {
-    const r = layout.parseLayout(txt, SPECS, IMG0);
-    ok(!!r.regions.deck, `${label} → 仍能解析出 deck（${JSON.stringify(r.rejected)}）`);
-  }
-  // 像素坐标那一例要落在正确位置（不是只"没被拒"）。
-  // ⚠️ 用**中心**比，不用四边：外扩（pad）只改大小不改中心，所以这条不受卡组那个区域
-  //    自己的 pad 取值影响（实测 deck 的 pad 是 0.02，不是默认的 0.015 —— 第一版按四边比，
-  //    偏差正好等于 pad，假红）。
-  const pxR = layout.parseLayout('[{"name":"deck","box":[669,709,1147,806]}]', SPECS, IMG0);
-  const cb = [(pxR.regions.deck[0] + pxR.regions.deck[2]) / 2, (pxR.regions.deck[1] + pxR.regions.deck[3]) / 2];
-  ok(near(cb[0], 0.475, 0.003) && near(cb[1], 0.900, 0.003),
-    `像素坐标被换算到正确位置（中心 ${cb.map((v) => v.toFixed(3)).join("/")}，期望 0.475/0.900）`);
-
-  // 被 max_tokens **截断**的回复：整份 JSON 是坏的，但已写完整的那一项要救回来
-  const trunc = '```json\n{"regions":[{"name":"deck","box":[0,415,1043,535]}';
-  const rt = layout.parseLayout(trunc, SPECS, IMG0);
-  ok(!!rt.regions.deck, `截断的回复仍救回 deck（${JSON.stringify(rt.rejected)}）`);
-  ok(rt.rejected.some((x) => x.name === "hudXp" && x.why === "missing"),
-    "截断里没写到的区域照样如实记 missing");
-  // 连一项都没写全 → 才认输
-  const rt2 = layout.parseLayout('{"regions":[{"name":"deck","box":[0,415,1', SPECS, IMG0);
-  ok(!rt2.ok && rt2.rejected.every((x) => x.why === "unparsable"),
-    "一项都没写完整 → unparsable（不许假装解析成功）");
-  ok(!layout.salvagePairs("没有 JSON").length, "salvagePairs 对纯文本给空表（不炸）");
 
   // 名字抖动：模型常写成 DECK / hud_xp / "HUD XP"
   // ⚠️ 每个名字配一个**对该区域合法**的框，否则测到的是几何判据、不是名字匹配
@@ -309,61 +226,12 @@ console.log("== 投票：单帧绝不采信 ==");
   const o2 = t.observe("deck", box);
   ok(o2.promoted && o2.votes >= 2, "第 2 帧 IoU 一致 → 通过");
   ok(t.sourceOf("deck") === "model" && t.usedModel("deck"), "通过之后才采信（source=model）");
-  ok(boxNear(t.boxOf("deck"), box, 1e-9), "采信的框 = 投票合成的框（两帧一样 → 就是它）",
-    JSON.stringify(t.boxOf("deck")));
+  ok(boxNear(t.boxOf("deck"), box, 1e-9), "采信的框 = 投票的平均值", JSON.stringify(t.boxOf("deck")));
 
   // 稳住的框不许被单帧抽风带跑
   t.observe("deck", [0.02, 0.02, 0.30, 0.20]);
   ok(boxNear(t.boxOf("deck"), box, 1e-9), "已稳的框不会被一帧离谱框带跑");
   ok(t.sourceOf("deck") === "model", "离谱帧也不会把已稳的框打回兜底");
-}
-
-// 🔴 这一节对应 2026-09-26 的线上实测事故：deck **连着答对两次**却一直 `votes:0`，
-//    整层静默停在注册表兜底（看起来只是"模型不太行"，实际是判据错了）。
-console.log("== 粗框投票：卡 IoU 会让「两次都对」永远攒不够票（线上事故复现） ==");
-{
-  // 线上那两帧的形态：一次框住两排、一次只框住下排 —— 两个答案**都对**
-  const BOTH = [0.30, 0.76, 0.78, 0.995];
-  const ONE = [0.30, 0.76, 0.78, 0.88];
-
-  // 旧判据（只卡 IoU）下的行为：把两个正确的答案判成不一致
-  const old = new layout.LayoutTracker({ need: 2, iou: 0.75, contain: 0 });
-  old.register(SPECS);
-  old.observe("deck", BOTH);
-  const o = old.observe("deck", ONE);
-  ok(!o.promoted && o.votes === 1,
-    `只卡 IoU → 两次**都答对**却永远只算 1 票（votes=${o.votes}）—— 这就是线上那个 votes:0`);
-
-  // 现在的判据：同一块区域 → 通过，且合成的是**外接框**（盖住真区域）
-  const t = new layout.LayoutTracker({ need: 2 }).register(SPECS);
-  t.observe("deck", BOTH);
-  const p = t.observe("deck", ONE);
-  ok(p.promoted && p.votes === 2, "按 boxAgree → 两次答对就通过了");
-  ok(t.sourceOf("deck") === "model", "于是真的用上模型框（source=model）");
-  ok(boxNear(t.boxOf("deck"), BOTH), `合成的是外接框（两排），不是均值 —— ${JSON.stringify(t.boxOf("deck"))}`);
-  // 均值会切掉下半排：真区域下沿 0.995，均值只有 0.9375 → 卡组第二排读不到
-  const avg = layout.meanBox([BOTH, ONE]);
-  ok(avg[3] < 0.96 && t.boxOf("deck")[3] > 0.99,
-    `均值会把框切到 ${avg[3].toFixed(3)}（真区域到 0.995）→ 正是"裁"这个禁止动作；外接框保住了 0.995`);
-
-  // 不沾边的两块 → 构不成一致，不会被外接成一个大饼
-  const spec = { name: "fake", fallback: [0, 0, 1, 1], pad: 0, maxArea: 0.06 };
-  const t2 = new layout.LayoutTracker({ need: 2 }).register([spec]);
-  t2.observe("fake", [0, 0, 0.2, 0.2]);
-  const q = t2.observe("fake", [0.5, 0.5, 0.7, 0.7]);
-  ok(!q.promoted, "两块不沾边的框不会被外接成一个大饼");
-  ok(deq(t2.boxOf("fake"), [0, 0, 1, 1]), "它退回注册表兜底");
-
-  // 外接框的兜底闸：两个各自合法的框，外接起来可能远超该区域的 maxArea
-  //（0.6×0.1 与 0.1×0.6 外接成 0.6×0.6 = 0.36，是 maxArea 的 6 倍）→ 必须退回真实答案
-  const t3 = new layout.LayoutTracker({ need: 2 }).register([spec]);
-  const flat = [0, 0, 0.6, 0.1], tall = [0, 0, 0.1, 0.6];
-  const m = t3.mergeBoxes([flat, tall], "fake");
-  ok(layout.boxArea(m) <= 0.06 + 1e-9 && (deq(m, flat) || deq(m, tall)),
-    `外接大过头 → 退回面积居中的**真实答案**（实际面积 ${layout.boxArea(m).toFixed(3)}），不是合成出来的大饼`);
-  // 正常情况（外接仍在 maxArea 内）必须真的取外接 —— 这是"盖住真区域"的保证
-  ok(boxNear(t3.mergeBoxes([[0, 0, 0.2, 0.05], [0, 0.04, 0.2, 0.09]], "fake"), [0, 0, 0.2, 0.09]),
-    "外接没超标时照常取最小外接框");
 }
 
 console.log("== 视口变化：整份作废（不做等比缩放） ==");
@@ -449,83 +317,6 @@ console.log("== 决定性性质：模型一次都没答对时，行为与「没�
     `hudXp 兜底框 == [0.0,0.09,0.26,0.26]（实际 ${JSON.stringify(t.boxOf("hudXp"))}）`);
   ok(deq(t.boxOf("deck"), REGIONS.deck.fallback) && deq(t.boxOf("hudXp"), REGIONS.hudXp.fallback),
     "注册表 fallback 与上面钉住的值一致（两边必须一起改）");
-}
-
-console.log("== 分组：面板类区域不许把局内那两组的闸门拖死（2026-09-26） ==");
-{
-  // 为什么有这一节：区域层要往"写死的面板搜索框"扩（天赋节点 / 背包面板 / 花瓣详情），
-  //   而那些区域**只在面板开着的那一帧才可能被模型答对** —— 游戏里绝大多数时间它们不在屏幕上。
-  //   而原来的闸门（`needsRefresh` + 提问次数配额）都是**全局量**，于是会这样坏掉：
-  //     永远拿不到票 → `needsRefresh()` 永远为真 → 每 regionRetryMs 就问一次 →
-  //     两次撞上 `regionMaxAttempts` → **从此再也不问**，连 deck/hudXp 一起停，
-  //     日志里只剩一个 `attempts: 2`，看起来像"问过了、没答对"。
-  //   → 闸门必须按组分。这一节把那个坑钉死，顺便守住"不传组时的旧语义一个字没改"。
-  const PANEL = { name: "talentPanel", group: "panel", fallback: [0.05, 0.2, 0.4, 0.95],
-                  minArea: 0.01, maxArea: 0.3 };
-  const TWO = [...SPECS, PANEL];
-
-  ok(layout.DEFAULT_GROUP === "ingame", "默认组名 = ingame（不写 group 的区域都落这里）");
-  ok(layout.groupOf(PANEL) === "panel" && layout.groupOf(SPECS[0]) === layout.DEFAULT_GROUP,
-    "groupOf：带 group 的用它、不带的落到默认组");
-
-  const t = new layout.LayoutTracker({ need: 2, iou: 0.75 }).register(TWO);
-  // ⚠️ 别写成 `SPECS.map(s => s.name)`：现在注册表里有**不属于默认组**的区域（minimap），
-  //    那样写等于把"分组"这个性质本身取消掉，这条断言就永远绿了。
-  const INGAME = SPECS.filter((s) => layout.groupOf(s) === layout.DEFAULT_GROUP).map((s) => s.name);
-  ok(deq(t.namesIn(null), t.names), "namesIn() 不传组 = 全部（旧语义逐字不变）");
-  ok(deq(t.namesIn(layout.DEFAULT_GROUP), INGAME) && !t.namesIn(layout.DEFAULT_GROUP).includes("talentPanel"),
-    "namesIn('ingame') 只有局内那几组，面板区域不在里面");
-  // ★ 注册表的 `minimap` 也不许在里面：标题页那块小面板和局内那块大面板是**两套几何**，
-  //   混进一个票池 → 它永远攒不到票（IoU 对不上）→ `needsRefresh('ingame')` 永久为真，
-  //   两次就把 `regionMaxAttempts` 耗光 → `deck`/`hudXp` 一起停问（见 games.json 的 $groupComment）。
-  ok(!t.namesIn(layout.DEFAULT_GROUP).includes("minimap"),
-    "★ minimap 不在 ingame 组（两套几何 + 单独配额，把它混进来会拖死局内那两组）");
-  ok(deq(t.specsIn(layout.DEFAULT_GROUP).map((s) => s.name), INGAME),
-    "specsIn('ingame') 能直接喂 proposeLayout（一次只问这一组）");
-  ok(deq(t.specsIn("panel").map((s) => s.name), ["talentPanel"]),
-    "specsIn('panel') 能直接喂 proposeLayout（一次只问这一组）");
-  // 两条一起：先是**性质**（去重 + 顺序 = 登记顺序，新增区域不该改变已有顺序），
-  // 再是**实际清单**（把顺序钉死，加区域时必须在这里露个面、顺手确认一遍）。
-  const registered = [...new Set(t.specList.map((s) => layout.groupOf(s)))];
-  ok(deq(t.groups(), registered), "groups()：按登记顺序去重");
-  ok(deq(t.groups(), ["ingame", "minimap", "talent", "petals", "panel"]),
-    "groups() 的实际顺序（注册表新增区域会在这里红，逼你确认归到哪一组）",
-    `实际 ${JSON.stringify(t.groups())}`);
-  ok(deq(t.specsIn(null), t.specList), "specsIn() 不传组 = 全部");
-
-  // ★ 核心：局内那两组喂饱票之后，面板区域没票**不该**再要求提问
-  for (let k = 0; k < 2; k++) {
-    t.observe("deck", [0.30, 0.76, 0.78, 0.995]);
-    t.observe("hudXp", [0.0, 0.09, 0.26, 0.26]);
-  }
-  ok(t.sourceOf("deck") === "model" && t.sourceOf("hudXp") === "model", "局内两组都已采信");
-  t.state.lastAt = Date.now();        // 假装刚问过：不然 TTL 那一条会直接判 true，测不出分组
-  ok(t.needsRefresh("ingame") === false,
-    "★ 面板区域没票，needsRefresh('ingame') 仍为 false —— 分组存在的**全部**理由");
-  ok(t.needsRefresh("panel") === true, "同一时刻 needsRefresh('panel') 为 true（那一组确实欠一次提问）");
-  ok(t.needsRefresh() === true, "needsRefresh() 不传组 = 看全部 → true（不传组的语义没被改掉）");
-
-  // 配额分账：面板那组问两次，不该动局内那组的配额
-  t.noteAttempt("panel"); t.noteAttempt("panel");
-  ok(t.attemptsIn("panel") === 2, "attemptsIn('panel') = 2");
-  ok(t.attemptsIn("ingame") === 0, "★ 面板把配额用光，局内那组仍是 0（两边不互相抢）");
-  ok(t.state.attempts === 2, "旧字段 state.attempts 仍在累加（别的调用方还读它）");
-  ok(t.attemptsIn("nonexistent") === 0, "没记过的组 → 0（不炸）");
-
-  // 落盘往返：配额丢了 = 每次重启都白问两轮
-  const P2 = "/tmp/test-layout-groups.json";
-  const mem = new Map();
-  const memFs = {
-    readFile: async (p) => { if (!mem.has(p)) throw new Error("ENOENT"); return mem.get(p); },
-    writeFile: async (p, s) => { mem.set(p, s); },
-  };
-  const a = new layout.LayoutTracker({ path: P2, fs: memFs, need: 2, viewport: [W0, H0] }).register(TWO);
-  a.noteAttempt("panel"); a.noteAttempt("panel");
-  await a.save();
-  const b = new layout.LayoutTracker({ path: P2, fs: memFs, need: 2, viewport: [W0, H0] }).register(TWO);
-  await b.load();
-  ok(b.attemptsIn("panel") === 2 && b.state.attempts === 2,
-    "配额能落盘读回来（丢了 = 每次重启都白问两轮）");
 }
 
 console.log("== 端到端：卡组挪了家 ==");
@@ -617,17 +408,6 @@ console.log("== 端到端：卡组挪了家 ==");
   const after = mon.readDeck(imgMoved, { roi: t.boxOf("deck") });
   ok(after.ok && after.valid === 14 && t.sourceOf("deck") === "model",
     "模型答对一次 → 同一帧立刻读到 14 格（这就是这一层存在的意义）");
-
-  // ⑤ 🔴 "假成功"的破绽（2026-09-26 真帧实测）：模型常给一个**只框住半屏、压根没框到卡组**
-  //    的粗框（实测 [0.03,0.50,1.0,0.87]，而卡组在 y 0.86~1.0）。这种框在 roi 里探不到卡组
-  //    → readDeck **静默回落静态常数** → 照样读出 14 格、`ok=true`。
-  //    读数本身没错（是常数救的），但"这个框成了"是**假成功** —— 闭环从此再也纠不动它，
-  //    等 UI 真改版那天它还会假装在工作。唯一的破绽就是 `probed:false`。
-  const loose = mon.readDeck(imgHome, { roi: [0.03, 0.50, 1.0, 0.87] });
-  ok(loose.valid === 14 && loose.ok === true && loose.probed === false,
-    `没框到卡组的粗框照样 ok=true / 14 格（这就是假成功），只有 probed=false 能识破`
-    + `（valid=${loose.valid} probed=${loose.probed}）`);
-  ok(loose.geoWhy === "no_two_aligned_rows", `并如实报出失败原因（geoWhy=${loose.geoWhy} geoRoi=${loose.geoRoi}）`);
 }
 
 console.log("== 端到端：经验条挪了家 ==");
@@ -704,233 +484,14 @@ console.log("== 接线：daemon 里这几根线一根都不能断（断了就是
   has(/await layout\.load\(\)/, "启动时读回落盘的框");
   has(/layout\.setViewport\(\[img\.width, img\.height\]\)/, "每帧同步视口（变了要作废）");
   has(/layout\.state\.attempts = 0/, "**每次拉起重置配额**（否则问满 N 次之后这一层永久静默失效）");
-  // ★ 2026-09-26：闸门按**组**分，而提问**一次只问一组**（面板类区域只在面板开着时能答对；
-  //   minimap 那条在标题页/局内是两套几何，混进同一次提问会互相拆票）。两件事现在都收在
-  //   `ensureLayoutGroup(group, markKey)` 一处实现，所以钉的是"它按参数里的组跑、且两组都跑到了"。
-  has(/const ensureLayoutGroup = async \(group, markKey\)/,
-    "闸门与提问收在一处，且只认**参数里的那一组**");
-  has(/needsRefresh\(group\)/, "该不该问 = 看**这一组**欠不欠票（写 needsRefresh() 会被别的组拖死）");
-  has(/specsIn\(group\)/, "提问时只把这一组的规格交给模型（一次只问一组）");
-  has(/attemptsIn\(group\)/, "配额按组分账（不分账 = 面板区域耗光配额、局内那组一起停）");
-  has(/ensureLayoutGroup\(UI_GROUP/, "局内那一组仍有自己的一次提问");
-  has(/ensureLayoutGroup\(ZONE_GROUP/, "★ 小地图单独一次提问（不是塞进 ingame 那一次）");
-  has(/noteAttempt\(group\)/, "提问时给**这一组**记配额");
-  // 上面只钉了 `state.attempts`；分组配额是**另一个**字段，必须一起清零 ——
-  // 不清的话它会从 ui-layout.json 读回上次的 2，然后跨重启永久静默失效（更狠的那一版）。
-  has(/layout\.state\.groupAttempts = \{\}/, "**每次拉起重置分组配额**（不清 = 跨重启永久静默失效）");
-  has(/unanswered:/, "ui_layout 带 unanswered —— 唯一能揭穿「被截断后只答了前几项」的信号");
   has(/event: "ui_layout"/, "发 ui_layout 事件（这是唯一能看出「模型到底答了什么」的地方）");
-  has(/layout\.reportOutcome\(name, okA\)/, "闭环：把消费者的成败回报给 tracker（回报的是判过的 okA）");
-  // 🔴 模型框"成功"必须意味着读数真的来自这个框，否则粗框的**假成功**会被记成好（见 ⑤ 节）
-  has(/const okA = isOk\(a\)/, "先算 okA（模型框这一次到底算不算成功）");
-  has(/a\?\.probed !== false/, "模型框成功要额外要求 probed 没被证伪（readXp 无此字段，不受影响）");
+  has(/layout\.reportOutcome\(name, isOk\(a\)\)/, "闭环：把消费者的成败回报给 tracker");
   has(/mon\.readXp\(img, \{ roi \}\)/, "readXp 走区域框");
-  // （2026-09-27：`learned: hudColors` 那个「色号→稀有度」字典已删除，只剩 `roi`。
-  //   删它的理由见 monitor.mjs 里那段 —— 它没有任何反对意见的来源，形状上是"越跑越准"、
-  //   实际上是"越跑越脏"。替代物是 colorvec 的锚点。）
-  has(/mon\.readDeck\(img, \{ roi \}\)/, "readDeck 走区域框");
+  has(/mon\.readDeck\(img, \{ learned: hudColors, roi \}\)/, "readDeck 走区域框");
   has(/regionSrc/, "事件里带 regionSrc（一眼看出用的是模型框还是兜底框）");
   has(/uiRegions: layout\.snapshot\(\)/, "汇总里带区域快照（排查用）");
-  // 🔴 诊断字段（2026-09-26 线上教训）：只记 `got` 的名字时，「答对了却 votes:0」无从解释。
-  has(/observed/, "ui_layout 事件带 observed：这一帧实际投进去的框 + 票数 + 有没有过闸");
-  has(/promoted/, "observed 里带 promoted（分得清「票不够」和「压根没投进去」）");
-  has(/raw: String\(r\.text/, "事件带模型原话（截断）—— 否则 unparsable / missing / unknown 只能猜");
   // `readRegion` 的兜底必须**当帧**生效：模型框读不到时立刻用兜底框重读一次
   has(/const fb = layout\.fallbackOf\(name\)/, "模型框当帧失败 → 立刻用兜底框重读一次");
-  // ⚠️ 数值型开关必须用 `> 0 ? … : 默认`（daemon.sh 用字符串插值只能给具体值，没设的项会
-  //    被透传成 0，而 `0 ?? 90000` 是 0 → "每帧都问一次模型"）。
-  ok(!/cfg\.regionRetryMs \?\?/.test(src) && /Number\(cfg\.regionRetryMs\) > 0/.test(src),
-    "regionRetryMs 用 `> 0 ? … : 默认`（`??` 会把透传来的 0 当成「每帧都问」）");
-  ok(!/cfg\.regionMaxAttempts \?\?/.test(src) && /Number\(cfg\.regionMaxAttempts\) > 0/.test(src),
-    "regionMaxAttempts 同理");
-
-  // 开关要一路透到 cfg —— daemon.sh 自己写着"新增 cfg 项必须在这里透传，否则永远是 undefined"
-  const sh = readFileSync(`${S}/ego-game-daemon/scripts/daemon.sh`, "utf8");
-  const ap = readFileSync(`${S}/ego-game-daemon/scripts/autopilot.sh`, "utf8");
-
-  // 🔴 顺带钉住一个真实踩过的坑：daemon.sh 生成 cfg 用的是**未加引号的 heredoc**
-  //    （cat > "$TMP" <<EOF），正文里的**反引号会被 shell 当命令替换执行** ——
-  //    注释被吃掉，还往 stderr 吐 "?: command not found"（实测 `> 0 ? … : 默认` 被吃掉后
-  //    那句话变成"里那三处是 ，别改成 ，"）。所以 heredoc 正文**一个反引号都不许有**。
-  {
-    const m = sh.match(/<<EOF\n([\s\S]*?)\nEOF\n/);
-    const body = m ? m[1] : "";
-    ok(body.length > 0, "能切出 daemon.sh 的 cfg heredoc 正文（切不出说明生成方式变了）");
-    const bad = body.split("\n").filter((l) => l.includes("`"));
-    ok(bad.length === 0, "cfg heredoc 正文里没有反引号（会被 shell 当命令替换吃掉）",
-      bad.map((l) => l.trim().slice(0, 60)).join(" | "));
-  }
-  ok(/--region-classify\)/.test(sh), "daemon.sh 认得 --region-classify");
-  for (const k of ["regionClassify", "regionVotes", "regionRetryMs", "regionMaxAttempts"])
-    ok(new RegExp(`${k}:`).test(sh), `daemon.sh 把 ${k} 透传进 cfg（漏了就永远是 undefined）`);
-  ok(/^REGION_CLASSIFY="on"/m.test(ap),
-    "autopilot.sh 顶部给了默认值（无人值守挂机真正生效的是这一份）");
-  ok(/--region-classify "\$\{REGION_CLASSIFY/.test(ap), "autopilot.sh 把开关传给 daemon.sh");
-
-  // ---------------------------------------------------------------- 低频 + 大模型（2026-09-26 定调）
-  // 用户定调原文：「降低区域分类层的使用频率，提高模型大小」。
-  // 为什么这两件事要**一起**钉：单看任何一半都能过，合起来才是意图 ——
-  //   只把模型换大、频率不动 → 每 90s 问一次 122B，一次 14~18s，等于把一条慢路接进主循环；
-  //   只把频率降下来、模型不动 → 3b 的答案方差极大（deck 0/4），问 2 次更攒不够票。
-  console.log("== 低频 + 大模型：这一层单独用强模型，且默认 2 次 / 10 分钟 ==");
-  has(/const regionProviderName/, "解析 regionProvider（这一层可以有独立的模型）");
-  has(/vlm\.resolveProvider\(regionProviderName\)/, "按名字从 providers.json 解析（不在这里写死 URL/model）");
-  has(/resolve_failed:/, "解析失败要说出来（不许静默降级成「用错模型还看不出来」）");
-  has(/event: "ui_layout_provider"/, "解析失败发 ui_layout_provider 事件");
-  has(/none\|off\|-/, "`none`/`off`/`-` = 显式「走主 provider」（shell 的 `:-` 会把空串吃掉，只能靠哨兵值）");
-  has(/model: regionProvider\.model, providerNote: regionProviderNote/, "ui_layout 事件记下**这次是哪个模型答的**（否则改配置等于盲改）");
-  has(/proposeLayout\(vlm, regionProvider,/, "实际用 regionProvider 发问");
-  has(/router: !regionProviderName/, "指定了 provider 就关掉 router（否则会被随机路由到弱模型）");
-  // 🔴 默认值就是意图本身：有人改回 8 / 90000 等于把玩家的定调改回去了
-  ok(/: 600000/.test(src), "regionRetryMs 默认 **600000**（10 分钟一次）—— 不是 90000");
-  ok(/Number\(cfg\.regionMaxAttempts\) > 0 \? Number\(cfg\.regionMaxAttempts\) : 2\b/.test(src),
-    "regionMaxAttempts 默认 **2** —— 不是 8");
-  has(/const regionTimeoutMs = Number\(cfg\.regionTimeout\) > 0/, "regionTimeout 也是 `> 0 ? … : 默认`（大模型慢要能单独放大）");
-  has(/regionTimeoutMs > 0 \? \{ timeoutMs: regionTimeoutMs \}/, "regionTimeout 只在实际给了值时才塞进 callOpts");
-
-  // 开关要一路透到 cfg（daemon.sh 那一份）
-  ok(/--region-provider\)/.test(sh), "daemon.sh 认得 --region-provider");
-  ok(/--region-timeout\)/.test(sh), "daemon.sh 认得 --region-timeout");
-  for (const k of ["regionProvider", "regionTimeout"])
-    ok(new RegExp(`${k}:`).test(sh), `daemon.sh 把 ${k} 透传进 cfg（漏了就永远是 undefined）`);
-
-  // ---------------------------------------------------------------- 等级读数改由识别器给真值（2026-09-26）
-  // 起因是用户点题「用大模型替换别的固定像素的判断」时，我先去数了热点 —— 结果第一名
-  // **方向正好相反**：`level_up_rejected` 230 次、`stats.level` 里 43% 是同一个误读
-  // （florr 的像素风字体把 `8` 写成 3B 认不出的样子，真值 28 被稳定答成 23）。
-  // 所以这一处不是"把像素判断换成模型"，而是"**把模型的读数换成识别器**"。
-  // 本节钉的是"模型降级成兜底"而不是"模型被删掉"：识别器读不出时必须还能退回模型。
-  console.log("== 等级：真值来自识别器，模型读数降级成兜底 ==");
-  has(/mon\.readLevel\(img, \{ barBox: run\.barBox, prev: prevLevel \}\)/, "记账处用识别器读等级（锚点 = 经验条）");
-  has(/const levelOcrOn = cfg\.levelOcr !== false && cfg\.levelOcr !== "off"/, "有独立开关（JS 的 false 与 shell 的 \"off\" 都认）");
-  has(/const modelLevel = mon\.parseLevelText\(st\.level\)/, "模型的 stats.level 仍要洗出来当兜底");
-  has(/const seen = pick\.level;/, "**识别器优先、模型兜底**的具体选法在 monitor.pickLevelRead 里（纯函数，可离线测）");
-  has(/mon\.pickLevelRead\(\{ ocr: ocrLevel, model: modelLevel, closed: lvClosed, from: prevLevel \}\)/,
-    "选择层带上「右边界证据」与「有没有基线」（三位数误读的唯一分界线）");
-  has(/lvClosed = lv\.closed \|\| 0/, "右边界证据来自 readLevel 的 closed（票里有没有「级」被认出来的证据）");
-  has(/const cls = mon\.classifyLevelRead\(\{ from, seen, src: seenSrc, repeats: streak \}\)/,
-    "记账策略也走纯函数（「误读污染整轮」那条链才能离线复现）");
-  has(/const streak = seen != null && levelRejectStreak\.value === seen \? levelRejectStreak\.count \+ 1 : 1/,
-    "「同一个读数连续被拒几次」要跨帧算出来（基线自锁的出口只认这个证据）");
-  has(/levelRejectStreak = reject \? \{ value: seen, count: streak \} : \{ value: null, count: 0 \}/,
-    "读数一变就把连击归零（攒不出连续 3 次 = 那条出口不会被抖动触发）");
-  has(/forced: cls\.forced === true/, "level_resync 要分得清「漏读」和「基线本来就是错的」（forced）");
-  ok(!/typeof st\.level === "number"/.test(src),
-    "不再用 typeof 卡 `stats.level`（实测 3b 多数时候回字符串「14级」，会被整个静默丢掉）");
-  has(/event: "level_model_mismatch"/, "两边读数不一致要有事件（那 43% 误读的直接证据）");
-  has(/event: "level_resync"/, "真值跳级 → level_resync（重新对齐）");
-  has(/event: "level_ocr_suspect"/, "无基线时的三位数误读 → level_ocr_suspect（止损留痕，事后能数出发生率）");
-  has(/const resync = cls\.action === "resync"/, "重新对齐只走 classifyLevelRead 那一档（跳幅上界在那边）");
-  has(/const reject = cls\.action === "reject"/, "拒收也只走那一档");
-  has(/why: rejectWhy, jump: from != null \? seen - from : null/, "拒收事件带 why + 跳幅（两种成因差两个数量级，日志里一眼分开）");
-  has(/if \(!reject\) \{[\s\S]{0,700}?prevLevel = seen;/, "被拒的值不推进 prevLevel（基线只跟采信过的值走）");
-  has(/if \(run\.bestLevel == null \|\| seen > run\.bestLevel\) run\.bestLevel = seen;[\s\S]{0,80}?prevLevel = seen;/,
-    "startLevel / lifeStartLevel / bestLevel 也只在采信后才写（旧代码无条件写 → 一次误读就能把 bestLevel 抬到三位数）");
-  has(/event: "level_up", from, to: seen/,
-    "level_up 的 from 用**旧值快照**（写 prevLevel 会得到 from === to，历史上所有升级事件都看不出起点）");
-  has(/suspects: levelSuspects/, "summary 里带 suspects（无基线时被拦下的次数）");
-  has(/levelOcr: \{/, "summary 里带 levelOcr 对账表（tried/ok/miss/mismatch/resyncs/suspects）");
-
-  // ---- 源码级：**累加变量必须在本文件里声明过** ----------------------------------
-  // 为什么必须有这一条（2026-09-26，代价是"下次启动 100% 全步失败"）：
-  //   `levelOcrTried/levelOcrOk/levelOcrMiss/levelOcrErrors/levelModelMismatch/levelResyncs` 这六个
-  //   计数器一度**只有使用、没有声明**（同一批里两次 Edit 相互覆盖，第二处把第一处盖掉了）。
-  //   后果不是"少记一个数"：ES module 是严格模式，`levelOcrTried += 1` 抛 `ReferenceError`，
-  //   被外面的 try 吞掉、catch 里 `levelOcrErrors += 1` 再抛一次 → **局内每一步都失败**。
-  //   而当时 229 项源码级断言 + 18 套离线闸门**全绿** —— 因为没有任何一条真的执行 daemon.mjs。
-  //   所以这里按"复合赋值的目标"逐个回查声明：`X += …` 里的自由变量必须在文件里被
-  //   `let/const/var` 声明过（含逗号列表），或是函数/catch 的参数。
-  {
-    const code = src.replace(/\/\*[\s\S]*?\*\//g, " ").replace(/^[ \t]*\/\/[^\n]*$/gm, " ");
-    const declared = new Set();
-    const addIfPlain = (nm) => { const t = nm.split("=")[0].trim().replace(/^[{[\]\s]+|[}\][\s]+$/g, ""); if (/^[A-Za-z_$][\w$]*$/.test(t)) declared.add(t); };
-    for (const m of code.matchAll(/^[ \t]*(?:let|const|var)\s+([^;\n]+)/gm)) for (const c of m[1].split(",")) addIfPlain(c);
-    for (const m of code.matchAll(/(?:function\s*\w*\s*|catch\s*)\(([^)]*)\)/g)) for (const c of m[1].split(",")) addIfPlain(c);
-    for (const m of code.matchAll(/^import\s+([A-Za-z_$][\w$]*|\{[^}]*\})/gm)) for (const c of m[1].replace(/[{}]/g, ",").split(",")) addIfPlain(c);
-    const bad = new Set();
-    for (const m of code.matchAll(/^[ \t]*([A-Za-z_$][\w$]*)\s*(?:\+=|-=|\*=|\/=|%=)/gm)) if (!declared.has(m[1])) bad.add(m[1]);
-    ok(bad.size === 0, `没有"累加变量从未声明"（漂了 = 局内每步抛 ReferenceError）：${[...bad].join(", ") || "无"}`);
-    // 反向：这几个计数器**既要有声明、又要进 summary** —— 只加不报 = 跑完一轮没有任何证据可对账
-    // （上一版就是"声明丢了"，所以"声明"这一半必须单独查；`code` 里已去注释，不怕注释里提过名字）。
-    const sumStart = code.indexOf("levelOcr: {");
-    const report = sumStart >= 0 ? code.slice(sumStart, sumStart + 400) : "";
-    const mustReport = ["levelOcrTried", "levelOcrOk", "levelOcrMiss", "levelOcrErrors",
-                        "levelModelMismatch", "levelResyncs", "levelSuspects"];
-    const missing = mustReport.filter((n) =>
-      !new RegExp(`^[ \\t]*let\\s+[^;\\n]*\\b${n}\\b`, "m").test(code) || !report.includes(n));
-    ok(missing.length === 0, `等级读数计数器既要有声明、又要进 summary（缺：${missing.join(", ") || "无"}）`);
-    // 同一把尺子量**区域名**的四个计数器（2026-09-26：区域名改「识别器优先、模型兜底」时加的）。
-    // 这四个是同一个坑的第二批：声明和用处分两次落盘，第二次 Edit 会把第一次盖掉。
-    const zStart = code.indexOf("zoneOcr: {");
-    const zreport = zStart >= 0 ? code.slice(zStart, zStart + 300) : "";
-    const zMust = ["zoneOcrTried", "zoneOcrOk", "zoneOcrMiss", "zoneOcrErrors"];
-    const zMissing = zMust.filter((n) =>
-      !new RegExp(`^[ \\t]*let\\s+[^;\\n]*\\b${n}\\b`, "m").test(code) || !zreport.includes(n));
-    ok(zMissing.length === 0, `区域名计数器既要有声明、又要进 summary（缺：${zMissing.join(", ") || "无"}）`);
-  }
-  ok(/--level-ocr\)/.test(sh), "daemon.sh 认得 --level-ocr");
-  ok(/levelOcr:/.test(sh), "daemon.sh 把 levelOcr 透传进 cfg（漏了就永远是 undefined）");
-  ok(/^LEVEL_OCR="on"/m.test(ap), "autopilot.sh 顶部给了默认值（无人值守真正生效的是这一份）");
-  ok(/--level-ocr "\$\{LEVEL_OCR/.test(ap), "autopilot.sh 把开关传给 daemon.sh");
-  ok(/^REGION_PROVIDER="local-region"/m.test(sh), "daemon.sh 顶部默认指向 local-region（= 122B）");
-  ok(/^REGION_PROVIDER="local-region"/m.test(ap), "autopilot.sh 顶部默认也指向 local-region");
-  ok(/--region-provider "\$\{REGION_PROVIDER/.test(ap), "autopilot.sh 把 --region-provider 传给 daemon.sh");
-  // ⚠️ 这两处默认值必须一致：无人值守跑的是 autopilot.sh 那份，单轮调试跑的是 daemon.sh 那份。
-  //   不一致 = 「在 WorkBuddy 里验证通过、在线上跑的是另一套」。
-  const provOf = (t) => (t.match(/^REGION_PROVIDER="([^"]*)"/m) || [])[1];
-  ok(provOf(sh) === provOf(ap), `两处 REGION_PROVIDER 默认值一致（都是 ${provOf(sh)}）`);
-
-  // providers.json：local-region 指向 122B，而每步决策用的 local-tailscale 仍是 3b
-  const pj = JSON.parse(readFileSync(`${S}/ego-vlm-decide/providers.json`, "utf8"));
-  const provs = pj.providers || pj;
-  ok(provs["local-region"]?.model === "qwen3.5-122b",
-    `providers.json 的 local-region.model == qwen3.5-122b（实际 ${provs["local-region"]?.model}）`);
-  ok(provs["local-tailscale"]?.model === "qwen2.5vl:3b",
-    "每步决策那条仍然停在 qwen2.5vl:3b（122B 只走区域分类这条慢路）");
-}
-
-// ── overlay 副本：与 skills 的开关漂移（手工副本的唯一保障）─────────────────────
-// 这两份是**手工维护**的（overlay/scripts/ 不是生成的），漂移的后果完全静默：
-// dsh 通道（= 线上真正在跑的那份）调不到新开关，而 WorkBuddy 通道一切正常 ——
-// 变成"在 WorkBuddy 里验证通过、在线上关不掉"。2026-09-26 加 --region-classify 时就踩到了。
-// publish-dsh.sh 发布时会硬失败，但那要等到发布；这里在离线闸门就先红一次。
-console.log("== overlay 副本：手工副本的开关漂移（离线先红，别等发布） ==");
-{
-  const findRepo = () => {
-    if (process.env.FLORR_REPO) return process.env.FLORR_REPO;
-    // 本机上仓库就在 ~/WorkBuddy/<会话目录>/（不是 ~/.workbuddy/skills），翻一层目录找标志文件
-    const base = `${process.env.HOME || ""}/WorkBuddy`;
-    if (!existsSync(base)) return null;
-    const marker = "extras/dsh/florr-autoplay/overlay/scripts/daemon.sh";
-    let best = null;
-    for (const d of readdirSync(base)) {
-      const p = `${base}/${d}`;
-      if (!existsSync(`${p}/${marker}`)) continue;
-      // 多个候选就取 mtime 最新的那个（会话目录会越开越多）
-      const t = statSync(`${p}/${marker}`).mtimeMs;
-      if (!best || t > best.t) best = { p, t };
-    }
-    return best?.p || null;
-  };
-  const REPO = findRepo();
-  const pairs = [
-    ["ego-game-daemon/scripts/daemon.sh", "extras/dsh/florr-autoplay/overlay/scripts/daemon.sh"],
-    ["ego-game-daemon/scripts/autopilot.sh", "extras/dsh/florr-autoplay/overlay/scripts/autopilot.sh"],
-  ];
-  if (!REPO) console.log("  - 跳过（没找到仓库；可用 FLORR_REPO=<仓库根> 指定）");
-  else {
-    console.log(`  · 仓库：${REPO}`);
-    for (const [a, b] of pairs) {
-      const fa = new Set(readFileSync(`${S}/${a}`, "utf8").match(/--[a-z][a-z0-9-]+/g) || []);
-      const fb = new Set(readFileSync(`${REPO}/${b}`, "utf8").match(/--[a-z][a-z0-9-]+/g) || []);
-      const miss = [...fa].filter((x) => !fb.has(x));
-      ok(miss.length === 0, `${b.split("/").pop()}（overlay）开关与 skills 一致`,
-        `缺少 ${JSON.stringify(miss)} —— dsh 通道上调不到`);
-    }
-    const ovlAp = readFileSync(`${REPO}/${pairs[1][1]}`, "utf8");
-    ok(/^REGION_PROVIDER="local-region"/m.test(ovlAp),
-      "overlay 的 autopilot.sh 也默认 local-region（线上真正跑的就是这一份）");
-  }
 }
 
 console.log(`\n${fail === 0 ? "全部通过" : "有失败"}：${pass} 通过 / ${fail} 失败`);

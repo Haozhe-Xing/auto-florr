@@ -19,6 +19,7 @@ const pixels = await import(`${SKILLS_ROOT}/ego-browser-core/scripts/pixels.mjs`
 const { registry, resolveGame } = await import(`${SKILLS_ROOT}/ego-game-registry/scripts/registry.mjs`);
 const vlm = await import(`${SKILLS_ROOT}/ego-vlm-decide/scripts/decide.mjs`);
 const uiLoc = await import(`${SKILLS_ROOT}/ego-ui-locate/scripts/targets.mjs`);
+const uiLayoutMod = await import(`${SKILLS_ROOT}/ego-ui-locate/scripts/layout.mjs`);
 const afk = await import(`${SCRIPTS_DIR}/afk.mjs`);
 const mon = await import(`${SCRIPTS_DIR}/monitor.mjs`);
 // 专用文字识别（macOS Vision）：读卡名用。装不上也不影响跑 —— ocrAvailable() 为假就整条跳过。
@@ -215,6 +216,28 @@ export async function runDaemon(cfg) {
     def, key, vlm, provider: cfg.provider, cachePath: uiCachePath,
     cache: await uiLoc.loadCacheFrom(uiCachePath),   // 上一轮学到的位置，这轮接着用
   });
+
+  // ---- UI 区域分类（2026-09-26）----
+  //
+  // 像素识别的**搜索带**原来是写死的常量（探卡组："屏幕底部 y 0.76~0.995、x 0.30~0.78W"；
+  // 读经验条："左上那块 0~0.26W × 0.09~0.26H"）。这些数字是某一天某一版 UI 上量的，
+  // **UI 一挪就全部失手，而且是静默失手**：探不到就回落兜底常数、读不到就报 no_bar，
+  // 两边都不报错，只会一直读错位置。
+  //
+  // 现在改成：模型先把画面切成几个**大块**（区域描述在 games.json::ui.regions），像素只在
+  // 块内做细活。采信顺序是 **模型稳票 → 注册表 fallback（就是原来那段常量）→ 旧默认**，
+  // 所以"模型一次都没答对"时行为与今天完全相同 —— 这是这一层敢上线的唯一理由。
+  const layout = new uiLayoutMod.LayoutTracker({
+    path: `${core.RUNS_DIR}/ui-layout.json`,
+    fs,
+    need: Number(cfg.regionVotes) > 0 ? Number(cfg.regionVotes) : 2,
+  }).register(uiLayoutMod.regionSpecsFromDef(def));
+  await layout.load();
+  // 🔴 配额是**每次运行**的，不是"永久"的。`attempts` 会落盘（重启后继续数），如果只累加不清零，
+  //    那么历史上问满 `regionMaxAttempts` 次之后，这一整层就**再也不问模型**了 —— UI 之后真的
+  //    变了也救不回来，而且日志里没有任何提示（又一个静默失效）。所以每次拉起都把配额给满。
+  layout.state.attempts = 0;
+  let layoutAskedAt = 0;                 // 上一次真的问了模型是什么时候（节流用）
 
   // 「连接中」可能持续很久（用户确认过），耐心值从 registry 的 timing 取，不够就兜底
   const loadingWaitMs = cfg.loadingWaitMs || def.timing?.connectMs || 25000;
@@ -1182,13 +1205,76 @@ export async function runDaemon(cfg) {
             // 卡组栏看清了多少格 —— 与上面那道 skipped 闸同一个量，成功路径也记一份，
             // 这样"认名准不准"能直接对上"那一帧看没看清"。
             deckSeen: `${deckSeen}/${deckTotal}`, seenFrac: +deckSeenFrac.toFixed(3),
+            // 卡组这一帧的搜索框是谁给的：`model`（区域分类赢）/ `fallback`（模型框没读出、
+            // 同帧退回常量带）/ `registry`（压根没有稳的模型框）。UI 挪位置时先看这个字段。
+            regionSrc: deck.regionSrc, regionRoi: deck.geoRoi === true, geoBand: deck.geoBand,
           });
         } catch (e) {
           await emit({ event: "petal_names", ok: false, error: String(e.message || e) });
         }
       };
 
-      const xp = mon.readXp(img);
+      // ---- 区域分类：只在"需要"时问一次模型 ----
+      // 需要 = 还没稳稳认出过 / 被判 stale（消费者在框里认不出东西）/ 超过 TTL / 换了视口。
+      // 一次调用拿回全部区域；**一帧的答案只算一票**，要 `need` 票 IoU 一致才生效（见 layout.mjs）。
+      // 节流兜底：`regionRetryMs`（失败重试间隔）与 `regionMaxAttempts`（一轮最多问几次）——
+      // 模型要是始终答不出，就让它安静地一直走兜底，而不是每帧烧一次调用。
+      const ensureUiLayout = async () => {
+        if (cfg.regionClassify === "off" || !layout.names.length) return;
+        layout.setViewport([img.width, img.height]);
+        if (!layout.needsRefresh()) return;
+        const now = Date.now();
+        if (now - layoutAskedAt < (cfg.regionRetryMs ?? 90000)) return;
+        if ((layout.state.attempts || 0) >= (cfg.regionMaxAttempts ?? 8)) return;
+        layoutAskedAt = now;
+        layout.noteAttempt();
+        try {
+          const r = await uiLayoutMod.proposeLayout(vlm, cfg.provider, b64, layout.specList, img, {
+            context: def.ui?.regionsContext || "",
+          });
+          for (const [name, box] of Object.entries(r.regions)) layout.observe(name, box);
+          await layout.save();
+          await emit({
+            // ⚠️ `ok` 要跟着**解析结果**走（`r.ok`），不能恒为 true：模型整段没输出 JSON 时
+            //    事件里会是 `got: []`, `rejected: [{…unparsable}]` —— 恒 true 的话，"模型没答好"
+            //    与"答了但一个都没被采信"在日志里就分不开了。`asked` 用来对账收没收到全。
+            event: "ui_layout", i, src: "model", ok: !!r.ok, asked: layout.names.length,
+            viewport: [img.width, img.height],
+            got: Object.keys(r.regions), rejected: r.rejected, unknown: r.unknown,
+            regions: layout.snapshot().regions,
+          });
+        } catch (e) {
+          await emit({ event: "ui_layout", i, src: "model", ok: false, error: String(e.message || e) });
+        }
+      };
+
+      /**
+       * 同一帧里"先按模型框读、读不到就退回兜底框再读一次"。
+       *
+       * 为什么不直接等 `maxFails` 帧再判 stale：像素扫描很便宜（一次几十毫秒量级），
+       * 而模型框偶尔会偏 —— 与其先白读 6 帧，不如此刻就退一次，**当帧拿到正确读数**，
+       * 同时把"模型框这一帧没成"记进闭环，票自然会被扣掉。
+       * 返回值里带 `regionSrc`（`model` / `fallback`），直接进事件 —— 排查时一眼能看到
+       * "这块到底是谁给的框、这一帧又是谁读出来的"。
+       */
+      const readRegion = (name, fn, isOk = (r) => !!r.ok) => {
+        const model = layout.boxOf(name);
+        const used = layout.usedModel(name);
+        const a = fn(model);
+        if (isOk(a) || !used) {
+          layout.reportOutcome(name, isOk(a));
+          return { ...a, regionSrc: used ? "model" : layout.sourceOf(name) };
+        }
+        const fb = layout.fallbackOf(name);
+        if (!fb) { layout.reportOutcome(name, false); return { ...a, regionSrc: "model" }; }
+        const b = fn(fb);
+        layout.reportOutcome(name, false);        // 模型框这一帧没成 → 记一笔（够了就重新投票）
+        return isOk(b) ? { ...b, regionSrc: "fallback" } : { ...a, regionSrc: "model" };
+      };
+
+      await ensureUiLayout();
+
+      const xp = readRegion("hudXp", (roi) => mon.readXp(img, { roi }));
       if (xp.ok) {
         run.xpPct = Number(xp.ratio.toFixed(3));
         if (run.xpStartPct == null) run.xpStartPct = run.xpPct;
@@ -1202,18 +1288,24 @@ export async function runDaemon(cfg) {
         // 心跳事件：面板要能实时显示"这一级打到多少了"，不能只等 stats.json 落盘
         if (Date.now() - xpLogAt >= (cfg.xpLogMs ?? 30000)) {
           xpLogAt = Date.now();
-          await emit({ event: "xp", i, level: run.lastLevel, pct: run.xpPct, samples: run.xpSamples });
+          await emit({ event: "xp", i, level: run.lastLevel, pct: run.xpPct, samples: run.xpSamples,
+                       regionSrc: xp.regionSrc, regionRoi: xp.roi === true });
         }
       } else if (xp.why) {
         hudErr += 1;
       }
 
-      const deck = mon.readDeck(img, { learned: hudColors });
+      // 卡组同理：模型给的"底部那两排"框 → 读不到就退回注册表那段常量带。
+      // ⚠️ 判"成没成"用 `valid > 0` 而不是 `ok`：`ok` 要求 ≥7 格（决策门槛），
+      //    而"框选对了没有"这件事只要**读出了格子**就算成立 —— 门槛不同，别混用。
+      const deck = readRegion("deck", (roi) => mon.readDeck(img, { learned: hudColors, roi }),
+        (r) => !!r.probed || r.valid > 0);
       const st = hudTracker.push(deck);
       if (st.first) {
         run.deck = st.stable;
         run.deckSig = st.vector;
-        await emit({ event: "hud_deck", i, first: true, vector: st.vector, rarityCounts: deck.rarityCounts });
+        await emit({ event: "hud_deck", i, first: true, vector: st.vector, rarityCounts: deck.rarityCounts,
+                     regionSrc: deck.regionSrc, probed: deck.probed, geoWhy: deck.geoWhy });
         await nameDeckNow(deck, null);
       }
       if (st.changed) {
@@ -2339,6 +2431,10 @@ export async function runDaemon(cfg) {
     // 「判 loading 但画面明明是局内」被覆盖了几次（判据见 hudBarFrac）。
     // >0 说明这一轮 loading 里有大量误判，覆盖直接省掉了 loadingOverrides × loadingWaitMs 的白等。
     loadingOverrides,
+    // UI 区域分类（2026-09-26）：这轮每块区域**最终采信的是谁给的框**（model/registry/none）。
+    // `asks` = 为区域分类问了模型几次（成本可见）。全 registry 就说明模型一次都没答对 ——
+    // 那时行为与"没有这一层"完全相同，但"为什么没生效"必须一眼看得出来。
+    uiRegions: layout.snapshot(), regionAsks: layout.state.attempts || 0,
   };
   await fs.writeFile(summaryPath, JSON.stringify(summary, null, 2));
   await emit({ event: "end", ...summary });

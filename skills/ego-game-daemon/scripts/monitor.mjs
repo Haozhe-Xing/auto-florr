@@ -132,9 +132,21 @@ const isGround = (p) =>
  */
 export function probeDeck(img, opts = {}) {
   const W = img.width, H = img.height;
-  const yTop = Math.round((opts.y0 ?? 0.76) * H);
-  const yBot = Math.round((opts.y1 ?? 0.995) * H);
-  const xL = Math.round(0.30 * W), xR = Math.round(0.78 * W);
+  // 搜索带：**优先用 `opts.roi`**（区域分类给的粗框，见 ego-ui-locate/scripts/layout.mjs），
+  // 没给就用实测出来的那段常量。这正是"UI 一挪就不再静默失手"的那一步 ——
+  // 常量写死的是"卡组栏在这一带"，而卡组栏搬了家之后常量不会报错、只会一直找不到。
+  const roi0 = Array.isArray(opts.roi) && opts.roi.length === 4 ? opts.roi : null;
+  // ⚠️ 模型给的框再大也是"粗框"，但**太窄的框必须拒绝**：缝探测要在一条带上找
+  //    "等距缝"，带子窄到装不下两排，结果一定是 `no_rows` —— 那还不如用常量带。
+  //    判据取"至少 4% 屏高、10% 屏宽"（真卡组带实测约 24% 高、48% 宽，余量很大）。
+  const roiOk = !!roi0 &&
+    (roi0[3] - roi0[1]) * H >= Math.max(8, Math.round(0.04 * H)) &&
+    (roi0[2] - roi0[0]) * W >= Math.max(40, Math.round(0.10 * W));
+  const roi = roiOk ? roi0 : null;
+  const yTop = Math.round((opts.y0 ?? (roi ? roi[1] : 0.76)) * H);
+  const yBot = Math.round((opts.y1 ?? (roi ? roi[3] : 0.995)) * H);
+  const xL = Math.round((roi ? roi[0] : 0.30) * W), xR = Math.round((roi ? roi[2] : 0.78) * W);
+  const band = [xL / W, yTop / H, xR / W, yBot / H];      // 实际用了哪条带（排查用）
   const minGap = Math.max(3, Math.round(0.0028 * W));    // 缝最窄 5px（1910 宽下）
   const maxGap = Math.max(8, Math.round(0.0085 * W));    // 缝最宽 16px（1910 宽下）
   //
@@ -182,7 +194,13 @@ export function probeDeck(img, opts = {}) {
       if (on && s === null) s = x;
       else if (!on && s !== null) {
         const w = x - s;
-        if (w >= minGap && w <= maxGap) out.push({ c: (s + x - 1) / 2, w });
+        // 🔴 **贴着搜索带边缘的背景段不是缝**（2026-09-26，test-layout 的"挪位 + 贴边粗框"
+        //    用例抓到）：它是**搜索带把背景裁断**出来的产物 —— 带外既有可能是背景（模型框
+        //    只比卡组大一点点，边上就留一条 5~16px 的草，正好落进"缝"的宽度区间），也有可能
+        //    是格子。把它当真缝 → 这一排的缝数比对面多 1 → "两排缝数必须一致"这条**最硬的
+        //    判据**直接不成立 → 整帧探测失败（band 正确、框合法，却什么也认不出来）。
+        //    真缝一定是被两侧的格夹住的，绝不会碰到带子的边界，所以按边界丢掉是无损的。
+        if (s > xL && x < xR && w >= minGap && w <= maxGap) out.push({ c: (s + x - 1) / 2, w });
         s = null;
       }
     }
@@ -286,7 +304,9 @@ export function probeDeck(img, opts = {}) {
     const sh = rowShape(y);
     if (sh) cands.push({ y, ...sh });
   }
-  if (cands.length < 2) return { ok: false, why: "no_rows", rows: null };
+  // ⚠️ 每一条失败路径都要带上 `band`/`roi`：事件里"这一帧到底用的哪条带"是排查这一层
+  //    有没有生效的**唯一**线索，少一条路径就会变成"看不出来"（本项目的老毛病）。
+  if (cands.length < 2) return { ok: false, why: "no_rows", rows: null, band, roi: !!roi };
   cands.sort((a, b) => a.y - b.y);
   const clusters = [];
   for (const c of cands) {
@@ -333,7 +353,7 @@ export function probeDeck(img, opts = {}) {
     pick = { n, arr: arr.slice().sort((a, b) => (b.votes * b.len) - (a.votes * a.len)).slice(0, 2) };
     break;
   }
-  if (!pick) return { ok: false, why: "no_two_aligned_rows", rows: null, clusters: mergedClusters.length };
+  if (!pick) return { ok: false, why: "no_two_aligned_rows", rows: null, clusters: mergedClusters.length, band, roi: !!roi };
   // 排的 y 与格高：**用"该簇里缝数 == 众数"的那些行的首尾中点**（这些行确实是格）。
   // ⚠️ 但这个中点有系统偏差（真机实测：上排探到 730 而真值 723.5，偏 **6.5px**）。
   //    原因：簇的上边界会被"**格子上方那条「伤害：xx」半透明横幅**"向上拉长几行
@@ -350,11 +370,13 @@ export function probeDeck(img, opts = {}) {
     const g = DECK_ROWS[k] || DECK_ROWS[DECK_ROWS.length - 1];
     let y = (y0 + y1) / 2;
     // 与兜底常数的 y 互相校验：偏差 > 0.4 个格高 → 采信兜底常数（探测被横幅拉偏了）
-    if (g) {
-      const gy = g.y * H;
-      const slotH = g.size * W;
-      if (Math.abs(y - gy) > slotH * 0.4) y = gy;
-    }
+    // 🔴 **roi 生效时不许做这一条**（2026-09-26，test-layout 抓到的真 bug）：互校的容差是
+    //    0.4 个格高（69×0.4 ≈ 28px），它本来只用来压掉"伤害：xx"横幅造成的 ≤6.5px 系统偏差。
+    //    但卡组真的搬了家（UI 改版 / 窗口比例变了）时偏移必然远超 28px → 这条会把**探测到的
+    //    正确 y** 硬拉回旧常量，于是"换了搜索带"也照样在旧位置采样 —— 整层形同虚设且**完全静默**
+    //    （日志里 band 是新带、读数却还是老格子）。模型框已经明说了卡组在哪一带，就该以框内
+    //    探测到的位置为准，常量只留作 pitch/size 的参考。
+    if (!roi && g && Math.abs(y - g.y * H) > g.size * W * 0.4) y = g.y * H;
     return { y0, y1, yc: y, n: a.n, cluster: a.cluster, rowsUsed };
   }).sort((a, b) => a.yc - b.yc);
   // ③ 缝中心 = 该排**所有行**里"经过栅格对齐的缝"的**中位数**（单行会被花瓣压住某条缝 → 少一条；
@@ -388,7 +410,7 @@ export function probeDeck(img, opts = {}) {
       centersRaw: centers, countRaw: centers.length,
     };
   });
-  if (rows.some((r) => !r)) return { ok: false, why: "degenerate", rows: null };
+  if (rows.some((r) => !r)) return { ok: false, why: "degenerate", rows: null, band, roi: !!roi };
   // ⑤ 用"真实底色"验证两端的外推格：**假的外推中心下面没有格的底色**。
   //    真机对照（同一帧、上排）：
   //      外推左候选 715 → 真是「石头」格（黄框 + 灰底）→ 必须保留
@@ -456,19 +478,25 @@ export function probeDeck(img, opts = {}) {
     const staticX0 = g ? g.x0 * W : centers[0];
     const usePitch = staticPitch;                       // pitch 永远用兜底常数（最准）
     // x0：以探测到的首格中心为基准，但必须与兜底常数对齐（差 < 0.6 格才采信探测）
+    // 🔴 **roi 生效时不许硬拉回常量**（同一个 bug 的横向版本）：卡组横着搬了家（> 半个格）时，
+    //    这条会把整排拽回旧位置 → 7 个格子全部错位（而 readDeck 只会报 valid 变低，不会报错）。
     let x0 = centers[0];
-    if (Math.abs(x0 - staticX0) > usePitch * 0.6) x0 = staticX0;
+    if (!roi && Math.abs(x0 - staticX0) > usePitch * 0.6) x0 = staticX0;
     // ⚠️ 更稳的做法：把探测到的 centers 整体"归位"到兜底栅格上 ——
     //   取"离每个探测中心最近的兜底栅格点"，用它们的**平均偏移**当统一修正量 δ，
     //   然后 x0 ← 探测首格中心 + δ。这样既保留了探测的"格数/存在性"信息，
     //   又借用了兜底常数的**精确栅格**。
+    // 🔴 但 δ 只能修**小**的相位残差（真机实测 1~2px），**不许拿它把整排拖回去**：
+    //   卡组搬了 0.4 个格时，所有点都落在容差内 → δ ≈ 整个位移量 → 等于把卡组又拉回旧位置。
+    //   所以只在 |δ| ≤ 0.15 个格时才采信（正常情形下 δ 远小于这个数，搬家时会被挡住）。
     let delta = 0, dn = 0;
     for (let i = 0; i < centers.length; i++) {
       const grid = staticX0 + i * usePitch;
       const off = grid - centers[i];
       if (Math.abs(off) <= usePitch * 0.45) { delta += off; dn++; }
     }
-    if (dn >= Math.max(2, Math.ceil(centers.length * 0.5))) x0 = centers[0] + delta / dn;
+    if (dn >= Math.max(2, Math.ceil(centers.length * 0.5)) && Math.abs(delta / dn) <= usePitch * 0.15)
+      x0 = centers[0] + delta / dn;
     return {
       y: r.y, x0: x0 / W, pitch: usePitch / W,
       size: Math.max(0.01, (usePitch - Math.max(6, 0.005 * W)) / W),
@@ -493,8 +521,9 @@ export function probeDeck(img, opts = {}) {
   for (const r of rows2) { r.count = nmin; }
   // 收敛性校验：两排的 pitch 比例应当接近"格宽比例"（上排大格 / 下排小格 ≈ 1.4）
   const pr = rows2[0].pitch / rows2[1].pitch;
-  if (!(pr > 1.1 && pr < 1.9)) return { ok: false, why: "pitch_ratio_" + pr.toFixed(2), rows: null };
-  return { ok: true, rows: rows2, why: "ok", tops: rows2.map((r) => [r.x0, r.pitch, r.size, r.count]) };
+  if (!(pr > 1.1 && pr < 1.9)) return { ok: false, why: "pitch_ratio_" + pr.toFixed(2), rows: null, band };
+  return { ok: true, rows: rows2, why: "ok", band, roi: !!roi,
+           tops: rows2.map((r) => [r.x0, r.pitch, r.size, r.count]) };
 }
 
 /**
@@ -505,8 +534,10 @@ export function deckGeometry(img, opts = {}) {
   if (opts.rows) return { rows: opts.rows, probed: false, why: "opts" };
   if (opts.staticOnly) return { rows: DECK_ROWS, probed: false, why: "static" };
   const p = probeDeck(img, opts);
-  if (p.ok) return { rows: p.rows, probed: true, why: "probe" };
-  return { rows: DECK_ROWS, probed: false, why: p.why };
+  // band/roi 一路带出去：**"这一帧用的是模型给的框还是常量带"** 必须能在事件里看到，
+  // 否则「区域分类到底生效没有」就只能靠猜（这个项目已经栽过很多次"看不出来"的亏）。
+  if (p.ok) return { rows: p.rows, probed: true, why: "probe", band: p.band, roi: p.roi };
+  return { rows: DECK_ROWS, probed: false, why: p.why, band: p.band, roi: p.roi };
 }
 /** 每排的槽位数（可被 opts.rows 覆盖，供"槽位又解锁了"时快速改数而不用动几何）。 */
 const rowCount = (g, r, opts) => (opts?.rows?.[r]?.count ?? g.count ?? 5);
@@ -626,9 +657,19 @@ function rarityOf(bg, learned = {}) {
  *   宽 5.5%~13% W、高 1.2%~3.5% H、中心在左 1/4 内。
  * 名字条的上下描边会被"高太小"滤掉，名字条整体会被"高太大"滤掉，头像圆被"宽高比"滤掉。
  */
-export function readXp(img) {
+export function readXp(img, opts = {}) {
   const W = img.width, H = img.height;
-  const box = [0, Math.round(0.09 * H), Math.round(0.26 * W), Math.round(0.26 * H)];
+  // 搜索框：**优先用 `opts.roi`**（区域分类给的粗框），没给就用实测的左上那块。
+  // 经验条搬了家的话，常量框不会报错、只会一直 `no_bar` —— 这正是要接区域分类的原因。
+  const roi0 = Array.isArray(opts.roi) && opts.roi.length === 4 ? opts.roi : null;
+  // 太小的框不采信：经验条本身就要"宽 5.5%~14% W"，框比它还窄就没戏
+  const roiOk = !!roi0 &&
+    (roi0[2] - roi0[0]) * W >= Math.max(60, Math.round(0.08 * W)) &&
+    (roi0[3] - roi0[1]) * H >= Math.max(20, Math.round(0.03 * H));
+  const roi = roiOk ? roi0 : null;
+  const box = roi
+    ? [Math.round(roi[0] * W), Math.round(roi[1] * H), Math.round(roi[2] * W), Math.round(roi[3] * H)]
+    : [0, Math.round(0.09 * H), Math.round(0.26 * W), Math.round(0.26 * H)];
   const m = pixels.toMask(img, isDark, box);
   const comps = pixels.labelComponents(m.mask, m.w, m.h, { minSize: 80 })
     .map((c) => ({ ...c, x0: c.x0 + m.x0, y0: c.y0 + m.y0, x1: c.x1 + m.x0, y1: c.y1 + m.y0 }))
@@ -638,8 +679,10 @@ export function readXp(img) {
     c.w / W >= 0.055 && c.w / W <= 0.14 &&
     c.h / H >= 0.010 && c.h / H <= 0.034 &&
     c.w / c.h >= 6.5 &&
-    (c.x0 + c.x1) / 2 < 0.25 * W);
-  if (!cand.length) return { ok: false, why: "no_bar", comps: comps.map((c) => [c.w, c.h]) };
+    // "在画面左 1/4 内"这条是给**常量框**兜的（防右边别处的长条）。既然 roi 已经把
+    // 搜索范围限死在那一块了，这条就该让位 —— 否则经验条挪到别处时 roi 也救不回来。
+    (roi ? true : (c.x0 + c.x1) / 2 < 0.25 * W));
+  if (!cand.length) return { ok: false, why: "no_bar", box, roi: !!roi, comps: comps.map((c) => [c.w, c.h]) };
 
   // 第二个判据：框内应当**基本只有两种东西** —— 黄的填充 + 近黑的空槽。
   // 名字条的描边也是"横长条+近黑"，但它内部是亮绿底 + 白字，这一项能把它挡掉。
@@ -657,7 +700,7 @@ export function readXp(img) {
     return t ? (d + f) / t : 0;
   };
   const scored = cand.map((c) => ({ c, k: inner(c) })).filter((o) => o.k >= 0.45);
-  if (!scored.length) return { ok: false, why: "no_bar_inner", comps: cand.map((c) => [c.w, c.h]) };
+  if (!scored.length) return { ok: false, why: "no_bar_inner", box, roi: !!roi, comps: cand.map((c) => [c.w, c.h]) };
 
   // 多个候选时取最宽的（经验条最长）
   const bar = scored.sort((a, b) => b.c.w - a.c.w)[0].c;
@@ -675,7 +718,8 @@ export function readXp(img) {
     if (tot && f / tot >= 0.25) fillX = x;      // 该列大部分是黄的 → 算已填充
   }
   const ratio = Math.max(0, Math.min(1, (fillX - ix0) / Math.max(1, ix1 - ix0)));
-  return { ok: true, ratio, barBox: [bar.x0, bar.y0, bar.x1, bar.y1], fillX, barW: bar.w };
+  return { ok: true, ratio, barBox: [bar.x0, bar.y0, bar.x1, bar.y1], fillX, barW: bar.w,
+           box, roi: !!roi };
 }
 
 // ---------------------------------------------------------------- 卡组
@@ -838,7 +882,7 @@ function slotBg(img, box) {
 export function readDeck(img, opts = {}) {
   const W = img.width, H = img.height;
   const learned = opts.learned || {};
-  const { rows: ROWS, probed, why: geoWhy } = deckGeometry(img, opts);
+  const { rows: ROWS, probed, why: geoWhy, band: geoBand, roi: geoRoi } = deckGeometry(img, opts);
   const slots = [];
   const rows = [];
   for (let r = 0; r < ROWS.length; r++) {
@@ -890,7 +934,8 @@ export function readDeck(img, opts = {}) {
   // 默认 7 是**绝对数**而不是"总数的 70%"：槽位数会随解锁涨，按比例算会把门槛一起抬上去
   // —— 而"读到 7 个"这件事本身的强度跟总数是 10 还是 14 无关。
   const valid = slots.filter((s) => s.ok).length;
-  return { ok: valid >= (opts.minValid ?? 7), valid, slots, rows, signature: sig, rarityCounts, probed, geoWhy };
+  return { ok: valid >= (opts.minValid ?? 7), valid, slots, rows, signature: sig, rarityCounts,
+           probed, geoWhy, geoBand: geoBand || null, geoRoi: !!geoRoi };
 }
 
 /** 把稳定向量序列化成一行字符串（落盘 / 事件里用的就是它）。 */
