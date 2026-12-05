@@ -15,6 +15,7 @@ PAT 只在运行时从 ~/.git-credentials 读出，通过内存传给 API，不�
 """
 import argparse
 import base64
+import hashlib
 import json
 import os
 import re
@@ -203,9 +204,10 @@ def main():
             mode, dst_sha = (meta[0], meta[2]) if len(meta) >= 3 else (None, None)
             have = rmap.get(path)
             if status.startswith("D"):
-                ok = have is None
+                ok = have is None                       # 删掉的：远端也不该有
             else:
-                ok = have is not None and have[0] == mode and have[1] == dst_sha
+                # rmap 里的元素是 tree 条目（dict），不是元组
+                ok = have is not None and (have["mode"], have["sha"]) == (mode, dst_sha)
             if not ok:
                 return False
         return True
@@ -237,8 +239,16 @@ def main():
                 # sha=None 表示在 base_tree 上删掉这条
                 entries.append({"path": path, "mode": "100644", "type": "blob", "sha": None})
                 continue
-            mode = git("ls-tree", c, "--", path).split()[0]      # 100644 / 100755 / 120000
-            blob = git("cat-file", "blob", f"{c}:{path}", binary=True)
+            meta = git("ls-tree", c, "--", path).split()          # 100644 / 100755 / 120000
+            mode, blob_sha = meta[0], meta[2]
+            # 🔴 不要写 `git cat-file blob <rev>:<path>` —— 本机的 git shim 会把 <rev> 忽略掉
+            #    （一律返回 HEAD / 工作区那份）。回放旧提交时就会把 HEAD 的内容当成旧提交的内容
+            #    传上去（2026-09-26 实测：eee27a2 的 .gitignore 是 150B，远端却躺着 HEAD 的 701B）。
+            #    先用 rev-parse 拿到确定的 blob sha，再按 sha 取内容。
+            blob = git("cat-file", "blob", blob_sha, binary=True)
+            if hashlib.sha1(blob).hexdigest() != blob_sha:
+                raise SystemExit(f"取回的字节对不上 blob {blob_sha[:8]}（{path}）—— "
+                                 "本机 git 取字节的路径不可信，宁可不推也不要静默传错")
             if mode == "120000":                                  # 符号链接：内容就是目标路径
                 mode = "100644"
             created = api.call("POST", f"/repos/{repo}/git/blobs", {
