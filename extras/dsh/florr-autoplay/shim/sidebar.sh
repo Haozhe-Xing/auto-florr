@@ -52,7 +52,12 @@ echo
 if [ -n "$TAB" ]; then
   bash "$TAB" 2>&1 | sed 's/^/  /'
   echo
-  echo "现在到 dsh 里：右侧栏 → 「+」→ 挂机面板"
+  echo "现在到 dsh 里（⚠️ 顺序不能反，少了第一步就找不到「+」）："
+  echo "  1. 先打开一个会话 —— 随便点开一个历史会话，或选个工作区新建。"
+  echo "     没有会话时 better-sidebar 只在右上角渲染两个**禁用**的开关按钮，"
+  echo "     右侧栏整个不出现（tab 是会话级的，源码 Sidebar.tsx: noSession 分支）。"
+  echo "  2. 点右上角的「右侧栏」开关（两个图标里靠右那个，侧栏图标）→ 右侧栏展开。"
+  echo "  3. tab 条最右端的「+」→ 挂机面板。"
   echo "（tab 只负责显示；面板进程一旦挂了，tab 会给提示 + 「立即重试」，不会白屏）"
 else
   echo "⚠️  没找到 tab 插件源 extras/dsh/florr-dashboard —— 只能用备用路径："
