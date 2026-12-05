@@ -14,7 +14,7 @@ set -u
 S="$(cd "$(dirname "$0")" && pwd)"
 GAME="${1:-florr.io}"
 PORT="${2:-8787}"
-RUNS="${HOME}/.workbuddy/ego-game-runs"
+RUNS="${EGO_RUNS_DIR:-${HOME}/.workbuddy/ego-game-runs}"
 META="$RUNS/dashboard.json"
 URL="http://127.0.0.1:$PORT/"
 

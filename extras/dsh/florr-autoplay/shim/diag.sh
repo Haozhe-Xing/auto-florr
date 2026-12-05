@@ -5,7 +5,8 @@
 #   ~/.workbuddy/skills/ego-game-daemon/scripts/diag.sh
 # 这里只负责找到它并把参数原样传过去。
 set -u
-S="${HOME}/.workbuddy/skills/ego-game-daemon/scripts"
+. "$(dirname "${BASH_SOURCE[0]}")/../../../../lib/ego-paths.sh"
+S="$EGO_SKILLS_DIR/ego-game-daemon/scripts"
 if [ ! -f "$S/diag.sh" ]; then
   echo "没找到 $S/diag.sh" >&2
   echo "先安装 web-game-autoplay 专家（它带 ego-game-daemon skill），再重装本 skill："

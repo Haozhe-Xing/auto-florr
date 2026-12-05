@@ -6,14 +6,15 @@
 //
 // 纯离线，只读 PNG。用法：node probe-deck-rows.mjs [截图]
 const HOME = process.env.HOME || "";
-const P = await import(`${HOME}/.workbuddy/skills/ego-browser-core/scripts/pixels.mjs`);
+const { SKILLS_DIR, RUNS_DIR } = await import("../lib/ego-paths.mjs");
+const P = await import(`${SKILLS_DIR}/ego-browser-core/scripts/pixels.mjs`);
 const fsp = await import("node:fs/promises");
 const BASE_W = 1910, BASE_H = 842;
 const ROWS = [
   { name: "上排(大槽 size59)", y: 723.5, x0: 795.5, pitch: 79.55, size: 59 },
   { name: "下排(小槽 size42 带键位)", y: 795.5, x0: 841, pitch: 56.75, size: 42 },
 ];
-const SHOT = process.argv[2] || `${HOME}/.workbuddy/ego-game-runs/florr.io/latest.png`;
+const SHOT = process.argv[2] || `${RUNS_DIR}/florr.io/latest.png`;
 const img = P.decodePng(await fsp.readFile(SHOT));
 console.log(`截图 ${SHOT.split("/").pop()}  ${img.width}x${img.height}   (基准 ${BASE_W}x${BASE_H})`);
 

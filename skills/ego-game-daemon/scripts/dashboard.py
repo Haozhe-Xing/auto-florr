@@ -23,7 +23,7 @@ import sys
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-RUNS = os.path.expanduser("~/.workbuddy/ego-game-runs")
+RUNS = os.path.expanduser(os.environ.get("EGO_RUNS_DIR") or "~/.workbuddy/ego-game-runs")
 
 # 事件 → 面板上的中文标签。没列到的走 event 原名。
 LABELS = {

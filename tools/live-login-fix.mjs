@@ -5,7 +5,8 @@
 //
 // 用法：ego-browser nodejs < live-login-fix.mjs
 const HOME = process.env.HOME || "";
-const S = `${HOME}/.workbuddy/skills`;
+const { SKILLS_DIR } = await import("../lib/ego-paths.mjs");
+const S = SKILLS_DIR;
 const core = await import(`${S}/ego-browser-core/scripts/core.mjs`);
 const { registry, resolveGame } = await import(`${S}/ego-game-registry/scripts/registry.mjs`);
 

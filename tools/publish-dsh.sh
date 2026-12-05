@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
-# publish-dsh.sh —— 把仓库里的 B 层智能**发布**成 dsh 侧自包含的 skill（生成产物）。
+# publish-dsh.sh#
+# ℹ️ 2026-09-28 起：仓库里的 skills/ 已经**本身就是自包含的**（技能内部相对自身定位，
+#   见 lib/ego-paths.sh），所以下面大部分「把 ~/.workbuddy 路径改成相对路径」的补丁
+#   现在会**匹配不到**（成为 no-op）。留着无害：它们仍能在同步出去的老副本上正确工作。 —— 把仓库里的 B 层智能**发布**成 dsh 侧自包含的 skill（生成产物）。
 #
 #   bash tools/publish-dsh.sh            # 发布到 ~/.dsh/skills/florr-autoplay
 #   bash tools/publish-dsh.sh --dry-run  # 只列会做什么，不写盘

@@ -25,7 +25,7 @@ import fsp from "node:fs/promises";
 import path from "node:path";
 import { strategyEffectiveness, describeEffectiveness } from "./strategy.mjs";
 
-const RUNS = process.env.EGO_RUNS_DIR || path.join(os.homedir(), ".workbuddy", "ego-game-runs");
+const RUNS = process.env.EGO_RUNS_DIR || (process.env.EGO_RUNS_DIR || path.join(os.homedir(), ".workbuddy", "ego-game-runs"));
 
 export const gameDir = (game) => path.join(RUNS, String(game));
 export const expPath = (game) => path.join(gameDir(game), "experience.jsonl");

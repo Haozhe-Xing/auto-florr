@@ -10,7 +10,7 @@ import os
 import sys
 from datetime import datetime
 
-RUNS = os.path.expanduser("~/.workbuddy/ego-game-runs")
+RUNS = os.path.expanduser(os.environ.get("EGO_RUNS_DIR") or "~/.workbuddy/ego-game-runs")
 STATS = os.path.join(RUNS, "stats.json")
 
 

@@ -10,7 +10,8 @@
 // 用法（需要 LOCAL_API_KEY）：node probe-identify-quality.mjs [截图1 截图2 ...]
 // 不给参数就取最近 3 张 *loadout-verify*.png
 const HOME = process.env.HOME || "~";
-const S = `${HOME}/.workbuddy/skills`;
+const { SKILLS_DIR, RUNS_DIR } = await import("../lib/ego-paths.mjs");
+const S = SKILLS_DIR;
 const fsp = await import("node:fs/promises");
 const P = await import(`${S}/ego-browser-core/scripts/pixels.mjs`);
 const LO = await import(`${S}/ego-game-daemon/scripts/loadout.mjs`);
@@ -33,7 +34,7 @@ const boxSize = def.loadout?.boxSize ?? 64;
 const rules = LO.loadoutRules({}, def);
 const colorOpts = { rarityColors: rules.rarityColors, uiSurface: rules.uiSurface };
 
-const dir = `${HOME}/.workbuddy/ego-game-runs/florr.io`;
+const dir = `${RUNS_DIR}/florr.io`;
 const all = await fsp.readdir(dir);
 let shots = process.argv.slice(2);
 if (!shots.length) {

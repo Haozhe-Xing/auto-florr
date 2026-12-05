@@ -2,7 +2,7 @@
 # 停止后台自动游玩：先放 STOP 标记（让它在下一轮自己收尾），再尝试终止进程。
 set -uo pipefail
 
-RUNS="${HOME}/.workbuddy/ego-game-runs"
+RUNS="${EGO_RUNS_DIR:-${HOME}/.workbuddy/ego-game-runs}"
 mkdir -p "$RUNS"
 touch "$RUNS/STOP"
 

@@ -269,7 +269,7 @@ console.log("\n== 背包面板判据：海水不能骗过它 ==");
   // 那样只有在"cd 到本脚本目录"时才跑得通，从 skills 根目录跑就会 ENOENT。
   const REG = JSON.parse(readFileSync(new URL("../../ego-game-registry/games.json", import.meta.url), "utf8"));
   const PB = REG.games["florr.io"].backpack.panel;
-  const RR = `${process.env.HOME}/.workbuddy/ego-game-runs/florr.io/`;
+  const RR = `${process.env.EGO_RUNS_DIR || (process.env.HOME || "") + "/.workbuddy/ego-game-runs"}/florr.io/`;
   const px = await import("../../ego-browser-core/scripts/pixels.mjs");
 
   check(`面板判据带 tol 且已收紧（当前 tol=${PB.tol}，必须 ≤16）`, PB.tol <= 16,

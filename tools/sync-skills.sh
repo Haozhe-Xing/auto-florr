@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 # sync-skills.sh — 在仓库的 skills/ 与本机的 ~/.workbuddy/skills/ 之间同步能力层源码。
 #
+# ⚠️ 仓库的 skills/ 才是**唯一真源**；~/.workbuddy/skills 只是「装了 WorkBuddy 的机器上」
+#   的可选运行副本。项目**不依赖**它也能跑（技能内部是相对自身定位的，见 lib/ego-paths.sh）。
+#   不想要这个副本就别跑本脚本；想换位置用 EGO_MIRROR_DST 覆盖。
+#
 #   bash tools/sync-skills.sh pull      # 本机  -> 仓库（改完代码后归档，最常用）
 #   bash tools/sync-skills.sh push      # 仓库  -> 本机（换机 / 从 clone 恢复）
 #   bash tools/sync-skills.sh status    # 只列差异，不动文件
@@ -18,7 +22,7 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-SRC="$HOME/.workbuddy/skills"
+SRC="${EGO_MIRROR_DST:-$HOME/.workbuddy/skills}"
 DST="$REPO_ROOT/skills"
 
 DRY=""

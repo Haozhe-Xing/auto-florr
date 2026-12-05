@@ -15,7 +15,8 @@ import { censusOf, ensureInGame, canonName, ZH_NAME } from "./petal-census.mjs";
 import { readFileSync } from "node:fs";
 
 const HOME = process.env.HOME || "";
-const S = `${HOME}/.workbuddy/skills`;
+const __SKILLS_SELF = decodeURIComponent(new URL("../..", import.meta.url).pathname.replace(/\/$/, ""));   // 技能目录：相对自身定位，不再拼 ~/.workbuddy/skills
+const S = `__SKILLS_SELF`;
 const { roleOf } = await import(`${S}/ego-game-daemon/scripts/loadout.mjs`);
 
 let pass = 0, fail = 0;

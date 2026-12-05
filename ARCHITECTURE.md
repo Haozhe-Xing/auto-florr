@@ -253,7 +253,8 @@ B 层是当前挂机智能的**实际所在地**（`skills/`，运行期镜像�
 | 路径 | 是什么 |
 |---|---|
 | `skills/` | 能力层的**仓库副本**（本次归档进来的） |
-| `~/.workbuddy/skills/` | 能力层的**运行期位置**（WorkBuddy 实际加载的是这里） |
+| `skills/` | 能力层的**唯一真源**（运行直接读这里） |
+| `~/.workbuddy/skills/` | 可选运行副本（仅装了 WorkBuddy 的机器需要，见 `tools/sync-skills.sh`） |
 | `extras/dsh/` | dsh 插件（自包含，与 WorkBuddy 无关） |
 | `docs/` | 部署、插件清单、历次修复记录 |
 | `tools/`、`scripts/` | 运维与实验脚本 |
@@ -270,8 +271,8 @@ B 层是当前挂机智能的**实际所在地**（`skills/`，运行期镜像�
 两边用 **`tools/sync-skills.sh`** 同步：
 
 ```bash
-bash tools/sync-skills.sh pull    # ~/.workbuddy/skills  →  skills/（改完归档）
-bash tools/sync-skills.sh push    # skills/  →  ~/.workbuddy/skills（换机恢复）
+bash tools/sync-skills.sh pull    # ~/.workbuddy/skills  →  skills/（仅当在 WorkBuddy 里改过代码）
+bash tools/sync-skills.sh push    # skills/  →  ~/.workbuddy/skills（可选，给 WorkBuddy 用）
 ```
 
 ⚠️ 二者**没有**用软链接连起来：挂机运行时改软链接有中断风险，宁可显式同步 + 人工确认。
@@ -283,7 +284,7 @@ bash tools/sync-skills.sh push    # skills/  →  ~/.workbuddy/skills（换机�
 ## 5. 改动后怎么验证
 
 ```bash
-cd ~/.workbuddy/skills/ego-game-daemon/scripts && bash regress-gate.sh
+cd skills/ego-game-daemon/scripts && bash regress-gate.sh
 ```
 
 18 套测试全绿才算可以发版（闸门 `regress-gate.sh`，单 `test-daemon.mjs` 就 182 条断言）。它们大多是**源码形状断言**
@@ -323,7 +324,16 @@ regionSrc            消费者用的是模型框还是兜底框
 
 ## 6. 已知偏差（待办）
 
-- **能力层的运行期位置仍在 `~/.workbuddy/skills/`**，与本仓库"可脱离 WorkBuddy 运行"的目标还有距离。
-  `skills/` 目前是**归档副本**，不是唯一真源；彻底自治需要把加载路径改到仓库内，或者建立单向发布流程。
-- 部分 shell/JS 里仍有**机器特定版本号**（如 Node `22.22.2-3`、Python `3.13.12`），
-  换机时若 WorkBuddy 没装对应版本需要手动调整（用户名路径已全部改为 `$HOME` / `process.env.HOME`）。
+- ✅ **已解决**：能力层的加载路径不再依赖 `~/.workbuddy/skills/`。
+  `skills/` 就是唯一真源，技能内部一律**相对自身**定位兄弟技能
+  （`new URL("../..", import.meta.url)` / `$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)`），
+  所以 `skills/` 被拷到任何位置都能正常工作；`tools/` 侧统一走 `lib/ego-paths.mjs` / `lib/ego-paths.sh`。
+  改完后回归闸门 **20/20 通过**。
+- ✅ **已解决**：不再写死 WorkBuddy 托管的 Node / Python 版本，一律改用
+  `command -v node` / `command -v python3`（可用 `EGO_NODE` / `EGO_PY` 覆盖）。
+- **遗留（仅为兼容既有数据）**：未设置 `EGO_RUNS_DIR` / `EGO_STATE_PATH` 时，运行数据仍默认落在
+  `~/.workbuddy/ego-game-runs/` 与 `~/.workbuddy/ego-game-state.json`。
+  这是**刻意保留**的 —— 改动默认值会打断正在运行的 daemon，也会让依赖历史帧的回归套件读不到数据。
+  想彻底脱离 WorkBuddy，显式设置这两个环境变量即可（例如指向仓库内的 `florr-runs/`）。
+- **可选同步**：`tools/sync-skills.sh` 仍可把 `skills/` 推到 `~/.workbuddy/skills/`，
+  但这只是给装了 WorkBuddy 的机器用的**可选发布步骤**，不是运行前提。

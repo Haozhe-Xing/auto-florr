@@ -8,7 +8,8 @@
 //      "写 localStorage 并重载让设置生效"，也没法"失败了就重载重来"。
 //
 // 用法： node test-core.mjs
-const S = (process.env.HOME || "") + "/.workbuddy/skills";
+const __SKILLS_SELF = decodeURIComponent(new URL("../..", import.meta.url).pathname.replace(/\/$/, ""));   // 技能目录：相对自身定位，不再拼 ~/.workbuddy/skills
+const S = __SKILLS_SELF;
 const core = await import(`${S}/ego-browser-core/scripts/core.mjs`);
 
 let pass = 0;
@@ -314,7 +315,7 @@ console.log("\n== findNameField：起名页的输入框与「确定」（纯几�
   // ④ 真帧（有就跑，没有跳过）—— 合成图只能证明"几何对"，证明不了"判据在真画面上成立"
   const fsa = await import("node:fs");
   const P = await import(`${S}/ego-browser-core/scripts/pixels.mjs`);
-  const RR = `${process.env.HOME}/.workbuddy/ego-game-runs/florr.io/`;
+  const RR = `${process.env.EGO_RUNS_DIR || (process.env.HOME || "") + "/.workbuddy/ego-game-runs"}/florr.io/`;
   const real = `${RR}1789735334107-name-0-before.png`;     // 真·起名页（空输入框）
   const realTitle = `${RR}1789735166750-reenter-1-after-reload.png`; // 真·标题页
   if (fsa.existsSync(real)) {

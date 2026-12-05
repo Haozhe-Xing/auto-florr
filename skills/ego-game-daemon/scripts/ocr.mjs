@@ -31,7 +31,7 @@ import path from "node:path";
 const HERE = decodeURIComponent(new URL(".", import.meta.url).pathname);   // …/ego-game-daemon/scripts/
 const CANDIDATES = [
   process.env.OCR_BIN,
-  path.join(os.homedir(), ".workbuddy/bin/ocr-text"),
+  decodeURIComponent(new URL("../../../bin/ocr-text", import.meta.url).pathname),
   path.join(HERE, "..", "bin", "ocr-text"),
 ].filter(Boolean);
 export const OCR_BIN = CANDIDATES.find((p) => { try { return fs.existsSync(p); } catch { return false; } }) || CANDIDATES[1];

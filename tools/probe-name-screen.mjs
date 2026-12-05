@@ -10,7 +10,8 @@
 // **只读**探针：不点、不拖、不输入。
 // 用法：ego-browser nodejs < probe-name-screen.mjs
 const HOME = process.env.HOME || "";
-const S = `${HOME}/.workbuddy/skills`;
+const { SKILLS_DIR } = await import("../lib/ego-paths.mjs");
+const S = SKILLS_DIR;
 const core = await import(`${S}/ego-browser-core/scripts/core.mjs`);
 const P = await import(`${S}/ego-browser-core/scripts/pixels.mjs`);
 const fsp = await import("node:fs/promises");

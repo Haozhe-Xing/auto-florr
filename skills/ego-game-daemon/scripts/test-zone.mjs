@@ -46,7 +46,8 @@
 //    还给出了另外两条误读样本（`ala do Crist` / `一Jardim`）。**自己挑的夹具挑不出自己的盲点。**
 
 import { readFileSync } from "node:fs";
-const ROOT = process.env.HOME + "/.workbuddy/skills";
+const __SKILLS_SELF = decodeURIComponent(new URL("../..", import.meta.url).pathname.replace(/\/$/, ""));   // 技能目录：相对自身定位，不再拼 ~/.workbuddy/skills
+const ROOT = __SKILLS_SELF;
 const px = await import(`${ROOT}/ego-browser-core/scripts/pixels.mjs`);
 const Z = await import(`${ROOT}/ego-game-daemon/scripts/zone.mjs`);
 const O = await import(`${ROOT}/ego-game-daemon/scripts/ocr.mjs`);   // 认区域名用的识别器（§⑦）

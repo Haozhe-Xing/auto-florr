@@ -6,6 +6,6 @@ await page.mouse.click(960, 376, { label: "play as guest" });
 await page.waitForTimeout(6000);
 
 const shot = await page.screenshot({
-  path: (process.env.HOME || "") + "/WorkBuddy/2026-09-13-15-36-12/florr-runs/ego-guest.png",
+  path: (process.env.EGO_RUNS_DIR || "florr-runs")/ego-guest.png",
 });
 console.log(JSON.stringify({ url: await page.url(), screenshot: shot }, null, 2));

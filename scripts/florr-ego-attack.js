@@ -10,6 +10,6 @@ await page.mouse.up();
 await page.waitForTimeout(1000);
 
 const shot = await page.screenshot({
-  path: (process.env.HOME || "") + "/WorkBuddy/2026-09-13-15-36-12/florr-runs/ego-attack.png",
+  path: (process.env.EGO_RUNS_DIR || "florr-runs")/ego-attack.png",
 });
 console.log(JSON.stringify({ screenshot: shot }, null, 2));

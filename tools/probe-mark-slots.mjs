@@ -7,8 +7,9 @@
 //
 // 纯离线：只读 PNG、不连浏览器。用法：node probe-mark-slots.mjs
 const HOME = process.env.HOME || "";
-const P = await import(`${HOME}/.workbuddy/skills/ego-browser-core/scripts/pixels.mjs`);
-const { registry, resolveGame } = await import(`${HOME}/.workbuddy/skills/ego-game-registry/scripts/registry.mjs`);
+const { SKILLS_DIR, RUNS_DIR } = await import("../lib/ego-paths.mjs");
+const P = await import(`${SKILLS_DIR}/ego-browser-core/scripts/pixels.mjs`);
+const { registry, resolveGame } = await import(`${SKILLS_DIR}/ego-game-registry/scripts/registry.mjs`);
 const fsp = await import("node:fs/promises");
 
 const reg = await registry();
@@ -16,7 +17,7 @@ const { def } = resolveGame(reg, "florr.io");
 const loSlots = def.ui.loadoutSlots;
 const boxSize = def.loadout?.boxSize ?? 64;
 
-const SHOT = process.argv[2] || `${HOME}/.workbuddy/ego-game-runs/florr.io/1789513518242-loadout-verify.png`;
+const SHOT = process.argv[2] || `${RUNS_DIR}/florr.io/1789513518242-loadout-verify.png`;
 const img = P.decodePng(await fsp.readFile(SHOT));
 console.log(`截图 ${SHOT.split("/").pop()}  ${img.width}x${img.height}`);
 console.log(`boxSize = ${boxSize}`);

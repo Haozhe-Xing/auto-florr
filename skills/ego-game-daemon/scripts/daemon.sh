@@ -9,9 +9,9 @@ SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SKILLS_ROOT="$(cd "$SELF_DIR/../.." && pwd)"
 CORE="$SKILLS_ROOT/ego-browser-core"
 CLI="${HOME}/.local/bin/ego-browser"
-RUNS="${HOME}/.workbuddy/ego-game-runs"
+RUNS="${EGO_RUNS_DIR:-${HOME}/.workbuddy/ego-game-runs}"
 NODE="$(command -v node || true)"
-[ -z "$NODE" ] && NODE=$HOME/.workbuddy/binaries/node/versions/22.22.2-3/bin/node
+[ -z "$NODE" ] && NODE="$(command -v node)"
 
 GAME=""
 STEPS=100000

@@ -8,7 +8,8 @@
 // 用矩阵实验里验证过能落地的时序（A：pumps2/hold420/post220/单步）。
 // 用法（先 stop-daemon.sh）：ego-browser nodejs < live-row2-test.mjs
 const HOME = process.env.HOME || "";
-const S = `${HOME}/.workbuddy/skills`;
+const { SKILLS_DIR } = await import("../lib/ego-paths.mjs");
+const S = SKILLS_DIR;
 const fsp = await import("node:fs/promises");
 const core = await import(`${S}/ego-browser-core/scripts/core.mjs`);
 const P = await import(`${S}/ego-browser-core/scripts/pixels.mjs`);

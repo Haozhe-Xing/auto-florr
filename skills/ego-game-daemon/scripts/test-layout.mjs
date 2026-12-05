@@ -17,7 +17,8 @@
 // "带 roi 与不带 roi 结果一致"（若夹具不在就跳过，不算失败）。
 //
 // 用法： node test-layout.mjs
-const S = (process.env.HOME || "") + "/.workbuddy/skills";
+const __SKILLS_SELF = decodeURIComponent(new URL("../..", import.meta.url).pathname.replace(/\/$/, ""));   // 技能目录：相对自身定位，不再拼 ~/.workbuddy/skills
+const S = __SKILLS_SELF;
 const { readFileSync, existsSync, readdirSync, statSync } = await import("node:fs");
 const layout = await import(`${S}/ego-ui-locate/scripts/layout.mjs`);
 const mon = await import(`${S}/ego-game-daemon/scripts/monitor.mjs`);

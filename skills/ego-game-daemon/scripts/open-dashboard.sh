@@ -25,7 +25,7 @@ fi
 # ── 1. 确保面板在跑 ───────────────────────────────────────────────
 RUN_URL="$(bash "$REAL/dashboard.sh" florr.io "$PORT" 2>&1 | grep -o 'http://127\.0\.0\.1:[0-9]*/' | head -1)"
 if [ -z "${RUN_URL:-}" ]; then
-  echo "面板没起来，看日志： ${HOME}/.workbuddy/ego-game-runs/dashboard.log" >&2
+  echo "面板没起来，看日志： ${EGO_RUNS_DIR:-${HOME}/.workbuddy/ego-game-runs}/dashboard.log" >&2
   exit 1
 fi
 echo "面板已在跑： $RUN_URL"

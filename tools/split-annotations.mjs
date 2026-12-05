@@ -19,9 +19,10 @@ import fs from "node:fs";
 import path from "node:path";
 
 const HOME = process.env.HOME || "";
+const { RUNS_DIR } = await import("../lib/ego-paths.mjs");
 const SRC = process.argv.includes("--src")
   ? process.argv[process.argv.indexOf("--src") + 1]
-  : `${HOME}/.workbuddy/ego-game-runs/deck-annotations.jsonl`;
+  : `${RUNS_DIR}/deck-annotations.jsonl`;
 const OUT_DIR = (() => {
   const i = process.argv.indexOf("--out-dir");
   return i >= 0 ? process.argv[i + 1] : path.dirname(SRC);
@@ -34,7 +35,7 @@ const VAL_RATIO = (() => {
 
 if (!fs.existsSync(SRC)) { console.log(`没有 ${SRC}`); process.exit(1); }
 
-const RUNS = `${process.env.HOME}/.workbuddy/ego-game-runs`;
+const RUNS = RUNS_DIR;
 const FRAME_DIR = `${RUNS}/florr.io`;
 
 const rows = fs.readFileSync(SRC, "utf8").split("\n").filter((l) => l.trim())
