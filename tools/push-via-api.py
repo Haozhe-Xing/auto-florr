@@ -236,6 +236,13 @@ def main():
         message = git("log", "-1", "--format=%B", c)
         base_tree = api.call("GET", f"/repos/{repo}/git/commits/{base}")["tree"]["sha"]
 
+        # 🔴 base 树（远端实况）可能和本地历史分叉：远端早已完成的改名/删除/新提交，
+        #    会让本地 diff 出现「删一个远端根本不存在的路径」→ POST /git/trees 422
+        #    GitRPC::BadObjectState（2026-12-05 实测：远端已把三个根目录 .md 移进 docs/，
+        #    本地重放 562341f 的删除条目就炸在这）。所以 entries 一律对照 base 树实况过滤。
+        bmap = {e["path"]: e for e in
+                api.call("GET", f"/repos/{repo}/git/trees/{base_tree}?recursive=1")["tree"]}
+
         entries = []
         for line in git("diff", "--no-renames", "--name-status", f"{c}^", c).splitlines():
             if not line.strip():
@@ -243,6 +250,8 @@ def main():
             status, _, path = line.partition("\t")
             status = status.strip()
             if status.startswith("D"):
+                if bmap.get(path, {}).get("type") != "blob":
+                    continue          # 远端本来就没有（或是个目录）—— 删除已是事实，不用再造
                 # sha=None 表示在 base_tree 上删掉这条
                 entries.append({"path": path, "mode": "100644", "type": "blob", "sha": None})
                 continue
@@ -256,15 +265,24 @@ def main():
                                  "宁可不推也不要静默传错")
             if mode == "120000":                                  # 符号链接：内容就是目标路径
                 mode = "100644"
+            re_ = bmap.get(path)
+            if re_ and re_.get("type") == "blob" and re_.get("sha") == digest and re_.get("mode") == mode:
+                continue          # 远端已经有完全相同的内容 —— 再传一遍是纯浪费，还会放大分叉
             created = api.call("POST", f"/repos/{repo}/git/blobs", {
                 "content": base64.b64encode(blob).decode(),
                 "encoding": "base64",
             })
             entries.append({"path": path, "mode": mode, "type": "blob", "sha": created["sha"]})
 
-        tree = api.call("POST", f"/repos/{repo}/git/trees", {"base_tree": base_tree, "tree": entries})
+        if entries:
+            tree = api.call("POST", f"/repos/{repo}/git/trees", {"base_tree": base_tree, "tree": entries})
+            tree_sha = tree["sha"]
+        else:
+            # 整个提交的内容远端都已有 —— 不造 tree，直接用 base 树建提交，保住 1:1 的提交序列
+            tree_sha = base_tree
+            print(f"      · {subj}  (全部条目远端已有，按空变更记档)")
         commit = api.call("POST", f"/repos/{repo}/git/commits", {
-            "message": message, "tree": tree["sha"], "parents": [base],
+            "message": message, "tree": tree_sha, "parents": [base],
         })
         base = commit["sha"]
         print(f"      ✓ {subj}  -> {base[:8]}  ({len(entries)} 条 tree 条目)")
