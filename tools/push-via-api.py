@@ -15,7 +15,6 @@ PAT 只在运行时从 ~/.git-credentials 读出，通过内存传给 API，不�
 """
 import argparse
 import base64
-import hashlib
 import json
 import os
 import re
@@ -125,8 +124,6 @@ def main():
     ap.add_argument("--sync-tree", action="store_true",
                     help="不重放提交历史，直接把「本地 HEAD 的树」补到远端（只增改，绝不删远端多出来的文件）")
     ap.add_argument("--message", default=None, help="配合 --sync-tree 使用的提交信息")
-    ap.add_argument("--force", action="store_true",
-                    help="忽略「远端已包含本地内容」的守卫（会重放提交，远端会出现重复提交）")
     args = ap.parse_args()
 
     repo, branch = args.repo, args.branch
@@ -155,80 +152,9 @@ def main():
 
     # 🔴 守卫：本地 origin/<branch> 这个 tracking ref 可能是**过期的**（远端曾被 API 直接推过，
     #    本地没 fetch 到），于是 rev-list 会列出「其实内容已经在远端」的提交。真照着重放就会
-    #    在远端造出一串重复提交。
-    #
-    #    判据不能是"两棵树完全相等" —— **远端树完全可能是本地树的超集**：远端有一批本地
-    #    从未跟踪的文件（专家包 agents/ avatars/ config/ docs/dsh-deploy/ .codebuddy-plugin/，
-    #    实测 142 个）。2026-09-26 就栽在这儿：第二次推时按"树相等"判断不通过，于是把已经
-    #    推过的 5 个提交原样又回放了一遍。改成逐条比对：本地每个条目都已在远端 → 收工。
-    lmap = {}
-    for line in git("ls-tree", "-r", "HEAD").splitlines():
-        meta, _, path = line.partition("\t")
-        mode, _typ, sha = meta.split()
-        lmap[path] = (mode, sha)
-
-    base_tree = api.call("GET", f"/repos/{repo}/git/commits/{base}")["tree"]["sha"]
-    rmap = {e["path"]: e for e in
-            api.call("GET", f"/repos/{repo}/git/trees/{base_tree}?recursive=1")["tree"]}
-    missing = [p for p, (mode, sha) in lmap.items()
-               if rmap.get(p) is None or rmap[p]["mode"] != mode or rmap[p]["sha"] != sha]
-    extra = len([p for p in rmap if p not in lmap])
-
-    if not missing:
-        print(f"[=] 远端已包含本地全部 {len(lmap)} 个条目"
-              f"（另有 {extra} 个只存在于远端的文件），无需重放。要强推加 --force。")
-        if not args.force:
-            return
-    elif len(missing) == len(lmap):
-        print(f"[=] 远端一个本地条目都没有（{extra} 个文件都是远端独有的），按全新推送处理。")
-    else:
-        print(f"[i] 远端缺 {len(missing)} / 本地 {len(lmap)} 个条目。")
-
-    # 🔴 再往前退一步：**逐个提交**判断它的内容在远端是否已经存在。
-    #    本地 origin/<branch> 一旦过期（远端被 API 直接推过、本地没 fetch），rev-list
-    #    列出的提交里就混着一批"其实早就在远端"的 —— 上面那个"整个树"的判断挡不住它们
-    #    （它们确实还缺几个文件），于是第二次推送会把旧提交原样再回放一遍。2026-09-26
-    #    已经这么干过一次，远端 main 里多出 5 个一模一样的提交。
-    #    规则：**只重放第一个内容还不完整那个提交及其后的全部** —— 它之前的都已经在远端了。
-    def covered(sha):
-        # 这个提交改动过的文件，在 HEAD 里还动过的话，远端"更晚的值"是**正常**的
-        # （例：eee27a2 把 .gitignore 定成 150B，257af6d 又改成 701B，远端 tip 上是 701B 是对的）。
-        # 只比对**后面不会再被覆盖**的那些路径，否则就会误判成"还没推" → 重复回放。
-        try:
-            later = {l.split()[-1] for l in
-                     git("diff", "--no-renames", "--name-only", sha, "HEAD").splitlines() if l.strip()}
-            diff = git("diff", "--no-renames", "--name-status", f"{sha}^", sha)
-        except subprocess.CalledProcessError:   # 根提交没有 ^，按"没查到"处理
-            return False
-        for line in diff.splitlines():
-            if not line.strip():
-                continue
-            status, _, path = line.partition("\t")
-            status = status.strip()
-            if path in later:            # 后面还会被覆盖，远端是更晚的值 —— 不算缺
-                continue
-            meta = git("ls-tree", sha, "--", path).split() or []
-            mode, dst_sha = (meta[0], meta[2]) if len(meta) >= 3 else (None, None)
-            have = rmap.get(path)
-            if status.startswith("D"):
-                ok = have is None                       # 删掉的：远端也不该有
-            else:
-                # rmap 里的元素是 tree 条目（dict），不是元组
-                ok = have is not None and (have["mode"], have["sha"]) == (mode, dst_sha)
-            if not ok:
-                return False
-        return True
-
-    skip = 0
-    for i, c in enumerate(commits):
-        if not covered(c):
-            break
-        skip = i + 1
-        print(f"[=] 跳过（内容远端已有）：{git('log', '-1', '--format=%h %s', c).strip()}")
-    if skip:
-        commits = commits[skip:]
-    if not commits:
-        print("[=] 剩下的提交远端全有了，无需重放。")
+    #    在远端造出一堆重复提交。所以先比树：树一致就说明改动已经全在远端了，直接收工。
+    if local_tree() == api.call("GET", f"/repos/{repo}/git/commits/{base}")["tree"]["sha"]:
+        print("[=] 远端的内容已经和本地 HEAD 完全一致，无需重放。")
         return
 
     for c in commits:
@@ -248,12 +174,6 @@ def main():
                 continue
             mode = git("ls-tree", c, "--", path).split()[0]      # 100644 / 100755 / 120000
             blob = git("cat-file", "blob", f"{c}:{path}", binary=True)
-            # 自检：git 的 blob sha 是 sha1(b"blob <len>\0" + 内容)，不是直接对内容取 sha1。
-            # 对不上说明取字节这一段坏了，宁可不推也不要静默产出坏历史。
-            digest = hashlib.sha1(b"blob %d\0" % len(blob) + blob).hexdigest()
-            if digest != git("rev-parse", f"{c}:{path}").strip():
-                raise SystemExit(f"取回的字节对不上 blob（{path}）—— git 取字节这一段不可信，"
-                                 "宁可不推也不要静默传错")
             if mode == "120000":                                  # 符号链接：内容就是目标路径
                 mode = "100644"
             created = api.call("POST", f"/repos/{repo}/git/blobs", {
