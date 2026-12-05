@@ -2,8 +2,8 @@
 name: ego-game-daemon
 description: Run a browser game unattended in the background - a fixed-structure loop that screenshots the page, asks a local VLM for one action, applies it, and repeats until a stop condition. Use when the user wants a game played continuously, or says "一直玩"/"后台挂机"/"让它自己玩".
 metadata:
-  version: "1.8.0"
-  date: "2026-09-17"
+  version: "1.9.0"
+  date: "2026-10-01"
   agent_created: true
 ---
 
@@ -12,10 +12,25 @@ metadata:
 **常驻后台自动游玩**。组装三个独立插件：`ego-browser-core`（浏览器）
 + `ego-game-registry`（游戏定义）+ `ego-vlm-decide`（视觉决策）。
 
+## 路径约定（没有任何硬编码，搬走就能跑）
+
+本技能**不依赖任何宿主环境**：代码里没有绝对路径、没有沙箱/运行时专属假设，
+所有位置都从脚本自身推导，默认落点全部可用环境变量覆盖。
+
+| 落点 | 默认 | 覆盖方式 |
+|---|---|---|
+| 技能根目录（<…>/skills） | 脚本所在位置往上两级 | `SKILLS_ROOT=<dir>` |
+| 运行数据（日志/帧/统计） | `~/.ego-game/runs` | `EGO_RUNS_DIR=<dir>` |
+| OCR 识别器 | `<技能目录>/bin/ocr-text` | `OCR_BIN=<path>` |
+| Node / Python | 走 `PATH` | `EGO_NODE` / `EGO_PY` |
+
+> ⚠️ 旧版本把运行数据写死在 `~/.workbuddy/ego-game-runs` 下。若你还在那（未迁移），
+> 把 `EGO_RUNS_DIR` 指过去即可照常跑；新起的默认在 `~/.ego-game/runs`。
+
 ## 用法
 
 ```bash
-S=~/.workbuddy/skills/ego-game-daemon/scripts
+S=~/.workbuddy/skills/ego-game-daemon/scripts      # 技能装在哪，这里就指哪；也可改用 shell 变量
 $S/daemon.sh florr.io --minutes 60        # 跑**一轮**（到点自己收尾）
 $S/autopilot.sh florr.io --total 480      # 无人值守循环挂机：一轮结束/崩了/卡死，自动再起
 $S/progress.sh                            # 一屏回答"**现在**跑到哪了"（终端，一次性）
@@ -159,6 +174,53 @@ wrapper 把 key 注入 600 权限的临时脚本，**进程结束后自动删除
 对照实验（同样的命令，一个独立会话一个普通 nohup，跨越一次命令边界后）：
 独立会话继续写、普通 nohup 停在原地。macOS 没有 `setsid` 命令，所以绕道 python。
 
+### daemon-restart.sh —— 干净重拉一条命令（2026-10-01 新增）
+
+把上面整套手工动作固化：`bash daemon-restart.sh` = 判活 → 停旧 → 删 STOP 并拉起 → 体检。
+不带参数就是完整流程；另有 `--stop-only`（只停不拉）、`--check`（走流程但跳过拉起后的等待）、
+`--health`（**只体检，不碰进程**，对着当前日志跑，日常排查用这个）。
+
+三条不写就会出事的先后关系，脚本里都按这个顺序：
+
+1. **删 STOP 之前必须先停掉 autopilot 看守进程** —— autopilot 主循环一看到 STOP 就 exit 0，
+   那样步骤 4 拉起来的东西会被它自己立刻退掉（今天实测白等过一轮）。
+2. **删 STOP 之前先判活**：残留 daemon 靠 `kill <pid>` + `touch $RUNS/STOP` 让它
+   `"stopReason":"stop_file"` 优雅收工（`pkill` 在本沙箱够不着它，只能这样）。
+3. **先等新日志出现，再体检** —— 旧 daemon 的日志还在，直接体检会读到上一轮的旧数据（假绿）。
+
+> ⚠️ 在工具沙箱里，脚本自己 `setsid ... &` daemonize 出去的 autopilot **可能被回收**。
+> 所以脚本会轮询确认新的 `autopilot.pid`；确认不到就明说"挂机空窗"，
+> 并补一句手动命令 `bash <技能目录>/scripts/florr-autopilot-launch.sh`（在工具里用后台方式跑）。
+
+🔴 **脚本自己被中断时的现场修法（2026-10-01 真机踩到）**：
+`daemon-restart.sh` 这次跑到一半被 SIGTERM（`| tail -N` 把输出全吞了，退出码 137），
+留下的是最坏的现场 —— **旧 daemon 已优雅收工、STOP 还在、新的没起来、autopilot 也一起没了**，
+即"挂机空窗"。补法两步，缺一不可：
+
+```bash
+rm -f /Users/claw/.ego-game/runs/STOP     # ① 不删它，新一轮一起步就自己收工
+bash <技能目录>/scripts/florr-autopilot-launch.sh   # ② 后台方式跑（autopilot 会把 daemon 拉起来并看管轮次）
+```
+
+判断依据只有产物新鲜度 + `kill -0`（`pgrep`/`pkill`/`lsof` 在本沙箱都够不着）：
+`daemon.pid` 是死 id、`autopilot.pid` 是死 id、`STOP` 文件存在 = 就是这个现场。
+
+**体检的四行输出里有个反直觉的点**（2026-10-01 真机实测）：
+`hud_deck` 只在**读名成功**时才发；读名被跳过时压根没有 `hud_deck`，
+但此时卡组几何**已经靠 `ui_layout` 里 `deckCells` 的投票拿到了**（`source=model votes=2`）。
+只看 `hud_deck` 会把"几何通了"误报成"没走通"，所以几何证据要退回读 `regions.deckCells`，
+卡组那一行则必须把 `deckSeen / hudFrac / 门槛 / reason` 一起吐出来 —— 光说"没读到"不可诊断。
+
+### watch-deck.sh —— 盯当前这轮攒够卡组证据（2026-10-01 新增）
+
+`bash watch-deck.sh [最长等多少秒]` 轮询最新那轮日志，等它出 `hud_deck` 然后把
+`geoWhy` + `vector` + 各提问组逐条打出来。
+
+存在的理由：daemon 常卡在 死亡 → 重生 → 菜单 → 重载 → loading 的循环里，
+这时压根没有 in-game 帧，`ensureDeckCells` 直接 early-return，`hud_deck` / `ui_layout`
+一条都不会出现。**这不是缺陷** —— 得等它真进局内。这个脚本就是干等这件事，
+免得人盯着空白日志把它当成回归去查。
+
 ## 运维闭环：跑 → 体检 → 修 → 测 → 同步
 
 "改完怎么确认真的好了、以及怎么把结论固化下来"的标准动作。
@@ -180,7 +242,7 @@ wrapper 把 key 注入 600 权限的临时脚本，**进程结束后自动删除
 时，数出来的第一名是个**模型读数**问题，方向正好相反）。
 
 ```bash
-cd ~/.workbuddy/ego-game-runs && python3 - <<'PY'
+cd ~/.ego-game/runs && python3 - <<'PY'
 import json,glob,collections,os
 files=sorted(glob.glob("daemon-*.log"),key=os.path.getmtime)[-8:]   # 最近 8 轮
 ev=collections.Counter(); bad=collections.Counter(); why=collections.Counter()
@@ -214,7 +276,7 @@ PY
 ### ④ 回归测试（改完必跑，纯 Node，不需要浏览器）
 
 ```bash
-N=~/.workbuddy/binaries/node/versions/22.22.2-3/bin/node
+N=$(command -v node)      # 或用你自己的 node
 $N ~/.workbuddy/skills/ego-browser-core/scripts/test-core.mjs      #  69（步骤执行器 + 挂死探测 + STEP_TYPES 不漂移）
 $N ~/.workbuddy/skills/ego-game-registry/scripts/test-registry.mjs #  55（games.json 数据校验 + 入口韧性护栏 + 挂死自愈端到端）
 $N ~/.workbuddy/skills/ego-ui-locate/scripts/test-locate.mjs      # 104
@@ -315,7 +377,7 @@ $N ~/.workbuddy/skills/ego-game-daemon/scripts/test-dashboard.mjs #  12（告警
 ### ⑤⑥ 同步与推送（改了 skill 源码之后）
 
 ```bash
-P=~/.workbuddy/plugins/marketplaces/my-experts/plugins/web-game-autoplay/skills
+P=<插件根>/skills            # 发布目标；不发布就跳过这段，本技能自己就能跑
 for s in ego-browser-core ego-game-registry ego-ui-locate ego-vlm-decide ego-game-play ego-game-daemon; do
   rsync -a --delete ~/.workbuddy/skills/$s/ $P/$s/
 done
@@ -568,7 +630,7 @@ florr 专属的规则（稀有度叫法、花瓣名、格子底色、拖拽时�
 
 ## 成果统计
 
-跑起来会自动记账，不需要额外开关。数据落在 `~/.workbuddy/ego-game-runs/stats.json`（跨轮累计）。
+跑起来会自动记账，不需要额外开关。数据落在 `~/.ego-game/runs/stats.json`（跨轮累计）。
 
 ```bash
 S=~/.workbuddy/skills/ego-game-daemon/scripts
@@ -799,7 +861,7 @@ node ~/.workbuddy/skills/ego-ui-locate/scripts/test-targets.mjs     # 41 项（�
 玩家报的现象：「点天赋的逻辑不对，总是在反复升级取消」。
 
 **数据先摆出来**（四轮统计）：`revoked / allocated` 稳定在 **≈26%**；
-`~/.workbuddy/ego-game-runs/florr.io/` 里堆了 **1714 张 `talent-revoke` 截图**。
+`~/.ego-game/runs/florr.io/` 里堆了 **1714 张 `talent-revoke` 截图**。
 这不是偶发，是系统性故障。
 
 **病因 A：节点判据把投资状态搞反了（两度），于是专挑"已投资"的按、或专按"锁定"的白按。**
@@ -866,7 +928,7 @@ node ~/.workbuddy/skills/ego-ui-locate/scripts/test-targets.mjs     # 41 项（�
 （灰距差 62 > tol → 认不出锁定的；蓝紫距差 74 > tol → 漏掉一整类可投的）。
 另有线上帧回归（18 个候选 = 锁定 7 / **可投 10** / 已投资 1）、
 以及源码级断言（读数塌陷闸、像素见证→continue 必须在长按撤销之前、两个阈值都要传、locking 也要闸掉）。
-⚠️ **线上回归的路径必须是 `../../../ego-game-runs/...`** —— `ego-game-runs` 在 `~/.workbuddy/` 下、
+⚠️ **线上回归的路径必须真的指到运行目录** —— 它现在在 `~/.ego-game/runs/`（**不在 `skills/` 里**）、
 **不在 `skills/` 里**；写成 `../../` 时 `existsSync` 为假、整块回归**静默跳过**（踩过一次，等于没写）。
 📌 **排障提示**：看到"天赋点花不出去"先看日志那一行三档计数 ——
 **可投(暗彩) > 0 却一个没花出去**才是真 bug；**可投 = 0** 说明那一刻树上确实没得点。
@@ -948,7 +1010,7 @@ node ~/.workbuddy/skills/ego-ui-locate/scripts/test-targets.mjs     # 41 项（�
 ```bash
 # 把某个区域从最近 N 张真截图里裁出来、放大、竖着拼成一条
 node ~/.workbuddy/skills/ego-game-daemon/scripts/crop-montage.mjs \
-  ~/.workbuddy/ego-game-runs/florr.io 'talent-after\.png$' 95,185,325,245 --scale 3
+  ~/.ego-game/runs/florr.io 'talent-after\.png$' 95,185,325,245 --scale 3
 # → /tmp/montage-95_185_325_245.png（并逐张打印来源文件名，钉证据时用得上）
 ```
 
@@ -1014,7 +1076,7 @@ node ~/.workbuddy/skills/ego-game-daemon/scripts/node-fill-diff.mjs \
 **配套告警（`dashboard.py` 新增第 ⑥ 条）**：`opened=true 但 points=null` 的轮数 ≥3 → `warn`。
 "面板白开"这类静默退化以前**一条规则都不报**（既没有 `allocated` 也没有 `noops`）。
 顺带：`dashboard-alerts.py` 现在**直接吃 JSONL**（= 线上日志格式），
-`python3 dashboard-alerts.py ~/.workbuddy/ego-game-runs/daemon-*.log` 就能拿真日志复核规则
+`python3 dashboard-alerts.py ~/.ego-game/runs/daemon-*.log` 就能拿真日志复核规则
 （以前只吃单个 JSON，拿真日志跑会 `JSONDecodeError: Extra data`）。
 
 #### 同一把尺子也管提示词：**prompt 里的"事实"必须先裁真像素核一次**（2026-09-21）
@@ -1122,6 +1184,30 @@ daemon 里默认 **off**（`--loadout on` 才开），因为换装会改掉玩�
    提示词里点明「基本」是最常见的花瓣、不是空格子，并把实测的中文名→英文名对照表喂给它
    （改完槽位识别从 1/5 变成 5/5）；同时默认把"空"当成"认不出"处理，只有显式 `allowFill` 才真的填空位。
 5. **背包里认不出任何花瓣时，结论是"保持现状"而不是"清空"**。返回空计划等于把人脱光。
+
+#### 背包统计（`bagInventory`，只读、不拖卡）：**不追"刚复活"，只不断刷新**（2026-10-01 改）
+
+统计背包里所有花瓣的数量与稀有度（每格「名字 + 稀有度 + 右上角数量徽标」，不点开详情），
+发出 `bag_inventory` 事件，喂给面板卡片与决策模型的账。
+
+- **旧纪律（已废弃）**：要 `lifeMsNow <= loadoutFreshMs`（复活 90 秒内）才肯开背包。
+  问题不是保守，是**两个窗口撞不上**：重扫节奏 10 分钟一次，而"刚复活"只有 90 秒 ——
+  真机一轮里 `bag_inventory` 只 fired **1 次**、`bag_inventory_deferred` **41 次**，
+  统计等于没跑，看板上那块数字全是陈的。
+- **根因**：纪律想错了。**florr.io 没有死亡惩罚** —— 死了不掉卡、不回退进度，只是原地重开一条命。
+  所以"死亡后必须重新统计一次"本身是**无效动作**：背包内容不会因为死亡而变化，
+  真正需要的只是**不断刷新**到最新一帧。
+- **新纪律（`petalstats.bagInventoryDue`，纯函数、`test-petalstats.mjs` 盯着）**：只剩两道真闸 ——
+  ① `panelSafe`：开背包要站着不动，模型说危险就别开；
+  ② 死亡后 `bagInventoryGraceMs`（默认 8s）宽限：死亡页 / 复活过渡页上**开不了背包面板**
+  （`petal-census` SKILL.md 那句「点了没开，但那不是点击失效，是不在能开背包的画面上」）。
+  另两条线：节奏没到是 `not_yet`（不是故障，别混进 `danger`/`death_page`），
+  `bag.want === false` 是 planner 表态（`source:"planner"`）。
+- ⚠️ **扫完必须推进计时器**。`nextAt` 由 `bagInventoryDue` 一并返回（推迟走 60s 短重试档，
+  扫描成功走 `now`）；旧代码把推进写在 defer 分支里，成功路径不推进 → 刚扫完的下一轮
+  cadence 又判定 `now - 0 >= everyMs`，立刻重扫一遍（热循环）。
+- ⚠️ 代价：扫描时可能正在打架 → 但没惩罚，死了原地重生，代价只是那几十秒。
+  嫌吵就调 `bagInventoryEveryMs`（默认 600000）。
 
 ```bash
 node ~/.workbuddy/skills/ego-game-daemon/scripts/test-loadout.mjs   # 100 项，纯 Node，不用浏览器
@@ -1387,10 +1473,10 @@ cd ~/.workbuddy/skills/ego-game-daemon/scripts && for f in test-*.mjs; do node "
 
 | 来源 | 存放 | 可信度 |
 |---|---|---|
-| 自己的实战"战果" | `~/.workbuddy/ego-game-runs/<game>/experience.jsonl` | 最高（你自己的实测） |
-| 自己的实战"坑" | `~/.workbuddy/ego-game-runs/<game>/mistakes.jsonl` | 最高（死按钮 / 误判重开 / 原地不动） |
-| **模型自己写的经验** | `~/.workbuddy/ego-game-runs/<game>/lessons.jsonl` | 最高（**模型**把上面两类的因果归纳成"为什么/怎么办"） |
-| 外部攻略 | `~/.workbuddy/ego-game-runs/<game>/guides/*.md` | 补充（给人类写的，没有你的上下文） |
+| 自己的实战"战果" | `~/.ego-game/runs/<game>/experience.jsonl` | 最高（你自己的实测） |
+| 自己的实战"坑" | `~/.ego-game/runs/<game>/mistakes.jsonl` | 最高（死按钮 / 误判重开 / 原地不动） |
+| **模型自己写的经验** | `~/.ego-game/runs/<game>/lessons.jsonl` | 最高（**模型**把上面两类的因果归纳成"为什么/怎么办"） |
+| 外部攻略 | `~/.ego-game/runs/<game>/guides/*.md` | 补充（给人类写的，没有你的上下文） |
 
 每死一条命自动写一条记录（等级区间 / 存活时长 / 死因），每次升级写一条（升到几级花多久）；
 跑满时间没死的那条命也会记一笔 —— 否则经验库里只剩负面样本，策略会越学越怂。
@@ -1543,10 +1629,11 @@ node ~/.workbuddy/skills/ego-game-daemon/scripts/test-planner.mjs   # 49 项，�
 - daemon 把账喂给它：天赋点余量（`lastTalentPoints`，上次面板读数）+ 距上次看背包多久
   （`lastBagAt`，换装或读数值**成功翻过**背包才记）。
 - `talent.want === false` → 本阶段天赋块整个跳过（`talents_deferred` 带 `source:"planner"`）；
-  `bag.want === false` → 换装与花瓣读数两个块都跳过。**没表态（null）= 沿用旧节奏**，
-  planner 关着或还没有计划时行为与从前逐字相同。
-- ⚠️ `want=true` **只批准、不越权**：天赋的"活过 30 秒"、背包的"刚复活 90 秒窗口 +
-  panelSafe"这些安全闸仍是代码的 —— 模型不能让 bot 在打架时开面板。
+  `bag.want === false` → 换装、花瓣读数、**背包统计**三个块都跳过。
+  **没表态（null）= 沿用旧节奏**，planner 关着或还没有计划时行为与从前逐字相同。
+- ⚠️ `want=true` **只批准、不越权**：天赋的"活过 30 秒"、代码侧那几道安全闸（换装的
+  "刚复活 90 秒窗口"、背包统计的 `panelSafe` + 死亡宽限，见上节）仍是代码的 ——
+  模型不能让 bot 在打架时开面板。
 - ⚠️ `want` 必须是**布尔**：模型答 `"yes"` / `1` 一律不算表态（归 null）——
   这两个字段拦的是真实动作，猜错一次的代价不是白跑一趟。
 - 注入块会写明这两条（"本阶段**要去**点天赋 —— 因为还有 3 点没花"）：
@@ -1604,7 +1691,7 @@ node ~/.workbuddy/skills/ego-game-daemon/scripts/test-planner.mjs   # 49 项，�
 `continue`（不浪费一次模型调用）；解不出来就点绿色「继续」重进服。`--afk off` 可关。
 
 ```bash
-N=~/.workbuddy/binaries/node/versions/22.22.2-3/bin/node
+N=$(command -v node)      # 或用你自己的 node
 $N ~/.workbuddy/skills/ego-game-daemon/scripts/test-afk.mjs                 # 合成 9 项 + 真图夹具回归（纯函数，不联网）
 $N ~/.workbuddy/skills/ego-game-daemon/scripts/test-afk.mjs <真面板.png>     # + 指定真图 12 项，并出标注图/掩码图
 $N ~/.workbuddy/skills/ego-game-daemon/scripts/test-afk.mjs <无面板.png> --none  # 负样本：必须**认不出来**
@@ -1710,11 +1797,11 @@ bot 会去**单击**那个球（单击解不开），而 `clickRepeat > clickGiv
 
 ```bash
 # 1) 一眼看出这一轮是不是跑偏过
-grep -o '"urlFix":{[^}]*}' ~/.workbuddy/ego-game-runs/daemon-*.log | tail
+grep -o '"urlFix":{[^}]*}' ~/.ego-game/runs/daemon-*.log | tail
 # 2) 只读查浏览器里各任务空间的标签页真实 URL（不导航、不 finish，安全）
 printf 'for (const id of [2,7]) { try { const t=await taskSpace(id); for (const i of await t.tabs()) console.log(id, i.active, await i.page.url()); } catch(e){ console.log(id, e.message); } }' | ~/.local/bin/ego-browser nodejs
 # 3) 看最新一帧到底是游戏还是别的页面（最直接）
-#    ~/.workbuddy/ego-game-runs/florr.io/latest.png
+#    ~/.ego-game/runs/florr.io/latest.png
 ```
 
 ⚠️ `pgrep -f 'daemon.mjs'` **永远匹配不到** daemon：`daemon.sh` 的 `spawn_detached` 起的是
@@ -1958,13 +2045,13 @@ florr.io 的槽位在"这张卡正在冷却"时会盖一层**扇形暗罩**，�
 
 现在这一步交给 **macOS 内置 Vision 文字识别**（`VNRecognizeTextRequest`）：它是**专用识别器**，
 离线、支持简体中文、不占显存、不用下载模型。实现是一个 70KB 的 Swift 小程序，
-源码 `~/.workbuddy/bin/ocr-text.swift`，二进制 `~/.workbuddy/bin/ocr-text`（编译见下）。
+源码 `<技能目录>/bin/ocr-text.swift`，二进制 `<技能目录>/bin/ocr-text`（跟着仓库搬，编译见下）。
 
 ```bash
 # 重新编译（只有在换机器 / 升级系统后才需要）
-swiftc -O ~/.workbuddy/bin/ocr-text.swift -o ~/.workbuddy/bin/ocr-text
+swiftc -O <技能目录>/bin/ocr-text.swift -o <技能目录>/bin/ocr-text
 # 手动看一眼它读到了什么（可多张图，一次调用）
-~/.workbuddy/bin/ocr-text 某张裁剪图.png
+<技能目录>/bin/ocr-text 某张裁剪图.png
 # 拿真帧量命中率（离线，不碰模型）
 node scripts/probe-ocr.mjs                 # 单帧，逐格列各倍率的读数
 node scripts/probe-ocr-batch.mjs --n 10    # 多帧，看稳定性
@@ -2024,7 +2111,17 @@ node scripts/probe-ocr-batch.mjs --n 10    # 多帧，看稳定性
 
 - 护栏 A **同帧同主键多个读法 ⇒ 本帧不作数**（显示名字但 `stable=false`），等下一帧；
 - 护栏 B **≥2 票的表才压得过文字**（挡住"整块读成『基本』然后被固化"那类事故）；
-- 护栏 C **文字不成立**（没读到 / 是稀有度词 / 疑似截断）⇒ 退回只认表，表里也没有就 `null`。
+- 护栏 C **文字不成立**（没读到 / 是稀有度词 / 疑似截断）⇒ 退回只认表，表里也没有就 `null`；
+- 🔴 **护栏 B 的唯一例外：这一格的指纹是"零信息"的**（2026-10-01 修，见下），旧票不许压字。
+
+🔴 **退化指纹＝没有证据，不许当身份证（2026-10-01 真机实据）**：`0--0000` 是**全局出现次数
+最多的单一指纹**（8 个日志 / 54 帧 `petal_names` / 530 个带名槽位里占 103 次 ≈ 19%），而它的
+含义是"图标那一条**一个墨点都没读到**"（`iconSig` 的形状位每一位都要"过半像素是墨"才置位）。
+66 个退化格里一半已经攒到 `stable` —— 因为它一直在当主键用，门槛 B 就变成"拿一堆过期票盖死新卡"。
+现在 `keyOf` 把这类指纹和"没有指纹"同等对待，主键退回 `slot:r:i`（**跨帧照样能攒票**，只是
+不再跨格聚合、也不再被旧结论压住）；`resolveNames` 对退化格走 `why=degraded-fp`，这一帧的字
+永远压得过表。注意判据只认**形状位全零**（`0h3s1-0c00` 覆盖度虽是 0 但形状位有 bit，真机「刺」
+就是这一枚，**不算**退化），不透明串（旧式 `1h2s2`、单测假件 `A1`）来源不明、按老行为原样用。
 
 另外两条配套机制：
 
@@ -2045,12 +2142,13 @@ node scripts/probe-ocr-batch.mjs --n 10    # 多帧，看稳定性
 挑一个最常见的填），以及**补扫**（只把还没稳的几格再问一次，且只问指纹读到的格子 —— 指纹
 都没有的格子问回来也是盲猜，猜回来照样被投票表采信，等于把噪声洗成结论）。
 
-表落在 `~/.workbuddy/ego-game-runs/petal-names.json`（跨 run 复用）。日志里看
+表落在 `~/.ego-game/runs/petal-names.json`（跨 run 复用）。日志里看
 `petal_names` 事件的 `votes / refined / conflicts / stable / fresh` 五个数，`fresh` 是
 本轮按新卡登记进去的格数。每一格还会报 `why`，排查认名问题先看它：
 `votes`（字表一致且攒够票）/ `single` / `new-petal`（查无记录＝新卡）/ `borrowed`（从兄弟格借的）/
 `text-over-single` / `text-over-mismatch`（字硬过一张 0 票的表）/ `table-wins`（护栏 B 压了这一帧的误读）/
-`ambiguous`（护栏 A：本帧自相矛盾，不定案）/ `truncated` / `mismatch` / `unvoted` / `unread`。
+`degraded-fp`（**指纹零信息** → 这一帧的字胜出，旧票只报不采信）/ `ambiguous`（护栏 A：本帧自相矛盾，不定案）/
+`truncated` / `mismatch` / `unvoted` / `unread`。`slot:r:i` 形的键（退化帧 / 退化指纹 / 没读到指纹）不带稀有度前缀。
 
 ### 配装：生命计时必须**在对局入口**归零（**踩过，配装"一次都没跑起来"的真凶**）
 
@@ -2131,6 +2229,49 @@ loading / dead / menu 三个分支都要置 `inLife = false`，恢复对局时�
    "面板判据说开着"，否则丢弃这批格子继续重试。宁可三试之后如实报"背包没打开"，
    也不要拿着假清单往下走 —— 沉默的错答案比响亮的失败贵得多。
    回归护栏在 `test-talents.mjs` 的「背包面板判据：海水不能骗过它」。
+
+### 读背包清单（数量+稀有度）：**区域检测漂移**与**跨屏重复行**两个真 bug（**2026-09-29 线上实测**）
+
+`scanBagInventory` 要"回顶 → 逐屏翻到底 → 按 key 取最大"才能读全背包。上线真跑立刻抓到两个：
+
+**A. 滚到黄/绿分区后，清单区检测漂到屏幕底部快捷栏**（读数整体是错的，但看着很正常）
+
+- 现象：首屏 `box=[90,396,502,842]` 正确；往下滚一屏变成 `[656,620,1274,842]` —— 那是**快捷栏**，
+  于是把**装备着的花瓣**当成背包里的卡报了出去。
+- 根因：砖色判据只有"紫或靛"（`isPetalTile`）。清单**按稀有度分区**，滚到「罕见（黄）/普通（绿）」时
+  整屏黄绿砖 → 紫靛判据**一格都认不出** → 列带塌掉 → 检测去认画面里别的同色块。
+- 四条修法（都在 `petalstats.mjs`）：
+  1. **判据要覆盖全色板**：`isRarityTile = 紫靛 ∪ 稀有度色板`。容差取 **45**（不是 60）：
+     砖离锚点 ≤25，但**水面 (78,131,193) 离 rare 只 59.6**；草地离最近锚点 103，永久安全。
+     必须**并集**而不是只用色板 —— 砖边缘暗色（靛蓝砖边 (59,57,169)，离锚点 65.7）只有紫靛判据认，
+     而砖缝 12px 正是靠它们撑住列带；只用色板会把粗带从 116-454 碎成 116-310。
+  2. **区域检测一轮只做一次、全程复用**（`readBagPanel` 给了 `box` 就不再重检测）。
+     面板不动、只有内容滚，但**每屏可见的分区颜色不同** → 重检测必漂。定位一次就没有这个失败面。
+  3. **带子判据要用密度，不能 `col[x] > 0`**：游戏画面零星像素（水面阴影等，~4 个/列）足以把
+     清单列带**接到 x858 的快捷栏**上。阈值取该区 90 分位的 12%（清单列 100~140 vs 噪声 4，差一个数量级）。
+     同时：搜索区**限在画面左侧 45%**（面板永远贴左边）；重算列带时**只认与粗带重叠 ≥50% 的 run**
+     （底部快捷栏在 y 上与清单重叠，按 avg 最大会挑到它）。
+  4. **合理性门**：不贴左边 / 越过中线 / 尺寸异常 → **返回 null**。宁可这一轮不报数，
+     也不报一个像模像样的错答案 —— 和上面「海水骗过面板判据」是同一个教训。
+- 顺带：翻屏后指针停在格子上会弹**悬停详情卡**（实测"玫瑰 x5 史诗 2.6秒+1.5秒 治疗属性非常惊人…"
+  盖住清单顶部两行，读到的就是卡片上的数字）→ 截图前把指针 park 到面板顶部**无砖区**。
+
+**B. 跨屏重复行 → 总数虚高**（`total:25817`，人工读数真值 ~20086）
+
+- 现象：`byPetal` 里 **14 个名字成对出现、逐对数量完全相同**（轻 1097 / 叶子 1006 / 玫瑰 737…）。
+- 根因两条叠加：① 滚屏时相邻两屏**重叠**（真帧肉眼核对重叠 3 行）；
+  ② 模型对**分区边界那一行**标得**不稳定** —— 同一行这屏说「稀有」、那屏说「罕见」。
+- 修法：合并后按 `名字|数量` 去重，**只在"一条是逐格底色校准过的、另一条不是"时才判为重复**。
+  ⚠️ **无条件按 (名字,数量) 去重是错的**：真帧里 `铲子|epic x1` 与 `铲子|rare x1` 是**两堆不同的卡**、
+  数量恰好都是 1（第一版写太激进，回归测试当场抓到 5 个失败）。去重条数写进 `panel.deduped` 与 `reason`。
+
+**复用教训（三个）**
+- **区域检测不要每屏重算**。判据依赖内容、内容会变 → 就会漂。定位一次全程复用最省事也最稳。
+- **噪声不是"0 就是 0"**：稀疏噪声像素足以把两条本该分开的带子连起来 —— 带子判据必须有**密度**阈值。
+- **"同数量"是很强的指纹，但不足以单独判重**（会有真巧合）；要叠加一个**独立信号**（这里是逐格像素校准）才敢动手。
+
+回归护栏：`test-baginventory.mjs` 的 ⑪（全色板 + 左区定位 + 合成帧必须 null）/ ⑫（翻屏复用首屏框）/
+⑬（跨屏去重）；真帧 6 张（含两张原错帧）。
 
 ### 配装：背包候选要按**像素底色**排序后才限流（承上）
 
@@ -2296,7 +2437,7 @@ const wantRestart = (!startAt || menuStreak >= 4) && !menuLooksInGame;
 而提示词改动的全部价值都在**行为**上，所以再加一层：
 
 ```bash
-N=~/.workbuddy/binaries/node/versions/22.22.2-3/bin/node
+N=$(command -v node)      # 或用你自己的 node
 # ① 先看全文 —— 提示词是**按 def 条件拼接**的，空 def 与真 def 产物完全不同（3197/62 行 vs 4332/70 行），
 #    只读源码不知道线上跑的是哪一版。这也是唯一能"事后核对线上提示词"的手段（它平时不落盘）。
 $N ~/.workbuddy/skills/ego-game-daemon/scripts/dump-prompt.mjs --out /tmp/p.txt
@@ -2419,13 +2560,50 @@ node scripts/dump-prompt.mjs --out /tmp/p.txt     # 主决策提示词全文
    页面在 `menu / loading / ingame` 之间乱跳、模型的误判率暴涨、
    日志里 `menu_click` 与 `reload` 交替刷 —— 看着像"模型坏了"，其实是**两个实例在抢鼠标**。
 
+### 🔴 那怎么真正杀掉 daemon？——你以为能杀掉的 pattern，从来都没对上过（2026-10-01 实测）
+
+上面那条"包装壳死了、daemon 还活着"一旦发生，直觉反应是 `pkill -f daemon.mjs`。
+**这条命令从来就没匹配到过真正的 daemon**，所以你会看到"杀完又活了 / 日志一会儿停一会儿动"。
+
+原因在 `daemon.sh` 最后那行：
+
+```bash
+PID="$(spawn_detached "'$CLI' nodejs < '$TMP' > '$RAW' 2>&1; rm -f '$TMP'")"
+```
+
+真正的 daemon 进程命令行是：
+
+```
+/Users/claw/.local/share/ego/active_version_dir/Helpers/ego-browser nodejs
+```
+
+- 要跑的代码在 `< /tmp/ego-daemon.XXXXXX` 里，而 **`<` 是重定向输入，不进 cmdline**；
+- 所以 `pkill -f "daemon\.mjs"` ✗、`pkill -f "/tmp/ego-daemon\."` ✗ —— 两个都匹配不到；
+- 能匹配到的只有 `ego-browser nodejs`。
+
+另外 `pkill -f PATTERN` 若把 pattern 写在命令行里，会连执行它的那个 bash 一起匹配掉
+（自杀式 exit 137）。所以 pattern 要**写在脚本文件里执行**。`killer.sh` 就是这个用途：
+
+```bash
+pkill -9 -f "ego-browser nodejs"   # 真正杀得掉的那条
+```
+
+**判干净没干净的唯一办法：日志 mtime 停住。**（`ps` 在本沙箱 `operation not permitted`，
+`pgrep` 也看不见。）
+
+```bash
+R=~/.ego-game/runs; L=$(ls -t $R/daemon-*.log|head -1)
+a=$(stat -f %m $L); sleep 5; b=$(stat -f %m $L)
+[ "$a" = "$b" ] && echo "✅ 停了" || echo "⚠️ 还有活 daemon"
+```
+
 **权威判据：看 `daemon-*.log` 里的 `ms` 有没有在推进。**
 
 ```bash
 # 隔 30 秒各读一次，在推进的就是活着的实例。>1 个 = 互踩，必须处理。
 python3 - <<'PY'
 import json, os, time
-R = os.path.expanduser("~/.workbuddy/ego-game-runs")
+R = os.path.expanduser("~/.ego-game/runs")
 logs = [f for f in os.listdir(R) if f.startswith("daemon-") and f.endswith(".log")]
 def ms(f):
     L = [l for l in open(os.path.join(R, f), errors="replace").read().split("\n") if l.strip()]
@@ -2441,8 +2619,8 @@ PY
 `autopilot.sh` 每轮开头也读）。实测两个实例都在 ~90 秒内自己退出：
 
 ```bash
-touch ~/.workbuddy/ego-game-runs/STOP     # 等 1~2 分钟确认所有 daemon-*.log 都停了
-rm -f ~/.workbuddy/ego-game-runs/STOP     # ⚠️ 必须删！否则新起的 autopilot 第一轮就被劝退
+touch ~/.ego-game/runs/STOP     # 等 1~2 分钟确认所有 daemon-*.log 都停了
+rm -f ~/.ego-game/runs/STOP     # ⚠️ 必须删！否则新起的 autopilot 第一轮就被劝退
 ```
 
 ⚠️ 不要用"杀 pid"代替 STOP —— 见上面第 1 条，它杀不干净。
@@ -2464,7 +2642,7 @@ Node 进程**在启动那一刻**就把 `.mjs` 读进内存了 —— 改文件�
 #    %SB 是 birth time —— Edit 不改它，会让你以为文件从没动过。
 stat -f "%Sm" -t "%m-%d %H:%M:%S" ~/.workbuddy/skills/ego-game-daemon/scripts/daemon.mjs
 #    实例启动时刻：日志文件名里的那串数字就是 epoch（秒）
-ls -lt ~/.workbuddy/ego-game-runs/daemon-*.log | head -3
+ls -lt ~/.ego-game/runs/daemon-*.log | head -3
 
 # ② 更硬的判据：在日志里找**只有新代码才会产生的字段/事件**。
 #    实测那次的实锤就是旧实例发了 `lang_applied {when:"next_reload"}`，
@@ -2483,6 +2661,38 @@ ls -lt ~/.workbuddy/ego-game-runs/daemon-*.log | head -3
 1. 日志里有 `lang_ok`（证明语言钉死跑到了）；若为 `lang_pinned` 则说明真被改过、已修。
 2. `petal_names` 里的名字是**中文**（`幸运草`/`叶子`/`米`…）—— 这才是"取值真的有效"的证据，
    `lang_ok` 只证明"存储是对的"，证明不了"页面按它渲染了"。
+
+## 四路隔离：两套打法（基线 vs RSI）同时跑不互踩（2026-10-01）
+
+想同时跑两套打法做对比，最要命的是**它们共用一个「家」**：
+
+- `daemon.pid` / `daemon.log.path` / `STOP` 同名同目录 → 第二个 `daemon.sh` 以为"已有实例在跑"直接拒绝启动，或者被同一个 STOP 同时收工；
+- `core.RUNS_DIR` 原先**写死** `${HOME}/.ego-game/runs`，`rl.json` 只有一份 → 两套 Q 表互相污染（#28 那类事故）；
+- 日志 / jsonl 混在一个文件里，帧号 `i` 不再单调 → AB 对比直接作废。
+
+现在拆成三处（第三、四路挂在**同一条 RUNDIR 链路**上，改一处即同时解决）：
+
+| 路 | 改动点 | 不设时的行为 |
+|---|---|---|
+| **RUNDIR** | `daemon.sh` 的 `RUNS="${FLORR_RUNS:-…}"`，并 `export EGO_RUNS_DIR`（pid / STOP / 日志 / jsonl 全落这里） | 用默认目录，跟以前一样 |
+| **Q 表** | `ego-browser-core/scripts/core.mjs` 的 `RUNS_DIR = process.env.EGO_RUNS_DIR \|\| …` —— `rl.json` / `stats.json` / `ui-cache.json` / `learned.json` / `hud-color-anchors.json` / `petal-names.json` 以及截图、事件目录全挂在这上面 | 写默认目录 |
+| **浏览器** | 不用改：`ego lite` 只有一个实例（`ego-up.sh` 用 `pgrep` 保证不重复 `open -a`），两个 daemon 各自一个 **TaskSpace 沙箱**，页面本来就是独立的。真正互踩的从来是共享 RUNS，不是浏览器 | — |
+
+用法（两套打法各指一个目录）：
+
+```bash
+# A 路（基线）
+bash <技能目录>/scripts/florr-autopilot-launch.sh
+# B 路（RSI）
+FLORR_RUNS=~/.ego-game/runs-rsi bash <技能目录>/scripts/florr-autopilot-launch.sh
+```
+
+`autopilot.sh` 也认 `--runs DIR`（它是**本层**参数，解析时会被摘出、不外传给 `daemon.sh`，
+否则 `daemon.sh` 的 `*) GAME="$1"` 会把目录名接成游戏名）。
+
+⚠️ **网关 key 那一路现在没隔**：`LOCAL_API_KEY` 全机只有一份，两套 daemon 共用同一个本地网关
+和同一个模型池（`auto-model` 的并发上限 `sideLimit` 也是共享的）。要真分流量得另起网关端口
+（`florr-autopilot-launch.sh` 走 `--api` / `LOCAL_API_BASE` 可以指过去），建议先把 RUNDIR 跑通再动。
 
 ## 自愈
 
@@ -2525,27 +2735,12 @@ ls -lt ~/.workbuddy/ego-game-runs/daemon-*.log | head -3
 
 都自己处理，不用人工干预。
 
-## 标注与微调数据
-
-区域分类那一层（卡组栏/经验条定位）的微调原料靠三个工具攒出来，全在 `tools/`：
-
-- `annotate-deck.mjs`：拿真帧 + 122B（`local-region` provider）重新标「帧 → 卡组栏框」。
-  真值 = `mon.deckBox(img)`（像素探测），模型框只当质量判据；IoU < 0.5 不进集。每条立即 append
-  落盘（`~/.workbuddy/ego-game-runs/deck-annotations.jsonl`），可续跑。纪律见文件头。
-- `annotate-report.mjs`：体检（数量 / IoU 分布 / 各边偏移 / 帧时间跨度）+ `--export` 导微调用文本对。
-- `split-annotations.mjs`：把 `keep:true` 的记录**按帧真实时间**（`frame_at`，没有就回退帧文件 mtime）
-  升序切分，**最早 85% 当 train、最新 15% 当 val** —— val 是「没见过的未来帧」，UI 换代才验得出泛化。
-  输出 `train.jsonl` / `val.jsonl`（每行带 `target` = 像素真值框的结构化输出，训练目标用它而非 122B 口癖）。
-
-当前状态：222 对（IoU 中位 0.74，跨 13 天），train 188 / val 34。
-⚠️ 切分**不能按标注时间 `at`**（那是现在，会得出「跨 1 天」假结论），必须按 `frame_at`（帧自己的 mtime）。
-
 ## 日志
 
-- `~/.workbuddy/ego-game-runs/<game>/daemon-<ts>.jsonl` —— 逐条决策
+- `~/.ego-game/runs/<game>/daemon-<ts>.jsonl` —— 逐条决策
   （`screen` / `aim` / `hold` / `clickAt` / `note`）
 - 同目录 `.summary.json` —— 结束汇总
-- `daemon.log.path` / `daemon.pid` / `STOP` 在 `~/.workbuddy/ego-game-runs/`
+- `daemon.log.path` / `daemon.pid` / `STOP` 在 `~/.ego-game/runs/`
 
 **跑几步后先看 jsonl**：如果 `screen` 长期不是 `ingame`，或 `aim` 恒为 `[0.5,0.5]`，
 说明还没进游戏或模型太弱 —— 先解决入口，再谈策略。

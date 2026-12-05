@@ -6,8 +6,9 @@
 // （日志里只剩一条 hud_error）。这条路径不依赖浏览器，所以可以进测试。
 //
 // 用法： node test-daemon.mjs
-const __SKILLS_SELF = decodeURIComponent(new URL("../..", import.meta.url).pathname.replace(/\/$/, ""));   // 技能目录：相对自身定位，不再拼 ~/.workbuddy/skills
-const S = __SKILLS_SELF;
+// 技能根（<…>/skills）：相对本文件推导，不绑死 ~/.workbuddy/skills（那样一搬家就全瞎）。
+// 真要换根，用 SKILLS_ROOT 环境变量覆盖。
+const S = process.env.SKILLS_ROOT || new URL("../../", import.meta.url).pathname.replace(/\/$/, "");
 const { normalizeGameStats, isFreshLife, classifyPanel } = await import(`${S}/ego-game-daemon/scripts/daemon.mjs`);
 const pixels = await import(`${S}/ego-browser-core/scripts/pixels.mjs`);
 

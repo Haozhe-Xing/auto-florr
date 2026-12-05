@@ -175,6 +175,7 @@ for (const [W, H] of [[1910, 842], [1280, 720]]) {
   }
   const codes = [...byDrawn.values()];
   distinct = new Set(codes).size === codes.length;
+  if (!same) console.log("   [DBG]", W + "x" + H, deck.slots.map((s, i) => [i, DECK_A[i], s.hash, s.box].join("/")).join("  "));
   ok(same, `${W}x${H} 同一种卡编码一致`, JSON.stringify([...byDrawn.entries()]));
   ok(distinct, `${W}x${H} 四种卡彼此可区分`, JSON.stringify([...byDrawn.entries()]));
 }
@@ -327,7 +328,14 @@ console.log("== 卡组：稀有度色表 8 档权威映射（2026-09-22 修正�
     "isJunkBg：权威表认得的一律不算杂色（与 sat 无关）");
 }
 
-console.log(`== 卡组：解锁到 ${N_SLOTS} 格时，新增的格必须被读到（2026-09-22 回归）==`);
+//
+// 🔴🔴 2026-10-01 天赋刷新改版后，这一节的**主角换了**：
+//    `deck-12slot-2026-09-22.png` 是**天赋刷新前的 7+7 帧**（老位置 716/784.5），
+//    用新几何（795.5/841.5）读它必然整排左偏一格 → "哪格是什么稀有度"这类**位置敏感断言
+//    在旧帧上永远读不出新 UI 的答案**（正是 2026-09-24 那次"靠错位碰对"的老路）。
+//    所以：位置敏感的三条护移送交给下面「当前 UI 真机帧」那一节（用今日的新帧），
+//    这里只留"旧帧仍能读出东西"这条下限。谁拿旧夹具反推新 UI，谁就是在重犯那次错。
+console.log(`== 卡组：旧夹具（7+7，2026-09-22）仍能读出东西（下限，别再按旧位置断言）==`);
 {
   const fsa = await import("node:fs");
   // ⚠️ 别放进 fixtures/hud/ —— 那个目录被 test-daemon 的"HUD 条占比"一节**按目录**扫，
@@ -336,32 +344,46 @@ console.log(`== 卡组：解锁到 ${N_SLOTS} 格时，新增的格必须被读�
   if (fsa.existsSync(real)) {
     const img = pixels.decodePng(fsa.readFileSync(real));
     const deck = mon.readDeck(img);
-    ok(deck.slots.length === N_SLOTS, `真机帧读出 ${N_SLOTS} 格（实际 ${deck.slots.length}；修复前是 10）`);
-    ok(deck.valid === N_SLOTS, `真机帧 ${N_SLOTS} 格全部读到底色（valid=${deck.valid}）`);
-    // ⚠️ 这份夹具其实是 **7+7=14 格**（文件名里的 "12slot" 是旧名，当时账号是 6+6=12）。
-    //    帧里的内容（2026-09-24 肉眼核对 + 逐格像素对账）：
-    //      上排：石头(黄框) 花粉 石头 豌豆 导弹(黄框) 刺 玫瑰(绿框)
-    //      下排：叶子 花粉 叶子 米 橙子 蒲公英 石头
-    //    **最新解锁的两格 = 每排第 7 格（下标 6 / 13）**，都是「普通」绿底 128,208,96。
-    //    老代码写的是下标 5 / 11 —— 那是因为**几何整排右移一格**，下标 5 的框正好落在
-    //    第 7 格（玫瑰）上，于是"读到普通绿"这个断言**是靠错位碰对的**。
-    //    几何改回 716 之后下标才是真的，断言里的下标也必须跟着改成 6 / 13。
-    const s6 = deck.slots[PER_ROW - 1], sLast = deck.slots[N_SLOTS - 1];
-    ok(!!s6?.ok && s6.rarity === "普通", `上排最新解锁那格读到了（i${PER_ROW - 1} = ${s6?.rarity}）`);
-    ok(!!sLast?.ok && sLast.rarity === "普通", `下排最新解锁那格读到了（i${N_SLOTS - 1} = ${sLast?.rarity}）`);
-    // ★ 用户 2026-09-24 点名的那张卡：**上排最左（下标 0）= 黄框石头**。
-    //   几何右移一格时它**根本不在任何框里**（框从 760.5 才开始），所以这一条就是"读得到"的总闸。
-    const s0 = deck.slots[0];
-    ok(!!s0?.ok && s0.rarity === "罕见", `上排最左那格（黄框石头）读到了（i0 = ${s0?.rarity}）`,
-      "读不到先查 DECK_ROWS[0].x0 是不是又变回 795.5（第二格中心）");
-    // 认卡标注图必须把 14 个格子**都**框进去（少一个框 → 模型看到"半格"，整排读错一位）
-    const boxes = mon.slotBoxes(img);
-    ok(boxes.length === N_SLOTS, `slotBoxes 给出 ${N_SLOTS} 个框（实际 ${boxes.length}）`);
-    const db = mon.deckBox(img);
-    const lastBox = boxes[N_SLOTS - 1];
-    ok(lastBox.x1 <= db[2] && lastBox.x0 >= db[0],
-      `最右那一格没被外接框切掉（格 ${lastBox.x0}-${lastBox.x1} vs 框 ${db[0]}-${db[2]}）`);
+    ok(deck.slots.length > 0, `旧夹具（老布局）仍能读出 ${deck.slots.length} 格（不是 0，几何没炸）`);
+    ok(deck.valid >= deck.slots.length, `旧夹具读到的 ${deck.slots.length} 格都有底色（valid=${deck.valid}）`);
   } else console.log("  - 跳过：真机卡组夹具不存在");
+}
+
+// ★★★ 当前 UI（2×5，2026-10-01 天赋刷新后）的位置敏感护移 —— 位置断言必须长在**新帧**上 ★★★
+//
+// 为什么必须换帧：卡组整排的位置会随 UI 改版整体平移（2026-09-24 平移过一次，2026-10-01 又
+// 平移了一个 pitch）。位置敏感断言写在旧帧上 = 写的是"旧 UI 的答案"，新 UI 一改它照样绿
+// （或反过来因为错位而永久红）。断言必须落在"这张帧就是当前 UI"上，才拦得住 x0 漂移。
+console.log("== 卡组：当前 UI（2×5）真机帧，整排 10 格必须全读到 ==");
+{
+  const fsa = await import("node:fs");
+  const lives = [0, 1, 2]
+    .map((k) => `${S}/ego-game-daemon/fixtures/deck/deck-live-${k}.png`)
+    .filter((p) => fsa.existsSync(p));
+  if (lives.length < 2) console.log("  - 跳过：当前 UI 的真机夹具不足 2 张");
+  else {
+    ok(lives.length >= 2, `当前 UI 的真机夹具齐了 ${lives.length} 张（位置断言只认新帧）`);
+    const seen = [];
+    for (const p of lives) {
+      const img = pixels.decodePng(fsa.readFileSync(p));
+      const deck = mon.readDeck(img);
+      const name = p.split("/").pop();
+      seen.push(`${name}:${deck.valid}/${deck.slots.length}`);
+      ok(deck.slots.length === N_SLOTS, `${name} 读出 ${N_SLOTS} 格（实际 ${deck.slots.length}）`);
+      ok(deck.valid === N_SLOTS, `${name} ${N_SLOTS} 格全读到底色（valid=${deck.valid}，geoWhy=${deck.geoWhy}）`,
+        "valid 掉到 8/10 就是 x0 又漂了（首格压草地、其余读到左邻格）");
+      // ★ 用户 2026-09-24 / 2026-10-01 两次点名的那一条：**最左那格必须真的在 #0 框里**。
+      //   几何错一位时它压根不在任何框里（症状是 valid 掉、i0 读到隔壁格的颜色）。
+      const bad = deck.slots.filter((s) => !s.ok || s.rarity === "?");
+      ok(bad.length === 0, `${name} 每一格都认得出稀有度（读不出的：${bad.map((s) => `r${s.row}i${s.i}`).join(",") || "无"}）`);
+      // 认卡标注图必须把 10 个格子**都**框进去（少一个框 → 模型看到"半格"，整排读错一位）
+      const boxes = mon.slotBoxes(img);
+      ok(boxes.length === N_SLOTS, `${name} slotBoxes 给出 ${N_SLOTS} 个框（实际 ${boxes.length}）`);
+    }
+    // 跨帧一致：同一套几何在三张真帧上给出同样的格数（否则是"探测在抖"）
+    ok(new Set(seen.map((s) => s.split("/")[1])).size === 1,
+      `三张帧格数一致（${seen.join(" ")}）`);
+  }
 }
 
 console.log("== 卡组：多帧投票应当零误报 ==");
@@ -438,10 +460,15 @@ console.log(`== 认卡标注：算出来的 ${N_SLOTS} 个框位置必须对得�
   ok(boxes.length === N_SLOTS, `刚好 ${N_SLOTS} 个框（实际 ${boxes.length}）`);
   ok(boxes.every((b, k) => b.row === Math.floor(k / PER_ROW) && b.i === k % PER_ROW), `顺序是 row0 i0..${PER_ROW - 1} → row1 i0..${PER_ROW - 1}`);
 
-  // 每个框的中心必须等于 readDeck 用的那个槽位中心（同一套 DECK_ROWS 推出来的）
+  // 每个框的中心必须等于 readDeck 用的那个槽位中心（**同一套几何**推出来的）。
+  // ⚠️ 2026-10-01：这里原来用的是本文件开头那份 `ROWS`（静态常量），而 `slotBoxes` 走的是
+  //    `deckGeometry` —— 探测层的几何（x0/size 由像素现算）和静态常量不是一回事
+  //    （实测偏差 7px、边长差 1px → 10 个框全部判红，其实是测试自己比错了对象）。
+  //    改成拿**这一帧真正生效的那套几何**（readDeck / slotBoxes 用的就是它）。
+  const ROWS_USED = mon.deckGeometry(img).rows;
   let worst = 0, sizeBad = 0;
   boxes.forEach((b, k) => {
-    const g = ROWS[b.row];
+    const g = ROWS_USED[b.row];
     const cx = Math.round(g.x0 * 1910 + b.i * g.pitch * 1910);
     const cy = Math.round(g.y * 842);
     worst = Math.max(worst, Math.abs((b.x0 + b.x1) / 2 - cx), Math.abs((b.y0 + b.y1) / 2 - cy));
@@ -607,7 +634,7 @@ console.log("== 卡组：开机图标晚一步收敛，不能算成换卡 ==");
   ok(!mon.detectDeathRespawn(ingame).found, "游戏内绿色花瓣（无灰按钮）→ 不命中");
   // 真实截图（若存在）：死亡页命中、进行中页不命中 —— 锁定真机行为
   const fsa = await import("node:fs");
-  const RR = (process.env.HOME || "") + "/.workbuddy/ego-game-runs/florr.io/";
+  const RR = (process.env.EGO_RUNS_DIR || (process.env.HOME || "") + "/.ego-game/runs") + "/florr.io/";
   const realD = `${RR}1789407872986-d7.png`, realI = `${RR}1789407974279-d8.png`;
   if (fsa.existsSync(realD)) {
     const rd = mon.detectDeathRespawn(pixels.decodePng(fsa.readFileSync(realD)));
@@ -680,7 +707,7 @@ console.log("== 卡组：开机图标晚一步收敛，不能算成换卡 ==");
   // 真实截图（若存在）：标题页命中、死亡页不命中 —— 锁定真机行为
   {
     const fsa2 = await import("node:fs");
-    const RR2 = (process.env.HOME || "") + "/.workbuddy/ego-game-runs/florr.io/";
+    const RR2 = (process.env.EGO_RUNS_DIR || (process.env.HOME || "") + "/.ego-game/runs") + "/florr.io/";
     const realT = `${RR2}1789909176960-d54.png`;      // 2026-09-20 实测标题页（就是卡住那一轮）
     const realD2 = `${RR2}1789407872986-d7.png`;      // 2026-09-15 实测死亡结算页
     if (fsa2.existsSync(realT)) {
@@ -747,14 +774,22 @@ console.log("\n== nameDeck 提示词：格数不许写死 ==");
   ok(!!geo, "定位到 DECK_ROWS");
   const g = geo ? geo[0] : "";
   const pin = (re, label) => ok(re.test(g), `兜底几何：${label}`);
-  // ⚠️ 先写对的半句："把左边界当成中心"那次的修正保留；**但那次把 x0 定成了 795.5**，
-  //    那是**第二格**的中心 → 整排右移一格 → 最左那张「石头」卡从来没被读过（2026-09-24 修）。
-  pin(/x0:\s*716\s*\/\s*BASE_W/, "上排首格中心 x0=716（真帧 1px 级实测；795.5 是第二格、会导致最左「石头」读不到）");
-  ok(!/x0:\s*795\.5\s*\/\s*BASE_W/.test(g), "不再把第二格中心 795.5 写成首格 x0");
+  // ⚠️⚠️ x0 的值是**随 UI 改版变的**，2026-10-01 天赋刷新后整排右移了一个 pitch：
+  //    · 老 UI（7+7）：上排首格 716、下排首格 784.5；
+  //    · **新 UI（2×5，2026-10-01 天赋刷新）**：上排首格 **795.5**（= 716+79.5）、
+  //      下排首格 **841.5**（= 784.5+56.5）。三张今日真机帧 deck-live-0/1/2 实测：
+  //      这套常量下 `readDeck` 三帧都是 valid=10/10，而旧常量下是 valid=8/10（首格压草地）。
+  //    历史教训（2026-09-24）：**曾经把 795.5 当成首格常量**，可那是**第二格**的中心
+  //    → 整排右移一格 → 最左那张「石头」卡从来没被读过，这次修正后又跟着 UI 一起挪回来了。
+  //    ⚠️ 所以这里同时钉住两个数：① 当前必须是新值；② 不许把**旧值 716/784.5** 写回来
+  //    （旧值会让整排左移一格，症状同样是"最左那格读不到"，只是这次反方向）。
+  pin(/x0:\s*795\.5\s*\/\s*BASE_W/, "上排首格中心 x0=795.5（2026-10-01 新 UI 真值；716 是旧 UI，会整排左移一格）");
+  pin(/x0:\s*841\.5\s*\/\s*BASE_W/, "下排首格中心 x0=841.5（2026-10-01 新 UI 真值；784.5 是旧 UI）");
+  ok(!/x0:\s*716\s*\/\s*BASE_W/.test(g), "不再把旧 UI 的 716 写回上排首格 x0");
+  ok(!/x0:\s*784\.5\s*\/\s*BASE_W/.test(g), "不再把旧 UI 的 784.5 写回下排首格 x0");
   pin(/pitch:\s*79\.5\s*\/\s*BASE_W/, "上排中心距 79.5");
   pin(/size:\s*69\s*\/\s*BASE_W/, "上排格宽 69（老值 59 会让采样框跨进格缝）");
   pin(/y:\s*724\s*\/\s*BASE_H/, "上排中心 y=724");
-  pin(/x0:\s*784\.5\s*\/\s*BASE_W/, "下排首格中心 x0=784.5（不是 841）");
   pin(/pitch:\s*56\.5\s*\/\s*BASE_W/, "下排中心距 56.5");
   pin(/size:\s*49\s*\/\s*BASE_W/, "下排格宽 49");
   pin(/y:\s*794\s*\/\s*BASE_H/, "下排中心 y=794");
@@ -766,11 +801,16 @@ console.log("\n== nameDeck 提示词：格数不许写死 ==");
     "几何有统一入口 deckGeometry（静态/探测/兜底三选一）");
 }
 
-console.log("\n== 卡组几何：上排首格必须是「石头」那一格（x0=716，不是 795.5）==");
+console.log("\n== 卡组几何：上排首格必须落在真值那一格（x0=795.5，不是旧的 716）==");
 {
   // 场景按**真帧 1px 级实测的真值**画（**不抄 monitor 里的常数**，抄了就测不出错常量了）：
-  //   上排 7 格：中心 716 + i*79.5，格宽 69，中心 y 724（纵向跨 689~758.5）
-  //   下排 7 格：中心 784.75 + i*56.5，格宽 49，中心 y 794（纵向跨 769~818.5）
+  //   ⚠️ 格数是 **5**（2026-10-01 天赋改版后实测：装备排 玻璃/豌豆/豌豆/豌豆/刺、
+  //      卡组排 豌豆/玫瑰/轻/花粉/蜂蜡，两排各 5 格，是新 UI 的真值，别再按 7 格画）。
+  //   ⚠️ 首格中心是 **795.5 / 841.5**（2026-10-01 新 UI；旧的 716 / 784.5 是天赋刷新前的位置，
+  //      整排右移了一个 pitch）。这条要红两次，两个方向都要拦住：
+  //      常量写错 = 整排错位一格（最左那格压在草地上）；常量写回旧值 = 同样错位，只是反方向。
+  //   上排 5 格：中心 795.5 + i*79.5，格宽 69，中心 y 724（纵向跨 689~758.5）
+  //   下排 5 格：中心 841.5 + i*56.5，格宽 49，中心 y 794（纵向跨 769~818.5）
   // 草色用真帧实测的 rgb(69,154,92)。⚠️ **不能**用本文件别处的 BG_GREEN(128,208,96)：
   // 它的饱和度 112 ≥ 100，会被 `isSlotPixel` 判成"格" → 缝整条消失 → 探测直接失败。
   // （别处的画布用 BG_GREEN 没事，因为那些用例走 staticOnly 几何，根本不跑探测层。）
@@ -780,27 +820,28 @@ console.log("\n== 卡组几何：上排首格必须是「石头」那一格（x0
     rect(img, cx - size / 2, cy - size / 2, cx + size / 2, cy + size / 2, [16, 16, 16]);
     rect(img, cx - size / 2 + 3, cy - size / 2 + 3, cx + size / 2 - 3, cy + size / 2 - 3, fill);
   };
-  for (let i = 0; i < 7; i++) drawCell(716 + i * 79.5, 724, 69, i === 0 ? [216, 216, 96] : [102, 47, 189]);
-  for (let i = 0; i < 7; i++) drawCell(784.75 + i * 56.5, 794, 49, [102, 47, 189]);
+  for (let i = 0; i < 5; i++) drawCell(795.5 + i * 79.5, 724, 69, i === 0 ? [216, 216, 96] : [102, 47, 189]);
+  for (let i = 0; i < 5; i++) drawCell(841.5 + i * 56.5, 794, 49, [102, 47, 189]);
 
   const g2 = mon.deckGeometry(img);
   ok(g2.probed === true, "探测层认出这是卡组帧（probed=true）", String(g2.why));
   const x0 = g2.rows ? g2.rows[0].x0 * 1910 : NaN;
-  // 这一条就是"最左那格能不能读到"的总闸：探测到的首格 714.75 若被"互校"丢掉、改采信错常量，
-  // 这里立刻红。真机表现是**最左那张「石头」永远读不到**（用户 2026-09-24 报的现象）。
-  ok(near(x0, 716, 8), `上排首格中心 = 实测真值 716（实际 ${x0.toFixed(1)}）`,
-    "错常量 795.5 会在这里红：探测值被互校丢掉 → 整排右移一格");
-  ok(g2.rows && g2.rows[0].count === 7, `上排 7 格（实际 ${g2.rows && g2.rows[0].count}）`);
+  // 这一条就是"最左那格能不能读到"的总闸：探测到的首格若被"互校"丢掉、改采信过期常量，
+  // 这里立刻红。真机表现是**最左那张「石头」永远读不到**（2026-09-24 / 2026-10-01 各栽一次）。
+  ok(near(x0, 795.5, 8), `上排首格中心 = 新 UI 真值 795.5（实际 ${x0.toFixed(1)}）`,
+    "错常量 716 会在这里红：探测值被互校丢掉 → 整排左移一格");
+  ok(g2.rows && g2.rows[0].count === 5, `上排 5 格（实际 ${g2.rows && g2.rows[0].count}；2026-10-01 天赋改版后的新 UI）`);
   const x1 = g2.rows ? g2.rows[1].x0 * 1910 : NaN;
-  ok(near(x1, 784.75, 8), `下排首格中心 = 实测真值 784.75（实际 ${x1.toFixed(1)}）`);
-  ok(g2.rows && g2.rows[1].count === 7, `下排 7 格（实际 ${g2.rows && g2.rows[1].count}）`);
+  ok(near(x1, 841.5, 8), `下排首格中心 = 新 UI 真值 841.5（实际 ${x1.toFixed(1)}）`,
+    "错常量 784.5 会在这里红：整排左移一格");
+  ok(g2.rows && g2.rows[1].count === 5, `下排 5 格（实际 ${g2.rows && g2.rows[1].count}）`);
 
-  // 最左那格必须**真的落在 #0 框里**（实测该格跨 681.5~750.5）—— 这是用户报的问题的直接判据。
+  // 最左那格必须**真的落在 #0 框里**（该格跨 761~830.5）—— 这是用户报的问题的直接判据。
   const bx = mon.slotBoxes(img, { rows: g2.rows })[0];
-  ok(bx.x0 <= 690 && bx.x1 >= 750, "上排 #0 框覆盖最左那格（实测跨 681.5~750.5）",
+  ok(bx.x0 <= 765 && bx.x1 >= 826, "上排 #0 框覆盖最左那格（该格跨 761~830.5）",
     `框 ${bx.x0.toFixed(1)}~${bx.x1.toFixed(1)}`);
-  // 而且不该框到第二格上去（第二格跨 761~830.5）
-  ok(bx.x1 < 761, "上排 #0 框没有越界压到第二格（761 起）", `框右沿 ${bx.x1.toFixed(1)}`);
+  // 而且不该框到第二格上去（第二格跨 840.5~909.5）
+  ok(bx.x1 < 840, "上排 #0 框没有越界压到第二格（840.5 起）", `框右沿 ${bx.x1.toFixed(1)}`);
 }
 
 console.log("\n== nameDeck：模型输出畸形时的兜底 ==");
@@ -834,6 +875,193 @@ console.log("\n== nameDeck：模型输出畸形时的兜底 ==");
     const r = await mon.nameDeck(fakeVlm(raw), {}, img, {});
     ok(r.ok && r.slots.length >= 1 && r.slots[0].name === "花粉",
       "截断的 JSON → 至少救回完整那一格", rowsOf(r));
+  }
+}
+
+// ---------------------------------------------------------------- 图标指纹（2026-10-01）
+//
+// 🔴 这套指纹是认名投票表的主键（petalnames.mjs::keyOf 拼的是 `稀有度|指纹`）。
+//    旧版只记"图标主要是什么颜色"，形状一点没记 —— florr 有一批图标就是近白色的一坨，
+//    颜色向量几乎一样，于是全挤成一桶。真机实证（2045 个日志 / 2456 帧 petal_names /
+//    27984 个带名槽位）：光 `史诗|1w` 一个键就吸了 **98 个不同名字**（米 820 / 轻 697 /
+//    花粉 500 / 石头 459 / 玫瑰 317 …）。它不是"这张卡的身份证"，是"这类图标都是白的"的集体照。
+//
+// 新版补上 4×4 形状掩膜。抗抖动靠**逐格过半投票**（单像素边界翻不掉一格），
+// 这正是 6×6 亮度/色相栅格当年翻位时缺的那一环。
+console.log("== 图标指纹：形状必须参与，且必须扛住抖动 ==");
+{
+  const fsa = await import("node:fs");
+  const DIR = S + "/ego-game-daemon/fixtures/deck/";
+  const live = [0, 1, 2].map((i) => DIR + "deck-live-" + i + ".png").filter((p) => fsa.existsSync(p));
+  ok(live.length >= 2, `真机卡组夹具齐了 ${live.length} 张（需要 ≥2 才能测跨帧）`);
+
+  const colorOnly = (sig) => sig.slice(0, sig.indexOf("-") >= 0 ? sig.indexOf("-") : sig.length);
+  const maskOf = (sig) => { const i = sig.indexOf("-"); return i >= 0 ? sig.slice(i + 1) : "0000"; };
+
+  const decks = live.map((p) => {
+    const img = pixels.decodePng(fsa.readFileSync(p));
+    return { p, img, deck: mon.readDeck(img) };
+  });
+  const readable = decks.map((d) => d.deck.slots.filter((s) => s.ok && s.hash && s.rarity !== "?"));
+  ok(readable.every((r) => r.length >= 6), "三张真机帧都读到了 ≥6 个可辨格",
+    JSON.stringify(readable.map((r) => r.length)));
+
+  // ① 形状必须**不帮倒忙**：加了形状之后，撞号数不能比"只比颜色"更多。
+  //    ⚠️ 2026-10-01 真实数据（3 张真机帧）：撞号全是 **完全同指纹** 的两两成对 ——
+  //       即"同一张卡在上排和下排各放一份"（两个「豌豆」都是 `2h3s3-00ff`）。
+  //       颜色前缀一样、形状也一样，形状再准也分不开**一张卡自己**，
+  //       所以这里**不可能**要求 `worstFull < worstColor`（UI 7+7 时代那条断言能过，
+  //       是因为当时几何错位采出了 14 个带噪声的假格，样本里混进了伪区分度）。
+  //       "不同的卡能不能分开"由上面合成帧那两条（同一种卡编码一致 / 四种卡彼此可区分）
+  //       和下面"掩膜随卡变化"守着；这里只守住"形状不许把唯一性搞坏"这一条。
+  {
+    let worstFull = 0, worstColor = 0;
+    for (const r of readable) {
+      const full = new Set(r.map((s) => s.hash));
+      const col = new Set(r.map((s) => colorOnly(s.hash)));
+      worstFull = Math.max(worstFull, r.length - full.size);
+      worstColor = Math.max(worstColor, r.length - col.size);
+    }
+    ok(worstFull <= worstColor,
+      `形状不增加撞号（只比颜色最多撞 ${worstColor} 格，全指纹最多撞 ${worstFull} 格；撞的都是同一张卡的重复份）`);
+  }
+
+  // ② 跨帧稳定性：锁死盒子（用第 1 张帧的盒子喂给其余帧）后，形状掩膜必须逐帧一致。
+  //    ⚠️ 实测盒子在真机帧之间会平移 10~23px（不是 1px），所以这里必须锁盒 —— 否则测的是
+  //       盒检测而不是指纹。锁盒后实测 10 格里 ≥9 格完全一致，阈值取 8/9 留余量。
+  {
+    let same = 0, all = 0;
+    for (let k = 0; k < readable[0].length; k++) {
+      const ref = readable[0][k];
+      const masks = new Set();
+      for (let f = 1; f < live.length; f++) {
+        const s = (readable[f] || []).find((x) => x.row === ref.row && x.i === ref.i);
+        if (!s) continue;
+        masks.add(maskOf(mon.iconSig(decks[f].img, ref.box, ref.bg) || "x-0000"));
+      }
+      all++;
+      if (masks.size === 1) same++;
+    }
+    ok(same >= Math.max(1, Math.ceil(all * 0.8)),
+      `锁盒后形状掩膜跨帧一致 ${same}/${all} 格`, JSON.stringify([same, all]));
+  }
+
+  // ③ 冷却暗罩免疫：整格乘性压暗（真机实测约 0.63 倍）不许改指纹。
+  //    这是整套方案的立论 —— 冷却暗罩每几秒扫过一格，指纹一变就会被当成"换了卡"。
+  {
+    const src = pixels.decodePng(fsa.readFileSync(live[0]));
+    let checked = 0, stable = 0;
+    for (const s of readable[0]) {
+      const dim = { width: src.width, height: src.height, bpp: src.bpp, data: Buffer.alloc(src.width * src.height * src.bpp) };
+      for (let i = 0; i < src.data.length; i++) dim.data[i] = Math.round(src.data[i] * 0.63);
+      const a = maskOf(mon.iconSig(src, s.box, s.bg));
+      const b = maskOf(mon.iconSig(dim, s.box, s.bg));
+      checked++; if (a === b) stable++;
+    }
+    ok(checked > 0 && stable === checked,
+      `乘性压暗 0.63× 后形状掩膜不变 ${stable}/${checked} 格（冷却暗罩免疫）`);
+  }
+
+  // ④ 形状必须真的在指纹里（不是常量），否则等于没修
+  {
+    const masks = new Set();
+    for (const r of readable) for (const s of r) masks.add(maskOf(s.hash));
+    ok(masks.size >= 2, `形状段确实随卡变化（出现 ${masks.size} 种不同掩膜）`, JSON.stringify([...masks]));
+  }
+}
+
+// ── 卡组几何：122B 每格中心点主路（2026-10-01 用户定调「不要根据像素识别」）────────
+//
+// 为什么这条要单独一套断言：模型给的几何**错了不会报错，只会按错位置采出一堆假槽位**
+// （比"读不到"更坑 —— 日志上看是 valid 掉了，排查方向全被带偏）。
+// 所以这里钉的不是"模型答得准不准"（那要真机），而是三件事：
+//   ① **过闸才用**：符合先验就 `geoWhy:"model-cells"`，不符合就**拒收**掉回像素/常量；
+//   ② **不许半途采信**：少一排、多一格、飞到天上、间距变脸 —— 一个都不能过闸；
+//   ③ **退化等价**：没有 cells 时行为与"没这一层"逐字相同。
+console.log("== 卡组几何：模型给的每格中心（模型 > 像素 > 记忆 > 常量）==");
+{
+  const BASE_W = 1910, BASE_H = 842;
+  const [R0, R1] = mon.DECK_ROWS;
+  const img = makeImg(BASE_W, BASE_H);
+  /** 按常量造一票"模型答对了"的点列：x0 + i*pitch。 */
+  const mkCells = (r, n = r.count, shift = 0, squash = 1) => {
+    const cells = [];
+    for (let i = 0; i < n; i++) cells.push(r.x0 + shift + i * (r.pitch * squash));
+    return [{ y: r.y, cells }];
+  };
+  // ⚠️ 这里**不四舍五入**：模型报的是 4 位小数，而 `near(..., 1e-9)` 要验的是"几何原样透传"，
+  //    先 toFixed(4) 截断就等于自己造了一个 5e-5 的偏差，测的是截断不是代码。
+  const cellsGood = [
+    { y: R0.y, cells: Array.from({ length: 5 }, (_, i) => R0.x0 + i * R0.pitch) },
+    { y: R1.y, cells: Array.from({ length: 5 }, (_, i) => R1.x0 + i * R1.pitch) },
+  ];
+
+  // ① 正常过闸：几何采用、格数跟着模型走、geoWhy 报出来（日志上必须看得见用的哪条路）
+  {
+    const g = mon.deckGeometry(img, { cells: cellsGood });
+    ok(g.geoWhy === "model-cells", "模型给对 → geoWhy=model-cells（日志上要能看见主路生效）", g.geoWhy);
+    ok(g.rows.length === 2, "两排几何都用了");
+    ok(g.rows[0].count === 5 && near(g.rows[0].x0, R0.x0, 1e-9),
+      "上排首格 = 模型给的 x0（不是兜底常量）", String(g.rows[0].x0));
+    ok(near(g.rows[0].pitch, R0.pitch, 1e-9) && near(g.rows[1].pitch, R1.pitch, 1e-9), "两排 pitch 取自模型");
+    ok(g.rows[0].y === R0.y && g.rows[1].y === R1.y, "y 用常量那排的先验（模型 y 只用来配排）");
+  }
+
+  // ② 配排容错：两排**反着给**（模型先报下排）也要配对 —— 顺序是它自己定的，不能硬要它按索引
+  {
+    const rev = [cellsGood[1], cellsGood[0]];
+    const g = mon.deckGeometry(img, { cells: rev });
+    // ⚠️ `rows[]` 的下标是 **DECK_ROWS 的排序**（0=上排 1=下排），不是模型给的顺序：
+    //    配排靠 y 就近，配完再按本排先验归位 —— 所以反着给也该得到 rows[0]=上排、rows[1]=下排。
+    ok(g.geoWhy === "model-cells" && near(g.rows[0].x0, R0.x0, 1e-9) && near(g.rows[1].x0, R1.x0, 1e-9),
+      "两排反着给也能靠 y 配回本排（别硬按索引）",
+      `${g.geoWhy} rows0=${g.rows[0].x0} rows1=${g.rows[1].x0}`);
+  }
+
+  // ③ 格数跟着模型走：模型报 3 格就用 3 格（`count` 是上限不是硬顶）
+  {
+    const g = mon.deckGeometry(img, { cells: [mkCells(R0, 3)[0], mkCells(R1, 3)[0]] });
+    ok(g.geoWhy === "model-cells" && g.rows[0].count === 3, "模型报 3 格就采 3 格", String(g.rows[0].count));
+  }
+
+  // ④ 四道闸各拒一次：拒了就**不许**出现 model-cells，必须掉回别的路（宁可兜底也不硬用假几何）
+  const rejected = (name, cells, why) => {
+    const g = mon.deckGeometry(img, { cells });
+    ok(g.geoWhy !== "model-cells" && g.geoWhy !== why,
+      `${name} → 拒收（geoWhy=${g.geoWhy}，不是 ${why}）`);
+  };
+  rejected("格数上溢：模型报 6 格（常量上限 5）",
+    [mkCells(R0, 6)[0], mkCells(R1, 6)[0]], "model-cells");
+  rejected("点飞到天上：某格 x=0.1",
+    [{ y: R0.y, cells: [0.1, 0.5, 0.6, 0.7, 0.8] }, cellsGood[1]], "model-cells");
+  rejected("y 对不上：模型把上排报去 0.5",
+    [{ y: 0.5, cells: cellsGood[0].cells }, cellsGood[1]], "model-cells");
+  rejected("间距变脸：pitch 压到 1/3",
+    [mkCells(R0, 5, 0, 1 / 3)[0], mkCells(R1, 5, 0, 1 / 3)[0]], "model-cells");
+  rejected("只给一排（少一整排）", [cellsGood[0]], "model-cells");
+  rejected("给的是空数组", [], "model-cells");
+
+  // ⑤ 退化等价：不给 cells 时行为与"没有模型"逐字相同（geoWhy 不能是 model-cells）
+  {
+    const g = mon.deckGeometry(img, {});
+    ok(g.geoWhy !== "model-cells", `不给 cells 时不走模型路（geoWhy=${g.geoWhy}）`);
+    ok(!!g.geoWhy, "每条分支都带 geoWhy（否则日志看不出用哪条路）");
+    ok(mon.deckGeometry(img, { cells: cellsGood, staticOnly: true }).geoWhy === "static",
+      "staticOnly 优先级高于模型（测试/面板专用通道）");
+    ok(mon.deckGeometry(img, { cells: cellsGood, rows: [{ y: R0.y, x0: 0.1, pitch: 0.05, size: 0.03, count: 2 }] }).geoWhy === "opts",
+      "opts.rows 优先级最高（调用方显式指定）");
+  }
+
+  // ⑥ 端到端：`cells` 一路传到 `readDeck`，且几何真的落到采样中心上
+  {
+    const g = mon.deckGeometry(img, { cells: cellsGood });
+    ok(!!g.geoWhy, "deckGeometry 返回 geoWhy");
+    const d = mon.readDeck(img, { cells: cellsGood });
+    ok(d.slots.length === 10, `模型几何下读到 10 个槽位（实际 ${d.slots.length}）`);
+    const s0 = d.slots.find((s) => s.row === 0 && s.i === 0);
+    ok(!!s0 && near(s0.cx, Math.round(R0.x0 * BASE_W), 1),
+      "首格采样中心 = 模型给的格心（旧的常量 x0 会把整排钉错位一格）",
+      s0 ? String(s0.cx) : "missing");
   }
 }
 

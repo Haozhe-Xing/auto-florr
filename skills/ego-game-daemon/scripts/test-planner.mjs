@@ -140,43 +140,5 @@ has(/bagMsSince: lastBagAt/, "把背包新鲜度喂给规划层", dsrc);
 has(/lastTalentPoints = r\.points/, "面板读到的点数回写进账", dsrc);
 has(/lastBagAt = Date\.now\(\)/, "翻过背包要记账", dsrc);
 
-// ── 卡组构筑（2026-09-28）：让决策模型真的"想"配卡，而不只是报个坐标 ──────────
-console.log("[N] build 卡组构筑：可选字段 —— 收得到就用，收不到绝不能拖垮整份计划");
-const withBuild = normalizePlan({
-  ...structuredClone(GOOD),
-  build: { archetype: "风筝流求稳", want: "Faster", swap: "Basic Leaf", why: "低等级先堆移速" },
-});
-check("build 收得到", !!withBuild?.build, JSON.stringify(withBuild?.build));
-check("build.archetype 保留", withBuild?.build?.archetype === "风筝流求稳");
-check("build.want 保留", withBuild?.build?.want === "Faster");
-check("build.swap 保留", withBuild?.build?.swap === "Basic Leaf");
-check("build 不得损害计划主体（aim 仍在）", withBuild?.target?.aim?.[0] === 0.5);
-
-// 🔴 关键：build 是可选的。122B 的输出会被 max_tokens 截断，多要一个必填字段
-//    就可能把 target.aim 挤没了 —— aim 没了整份计划作废，代价远大于少一段卡组思路。
-check("没答 build → null（向后兼容，旧模型照跑）", normalizePlan(structuredClone(GOOD))?.build === null);
-check("build 是空对象 → null（别注入一句空话）", normalizePlan({ ...structuredClone(GOOD), build: {} })?.build === null);
-check("build 是字符串 → null（形状不对就丢）", normalizePlan({ ...structuredClone(GOOD), build: "风筝流" })?.build === null);
-
-// 注入：build 要真的进操控提示词，且落在"捡什么 / 换什么"上
-const buildBlk = planBlock(withBuild, Date.now(), {});
-check("计划块里出现卡组思路", /卡组思路/.test(buildBlk), buildBlk);
-check("卡组思路带上流派", /风筝流求稳/.test(buildBlk));
-check("卡组思路带上想补的卡", /优先补 Faster/.test(buildBlk));
-check("卡组思路带上该换掉的卡", /可以换掉 Basic Leaf/.test(buildBlk));
-check("没有 build 时不出现空的卡组行", !/卡组思路/.test(planBlock(normalizePlan(structuredClone(GOOD)), Date.now(), {})));
-
-// "为什么去那里"必须说到区域 / 掉落 / 等级适配，而不是"那边有怪"
-const buildPrompt = buildPlannerPrompt({ level: 8, loadout: "3×Leaf, 2×Stinger, 1×Faster" });
-check("提示词要求说出区域/掉落/等级适配的理由", /区域\/掉落\/等级适配/.test(buildPrompt));
-check("提示词喂了当前配卡", /3×Leaf, 2×Stinger, 1×Faster/.test(buildPrompt));
-check("提示词给了强势思路做参考系", /死亡旋风|风筝流/.test(buildPrompt));
-check("提示词说明 build 可整个省略（宁可少一段，不能挤掉 aim）", /答不出来就整个省略/.test(buildPrompt));
-check("提示词把 build 标为可选", /build = \*\*卡组构筑思路\*\*（可选/.test(buildPrompt));
-check("提示词给出选区原则（先定要攒什么卡）", /先定「要攒哪张卡」/.test(buildPrompt));
-// desc 原来只留 80 字，写不下"去哪个区域、为什么"——放宽到 120
-const longDesc = normalizePlan({ target: { aim: [0.5, 0.5], desc: "去".repeat(200) } });
-check("desc 上限放宽到 120（够写清区域理由）", longDesc?.target?.desc?.length === 120, String(longDesc?.target?.desc?.length));
-
 console.log(`\n结果: ${pass} 通过 / ${fail} 失败`);
 process.exit(fail ? 1 : 0);

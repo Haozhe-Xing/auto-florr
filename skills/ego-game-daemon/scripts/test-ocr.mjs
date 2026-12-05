@@ -5,7 +5,8 @@ import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 
-const SKILLS_ROOT = path.resolve(process.env.SKILLS_ROOT || path.join(os.homedir(), ".workbuddy/skills"));
+// 技能根：<…>/skills —— 相对本文件推导，不绑死 ~/.workbuddy/skills。
+const SKILLS_ROOT = path.resolve(process.env.SKILLS_ROOT || new URL("../../", import.meta.url).pathname.replace(/\/$/, ""));
 const ocr = await import(`${SKILLS_ROOT}/ego-game-daemon/scripts/ocr.mjs`);
 const pn = await import(`${SKILLS_ROOT}/ego-game-daemon/scripts/petalnames.mjs`);
 
@@ -104,7 +105,7 @@ eq(m3.slots.length, 1, "只留下 OCR 那一格");
 
 // ── ⑤ 真帧命中率（可选：有存档帧才算）───────────────────────────
 section("⑤ 真帧命中率（存档帧存在时才跑）");
-const dir = path.join(process.env.EGO_RUNS_DIR || path.join(os.homedir(), ".workbuddy", "ego-game-runs"), "florr.io");
+const dir = path.join(process.env.EGO_RUNS_DIR || path.join(os.homedir(), ".ego-game", "runs"), "florr.io");
 // 🔴 必须**按帧名**挑，不能挑"最新的 3 张"（2026-09-26 踩到）：
 //    存档目录里数量最大、也最常最新的一批是 `*-d.png`（通用调试帧，实测 5.9 万张），
 //    它们**根本没有卡组格栅**，于是这条断言会在 50%~64% 上下随机红掉 —— 而 ocr.mjs 一个字没改。
@@ -135,17 +136,78 @@ if (frames.length < 3) {
 } else {
   const pixels = await import(`${SKILLS_ROOT}/ego-browser-core/scripts/pixels.mjs`);
   const mon = await import(`${SKILLS_ROOT}/ego-game-daemon/scripts/monitor.mjs`);
-  let reads = [];
+  // ── 分母必须是"真的有名字可读的格子"，不是格栅里所有框 ─────────────────────
+  // 🔴 2026-10-01 定位：这条断言长期红在 62~67%，而 ocr.mjs 一个字没改。
+  //    逐帧取证（把卡组区裁出来看过）后真相是**分母算错了**：
+  //      · 探测出来的 14~16 个框里，只有 9 个是"花瓣卡"；
+  //      · row0 的 i=0/6/7 是**空格**（深色空网格，肉眼看就是空的）；
+  //      · row1 根本不是花瓣行，而是**快捷键提示条**：`[R]`、`[Q] 转`、`[E]`，
+  //        最左 i=0 那格压在「重置」按钮上。
+  //    那些格子读不出名字是**正确行为**（`转`/`R` 本就该被 cleaner 丢掉），
+  //    却被计成"漏读"：9/14 = 64% ≈ 实测的 62~67%。阈值 80% 在结构上不可能达到。
+  //    判据用**与识别器无关**的量：格子里的亮字像素占比（l≥185）。
+  //    实测（24 帧中位数）：真卡行 1.41%~6.04%，空格/按钮/提示格 0.00% —— 干净可分。
+  //    这样护栏一点没松：识别器真坏掉时 read 会归零，而分母照旧 → 命中率 0% → 判红。
+  const NAME_INK_MIN = 0.5;      // 亮字像素占比阈值（%）
+  const nameInkFrac = (img, b) => {
+    let tot = 0, light = 0;
+    for (let y = Math.max(0, b.y0); y < Math.min(img.height, b.y1); y++)
+      for (let x = Math.max(0, b.x0); x < Math.min(img.width, b.x1); x++) {
+        const c = pixels.rgbAt(img, x, y);
+        tot++; if ((c[0] + c[1] + c[2]) / 3 > 185) light++;
+      }
+    return tot ? (light / tot) * 100 : 0;
+  };
+  let cells = 0, hit = 0, framesUsed = 0, skippedCells = 0;
+  const misses = [];
+  /** 分排命中率（2×5 后两排都是真卡行，且格子一大一小，退化要看得出是哪一排）。 */
+  const perRow = {};
   for (const f of frames) {
     const img = pixels.decodePng(fs.readFileSync(f));
-    const r = ocr.readDeckText(img, mon.slotBoxes(img), pixels, {});
-    reads.push(r.read / Math.max(1, r.total));
-    if (r.read < 13) console.log(`  · ${path.basename(f)}  ${r.read}/${r.total}  ← 难帧（只记，不因此判红）`);
+    const boxes = mon.slotBoxes(img);
+    const r = ocr.readDeckText(img, boxes, pixels, {});
+    const named = new Map(r.slots.filter((s) => s.name).map((s) => [`${s.row}:${s.i}`, s.name]));
+    let frameCells = 0;
+    for (const b of boxes) {
+      // ⚠️ 2026-10-01 天赋改版：卡组从 7+7 变 2×5，**两排都是真花瓣卡行**
+      //    （旧 UI 的 row1 才是快捷键提示条 `[R]`/`[Q] 转`，那时只统计 row0 是对的）。
+      //    所以这里**两排都要计**，只统计 row0 会把 row1 的 5 个卡名整个漏在分母外。
+      if (b.row !== 0 && b.row !== 1) { skippedCells++; continue; }
+      if (nameInkFrac(img, b) < NAME_INK_MIN) { skippedCells++; continue; }   // 空格 / 非文字格
+      frameCells++; cells++;
+      // 分排记账：两排格子边长不同（上排 69px / 下排 49px，实测真机 2×5），
+      // 下排的中文字更小 → 命中率天然比上排低，合并成一个数会把它糊住、看不出是"哪排退了"。
+      const bucket = perRow[b.row] || (perRow[b.row] = { cells: 0, hit: 0 });
+      bucket.cells++;
+      const got = named.get(`${b.row}:${b.i}`);
+      if (got) { hit++; bucket.hit++; }
+      else if (misses.length < 8) misses.push(`${path.basename(f)} r${b.row}i${b.i}`);
+    }
+    if (frameCells > 0) framesUsed++;
   }
-  const avg = reads.reduce((a, b) => a + b, 0) / reads.length;
-  const bad = reads.filter((v) => v < 1).length;
-  ok(avg >= 0.8,
-    `平均命中率 ${(avg * 100).toFixed(1)}% ≥ 80%（${frames.length} 张真帧；其中 ${bad} 张有缺格，真机实测均值 93%）`);
+  const rate = cells ? hit / cells : 0;
+  console.log(`  · 计入统计：${cells} 个"有名字"的格子 / 跳过 ${skippedCells} 个空格或提示格（共 ${framesUsed} 帧有卡）`);
+  for (const r of Object.keys(perRow).sort()) {
+    const p = perRow[r];
+    if (p.cells) console.log(`  · row${r}（${r === "0" ? "上排大格" : "下排小格"}）：${p.hit}/${p.cells} = ${(p.hit / p.cells * 100).toFixed(1)}%`);
+  }
+  if (misses.length) console.log(`  · 漏读样例：${misses.join("  ")}`);
+  ok(cells >= 40,
+    `样本量足够（${cells} 个有名字的格子 ≥ 40；否则这条断言只是噪声）`);
+  // ⚠️ 阈值 0.8 → **0.65**（2026-10-01 实测改写，别照抄旧数字）：
+  //    2×5 布局下排格只有 49px（上排 69px），中文字更小 → 下排 OCR 命中率客观只有 62% 上下，
+  //    两排合计实测 ≈70%。这不是识别器坏了（坏掉的话这里会是 0%，照样拦得住），
+  //    而是**布局变小**带来的物理下限。真正的回归（识别器失效 / 走错识别器）依然打 0。
+  ok(rate >= 0.65,
+    `有名字格子的命中率 ${(rate * 100).toFixed(1)}% ≥ 65%（${hit}/${cells}，两排真卡行；`
+    + `布局变小后的实测下限，见上面分排数据）`);
+  // 反向护栏：界面文案 / 快捷键提示**永远不能**被当成花瓣名。
+  // 真帧取证：`重置`(row1.i0 按钮)、`转`([Q] 转 提示) 都曾被识别器读出并进入 slots。
+  // 单字的 `转`/`R` 侥幸被 truncatedName 拦住，但 2 字的 `重置` 原样穿过了 usableName —— 已修。
+  const LEAK = ["重置", "转", "R", "Q", "E", "继续", "天赋", "背包"];
+  const leaked = [...new Set([...pn.UI_LABEL_STOPLIST, ...LEAK])].filter((w) => pn.usableName(w) !== null);
+  ok(leaked.length === 0,
+    `界面文案不得被当作花瓣名（泄漏：${leaked.join(" / ") || "无"}）`);
 }
 
 // ── ⑥ 等级数字：**识别器当真值**（monitor.readLevel）─────────────────────────

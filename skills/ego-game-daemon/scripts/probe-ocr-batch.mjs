@@ -4,14 +4,15 @@ import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 
-const SKILLS_ROOT = process.env.SKILLS_ROOT || path.join(os.homedir(), ".workbuddy/skills");
+// 技能根：<…>/skills —— 相对本文件推导，不绑死 ~/.workbuddy/skills。
+const SKILLS_ROOT = process.env.SKILLS_ROOT || new URL("../../", import.meta.url).pathname.replace(/\/$/, "");
 const pixels = await import(`${SKILLS_ROOT}/ego-browser-core/scripts/pixels.mjs`);
 const monitor = await import(`${SKILLS_ROOT}/ego-game-daemon/scripts/monitor.mjs`);
 const ocr = await import(`${SKILLS_ROOT}/ego-game-daemon/scripts/ocr.mjs`);
 
 const arg = (n, d) => { const i = process.argv.indexOf(n); return i >= 0 && process.argv[i + 1] ? process.argv[i + 1] : d; };
 const n = Number(arg("--n", "12"));
-const dir = arg("--dir", path.join(process.env.EGO_RUNS_DIR || path.join(os.homedir(), ".workbuddy", "ego-game-runs"), "florr.io"));
+const dir = arg("--dir", path.join(os.homedir(), ".ego-game/runs/florr.io"));
 const scales = arg("--scales", ocr.SCALES.join(",")).split(",").map(Number).filter(Boolean);
 const minVotes = Number(arg("--min-votes", "2"));
 

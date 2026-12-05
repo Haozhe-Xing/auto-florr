@@ -254,5 +254,43 @@ console.log("\n== 拾取优先 ==");
   ok(parseAction('{"screen":"ingame","aim":[0.5,0.5]}').pickup === null, "缺 pickup 字段 → null（向后兼容）");
 }
 
+// ── 面板内可滚动（2026-09-29 玩家要求"提醒决策模型背包和天赋区域可以滚轮滑动"）────
+// 背景：模型默认"看到的就是全部"，而背包/天赋这类面板的清单**一屏装不下**
+// （真帧实测背包滚动条滑块只占约 27%，下面还有好几屏）。于是它会得出"包里没有这张卡 /
+// 没有这个天赋"的结论 —— 真值往往只是没滚到。这条提醒要让"看不到"不再等同于"没有"。
+// 同时必须反向钉一条：滚轮在**局内**是缩放视角、在**面板内**才是滑动列表。老版 controls.notes
+// 只写了"滚轮=缩放"，模型照着理解就会以为面板里也只能是缩放 → 不敢/不会去够下面的内容。
+console.log("\n== 面板内可滚动 ==");
+{
+  const { buildPrompt } = await import(`${S}/ego-vlm-decide/scripts/decide.mjs`);
+  const prompt = buildPrompt({}, {});
+  const at = prompt.indexOf("清单是可以滚动的");
+  const block = at >= 0 ? prompt.slice(Math.max(0, at - 200), at + 800) : "";
+  ok(at >= 0, "提示词里点明**背包 / 天赋面板的清单是可以滚动的**（不给这条，模型会把一屏当全部）");
+  ok(/上下滑动列表/.test(block) && /不是缩放视角|不是缩放/.test(block),
+    "明确面板上滚轮 = **上下滑动列表**、不是缩放（与局内的语义相反，必须写反例）");
+  ok(/不等于它没有|不等于没有/.test(block),
+    "明确『面板里没看到某个花瓣/天赋 ≠ 没有』（消除「看不到=没有」这个默认假设）");
+  ok(/没滚到那一段/.test(block) && /不要据此判定/.test(block),
+    "给出真正的解释：大概率只是**没滚到**，并禁止据此判『没有/用完了』");
+  ok(/不要去点或拖滚动条/.test(block) && /会把卡组改坏/.test(block),
+    "禁止模型自己去点/拖滚动条（花瓣是**拖拽**装备的，拖到条上会改坏卡组）");
+  ok(/你不用自己去滚|不用自己去滚/.test(block),
+    "说清翻页由 bot 侧流程用滚轮完成，模型只管照实报 screen 与 clickAt");
+  // 反过来的坑：提醒"可以滚"很容易被理解成"你可以输出一个滚动动作"，而模型**没有**这个动作
+  // （输出契约只有 aim/hold/clickAt）。多出来的字段会被 parseAction 丢掉，但模型会白费一步去规划它。
+  ok(/"clickAt":null/.test(prompt) && !/"scroll"/.test(prompt) && !/"wheel"/.test(prompt),
+    "JSON 模板里**没有** scroll/wheel 字段（提醒归提醒，输出契约不变，别让模型去规划不存在的动作）");
+
+  // registry 侧：滚轮的**分区语义**要写在游戏自己的操作提示里（这段是原样拼进提示词的）
+  const notes = gjson?.games?.["florr.io"]?.controls?.notes || "";
+  ok(/滚轮/.test(notes) && /面板内/.test(notes) && /上下滑动列表/.test(notes),
+    "controls.notes 区分了面板内滚轮 = 上下滑动列表");
+  ok(/局内/.test(notes) && /缩放画面视角/.test(notes),
+    "controls.notes 同时保留**局内**滚轮 = 缩放视角（两条并存，不能只留一条）");
+  ok(/一屏装不下/.test(notes) && /没滚到那一段|只是没滚到/.test(notes),
+    "写下了『一屏装不下 / 看不到≠没有』这个事实（实测滑块只占约 27%）");
+}
+
 console.log(`\n${fail === 0 ? "全部通过" : "有失败"}：${pass} 通过 / ${fail} 失败`);
 process.exit(fail === 0 ? 0 : 1);

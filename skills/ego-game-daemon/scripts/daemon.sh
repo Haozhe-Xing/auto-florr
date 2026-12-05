@@ -9,9 +9,15 @@ SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SKILLS_ROOT="$(cd "$SELF_DIR/../.." && pwd)"
 CORE="$SKILLS_ROOT/ego-browser-core"
 CLI="${HOME}/.local/bin/ego-browser"
-RUNS="${EGO_RUNS_DIR:-${HOME}/.workbuddy/ego-game-runs}"
+# 🔴 RUNS 可被 FLORR_RUNS 覆盖（2026-10-01，「四路隔离」之 RUNDIR 那一路）。
+#    不设 = 原默认目录，完全向后兼容。设了之后，这一路的 pid 文件 / STOP / 日志 / 事件
+#    全部落在新目录里，**天然不会**和另一路互相踩（现在默认目录是硬编码，两套打法并跑
+#    会抢同一份 STOP、同一个日志、以及 node 侧同一份 rl.json —— #28 的来源）。
+#    同时把 EGO_RUNS_DIR 导进去：daemon.mjs 走 core.RUNS_DIR（见 ego-browser-core/scripts/
+#    core.mjs）读 rl.json / stats.json / ui-cache.json / learned.json，全靠这个变量分流。
+RUNS="${FLORR_RUNS:-${HOME}/.ego-game/runs}"
+export EGO_RUNS_DIR="$RUNS"
 NODE="$(command -v node || true)"
-[ -z "$NODE" ] && NODE="$(command -v node)"
 
 GAME=""
 STEPS=100000
@@ -58,6 +64,13 @@ TALENT_EVERY=""
 LOADOUT="off"
 LOADOUT_EVERY=""
 PETAL_STATS="off"
+# 🔴 背包清点（2026-10-01 补上这一路）：只读地数背包里每格「名字 + 稀有度」，比
+#    petal-stats 更轻（不点开详情面板、不逐张读数），落盘 <RUNS>/florr.io/bag-inventory.json。
+#    之前 daemon.sh **根本没有这个开关**，而 autopilot/launch 每次都传 `--bag-inventory on`
+#    （启动器见同目录的 florr-autopilot-launch.sh）→ 掉进下面 `*)` 兜底被**当成游戏名**，
+#    紧接着的 `on` 又把它覆盖掉 → `未知游戏 "on"` → daemon 一起步就退，而看门狗日志照样
+#    写「已起 autopilot」（真实静默空窗，见 autopilot.sh 里 `--runs` 那条注释）。
+BAG_INVENTORY="off"
 REFLECT="on"
 AFK="on"
 HUD="on"
@@ -112,6 +125,7 @@ while [ $# -gt 0 ]; do
     --loadout) LOADOUT="$2"; shift 2 ;;
     --loadout-every) LOADOUT_EVERY="$2"; shift 2 ;;
     --petal-stats) PETAL_STATS="$2"; shift 2 ;;
+    --bag-inventory) BAG_INVENTORY="$2"; shift 2 ;;
     --reflect) REFLECT="$2"; shift 2 ;;
     --afk) AFK="$2"; shift 2 ;;
     --hud) HUD="$2"; shift 2 ;;
@@ -134,7 +148,8 @@ while [ $# -gt 0 ]; do
       echo "                  [--reload-wait-tick MS]"
       echo "                  [--talents on|off] [--talent-every MS] [--talent-idle MS]"
       echo "                  [--talent-busy MS] [--talent-busy-cap N]"
-      echo "                  [--loadout on|off] [--loadout-every MS] [--petal-stats on|off] [--reflect on|off] [--force]"
+      echo "                  [--loadout on|off] [--loadout-every MS] [--petal-stats on|off] [--bag-inventory on|off]"
+      echo "                  [--reflect on|off] [--force]"
       echo "                  [--afk on|off] [--hud on|off] [--hud-ms MS]"
       echo "                  [--region-classify on|off] [--region-votes N] [--region-retry MS] [--region-max N]"
       echo "                  [--region-provider NAME] [--region-timeout MS]"
@@ -171,6 +186,8 @@ while [ $# -gt 0 ]; do
       echo "  --loadout on   允许自动换装（选哪几张花瓣上场）。默认 off："
       echo "                 换装会改掉你自己的搭配，而且拖错不可回滚，所以要显式开。"
       echo "                 **合成永远归你** —— 消耗材料赌成功率不是自动化该拍板的。"
+      echo "  --bag-inventory on 只读清点背包里每格的「名字 + 稀有度」，落盘到 bag-inventory.json。"
+      echo "                 比 petal-stats 轻（不点开详情面板、不逐朵读数）。默认 off。"
       echo "  --petal-stats on  只读地扫一遍背包里每朵花瓣的战斗数值（伤害/生命等），落盘到 petals.json，"
       echo "                 供配装按\"真实强度\"排序。默认 off：只点击不拖拽、不动卡组，但会多一轮"
       echo "                 开背包 + 每朵一次点击 + 一次 VLM 读数，先确认详情面板位置再长期开。"
@@ -178,7 +195,23 @@ while [ $# -gt 0 ]; do
       echo "                 （\"让大模型积累经验\"）。默认 on：只读、不改游戏、低频（死亡时 + 节流 + 本轮预算）。"
       echo "                 关闭用 --reflect off。"
       exit 0 ;;
-    *) GAME="$1"; shift ;;
+    --*)
+      # 🔴 不认识的开关**绝不许当成游戏名**。
+      #    真实事故（2026-10-01）：autopilot/launch 每次都传 `--bag-inventory on`，而本文件
+      #    当时没有这个 case，于是它掉进 `*)` 被当成游戏名、紧跟着的 `on` 又把 game 覆盖掉 →
+      #    `未知游戏 "on"` → daemon 一起步就退，而看门狗日志照样写「已起 autopilot」。
+      #    宁可当场报错退出，也不要静默跑歪（静默 = 数小时挂机空窗都看不出来）。
+      echo "daemon.sh: 不认识的开关 --$1" >&2
+      echo "           它多半是从上游 autopilot/看门狗漏传下来的本层开关；" >&2
+      echo "            daemon.sh 只认上面这些开关，未知的直接退出而不是猜。" >&2
+      exit 2 ;;
+    *)
+      # 游戏名只能有一个，取第一个；多出来的位置参数当场报错（同上：不要静默覆盖）。
+      if [ -n "$GAME" ]; then
+        echo "daemon.sh: 多余的位置参数 \"$1\"（游戏名已取 \"$GAME\"）" >&2
+        exit 2
+      fi
+      GAME="$1"; shift ;;
   esac
 done
 
@@ -276,6 +309,9 @@ console.log(JSON.stringify(await runDaemon({
   loadoutEveryMs: ${LOADOUT_EVERY:-240000},
   petalStats: $([ "$PETAL_STATS" = "on" ] && echo true || echo false),
   petalStatsEveryMs: 600000,
+  // ---- 背包清点（比 petal-stats 轻：只认每格「名字 + 稀有度」）----
+  // ⚠️ 新增任何 cfg 项都必须在这里透传，否则永远是 undefined（同一个坑见上面 regionClassify）
+  bagInventory: $([ "$BAG_INVENTORY" = "on" ] && echo true || echo false),
   reflect: $([ "$REFLECT" = "off" ] && echo false || echo true),
   afk: $([ "$AFK" = "off" ] && echo false || echo true),
   hud: $([ "$HUD" = "off" ] && echo false || echo true),

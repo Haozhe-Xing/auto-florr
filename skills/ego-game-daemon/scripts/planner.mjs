@@ -14,6 +14,11 @@
 // 这个文件全是纯函数（和 strategy.mjs 同一纪律）：不碰浏览器、不碰网络，
 // 规划判错会让整局跑偏，必须能脱离真实环境单测。真正调 122B 的地方在 daemon.mjs。
 
+// 地图/区域目录（Feature A：完善地图理解、区分已解锁/未解锁）与「升级 vs 攒卡」建议
+// （Feature B）——都是纯函数层，直接复用。
+import { buildZoneBlock, nextUnlock } from "./zones.mjs";
+import { buildFocusBlock, normalizeFocus, FOCUS_LABEL } from "./focus.mjs";
+
 /** 默认规划节奏：3 分钟一次。太快 = 122B 阻塞主循环的次数变多（一次 15~20s）；太慢 = 计划过时。 */
 export const DEFAULT_PLAN_EVERY_MS = 180000;
 
@@ -68,13 +73,31 @@ export function buildPlannerPrompt(ctx = {}) {
     L.push(`- 上一份计划：${ctx.lastPlanText}`);
     L.push("  （可以延续，也可以推翻 —— 推翻就说明为什么；没变的必要就照抄。）");
   }
+  // ── 地图 / 区域（Feature A）+ 阶段目标：优先升级 vs 优先攒卡（Feature B）──
+  // 放在"当前状况"之后、输出格式之前：先让它看清处境（在哪、能去哪、还差几级解锁新图），
+  // 再要求它在 plan.focus 里表态。两块都由纯函数生成；数据不足会自动省略，绝不编造。
+  const zoneBlock = buildZoneBlock({ level: ctx.level, currentRaw: ctx.zoneRaw ?? null });
+  if (zoneBlock) L.push("", zoneBlock);
+  const focusBlock = buildFocusBlock({
+    level: ctx.level,
+    nextUnlock: nextUnlock(ctx.level),
+    stalled: ctx.stalled === true,
+    sinceLevelUpMs: ctx.sinceLevelUpMs,
+    effGain: ctx.effGain ?? null,
+    bagMsSince: ctx.bagMsSince ?? null,
+    rl: ctx.rl ?? null,
+  });
+  if (focusBlock) L.push("", focusBlock);
   L.push("");
   L.push('只输出一行紧凑 JSON，不要其它文字、不要代码块、不要换行：');
-  L.push('{"target":{"aim":[0.5,0.5],"desc":"一句话说明为什么去那里"},"attack":{"name":"目标名","at":[0.7,0.4]},"collect":{"name":"掉落物名","at":[0.6,0.7]},'
+  L.push('{"focus":"level|cards|balanced",'
+    + '"target":{"aim":[0.5,0.5],"desc":"一句话说明为什么去那里"},'
+    + '"attack":{"name":"目标名","at":[0.7,0.4]},"collect":{"name":"掉落物名","at":[0.6,0.7]},'
     + '"build":{"archetype":"流派定位","want":"最想补到的卡","swap":"该换掉哪张或null","why":"一句话"},'
     + '"talent":{"want":true,"why":"为什么"},"bag":{"want":false,"why":"为什么"}}');
   L.push("");
   L.push("规则：");
+  L.push('- focus = **本阶段目标**：优先升级 / 优先攒卡 / 均衡（见上面【阶段目标】一块，**必填**）—— 它决定 target（去哪）与 collect（优先捡什么）的取舍。');
   L.push("- target.aim = **目标地点**：接下来几分钟持续移动的方向（0..1 相对坐标，画面上的一个点）。");
   L.push("- target.desc = **为什么去那里**：不要只写「那边有怪」。要说出这个方向的**区域/掉落/等级适配**理由 ——");
   L.push("  例如「去工厂方向攒机械导弹」「当前 8 级，花园怪的经验已经喂不动了，往沙漠方向推」。");
@@ -142,10 +165,20 @@ export function normalizePlan(j) {
   // talent / bag（2026-09-27）：是否点天赋 / 是否查看背包。**want 必须是布尔**
   // （模型答 "yes"/1 都不算表态 → null = 不表态，daemon 沿用旧节奏）。
   // 为什么不猜：这两个字段会拦住真实的动作（开面板），猜错一次的代价不是白跑一趟。
+  // 模型有时把"没有"答成字符串 "null"/"none"/"无"/"nil"（尤其 swap / why），
+  // 必须归一成真正的 null —— 否则面板会原样吐出「换掉 null」「因为：null」，
+  // 注入决策提示词的 planBlock 也会写出「可以换掉 null」误导 3B。
+  const clean = (v, max) => {
+    if (v == null) return null;
+    const s = String(v).trim();
+    if (s === "" || s.toLowerCase() === "null" || s.toLowerCase() === "none" ||
+        s === "无" || s.toLowerCase() === "nil") return null;
+    return clip(s, max) || null;
+  };
   const decision = (x) => {
     if (!x || typeof x !== "object") return null;
     if (typeof x.want !== "boolean") return null;
-    return { want: x.want, why: clip(x.why, 60) || null };
+    return { want: x.want, why: clean(x.why, 60) };
   };
   // build（2026-09-28）：卡组构筑思路。**整体可选** —— 模型答不出来或没答，
   // 就是 null，不影响这份计划的其它部分（提示词里也说了可以整个省略）。
@@ -153,13 +186,17 @@ export function normalizePlan(j) {
   let build = null;
   const b = o.build;
   if (b && typeof b === "object") {
-    const archetype = clip(b.archetype || b.style || b.name || "", 40) || null;
-    const want = clip(b.want || b.petal || "", 30) || null;
-    const swap = b.swap == null ? null : (clip(b.swap, 30) || null);
-    const why = clip(b.why || "", 80) || null;
+    const archetype = clean(b.archetype || b.style || b.name, 40);
+    const want = clean(b.want || b.petal, 30);
+    const swap = clean(b.swap, 30);
+    const why = clean(b.why, 80);
     if (archetype || want || why) build = { archetype, want, swap, why };
   }
+  // focus（2026-09-30）：本阶段目标（升级 / 攒卡 / 均衡）。**可选** —— 模型没答就是 null，
+  // 不影响计划的其它部分；答了就用规范值（normalizeFocus 认不出的写法一律 null，绝不猜）。
+  const focus = normalizeFocus(o.focus ?? o.target?.focus);
   return {
+    focus,
     target: { aim, desc: clip(o.target?.desc, 120) || null },
     attack: sub(o.attack),
     collect: sub(o.collect),
@@ -183,6 +220,9 @@ export function planBlock(plan, now = Date.now(), opts = {}) {
     : null;
   const L = [];
   L.push(`【作战计划】${madeAgo != null ? `（决策模型 ${madeAgo} 秒前制定）` : ""}—— 本阶段照此执行：`);
+  // focus（2026-09-30）：本阶段目标（升级 / 攒卡 / 均衡）——让操控模型知道这一阶段的取舍方向，
+  // 免得它见怪就打、见卡就捡，把"去哪"和"优先捡什么"割裂开。
+  if (plan.focus) L.push(`- 本阶段目标：**${FOCUS_LABEL[plan.focus] || plan.focus}**。`);
   const [ax, ay] = plan.target.aim;
   L.push(`- 目标地点：持续朝 [${ax.toFixed(2)}, ${ay.toFixed(2)}] 移动${plan.target.desc ? ` —— ${plan.target.desc}` : ""}。`);
   if (plan.attack) {

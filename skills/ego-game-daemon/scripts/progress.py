@@ -14,7 +14,7 @@ import os
 import sys
 import time
 
-RUNS = os.path.expanduser(os.environ.get("EGO_RUNS_DIR") or "~/.workbuddy/ego-game-runs")
+RUNS = os.path.expanduser(os.environ.get("EGO_RUNS_DIR") or "~/.ego-game/runs")
 
 
 def fmt_ms(ms):

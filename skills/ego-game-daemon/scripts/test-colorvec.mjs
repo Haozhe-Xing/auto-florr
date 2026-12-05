@@ -19,8 +19,8 @@
 //    改数之前先回去看那条注释，别拍脑袋。
 
 import { readFileSync } from "node:fs";
-const __SKILLS_SELF = decodeURIComponent(new URL("../..", import.meta.url).pathname.replace(/\/$/, ""));   // 技能目录：相对自身定位，不再拼 ~/.workbuddy/skills
-const ROOT = __SKILLS_SELF;
+// 技能根：<…>/skills —— 相对本文件推导，不绑死 ~/.workbuddy/skills。
+const ROOT = process.env.SKILLS_ROOT || new URL("../../", import.meta.url).pathname.replace(/\/$/, "");
 const cv = await import(`${ROOT}/ego-game-daemon/scripts/colorvec.mjs`);
 const mon = await import(`${ROOT}/ego-game-daemon/scripts/monitor.mjs`);
 

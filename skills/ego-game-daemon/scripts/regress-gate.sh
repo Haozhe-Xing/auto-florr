@@ -17,7 +17,7 @@
 
 set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-NODE="${EGO_NODE:-$HOME/.workbuddy/binaries/node/versions/22.22.2-3/bin/node}"
+NODE="${EGO_NODE:-$(command -v node || echo node)}"
 QUIET=0
 [ "${1:-}" = "--quiet" ] && QUIET=1
 
@@ -63,7 +63,30 @@ QUIET=0
 #   少了这句"去沙漠"就可能让它半血硬穿怪堆；② TTL 是硬约束 —— 过期后 block() 必须为空，
 #   否则一条忘了撤的指令会把模型**永久**往一个方向拧（这条通道最容易出的事故）；
 #   ③ 状态机要真**落盘**（面板/CLI 才看得到回执），不是只在内存里变。
-SUITES=(test-talents test-loadout test-afk test-monitor test-strategy test-daemon test-knowledge test-review test-prompts test-dashboard test-zone test-petalstats test-petalnames test-reflection test-sidetasks test-ocr test-layout test-colorvec test-planner test-instruct "$HOME/.workbuddy/skills/petal-census/scripts/test-petal-census" ../../../extras/dsh/florr-dashboard/test-tab)
+# test-baginventory = 背包卡牌统计（2026-09-29 新增，用户报"卡牌统计有误"）。它钉死三件事：
+#   ① 数量必须读格子右上角的 xN 徽标（旧实现数格子，292 被数成 14）；
+#   ② 稀有度必须按**格子底色逐格**读，不采信模型按分区标题的推断（实测底部「稀有」行的
+#      玉米/重被模型判成下一区的「罕见」）；
+#   ③ 清单是**可滚动**的，一屏只是切片 —— 从顶翻到底才敢宣称读全（滚不动就必须报未覆盖）。
+#   三条都是"不报错但数字系统性偏错"的静默故障，只能靠离线断言兜住。
+# test-autopilot = autopilot.sh 的**单实例闸门**（28 套，2026-10-01 新增）。它钉死的是
+#   "现在到底有几个 daemon 在跑"这个判断本身 —— 因为 2026-10-01 两个 daemon 并发跑了 8 分钟，
+#   两套决策循环同时抢一个浏览器、同时打同一个模型网关，且**全程不报错**，只是静默降级。
+#   两个缺陷都有断言：① 判活窗口 20s 太短（实测 decision 间隔 max=228.5s，9.7% 的间隔 > 20s）；
+#   ② 只看 .log 不看 .jsonl（而 pgrep 在本沙箱里永远返回 0，判活全押在文件新鲜度上）。
+#   还钉住反过度修正：窗口放宽后必须排除"本轮自己"的产物，否则每轮白等 4~5 分钟。
+# test-talenttree = 天赋作用知识（2026-10-01 新增，53 套）。它钉的是「决策模型在点天赋时
+#   知道自己在点什么」这件事本身：chooseTalentNode 原先只给模型「候选 i 在画面 (x%, y%)，
+#   颜色三档」，模型只能按坐标盲选 —— 「保守求生」和「极限输出」在它的 prompt 里长得一模一样。
+#   本套件锁三条：① laneOf 认不出就返回 null，绝不硬猜支路（天赋树随版本重排，猜错是静默 wrong）；
+#   ② describeNode 认不出时返回 null，review 层自动退回「只报位置」而不是编一句作用；
+#   ③ laneHint 速查表里的每条 lane 都必须有 tag 和 effect，不能有空壳条目骗过长度断言。
+#   另有一条源码契约：review.mjs 必须真的 import talenttree，否则这份知识只活在测试里。
+# test-ops = 运维脚本（daemon-restart.sh / watch-deck.sh）的**源码契约**（2026-10-01 新增，28 套）。
+#   这两份脚本第一次实跑就各炸一个"不报错、只是 quietly 做错"的 bug（node -e 裸 return 让判定静默
+#   退化成假绿；启动器判定写成 -x 而它其实是 644 → 删了 STOP 却没拉起来 = 挂机凭空空窗），而它们跑
+#   真帧才能发现问题、纯靠人肉实跑。所以钉的是源码级契约 —— 踩过的坑逐条变断言。
+SUITES=(test-talents test-talenttree test-loadout test-afk test-monitor test-strategy test-rl test-zones test-focus test-policy test-daemon test-knowledge test-review test-prompts test-dashboard test-zone test-petalstats test-baginventory test-petalnames test-reflection test-sidetasks test-ocr test-layout test-colorvec test-planner test-instruct test-autopilot test-ops "../../petal-census/scripts/test-petal-census" ../../../extras/dsh/florr-dashboard/test-tab)
 
 pass=0; fail=0; failed_names=()
 for s in "${SUITES[@]}"; do

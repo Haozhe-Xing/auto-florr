@@ -14,7 +14,7 @@
 
 import {
   normalizePetalStats, petalPower, mergePetalStats, upsertPetalStat,
-  petalKey, lookupPetalPower, scanPetalStats,
+  petalKey, lookupPetalPower, scanPetalStats, bagInventoryDue,
 } from "./petalstats.mjs";
 import { chooseLoadout, loadoutRules } from "./loadout.mjs";
 
@@ -257,6 +257,73 @@ console.log("⑦ scanPetalStats 端到端（依赖注入假件，不碰浏览器
     },
   });
   ok(r6.scanned === 1, "3 字母真名 bee 不受影响", `scanned=${r6.scanned}`);
+}
+
+// ── 背包统计的**时机判定**（2026-10-01 用户定：死亡无惩罚 → 不必追"刚复活"）────
+console.log("[背包统计时机] bagInventoryDue");
+{
+  const NOW = 1_700_000_000_000;
+  const EVERY = 600000, RETRY = 60000, GRACE = 8000;
+  // 🔴 这条就是用户那条要求本身：一条命活了 25 分钟、离上次死亡也远 —— 照样该扫。
+  //    旧纪律在这里会因为 lifeMsNow > freshMs 判"不是刚复活，等新的一条命再统计"，
+  //    于是 10 分钟的重扫节奏永远撞不上 90 秒的复活窗口（真机 1 扫 41 丢）。
+  const longLife = bagInventoryDue({ now: NOW, lastAt: NOW - EVERY, everyMs: EVERY,
+    panelSafe: true, deathAt: NOW - 120000 });
+  ok(longLife.scan === true && longLife.kind === "due",
+    "活了很久（离上次死亡 2 分钟）照样扫 —— 死亡无惩罚，不必等新的一条命",
+    `kind=${longLife.kind}`);
+  ok(longLife.nextAt === NOW, "扫描后计时器推到 now（旧代码成功路径不推进 → 下一轮立刻重扫）");
+
+  // 节奏没到 → 别混成故障
+  const early = bagInventoryDue({ now: NOW, lastAt: NOW - 60000, everyMs: EVERY });
+  ok(early.scan === false && early.kind === "not_yet", "没到重扫节奏 → NOT_YET，不是故障");
+  ok(early.nextAt === NOW - 60000 + EVERY, "NOT_YET 时 nextAt 对齐到节奏点（不会越推越晚）");
+
+  // 刚死 → 死亡页上开不了背包
+  const justDied = bagInventoryDue({ now: NOW, lastAt: NOW - EVERY, everyMs: EVERY,
+    panelSafe: true, deathAt: NOW - 3000, graceMs: GRACE });
+  ok(justDied.scan === false && justDied.kind === "death_page", "死后 3s（< 8s 宽限）→ 不扫");
+  ok(justDied.nextAt === NOW - 3000 + GRACE, "宽限到期那一刻就重试，不是再干等 60s");
+  const afterGrace = bagInventoryDue({ now: NOW, lastAt: NOW - EVERY, everyMs: EVERY,
+    panelSafe: true, deathAt: NOW - 8000, graceMs: GRACE });
+  ok(afterGrace.scan === true, "过了 8s 宽限立刻恢复扫描");
+
+  // 危险 → 不开（开背包要站着不动）
+  const danger = bagInventoryDue({ now: NOW, lastAt: NOW - EVERY, everyMs: EVERY,
+    panelSafe: false, deathAt: 0 });
+  ok(danger.scan === false && danger.kind === "danger", "模型说危险 → 不扫");
+  ok(danger.nextAt === NOW - EVERY + RETRY, "推迟后走 60s 短重试档");
+  ok(/不安全/.test(danger.reason), "拒绝理由点明「不安全」");
+
+  // 死亡优先于危险判定？二者的 nextAt 不同：短的先试
+  const both = bagInventoryDue({ now: NOW + 5000, lastAt: NOW, everyMs: EVERY,
+    panelSafe: false, deathAt: NOW + 1000, graceMs: GRACE });
+  ok(both.scan === false, "既危险又刚死 → 不扫");
+
+  // 决策模型表态
+  const plannerNo = bagInventoryDue({ now: NOW, lastAt: NOW - EVERY, everyMs: EVERY,
+    panelSafe: true, deathAt: 0, bagWant: false, bagWhy: "在打 Boss" });
+  ok(plannerNo.scan === false && plannerNo.kind === "planner", "决策模型本阶段不看背包 → 不扫");
+  ok(/在打 Boss/.test(plannerNo.reason), "planner 那条 reason 带上模型的理由");
+  const plannerYes = bagInventoryDue({ now: NOW, lastAt: NOW - EVERY, everyMs: EVERY,
+    panelSafe: true, deathAt: 0, bagWant: true });
+  ok(plannerYes.scan === true, "bag.want=true 不绕过安全闸，但仍然扫得到");
+
+  // 从没死过（deathAt=0）= Infinity，不许被当成"刚死"
+  const neverDied = bagInventoryDue({ now: NOW, lastAt: NOW - EVERY, everyMs: EVERY,
+    panelSafe: true, deathAt: 0 });
+  ok(neverDied.scan === true, "deathAt=0（从没死过）不被误判成刚死 → 会扫");
+
+  // 第一次跑：lastAt=0 且 now 很大 → 立刻扫
+  const first = bagInventoryDue({ now: NOW, lastAt: 0, everyMs: EVERY });
+  ok(first.scan === true && first.kind === "due", "冷启动（lastAt=0）第一次就扫");
+
+  // 所有分支的 nextAt 都必须有限且 >= 0（写回计时器后不能算出 NaN/负数时间）
+  for (const [name, d] of [["due", longLife], ["not_yet", early], ["death_page", justDied],
+    ["danger", danger], ["planner", plannerNo]]) {
+    ok(Number.isFinite(d.nextAt) && d.nextAt >= 0, `${name} 分支 nextAt 可用（=${d.nextAt}）`);
+    ok(typeof d.reason === "string" && d.reason.length > 0, `${name} 分支给人话理由`);
+  }
 }
 
 console.log(`\n结果: test-petalstats ${pass} passed, ${fail} failed ${fail === 0 ? "✅ 全部通过" : "❌"}`);

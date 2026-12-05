@@ -26,8 +26,7 @@ const SCRIPTS_DIR = SELF.slice(0, SELF.lastIndexOf("/"));
 const SKILL_DIR = SCRIPTS_DIR.slice(0, SCRIPTS_DIR.lastIndexOf("/"));
 const SKILLS_ROOT = SKILL_DIR.slice(0, SKILL_DIR.lastIndexOf("/"));
 const HOME = process.env.HOME || "";
-const EGO_RUNS_DIR_SELF = process.env.EGO_RUNS_DIR || (process.env.HOME || "") + "/.workbuddy/ego-game-runs";
-const RUNS = `${EGO_RUNS_DIR_SELF}`;
+const RUNS = process.env.EGO_RUNS_DIR || `${HOME}/.ego-game/runs`;
 
 const argv = process.argv.slice(2);
 const opt = (name, dflt) => { const i = argv.indexOf(name); return i >= 0 ? argv[i + 1] : dflt; };

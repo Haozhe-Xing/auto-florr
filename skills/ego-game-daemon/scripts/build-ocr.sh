@@ -7,13 +7,14 @@
 # 退化成"只有模型认字"的旧行为，日志里 petal_names 的 ocrRead 会是 0）。
 #
 # 用法：
-#   bash build-ocr.sh              # 编到仓库根 bin/ocr-text（默认，可用 OCR_BIN 覆盖）
+#   bash build-ocr.sh              # 编到 <技能目录>/bin/ocr-text（跟着仓库走）
 #   bash build-ocr.sh --self-test  # 编完再拿一张真帧跑一遍，确认真能读出字
 set -uo pipefail
 
 SKILL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SRC="$SKILL_DIR/bin/ocr-text.swift"
-OUT="${OCR_BIN:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)/bin/ocr-text}"
+# 默认编到技能自带的 bin/ 里（随仓库一起搬）；要编到别处用 OCR_BIN=... 覆盖。
+OUT="${OCR_BIN:-$SKILL_DIR/bin/ocr-text}"
 
 if ! command -v swiftc >/dev/null 2>&1; then
   echo "✗ 找不到 swiftc —— 先装 Xcode 命令行工具：xcode-select --install" >&2
@@ -32,7 +33,7 @@ echo "  用法：$OUT <图片...>        # 每行一个 JSON，含 text / conf /
 if [ "${1:-}" = "--self-test" ]; then
   echo
   echo "── 自检：拿最新真帧读卡组 ──"
-  FRAME="$HOME/.workbuddy/ego-game-runs/florr.io/latest.png"
+  FRAME="${EGO_RUNS_DIR:-$HOME/.ego-game/runs}/florr.io/latest.png"
   if [ ! -f "$FRAME" ]; then
     echo "· 没有真帧（$FRAME）→ 只做冒烟：读一张全白图，期望不报错"
     TMP="$(mktemp /tmp/ocr-blank-XXXX.png)"

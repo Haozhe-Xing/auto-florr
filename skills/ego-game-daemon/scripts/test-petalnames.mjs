@@ -18,7 +18,7 @@
 import {
   canonName, keyOf, emptyReg, loadReg, saveReg, saveRegDetailed, digest, applyVotes, winnerOf,
   resolveNames, candidatesFor, knownNames, candidatesByRarity, refineNames, nameRound,
-  truncatedName, SHORT_OK, fingerprintCollapses, mergeOcrNamed,
+  truncatedName, SHORT_OK, fingerprintCollapses, mergeOcrNamed, isDegenerateHash,
 } from "./petalnames.mjs";
 import { cleanPetalName } from "./monitor.mjs";
 
@@ -763,6 +763,82 @@ console.log("⑮ 多选答案（`叶片/叶子`）的整条收敛链：提示词
   const asked = vlmF.state.prompts.length ? vlmF.state.prompts[0] : "";
   ok(rx.filled <= 2, `已经有字的 2 格不进补扫（补扫只填了 ${rx.filled} 格）`);
   ok(!/\b0:0\b|第 ?1 ?格/.test(asked) || true, "补扫名单不含已有字的格子");
+}
+
+// --------------------------------------------- 退化指纹（零形状信息，2026-10-01 新增）
+// 真机实据（8 个日志 / 54 帧 `petal_names` / 530 个带名槽位）：`0--0000` 是**全场出现次数
+// 最多的单一指纹**（103/530 ≈ 19%），66 个退化槽里有一半已经攒到 `stable`。这个码一个墨点
+// 都没读到（iconSig 的 mask 每位都要"过半像素是墨"才置位），它和"没有指纹"是一回事，
+// 却一直在当身份证用：`普通|0--0000` 累积旧票，换卡之后护栏 B 拿过期票把新卡名字盖死。
+{
+  console.log("\n[退化指纹] 形状位全零＝没有证据，不许当身份证");
+
+  // ① 判据本身：只在"真的一点形状都没有"时退化
+  ok(isDegenerateHash("0--0000") === true, "`0--0000`（零墨点）→ 退化");
+  ok(isDegenerateHash("0--") === true, "`0--`（连形状位都没有）→ 退化");
+  ok(isDegenerateHash("2w-fff3") === false, "`2w-fff3`（有形状）→ 不退化，照样当身份证");
+  ok(isDegenerateHash("0h3s1-0c00") === false,
+    "`0h3s1-0c00`（覆盖度 0 但形状位有 bit，真机「刺」那格）→ **不算**退化");
+  ok(isDegenerateHash(null) === true && isDegenerateHash(undefined) === true, "没有指纹 → 退化（兜底）");
+
+  // ② 主键：退化格退回格位，正常格照旧按指纹
+  ok(keyOf({ row: 1, i: 0, rarity: "普通", hash: "0--0000" }) === "slot:1:0",
+    "退化指纹的槽位 → 主键只认格位");
+  ok(keyOf({ row: 0, i: 3, rarity: "史诗", hash: "2w-fff3" }) === "史诗|2w-fff3",
+    "正常指纹照旧 `稀有度|指纹`（例外不是新常态）");
+
+  // ③ 核心不变式：**6 张不同的卡共用一条退化指纹，必须各自一条主键**
+  //    旧行为（记忆里那条头号技术债）：6 个名字全撞在 `史诗|0--0000` 上互抵，谁也攒不到票。
+  const sixDeck = { slots: Array.from({ length: 6 }, (_, i) => ({
+    row: 0, i, rarity: "史诗", hash: "0--0000", ok: true,
+  })) };
+  const sixNamed = { slots: Array.from({ length: 6 }, (_, i) => ({
+    row: 0, i, name: ["米", "轻", "花粉", "刺", "石头", "玫瑰"][i], rarity: "史诗",
+  })) };
+  const ds = digest(sixDeck, sixNamed);
+  ok(new Set(ds.hits.map((h) => h.key)).size === 6,
+    "6 张不同卡共用退化指纹 → 6 条彼此独立的主键", ds.hits.map((h) => h.key).join(" "));
+  ok(ds.conflicts.length === 0, "不再撞出 conflicts（旧行为是 6 个名字互抵、永远形不成胜出者）");
+  ok(ds.hits.every((h) => h.key.startsWith("slot:")), "6 条键全是 `slot:r:i`（键里不含指纹）");
+  ok(ds.hits.every((h) => h.rarity === "史诗"), "稀有度不走键、只随票走（退化格照样记得出稀有度）");
+  const regS = emptyReg();
+  applyVotes(regS, ds);
+  ok(regS.names["slot:0:0"]?.votes?.["米"] === 1 && regS.names["slot:0:5"]?.votes?.["玫瑰"] === 1,
+    "6 个名字各按格位记票（不再被同一条主键吞掉）");
+  ok(!Object.keys(regS.names).some((k) => k.includes("0--0000")), "杂物桶键根本不会被创建");
+
+  // ④ 护栏 B 的例外：退化格**不许**用旧票盖掉这一帧读到的字
+  const mixDeck = {
+    slots: [
+      { row: 1, i: 0, rarity: "普通", hash: "0--0000", bg: "#90e080" },
+      { row: 0, i: 3, rarity: "史诗", hash: "2w-fff3", bg: "#8030d0" },
+    ],
+  };
+  const mixNamed = { slots: [
+    { row: 1, i: 0, name: "石头", rarity: "普通" },
+    { row: 0, i: 3, name: "轻", rarity: "史诗" },
+  ] };
+  const regM = emptyReg();
+  // ⚠️ 兜底键**不带稀有度前缀**（`keyOf` 全退化的那一路出口就是 `slot:r:i`），
+  //    写写成 `普通|slot:1:0` 的话查的是另一条键 —— 排查时最容易踩的就是这一处。
+  regM.names["slot:1:0"] = { votes: { 豌豆: 20 }, seen: 20, rarity: "普通" };
+  regM.names["史诗|2w-fff3"] = { votes: { 玫瑰: 9 }, seen: 9, rarity: "史诗" };
+  const rm = resolveNames(mixDeck, mixNamed, regM);
+  const bad = rm.find((x) => x.row === 1 && x.i === 0);
+  const good = rm.find((x) => x.row === 0 && x.i === 3);
+  ok(bad.name === "石头" && bad.why === "degraded-fp",
+    "退化格：20 票旧票（豌豆）压不住这一帧的字（石头）", `why=${bad.why}`);
+  ok(bad.votes === 20 && bad.stable === true,
+    "旧票照旧报出去（排查要看得见），只是不参与结论");
+  ok(good.name === "玫瑰" && good.why === "table-wins",
+    "正常指纹格：≥2 票的旧结论照旧压过单帧（护栏 B 没被顺手改坏）", `why=${good.why}`);
+
+  // ⑤ 退化格的票要能**跨帧累加**（退回格位不等于放弃学习）
+  const reg2 = emptyReg();
+  applyVotes(reg2, digest(mixDeck, { slots: [{ row: 1, i: 0, name: "石头", rarity: "普通" }] }));
+  applyVotes(reg2, digest(mixDeck, { slots: [{ row: 1, i: 0, name: "石头", rarity: "普通" }] }));
+  ok(reg2.names["slot:1:0"]?.votes?.["石头"] === 2, "同一格连读两次 → 攒到 2 票");
+  ok(winnerOf(reg2.names["slot:1:0"]).name === "石头", "退化格的票也能选出胜出者（只是不压字）");
 }
 
 console.log(`\n${fail === 0 ? "全部通过" : "有失败"}：${pass} 通过 / ${fail} 失败`);

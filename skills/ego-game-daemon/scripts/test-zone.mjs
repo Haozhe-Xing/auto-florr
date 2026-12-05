@@ -46,8 +46,8 @@
 //    还给出了另外两条误读样本（`ala do Crist` / `一Jardim`）。**自己挑的夹具挑不出自己的盲点。**
 
 import { readFileSync } from "node:fs";
-const __SKILLS_SELF = decodeURIComponent(new URL("../..", import.meta.url).pathname.replace(/\/$/, ""));   // 技能目录：相对自身定位，不再拼 ~/.workbuddy/skills
-const ROOT = __SKILLS_SELF;
+// 技能根：<…>/skills —— 相对本文件推导，不绑死 ~/.workbuddy/skills。
+const ROOT = process.env.SKILLS_ROOT || new URL("../../", import.meta.url).pathname.replace(/\/$/, "");
 const px = await import(`${ROOT}/ego-browser-core/scripts/pixels.mjs`);
 const Z = await import(`${ROOT}/ego-game-daemon/scripts/zone.mjs`);
 const O = await import(`${ROOT}/ego-game-daemon/scripts/ocr.mjs`);   // 认区域名用的识别器（§⑦）
@@ -297,7 +297,7 @@ ok(latin.name === "Jardim" && latin.agree === 4, "★ 拉丁名 4/4 票 → 采�
 }
 // ★ 真帧（识别器没编就跳过这一段，不算失败；其余断言照样守着）
 if (!O.ocrAvailable()) {
-  console.log("  ⏭ 识别器不可用（~/.workbuddy/bin/ocr-text 没编）→ 跳过真帧那一段");
+  console.log("  ⏭ 识别器不可用（<技能目录>/bin/ocr-text 没编）→ 跳过真帧那一段");
 } else {
   // 六张**有名字**的真帧：两套布局、三种底（草地/泥地/灰遮罩）。真值由 8 倍放大肉眼核过。
   const FRAMES = [

@@ -24,17 +24,18 @@ import path from "node:path";
 /**
  * 识别器可执行文件的位置。按顺序找，谁都行：
  *   ① 环境变量 `OCR_BIN`（测试/临时替换用）
- *   ② `~/.workbuddy/bin/ocr-text`（`scripts/build-ocr.sh` 的默认产物）
- *   ③ 本 skill 自带的 `bin/ocr-text`（整包拷到别的机器时用）
+ *   ② 本 skill 自带的 `bin/ocr-text`（`scripts/build-ocr.sh` 的默认产物，整包搬走也跟着走）
+ *   ③ `~/.workbuddy/bin/ocr-text`（老版本遗留位置，只为兼容已经编在那儿的老机器）
  * 都没编过也**不算错** —— 上层 fail-soft，退化成"只有模型认字"的旧行为。
  */
 const HERE = decodeURIComponent(new URL(".", import.meta.url).pathname);   // …/ego-game-daemon/scripts/
+const LOCAL_BIN = path.join(HERE, "..", "bin", "ocr-text");
 const CANDIDATES = [
   process.env.OCR_BIN,
-  decodeURIComponent(new URL("../../../bin/ocr-text", import.meta.url).pathname),
-  path.join(HERE, "..", "bin", "ocr-text"),
+  LOCAL_BIN,
+  path.join(os.homedir(), ".workbuddy/bin/ocr-text"),
 ].filter(Boolean);
-export const OCR_BIN = CANDIDATES.find((p) => { try { return fs.existsSync(p); } catch { return false; } }) || CANDIDATES[1];
+export const OCR_BIN = CANDIDATES.find((p) => { try { return fs.existsSync(p); } catch { return false; } }) || LOCAL_BIN;
 /** 参与投票的放大倍率。见 ① —— 每个倍率都有自己读得对、别人读不出的格子。 */
 export const SCALES = [3, 4, 5, 6];
 /** 卡名最多几个字（超过这个长度的识别结果基本是旁边的按键提示或误检）。 */

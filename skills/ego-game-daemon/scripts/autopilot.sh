@@ -18,7 +18,7 @@
 set -uo pipefail
 
 SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-RUNS="${EGO_RUNS_DIR:-${HOME}/.workbuddy/ego-game-runs}"
+RUNS="${EGO_RUNS_DIR:-${HOME}/.ego-game/runs}"
 NODE="${NODE:-$(command -v node)}"
 
 GAME=""
@@ -69,6 +69,12 @@ MODEL=""
 HANG=240           # 日志多久没新内容就判定卡死（秒）
 GUIDES=""          # 每轮开局是否联网查攻略刷新知识库
 DOCTOR="on"        # 每轮结束是否让医生自检自愈（默认开；见下方说明）
+# 🔴 RUNS_DIR（2026-10-01 加）：本轮「家」在哪 —— 四路隔离里最关键的一路。
+#    给两套打法（比如基线 vs RSI）各指一个目录，它们就各写各的 pid/STOP/日志/jsonl，
+#    并且靠 EGO_RUNS_DIR 让 daemon.mjs 把 rl.json / stats.json / ui-cache.json 也分开 ——
+#    这一改才是 Q 表能被正常对比的前提（此前 core.RUNS_DIR 写死，两份 Q 表会互相污染）。
+#    不传 = 用 daemon.sh 的默认目录，行为与以前完全一致。
+RUNS_DIR=""
 
 usage() {
   cat <<'EOF'
@@ -85,18 +91,30 @@ usage() {
   --hang     日志超过这么久没写入就判定卡死并重起（秒，默认 240）
   --doctor   每轮结束后让"值班医生"自检：发现退化就会诊自愈、没好就撤回、反复失败就交人。
              默认 on。想纯手动就 --doctor off。
+  --runs DIR 本轮「家」目录（默认 ~/.ego-game/runs）。两套打法并跑时各自指一个，
+             pid 文件 / STOP / 日志 / jsonl / rl.json 都会落在各自的目录里，互不踩。
 
 停止：stop-daemon.sh
 EOF
 }
 
+# 🔴 运行目录：导出给 daemon.sh（它读 FLORR_RUNS 决定 pid/STOP/日志落哪）
+#    和 daemon.mjs（它经 core.RUNS_DIR 读 EGO_RUNS_DIR 决定 rl.json / stats.json / …）。
+if [ -n "${RUNS_DIR}" ]; then
+  export FLORR_RUNS="$RUNS_DIR"
+  export EGO_RUNS_DIR="$RUNS_DIR"
+  echo "[autopilot] 运行目录 = ${RUNS_DIR}"
+fi
+
 while [ $# -gt 0 ]; do
   case "$1" in
+    --runs) RUNS_DIR="$2"; shift 2 ;;
     --total) TOTAL="$2"; shift 2 ;;
     --round) ROUND="$2"; shift 2 ;;
     --loadout) LOADOUT="$2"; shift 2 ;;
     --talents) TALENTS="$2"; shift 2 ;;
     --petal-stats) PETAL_STATS="$2"; shift 2 ;;
+    --bag-inventory) BAG_INVENTORY="$2"; shift 2 ;;
     --region-classify) REGION_CLASSIFY="$2"; shift 2 ;;
     --region-provider) REGION_PROVIDER="$2"; shift 2 ;;
     --region-retry) REGION_RETRY="$2"; shift 2 ;;
@@ -136,7 +154,7 @@ echo $$ > "$RUNS/autopilot.pid" 2>/dev/null
 #    所以真正生效的就是这个默认值。要临时关掉：显式传 `--petal-stats off`。
 #    开着会每 10 分钟开一次背包、逐朵点开详情面板读数值（VLM 调用增加、换装变慢），
 #    换来的是**同稀有度内能按真实强度排**，而不是只看稀有度。
-set -- "$GAME" --minutes "$ROUND" --loadout "$LOADOUT" --talents "$TALENTS" --petal-stats "${PETAL_STATS:-on}" --reflect "${REFLECT:-on}" --region-classify "${REGION_CLASSIFY:-on}" --afk "$AFK" --hud "$HUD"
+set -- "$GAME" --minutes "$ROUND" --loadout "$LOADOUT" --talents "$TALENTS" --petal-stats "${PETAL_STATS:-on}" --bag-inventory "${BAG_INVENTORY:-off}" --reflect "${REFLECT:-on}" --region-classify "${REGION_CLASSIFY:-on}" --afk "$AFK" --hud "$HUD"
 # 区域分类的模型与节流（2026-09-26）：默认强模型 + 低频。⚠️ 这三个的默认值在**本文件顶部**，
 # 不在这里 —— 受限 shell 的 `:-` 只在变量真的 unset 时才生效，而顶部已经赋过值了。
 set -- "$@" --region-provider "${REGION_PROVIDER:-local-region}"
@@ -168,39 +186,77 @@ echo "  停止    = $SELF_DIR/stop-daemon.sh"
 # 每个都去调模型，模型被压到 50s+，每一步都判定超时，连败 5 次触发 vlm_fail_cap，
 # 整轮 steps=0，日志看上去"每几秒重启一次"却查不出原因。
 # 所以在起新一轮之前，必须先确认**没有任何 daemon 还活着**。
+#
+# 🔴 2026-10-01 第二次同类事故（两个 daemon 并发跑了约 8 分钟），根因是**判定窗口太短**：
+#    `pgrep -f daemon.mjs` 在本沙箱里**永远返回 0**（进程不在同一可见域，实测：
+#    有 daemon 在写文件时 `pgrep -f "daemon\.mjs"` 仍为空，而 `pgrep -l node` 能看到别的 node），
+#    于是判活完全依赖"文件最近 20 秒被写过"。而实测 daemon 的 decision 间隔是**重尾**的：
+#      n=38860，中位 10.1s、p90 19.7s、p99 48.8s、max 228.5s，**9.7% 的间隔 > 20s**
+#    （长模型调用 / vlm 超时 / 点掉加载页都会顶到 40s+）。
+#    也就是说：旧 daemon 只要正卡在一次长调用里，窗口就判它"死了" → 新一轮起来 → 两个并存。
+#    修法三条：
+#      ① 窗口 20s → 240s（> 实测最大间隔 228.5s），并**同时看 .jsonl 事件流**（比 .log 更真实）；
+#      ② 排除**本轮自己**的产物（否则每轮结束后都要空等 4 分钟）；
+#      ③ `daemon.pid` 还活着就是铁证（`kill -0` 对本进程的子进程一定有效，不受 pgrep 影响）。
+LIVE_WINDOW=240              # 秒。依据：实测 decision 间隔 max=228.5s（见上）
+AUTOPILOT_T0=$(date +%s)     # 本看守进程的启动时刻，见下面 ③
+ROUND_STEM=""                # 当前/刚结束那一轮的产物前缀（daemon-<ms>），判活时排除
+LIVE_LIST=""                 # 最近一次判活命中的文件，供日志取证
+
 live_daemons() {
-  # ① 进程名（最直接）
-  local byps n=0 now m
-  byps=$(pgrep -f "daemon\.mjs" 2>/dev/null | wc -l | tr -d ' ')
-  # ② "日志最近 20 秒还被写过"兜底 —— pgrep 在受限 shell / 沙箱里可能返回 0，
-  #    而日志新鲜度是纯文件系统信号，一定看得见。
+  local now n=0 m f base pid
+  LIVE_LIST=""
   now=$(date +%s)
-  for f in "$RUNS"/daemon-*.log; do
+  # ① daemon.pid 还活着 = 铁证（收尾没杀干净 / 上一轮没退干净都在这里现形）
+  pid=$(cat "$RUNS/daemon.pid" 2>/dev/null || echo "")
+  if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+    n=1; LIVE_LIST="pid:$pid"
+  fi
+  # ② 其它 daemon 的新鲜产物：.jsonl 事件流 + .log 都算，排除本轮自己
+  # ③ 还必须**晚于本看守进程启动时刻** —— 否则"刚重启完的第一次循环"会把上一轮的
+  #    残留产物当成本轮自己的（ROUND_STEM 此时还是空）而白等整整 300 秒。
+  #    真正还活着的残留会持续写文件，mtime 必然 > 启动时刻，照样抓得住；
+  #    而"我们知道的残留"由 ① 的 daemon.pid 兜底。
+  for f in "$RUNS"/florr.io/daemon-*.jsonl "$RUNS"/daemon-*.log "$RUNS"/daemon-*.log.raw; do
     [ -f "$f" ] || continue
+    base=$(basename "$f")
+    [ -n "$ROUND_STEM" ] && case "$base" in "$ROUND_STEM"*) continue ;; esac
     m=$(stat -f %m "$f" 2>/dev/null || echo 0)
-    [ "$((now - m))" -le 20 ] && n=$((n + 1))
+    [ "$m" -lt "$((AUTOPILOT_T0 - 5))" ] && continue
+    if [ "$((now - m))" -le "$LIVE_WINDOW" ]; then n=$((n + 1)); LIVE_LIST="$LIVE_LIST $base"; fi
   done
-  [ "${byps:-0}" -gt "$n" ] 2>/dev/null && n=$byps
-  echo "$n"
+  # 🔴 证据必须**跟着返回值一起出**：`n=$(live_daemons)` 是命令替换 → 子 shell，
+  #    函数里对 `LIVE_LIST` 的赋值**传不出来**，`wait_no_live_daemon` 读到的永远是空
+  #    （2026-10-01 实测：明明抓到 2 个 daemon，证据栏却一片空白 —— 日志上完全看不出
+  #     在等谁）。而 `set -u` 下另一处直接读未初始化的变量又会把**整个看门狗打退**
+  #    （`line 223: LIVE_LIST: unbound variable` → 脚本当场退出，残留 daemon 一直挂着）。
+  #    所以改成一次输出 "个数|证据"，调用方自己拆；顺手给所有读取加 `:-` 兜底。
+  echo "$n|$LIVE_LIST"
 }
 
 wait_no_live_daemon() {
-  local n waited=0
+  local out n waited=0
   while :; do
-    n=$(live_daemons)
+    out=$(live_daemons)
+    n=${out%%|*}
+    LIVE_LIST=${out#*|}
     [ "$n" = "0" ] && return 0
-    [ "$waited" = "0" ] && echo "[autopilot] ⚠️ 还有 $n 个 daemon 在跑，先等它们结束（多实例叠加会把模型压垮）"
+    [ "$waited" = "0" ] && echo "[autopilot] ⚠️ 还有 $n 个 daemon 在跑，先等它们结束（多实例叠加会把模型压垮）｜证据：${LIVE_LIST:-（无）}"
     if [ "$waited" -ge 60 ]; then
       PID=$(cat "$RUNS/daemon.pid" 2>/dev/null || echo "")
       if [ -z "$PID" ] || ! kill -0 "$PID" 2>/dev/null; then
-        echo "[autopilot] daemon.pid 已失效但仍有 $n 个残留 daemon → 强制清理"
+        echo "[autopilot] daemon.pid 已失效但仍有 $n 个残留 daemon（${LIVE_LIST:-（无）}）→ 强制清理"
         pkill -f "daemon\.mjs" 2>/dev/null
+        # pkill 在本沙箱里可能看不见 daemon（见上），那就按 pid 逐个补刀
+        for f in ${LIVE_LIST:-}; do
+          case "$f" in pid:*) kill "${f#pid:}" 2>/dev/null ;; esac
+        done
         sleep 3
       fi
     fi
     sleep 10; waited=$((waited + 10))
     if [ "$waited" -ge 300 ]; then
-      echo "[autopilot] 等了 ${waited}s 仍有 $n 个残留 daemon → 强制清理后继续"
+      echo "[autopilot] 等了 ${waited}s 仍有 $n 个残留 daemon（${LIVE_LIST:-（无）}）→ 强制清理后继续"
       pkill -f "daemon\.mjs" 2>/dev/null
       sleep 5
       return 0
@@ -218,7 +274,16 @@ while [ "$(date +%s)" -lt "$DEADLINE" ]; do
   echo "[autopilot] ── 第 $round 轮开始（还剩约 ${LEFT} 分钟）"
 
   ROUND_T0=$(date +%s)
-  OUT=$(bash "$SELF_DIR/daemon.sh" "$@" 2>&1)
+  # ⚠️ `--runs` 是本层参数，透传给 daemon.sh 会被当成游戏名接住（真炸过：
+  #    启动器传的是 `... --level-ocr on --doctor on`，daemon.sh 的位置参数里那个 `on`
+  #    就成了游戏名 → `未知游戏 "on"` → daemon 一起步就退出，而看门狗日志照样写"已起 autopilot"）。
+  #    🔴 **过滤必须在 "$@" 重排之后做**：解析前抄一份原始参数是不行的 —— 那带的是
+  #      `--total 999999 --round 60 --doctor on` 这类**本层**开关，daemon.sh 全不认。
+  daemon_args=()
+  for _a in "$@"; do
+    case "$_a" in --runs) ;; *) daemon_args+=("$_a") ;; esac
+  done
+  OUT=$(bash "$SELF_DIR/daemon.sh" ${daemon_args[@]+"${daemon_args[@]}"} 2>&1)
   echo "$OUT" | tail -4
   LOG=$(printf '%s\n' "$OUT" | sed -n 's|^ *log *= *\(/[^ ]*\.log\).*|\1|p' | head -1)
 
@@ -227,6 +292,10 @@ while [ "$(date +%s)" -lt "$DEADLINE" ]; do
     sleep 30
     continue
   fi
+  # 记住本轮产物的前缀（如 daemon-1790780396），判活时排除它自己 ——
+  # 否则每轮正常结束后，本轮刚写的 jsonl/log 在 240s 窗口里都是"新鲜"的，
+  # 下一轮会在 wait_no_live_daemon 里白等 4~5 分钟（把每轮 60 分钟吃成 55 分钟）。
+  ROUND_STEM=$(basename "$LOG" .log)
 
   # 等这一轮跑完：日志出现 end 事件 / 判定卡死 / 到总时限
   while true; do
@@ -235,7 +304,7 @@ while [ "$(date +%s)" -lt "$DEADLINE" ]; do
       # 日志里可能残留上一轮的 end（daemon.sh 因"防重复"拒绝启动时会回显旧日志路径），
       # 所以不能只看日志就认为本轮结束 —— 必须确认 daemon 真的不在了，
       # 否则会退化成"几秒一轮"的空转循环（今天的故障现场就是这样）
-      if [ "$(live_daemons)" != "0" ]; then sleep 10; continue; fi
+      if [ "$(live_daemons|cut -d'|' -f1)" != "0" ]; then sleep 10; continue; fi
       echo "[autopilot] 第 $round 轮正常结束"
       break
     fi

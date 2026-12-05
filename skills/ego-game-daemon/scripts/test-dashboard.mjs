@@ -16,7 +16,7 @@
 
 import { execFileSync } from "node:child_process";
 
-const PY = process.env.EGO_PY || (process.env.HOME || "") + "/.workbuddy/binaries/python/versions/3.13.12/bin/python3";
+const PY = process.env.EGO_PY || "python3";
 const CLI = new URL("./dashboard-alerts.py", import.meta.url).pathname;
 
 let pass = 0, fail = 0;

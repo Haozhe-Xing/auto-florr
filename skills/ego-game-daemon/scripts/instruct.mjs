@@ -46,7 +46,7 @@ export function instructDir(runsDir, game) {
  *
  * 为什么不能只用 EGO_RUNS_DIR：从仓库里跑脚本时 ego-paths 会解析成仓库自带的
  * `florr-runs/`，但真正在跑的 daemon 是早先装出去的那份，家在
- * `~/.workbuddy/ego-game-runs` —— 两边对不上，指令就会写进一个没人读的目录
+ * `~/.ego-game/runs` —— 两边对不上，指令就会写进一个没人读的目录
  * （实测踩到：下发成功、状态也显示 pending，daemon 永远取不到）。
  *
  * 判据用 daemon 自己的标记 `<runs>/daemon.log.path`：它里面是日志的绝对路径，
@@ -61,7 +61,7 @@ export function liveRunsDir(explicit, opts = {}) {
   const home = process.env.HOME || "";
   const cands = [
     explicit || process.env.EGO_RUNS_DIR,
-    `${home}/.workbuddy/ego-game-runs`,
+    `${home}/.ego-game/runs`,
     opts.repoRuns || "",
   ].filter(Boolean);
   for (const c of cands) {
@@ -74,7 +74,7 @@ export function liveRunsDir(explicit, opts = {}) {
       /* 换下一个候选 */
     }
   }
-  return cands[0] || `${home}/.workbuddy/ego-game-runs`;
+  return cands[0] || `${home}/.ego-game/runs`;
 }
 
 // ---------------------------------------------------------------- 纯函数
@@ -254,7 +254,7 @@ function cli() {
   const cmd = String(args[0] || "status").replace(/^--/, "");
   // ⚠️ 必须解析到**正在跑的那个 daemon**的家，不能只信 EGO_RUNS_DIR：
   // 从仓库里跑时它会被解析成仓库自带的 florr-runs/，而真跑着的 daemon 在
-  // ~/.workbuddy/ego-game-runs —— 写错目录 = 指令永远送不到（实测踩过）。
+  // ~/.ego-game/runs —— 写错目录 = 指令永远送不到（实测踩过）。
   const runs = liveRunsDir();
   const game = process.env.EGO_GAME || args.find((a) => a.startsWith("--game="))?.slice(7) || "florr.io";
   const dir = instructDir(runs, game);

@@ -9,7 +9,7 @@
 
 import zlib from "node:zlib";
 import { decodePng, findBlobs, pickTiles, countColor } from "../../ego-browser-core/scripts/pixels.mjs";
-import { judgeTalentPress, nodeFill, pressOutcome, bagOpenCoord, noClickZones, installUiClickGuard, planTalentRetry, talentFailBackoffMs, findNodeBlobs, readTalentPoints, normBoxToPx } from "./talents.mjs";
+import { judgeTalentPress, nodeFill, pressOutcome, bagOpenCoord, noClickZones, installUiClickGuard, planTalentRetry, talentFailBackoffMs, findNodeBlobs, readTalentPoints, normBoxToPx, nodeSig, detectTalentPanelBox } from "./talents.mjs";
 import * as core from "../../ego-browser-core/scripts/core.mjs";
 
 // ---------------------------------------------------------------- 迷你 PNG 编码器
@@ -269,7 +269,7 @@ console.log("\n== 背包面板判据：海水不能骗过它 ==");
   // 那样只有在"cd 到本脚本目录"时才跑得通，从 skills 根目录跑就会 ENOENT。
   const REG = JSON.parse(readFileSync(new URL("../../ego-game-registry/games.json", import.meta.url), "utf8"));
   const PB = REG.games["florr.io"].backpack.panel;
-  const RR = `${process.env.EGO_RUNS_DIR || (process.env.HOME || "") + "/.workbuddy/ego-game-runs"}/florr.io/`;
+  const RR = `${process.env.EGO_RUNS_DIR || (process.env.HOME || "") + "/.ego-game/runs"}/florr.io/`;
   const px = await import("../../ego-browser-core/scripts/pixels.mjs");
 
   check(`面板判据带 tol 且已收紧（当前 tol=${PB.tol}，必须 ≤16）`, PB.tol <= 16,
@@ -753,6 +753,38 @@ console.log("\n== 点数读数：多票口径 + 只对开局读数放宽一次�
       (await readTalentPoints(boom, provider, img, BOX, { votes: 2, fallbackSingle: true })) === null);
   }
 
+  // ---------------------------------------------------------------- 跨屏扫描的两个纯函数
+  // 天赋面板比视口高 → allocateTalents 现在会"本屏没可投节点就下滚一屏再扫"。
+  // 这条扫描依赖两个纯函数：nodeSig（判断滚后布局是否真变了）与 detectTalentPanelBox
+  // （整轮只定位一次的面板框）。它们没有浏览器依赖，离线就能钉死行为。
+  console.log("\n== 跨屏扫描：nodeSig / detectTalentPanelBox ==");
+  {
+    // nodeSig：只比坐标，不比状态（避免"同一屏用不同判据测"被误判成滚动生效）
+    check("nodeSig 空集合 → EMPTY", nodeSig([]) === "EMPTY");
+    check("nodeSig 同坐标同排序稳定", nodeSig([{ cx: 10, cy: 20 }, { cx: 30, cy: 40 }]) === nodeSig([{ cx: 30, cy: 40 }, { cx: 10, cy: 20 }]));
+    check("nodeSig 坐标变了 → 签名不同（滚动后布局变了）",
+      nodeSig([{ cx: 10, cy: 20 }, { cx: 30, cy: 40 }]) !== nodeSig([{ cx: 10, cy: 220 }, { cx: 30, cy: 240 }]));
+    check("nodeSig 同坐标不同状态 → 签名相同（位置优先，防跨判据误判）",
+      nodeSig([{ cx: 10, cy: 20, state: "fresh" }]) === nodeSig([{ cx: 10, cy: 20 }]));
+    check("nodeSig 只比坐标：滚动回弹到原处（坐标不变）→ 应当判「没变化」",
+      nodeSig([{ cx: 10, cy: 20 }]) === nodeSig([{ cx: 10, cy: 20 }]));
+  }
+  {
+    // detectTalentPanelBox：在 panel.box 搜索带里扫红像素 [216,72,72]，取外接矩形；
+    // 红像素太少 → 退回注册表 panel.box（绝不给 null）。
+    const box = detectTalentPanelBox(img, {});   // 测试图几乎全是红底（RED）
+    check("红底图上定位到面板框（非空 4 元组）", Array.isArray(box) && box.length === 4, JSON.stringify(box));
+    check("红底图面板框覆盖大部分画面（红占绝大多数）", box && (box[2] - box[0]) > img.width * 0.8 && (box[3] - box[1]) > img.height * 0.8, `box=${JSON.stringify(box)} img=${img.width}x${img.height}`);
+    // 红像素太少 → 退回注册表 panel.box
+    const allGreen = decodePng(encodePng(W, H, () => GREEN));
+    const fb = [5, 5, 200, 150];
+    const boxG = detectTalentPanelBox(allGreen, { talents: { panel: { color: RED, tol: 28, box: fb } } });
+    check("红像素太少 → 退回注册表 panel.box（不给 null）", JSON.stringify(boxG) === JSON.stringify(fb), JSON.stringify(boxG));
+    // 没有 panel 配置 → 退回全图，但红像素够多照样能框出
+    const boxNoCfg = detectTalentPanelBox(img, {});
+    check("无 panel 配置时退回全图且仍能框出红区", boxNoCfg && boxNoCfg[0] >= 0 && boxNoCfg[2] <= W);
+  }
+
   // ---- 源码级：把上面两条口径钉在代码里，防止以后重构悄悄丢掉 ----
   const { readFileSync } = await import("node:fs");
   const srcT = readFileSync(new URL("./talents.mjs", import.meta.url), "utf8");
@@ -766,6 +798,24 @@ console.log("\n== 点数读数：多票口径 + 只对开局读数放宽一次�
     /out\.opened && out\.allocated === 0 && out\.nodesHow != null && \(out\.nodesSeen \|\| 0\) === 0 && points == null/.test(srcT));
   check("fallbackSingle 只挂在开局那一处读点上（用 count 钉住只出现一次）",
     (srcT.match(/fallbackSingle: true/g) || []).length === 1, `出现 ${(srcT.match(/fallbackSingle: true/g) || []).length} 次`);
+
+  // ---- 源码级：跨屏扫描（天赋面板比视口高，必须翻屏才读得全）----
+  // 这套是新加的（2026-09-30）：本屏没可投节点就下滚一屏再扫，且必须验证"滚后布局真变了"。
+  // 钉住关键调用点，防以后重构把"翻屏读全"这条链路悄悄丢掉（掉了就回到"天赋点花不出去"）。
+  check("整轮只定位一次面板框（detectTalentPanelBox 的调用点存在）",
+    /const panelBox = detectTalentPanelBox\(img, def\);/.test(srcT));
+  check("本屏没可投节点时调用 scrollTalentDown 下滚一屏",
+    /const simg = await scrollTalentDown\(/.test(srcT));
+  check("滚前先记 preSig（nodeSig(again.items)）",
+    /const preSig = nodeSig\(again\.items\);/.test(srcT));
+  check("滚后必须验证布局真变了（nodeSig 前后对比相同 / 为空 → 停手不空转）",
+    /if \(nodeSig\(post\.items\) === preSig \|\| post\.items\.length === 0\)/.test(srcT));
+  check("翻屏有屏数上限（pageIdx >= maxPages 才停），不会无限翻",
+    /if \(pageIdx >= maxPages \|\| !scrollOn\)/.test(srcT) && /pageIdx \+= 1;/.test(srcT));
+  check("翻屏后重置 state.region（下一屏重新问区域）",
+    /state\.region = null;/.test(srcT));
+  check("翻屏后复位 modelFallback（下一屏优先走颜色判据）",
+    /modelFallback = false;/.test(srcT));
 
   // ---- 源码级：「同一函数里给 const 赋值」= 一按就抛 ----
   // 为什么必须自动查（2026-09-26 真机实测，代价是整套天赋功能**哑掉**）：

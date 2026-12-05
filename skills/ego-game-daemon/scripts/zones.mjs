@@ -176,31 +176,6 @@ export function zoneStatus(level, id) {
   return "fit";
 }
 
-/**
- * 2026-10-04：betterflorr 数据闸门用的纯函数。给定 betterflorr 直读等级 + 当前区域原始名，
- * 判定 bot 在该区是否「等级过高（overleveled）」。overleveled 时该区怪是平凡怪，VLM 报的高
- * danger 必为误读（把弱怪当威胁）→ 应被压制（不触发强制后撤）。
- * 等级或区域缺失 → false（不抑制，保持原行为；宁可多撤一次，也不在识别不到时乱压）。
- */
-export function isOverleveledForZone(level, zoneRaw) {
-  const lv = num(level);
-  if (lv == null) return false;
-  const id = normalizeZoneName(zoneRaw);
-  if (!id) return false;
-  return zoneStatus(lv, id) === "overleveled";
-}
-
-/**
- * 2026-10-04：一个区域名是否「具体」（应推进 zoneCurrent）。
- * 匿名记账名（区域#1 / 区域#N，OCR/VLM 失败的兜底）normalize 后返回 null → 不算具体区域，
- * 绝不能拿它覆盖 zoneCurrent —— 否则 overleveled 危险闸门会因 zoneCurrent 抖到区域#N 而失效。
- * null / 空串 / 区域#N → false；花园 / 沙漠 / 任何真区域别名 → true。
- */
-export function isConcreteZone(raw) {
-  if (raw == null) return false;
-  return normalizeZoneName(raw) != null;
-}
-
 /** 按当前等级把目录分三堆。 */
 export function zonesForLevel(level) {
   const fit = [], overleveled = [], locked = [], unknown = [];
@@ -235,74 +210,6 @@ export function nextUnlock(level) {
 const tag = (z) => (z.recMin != null ? `${z.name}(${z.recMin}+)` : z.name);
 
 /**
- * 2026-10-04：「优先刷级」的核心推荐——给定等级，返回**最适合去冲级**的那片 fit 区。
- *
- * 为什么需要：原来 buildZoneBlock 把"适合去"的区**平铺**列出（花园/沙漠之外所有 fit 区并列），
- * 决策模型看到一长串就"就近乱逛"，结果长期蹲在等级过高的花园/沙漠磨平凡怪、升级极慢。
- * 这里把它压缩成一个**具体地名**：fit 区里 recMin 最高的那片（recMin 越高 = 该区怪等级越高 =
- * 单只经验越多），就是当前等级**经验效率最高**的刷级点；同 recMin 保持目录顺序（稳定、可复现）。
- *
- * 返回 { id, name, en, recMin, ... }；没有 fit 区（全 locked / 全 overleveled / 全 unknown）→ null。
- */
-export function bestFitZone(level) {
-  const lv = num(level);
-  if (lv == null) return null;
-  const fit = zonesForLevel(lv).fit;
-  if (!fit.length) return null;
-  // recMin 降序（经验多→前）；同分保目录顺序（Array.sort 稳定）。
-  const sorted = [...fit].sort((a, b) => (Number(b.recMin) || 0) - (Number(a.recMin) || 0));
-  return sorted[0];
-}
-
-/**
- * 2026-10-04（三）：区域可达性（传送门图）的**近似**表。
- *
- * 为什么需要：bot 只能从「当前区域一步能走到的传送门」离开，不能凭空跳到高阶区。
- * 上一版 bestFitZone 返回**全局** recMin 最高的 fit 区（如 29 级在花园 → 丛林/火蚁地狱，
- * recMin 25），但花园一步只连下水道/蚂蚁地狱/沙漠 —— 3B 朝一个根本没门的屏幕坐标走、
- * 撞墙后永远出不去，现场就是 garden 里 xpPct 纹丝不动、zone_enter 只有花园。
- * 所以"优先刷级"推荐必须优先给**当前区一步可达**的 fit 区，让 3B 朝一扇真门走。
- *
- * 来源：florr.io 传送门常识（花园是枢纽）。⚠️ 近似、未穷尽；某区不在表里 / 邻居无 fit 区时，
- *   nearestFitZone 退化为 bestFitZone（全局最高），不报错。
- */
-export const ZONE_ADJACENCY = {
-  training: ["garden"],
-  garden: ["desert", "sewers", "anthell"],
-  desert: ["garden", "ocean", "factory"],
-  sewers: ["garden", "anthell"],
-  anthell: ["garden", "sewers"],
-  ocean: ["desert", "factory", "jungle"],
-  factory: ["desert", "ocean", "jungle"],
-  jungle: ["ocean", "factory", "fireanthell"],
-  fireanthell: ["jungle", "termitehell"],
-  termitehell: ["fireanthell", "blackanthell"],
-  blackanthell: ["termitehell"],
-  pyramid: ["desert"],
-  hel: ["jungle"],
-};
-
-/**
- * 2026-10-04（三）：当前等级下、**从 currentId 一步可达**的 fit 区里 recMin 最高的那片
- * （= 现在就能走过去刷级的最佳去向）。currentId 缺失 / 不在邻接表 / 邻居里没有 fit 区 →
- * 退化为 bestFitZone(level)（全局最高 recMin 的 fit 区）。纯函数。
- */
-export function nearestFitZone(level, currentId) {
-  const lv = num(level);
-  if (lv == null) return bestFitZone(level);
-  const id = normalizeZoneName(currentId);
-  if (!id) return bestFitZone(level);
-  const adj = ZONE_ADJACENCY[id];
-  if (!adj || !adj.length) return bestFitZone(level);
-  const fitAdj = adj
-    .map((zid) => zoneById(zid))
-    .filter((z) => z && zoneStatus(lv, z.id) === "fit");
-  if (!fitAdj.length) return bestFitZone(level);
-  const sorted = [...fitAdj].sort((a, b) => (Number(b.recMin) || 0) - (Number(a.recMin) || 0));
-  return sorted[0];
-}
-
-/**
  * 生成注入**决策模型**（planner，122B）的「地图 / 区域」块。
  * 信息量给足（当前位置 / 可去 / 锁死 / 未解锁 / 下一片新图 / 各区域掉落），但控制在 ~8 行内。
  * 等级缺失 → 返回空串（调用方按"没有这块"处理，绝不编造）。
@@ -314,12 +221,6 @@ export function buildZoneBlock({ level, currentRaw = null, maxLines = 12 } = {})
   const cur = curId ? zoneById(curId) : null;
   const { fit, overleveled, locked } = zonesForLevel(lv);
   const nu = nextUnlock(lv);
-  // ★ 2026-10-04：当前等级经验效率最高的刷级点（fit 区里 recMin 最高的那片）。
-  //   ★ 2026-10-04（三）：若当前区已 overleveled，**优先给一步可达的 fit 区**（nearestFitZone）
-  //     —— 否则推荐一个花园一步到不了的区（丛林/火蚁地狱），3B 朝没门的墙走、永远出不去。
-  const best = (cur && zoneStatus(lv, cur.id) === "overleveled")
-    ? nearestFitZone(lv, cur.id)
-    : bestFitZone(lv);
   const L = [];
   L.push("【地图 / 区域】");
 
@@ -335,22 +236,7 @@ export function buildZoneBlock({ level, currentRaw = null, maxLines = 12 } = {})
     L.push(`- 你当前在：${String(currentRaw).slice(0, 20)}（不在已知目录里，按画面自行判断危险度）。`);
   }
 
-  // ★ 2026-10-04：等级过高时**立刻离开**——明确点名"该去哪片"，别只说"往更难走"。
-  //   经验效率最高的 fit 区（best）直接写进指令，把"别磨蹭"从口号变成可执行的去向。
-  if (cur && zoneStatus(lv, cur.id) === "overleveled") {
-    L.push(`- 🔴 **你已等级过高、在这片几乎刷不到经验** —— 立刻走到**地图边缘、继续往外走**进入`
-      + `相连的下一区域（花园连沙漠/下水道/蚂蚁地狱）离开，去经验最多的「${best ? best.name : "适配区"}」`
-      + `${best ? `（${best.recMin}+ 级怪，经验远高于此区）` : ""}刷级，别在等级过高的区磨蹭。`);
-  }
-
-  if (fit.length) {
-    // fit 区按 recMin 降序（经验多→前），把「经验效率最高」的那片加粗标成首选。
-    const ordered = [...fit].sort((a, b) => (Number(b.recMin) || 0) - (Number(a.recMin) || 0));
-    const fitList = ordered
-      .map((z) => (z === best ? `**${z.name}(${z.recMin}+)**` : `${z.name}(${z.recMin}+)`))
-      .join("、");
-    L.push(`- 当前等级 ${lv} **适合去（按经验从多到少，加粗=首选冲级区）**：${fitList}。`);
-  }
+  if (fit.length) L.push(`- 当前等级 ${lv} **适合去**：${fit.map(tag).join("、")}。`);
   if (overleveled.length) L.push(`- **等级过高、打不了怪**（别回去浪费时间）：${overleveled.map((z) => z.name).join("、")}。`);
   if (locked.length) L.push(`- **还没解锁 / 等级不够**（别硬闯）：${locked.map((z) => `${z.name}(需${z.recMin})`).join("、")}。`);
   if (nu) L.push(`- 下一片可解锁的新地图：**${nu.name}** —— 再升 ${nu.gap} 级（到 ${nu.recMin} 级）即可解锁。`);
@@ -375,15 +261,8 @@ export function buildZoneHint({ level, currentRaw = null } = {}) {
   const z = zoneById(id);
   const st = zoneStatus(level, z.id);
   if (st === "overleveled") {
-    // ★ 2026-10-04：每步都点名"该去哪片"，给 3B 一个具体可寻路的目标（沿当前区域边缘找传送门离开），
-    //   而不是模糊的"往更难走"——模糊指令让 3B 在花园里来回蹭、永远出不去。
-    //   ★ 2026-10-04（二）：明确"传送门 = 地图边缘发光的小门、走上去即切换区域"——
-    //     3B 原来只会朝一个屏幕坐标走、撞到花园边界就停，永远出不去。把"找传送门"这件事说清楚，
-    //     它才知道该往边缘探、看到发光门就穿过去。
-    const b = nearestFitZone(level, currentRaw);
-    return `【区域】当前在「${z.name}」：你等级已超过该区域上限（${z.attackMax}），**在这里打不了怪、几乎没经验**`
-      + `（画面变暗、花瓣消失是这个原因，不是死亡也不是加载）—— 立刻走到**地图边缘、继续往外走**进入`
-      + `相连的下一区域，去经验更多的「${b ? b.name : "适配区"}」刷级；别在原地打平凡怪。`;
+    return `【区域】当前在「${z.name}」：你等级已超过该区域上限（${z.attackMax}），**在这里打不了怪**`
+      + `（画面变暗、花瓣消失是这个原因，不是死亡也不是加载）—— 照计划往更难的方向移动。`;
   }
   if (st === "locked") {
     return `【区域】当前在「${z.name}」：这里怪明显强于你的等级，**以保命为先**，别恋战。`;

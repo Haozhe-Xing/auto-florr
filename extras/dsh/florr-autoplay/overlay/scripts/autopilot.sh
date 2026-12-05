@@ -30,7 +30,6 @@ RUNS="$(pick_runs)"
 NODE="${NODE:-}"
 if [ -z "$NODE" ] || [ ! -x "$NODE" ]; then
   for c in "$(command -v node || true)" /opt/homebrew/bin/node \
-           "$(ls -d "${HOME}"/.workbuddy/binaries/node/versions/*/bin/node 2>/dev/null | head -1)"; do
     [ -n "$c" ] && [ -x "$c" ] && { NODE="$c"; break; }
   done
 fi
@@ -71,7 +70,7 @@ DOCTOR="on"        # 每轮结束是否让医生自检自愈
 usage() {
   cat <<'EOF'
 用法: autopilot.sh <game> [--total 分钟] [--round 分钟] [--loadout on|off]
-                          [--talents on|off] [--petal-stats on|off] [--interval 毫秒]
+                          [--talents on|off] [--petal-stats on|off] [--bag-inventory on|off] [--interval 毫秒]
                           [--model 名] [--hang 秒] [--guides] [--doctor on|off]
   --total    总时长（分钟，默认 1440）。用完就收工。
   --round    单轮时长（分钟，默认 60）。
@@ -81,6 +80,8 @@ usage() {
   --hud      HUD 进度监控：经验条等级进度% + 卡组花瓣（默认 on）
   --hang     日志超过这么久没写入就判定卡死并重起（秒，默认 240）
   --doctor   每轮结束后自检自愈（默认 on）
+  --runs DIR 本轮「家」目录（daemon 日志 / rl.json / stats.json / ui-cache / 认名投票表都放这儿）。
+             给两路打法各指一个目录就能互不踩；不给则按 pick_runs 规则挑。
 停止：stop-daemon.sh
 EOF
 }
@@ -92,6 +93,7 @@ while [ $# -gt 0 ]; do
     --loadout) LOADOUT="$2"; shift 2 ;;
     --talents) TALENTS="$2"; shift 2 ;;
     --petal-stats) PETAL_STATS="$2"; shift 2 ;;
+    --bag-inventory) BAG_INVENTORY="$2"; shift 2 ;;
     --region-classify) REGION_CLASSIFY="$2"; shift 2 ;;
     --region-provider) REGION_PROVIDER="$2"; shift 2 ;;
     --region-retry) REGION_RETRY="$2"; shift 2 ;;
@@ -106,6 +108,7 @@ while [ $# -gt 0 ]; do
     --hang) HANG="$2"; shift 2 ;;
     --guides) GUIDES=on; shift ;;
     --doctor) DOCTOR="$2"; shift 2 ;;
+    --runs) RUNS="$2"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) GAME="$1"; shift ;;
   esac
@@ -113,6 +116,13 @@ done
 
 [ -z "$GAME" ] && { usage >&2; exit 2; }
 [ -z "${LOCAL_API_KEY:-}" ] && { echo "LOCAL_API_KEY 未设置" >&2; exit 2; }
+
+# 🔴 把 RUNS 导出成 EGO_RUNS_DIR —— overlay 的 pick_runs 与 skills 版一样优先读它，
+#    这样 daemon 的 rl.json / stats.json / ui-cache.json / petal-names.json 全跟着走。
+#    （`--runs` 的过滤在下面调 daemon.sh 那一行做，必须从**重排后的 "$@"** 里滤，
+#     不能在这儿照抄原始参数 —— 那边带的是 --total/--doctor 这类本层开关。）
+export EGO_RUNS_DIR="$RUNS"
+echo "[autopilot] 运行目录 = ${RUNS}"
 
 # 写自己的 pid —— 看门狗靠它判活。
 # ⚠️ 不写的话 autopilot.pid 会一直是旧值 → 看门狗读到"已死的 pid"→ 误判挂机死了 →
@@ -123,7 +133,7 @@ echo $$ > "$RUNS/autopilot.pid" 2>/dev/null
 # ⚠️ 用 `set --` + `"$@"` 而不是字符串拼接：受限 shim 的 shell 对未加引号的变量不做词分割，
 #    拼成字符串会整个变成一个参数。
 set -- "$GAME" --minutes "$ROUND" --loadout "$LOADOUT" --talents "$TALENTS" \
-       --petal-stats "${PETAL_STATS:-on}" --reflect "${REFLECT:-on}" \
+       --petal-stats "${PETAL_STATS:-on}" --bag-inventory "${BAG_INVENTORY:-on}" --reflect "${REFLECT:-on}" \
        --region-classify "${REGION_CLASSIFY:-on}" --afk "$AFK" --hud "$HUD"
 # 区域分类的模型与节流（2026-09-26）：默认强模型 + 低频。⚠️ 默认值在**本文件顶部**，不在这里。
 set -- "$@" --region-provider "${REGION_PROVIDER:-local-region}"
@@ -201,7 +211,11 @@ while [ "$(date +%s)" -lt "$DEADLINE" ]; do
   echo "[autopilot] ── 第 $round 轮开始（还剩约 ${LEFT} 分钟）"
 
   ROUND_T0=$(date +%s)
-  OUT=$(bash "$SELF_DIR/daemon.sh" "$@" 2>&1)
+  daemon_args=()
+  for _a in "$@"; do
+    case "$_a" in --runs) ;; *) daemon_args+=("$_a") ;; esac
+  done
+  OUT=$(bash "$SELF_DIR/daemon.sh" ${daemon_args[@]+"${daemon_args[@]}"} 2>&1)
   echo "$OUT" | tail -4
   LOG=$(printf '%s\n' "$OUT" | sed -n 's|^ *log *= *\(/[^ ]*\.log\).*|\1|p' | head -1)
 

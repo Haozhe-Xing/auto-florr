@@ -42,7 +42,6 @@ NODE="${NODE:-}"
 if [ -z "$NODE" ] || [ ! -x "$NODE" ]; then
   for c in "$(command -v node || true)" /opt/homebrew/bin/node \
            "$(ls -d "${HOME}"/.dsh/profiles/*/node_modules/.bin/node 2>/dev/null | head -1)" \
-           "$(ls -d "${HOME}"/.workbuddy/binaries/node/versions/*/bin/node 2>/dev/null | head -1)"; do
     [ -n "$c" ] && [ -x "$c" ] && { NODE="$c"; break; }
   done
 fi
@@ -141,6 +140,7 @@ while [ $# -gt 0 ]; do
     --loadout) LOADOUT="$2"; shift 2 ;;
     --loadout-every) LOADOUT_EVERY="$2"; shift 2 ;;
     --petal-stats) PETAL_STATS="$2"; shift 2 ;;
+    --bag-inventory) BAG_INVENTORY="$2"; shift 2 ;;
     --reflect) REFLECT="$2"; shift 2 ;;
     --afk) AFK="$2"; shift 2 ;;
     --hud) HUD="$2"; shift 2 ;;
@@ -159,7 +159,7 @@ while [ $# -gt 0 ]; do
     -h|--help)
       echo "usage: daemon.sh <game> [--minutes M] [--steps N] [--model M] [--provider P] [--api URL]"
       echo "                  [--interval MS] [--loading-wait MS] [--loading-restart-after N]"
-      echo "                  [--talents on|off] [--loadout on|off] [--petal-stats on|off]"
+      echo "                  [--talents on|off] [--loadout on|off] [--petal-stats on|off] [--bag-inventory on|off]"
       echo "                  [--reflect on|off] [--afk on|off] [--hud on|off] [--level-ocr on|off] [--guides] [--force]"
       echo ""
       echo "  环境变量：EGO_RUNS_DIR / EGO_CHROME_PROFILE（透传给 ego lite 的 profile）"
@@ -257,6 +257,20 @@ console.log(JSON.stringify(await runDaemon({
   loadoutEveryMs: ${LOADOUT_EVERY:-240000},
   petalStats: $([ "$PETAL_STATS" = "on" ] && echo false || echo true),
   petalStatsEveryMs: 600000,
+  // ⚠️ 默认开：背包统计是**只读**操作（只开背包整屏读一遍清单，不点开详情、不拖拽），
+  //    玩家 2026-09-29 明确要求"统计背包内所有卡牌的数量和稀有度"。显式 --bag-inventory off 才关。
+  //    本文件是未加引号 heredoc，注释禁反引号。
+  bagInventory: $([ "$BAG_INVENTORY" = "off" ] && echo false || echo true),
+  bagInventoryEveryMs: 600000,
+  // 清单可滚动，一屏只是切片 —— 默认回到顶后逐屏翻到底再报数（详见 petalstats.scanBagInventory）。
+  // 翻屏用**滚轮**（不按键），最坏情况是"没反应"，不会误拖到花瓣而改坏卡组。
+  // ⚠️ 取默认值必须用带冒号减号的写法（BAG_SCROLL 后跟 :-on），不能裸引用它：
+  //    本脚本开头是 set -u，裸引用未定义变量会让**整条命令替换中止**、这一行只剩
+  //    "bagScroll: ," —— 生成的 cfg 立刻成非法 JS，daemon 起不来（日志只有一行 SyntaxError）。
+  //    同理：本文件是未加引号 heredoc，**注释里也不能出现任何裸变量引用**。
+  bagScroll: $([ "${BAG_SCROLL:-on}" = "off" ] && echo false || echo true),
+  // 最多读几屏：翻屏期间 bot 停着，不能无限翻。
+  bagMaxViews: ${BAG_MAX_VIEWS:-3},
   reflect: $([ "$REFLECT" = "off" ] && echo false || echo true),
   afk: $([ "$AFK" = "off" ] && echo false || echo true),
   hud: $([ "$HUD" = "off" ] && echo false || echo true),

@@ -377,6 +377,175 @@ export async function proposeLayout(vlm, provider, b64, specs, img, opts = {}) {
   return { ...parsed, prompt, text };
 }
 
+// ---------------------------------------------------------------- 卡组槽位：模型直给中心点
+
+/**
+ * 🔴 为什么这条路要和上面的 box 通道**分开**（2026-10-01 用户点题）：
+ *    「卡组识别还是有问题，因为天赋刷新，现在只有 5 个卡槽了……」——根因查到底，
+ *    不是数错格数，是**整排错位**：`DECK_ROWS[].x0` 是 2026-09-24 在 **7+7 旧 UI** 上
+ *    1px 级量的（上排 716 / 下排 784.5），2026-10-01 天赋刷新后两排各右移一个 pitch
+ *    （真机 8/8 帧一致实测：上排首格 **795.5**、下排 **841.5**）；而像素缝探测在新 UI 下
+ *    探不出新位置，`probeDeck` 里「探测值与兜底常数互相校验」那步反而把它**钉死在旧坐标**
+ *    → 首格采样框压在草地上（`ok=false`、`rarity:"?"`），i=1..4 读到的是左邻那格 = 整排错位。
+ *    用户定调：**不要根据像素识别，直接让 122B 模型定位**。
+ *
+ * ⚠️⚠️ 所以这里**不走** `buildLayoutPrompt` / `parseLayout`：那套只认 4 元组框，
+ *     `sanitizeBox` 会把一串"格心 x"当成 `[左,上,右,下]` 框 → 静默产出假几何。
+ *     它是**另一件东西**：单独组提示词、单独解析形状（{rows:[{y, cells:[...]}]}）。
+ *
+ * 两条路的定位**：
+ *   · 这里（模型直给）= 主路，卡组槽位几何只认它；
+ *   · `parseDeck` 的像素缝探测 = **兜底**，只在模型没攒够票时用。
+ * ⚠️ 兜底那条路也必须修对（`DECK_ROWS[].x0` 要跟着改成 795.5 / 841.5），
+ *    因为"模型没答对"和"UI 又挪了家"是两件事，兜底错着就等于整条链一起瞎。
+ */
+
+/** 取注册表里 `ui.regions.deckCells` 的几何规格（没有 → null，调用方自行 no-op）。 */
+export function deckCellsSpecFromDef(def) {
+  const s = def?.ui?.regions?.deckCells;
+  return s && typeof s === "object" && typeof s.desc === "string" && s.desc.length > 4 ? { ...s } : null;
+}
+
+/** 一次模型调用只要一个"每格中心点"的几何。 */
+export function buildDeckCellsPrompt(spec, { context = "" } = {}) {
+  return [
+    "这是一张游戏截图。请找出屏幕底部那一栏正在装备的花瓣槽位，并逐格报出它们的中心点。",
+    "",
+    "要找的东西：",
+    spec.desc,
+    "",
+    "规则：",
+    "· 每排先给一个 y 中心，再给这一排每一格的 x 中心。坐标是 **0~1 的小数**（别报像素）。",
+    "· 格子的**正中间**才是那个点 —— 不要报方框，不要报边角，不要报缝。",
+    "· 每格都要报，别省、别合并。看实际有几个就报几个。",
+    "· 画面里没有这些槽位（不在对局中、面板挡住了）就把 rows 填 []。",
+    "· **紧凑输出**：整个回复就是**一行** JSON —— 不要换行、不要缩进、不要 ``` 围栏、不要任何解释。",
+    context ? "\n补充：" + context : "",
+    "",
+    '只输出 JSON：{"rows":[{"y":0.86,"cells":[0.42,0.46,0.50,0.54,0.58]},{"y":0.94,"cells":[0.44,0.47,0.50,0.53,0.56]}]}',
+  ].filter(Boolean).join("\n");
+}
+
+const num = (v) => {
+  const n = typeof v === "string" ? parseFloat(v) : (typeof v === "number" ? v : NaN);
+  return Number.isFinite(n) ? n : null;
+};
+
+/**
+ * 解析「每格中心点」形状的回复，归一成 `[{y, cells:[x…]}]`。
+ *
+ * 要容忍的抖动（都是真机会撞上的，不是保险）：
+ *   ① 外层形状：`{"rows":[…]}` / 裸数组 / 直接 `[{y,cells}]`；
+ *   ② 行键名：`y` / `cy` / `center_y` / `centerY`，行本身叫 row0/上排/top；
+ *   ③ 点值：`0.42` / `"0.42"` / `{"x":0.42}`，以及**报像素**（>1.5 就除以视口）；
+ *      🔴 报像素这条是真机踩过的：`buildLayoutPrompt` 里专门写了"别报像素"，122B 仍会混着报
+ *      （原话 `[669,709,1147,806]`），代码猜总有不中的时候，这里就按数量级分情况处理；
+ *   ④ 点序乱着给 → 强制按 x 升序（后面的等距/间距校验靠它）。
+ *
+ * @returns { rows: [], ok, rows_rejected:[{row,why}] } —— **行数不够就整体不采信**（见 ok）
+ */
+export function parseDeckCells(text, spec, img) {
+  const W = img?.width || 1910, H = img?.height || 842;
+  const out = { rows: [], ok: false, rowsRejected: [] };
+
+  let obj = null;
+  if (text && typeof text === "object") obj = text;
+  else if (typeof text === "string") {
+    const m = text.match(/\{[\s\S]*\}/) || text.match(/\[[\s\S]*\]/);
+    if (m) { try { obj = JSON.parse(m[0]); } catch { obj = null; } }
+  }
+  let list = Array.isArray(obj) ? obj : (Array.isArray(obj?.rows) ? obj.rows : null);
+  if (!list && obj && typeof obj === "object") {
+    // 直接给一行：{y:…, cells:[…]}
+    if (obj.cells || obj.y != null || obj.cx != null) list = [obj];
+  }
+  if (!list) {
+    out.rowsRejected.push({ row: -1, why: "unparsable" });
+    return out;
+  }
+
+  const scan = (v) => {
+    if (Array.isArray(v)) {
+      // 可能就是一串数，也可能是一串 {x:…}
+      if (v.every((e) => typeof e === "number" || (typeof e === "string" && parseFloat(e) === +e))) return v.map(num);
+      return v.map((e) => (e && typeof e === "object" ? num(e.x ?? e.cx ?? e.center_x) : num(e))).filter((n) => n != null);
+    }
+    if (v && typeof v === "object") return [num(v.x ?? v.cx ?? v.center_x ?? v[0])].filter((n) => n != null);
+    const n = num(v);
+    return n == null ? [] : [n];
+  };
+
+  for (const raw of list) {
+    if (!raw || typeof raw !== "object") { out.rowsRejected.push({ row: out.rows.length, why: "not_object" }); continue; }
+    const yRaw = num(raw.y ?? raw.cy ?? raw.centerY ?? raw.center_y);
+    const cells = scan(raw.cells ?? raw.xs ?? raw.x ?? raw.points);
+    // ⚠️📏 「报像素 → 除视口」这条启发式有前提：**除完必须真的落在画面内**。
+    //    🔴 漏了前提的后果：模型把某一排报去 `y:1.8`（比如把高度当成 842 又多写了一截），
+    //    1.8 > 1.5 触发除法 → 1.8/842 = 0.00214，一个**完全在画面内**的越界值被洗成了合法值，
+    //    于是这一排照旧进 `rows`、凑够 2 排 → `ok:true` → 拿 y=0.002 的几何去采样。
+    //    所以除完之后还要再验一次范围；不落画面一律按越界拒。
+    // 两种读法都试：0~1（原样）与"报像素"（除视口）；两种都不落画面内才判越界。
+    const fit = (v, span) => v != null && v >= 0 && v <= 1;
+    const asNorm = (v, span) => (v > 1.5 ? v / span : v);
+    const y = yRaw == null ? null : asNorm(yRaw, H);
+    const xs = cells.map((v) => (v == null ? null : asNorm(v, W)))
+      .filter((v) => v != null && v >= 0 && v <= 1);
+    // ⚠️ 顺序有讲究：**越界的 y 必须在"整理完但还没收进 rows"时拒掉**（下面那行 `out.rows.push`
+    //    在循环末尾，而它一旦执行，这一排就进了 `rows`，行数够 2 时 `ok` 为真 → 假几何被采信）。
+    //    🔴 曾经把这条判据写在 push **之后**（形同死代码）：`rowsRejected` 里多一条永远没人看的
+    //    `y_out_of_range`，而实际上整份都被采信了 —— 看起来"拒了"，其实什么都没拦。
+    // ⚠️ 两种读法都不落画面内 → 才叫越界；只有一种读法不成立不算（见测试里 y:1.8 那条注释）。
+    if (yRaw != null && !(fit(yRaw) || fit(y))) {
+      out.rowsRejected.push({ row: out.rows.length, why: `y_out_of_range(${yRaw})` }); continue;
+    }
+    if (y == null) { out.rowsRejected.push({ row: out.rows.length, why: "missing_y_or_cells" }); continue; }
+    xs.sort((a, b) => a - b);
+    if (!xs.length) { out.rowsRejected.push({ row: out.rows.length, why: "missing_y_or_cells" }); continue; }
+    if (xs.length < 3) { out.rowsRejected.push({ row: out.rows.length, why: `too_few_cells(${xs.length})` }); continue; }
+    out.rows.push({ y, cells: xs });
+  }
+
+  // 两排都给齐才算数：只有一排 = 缺一整排，采信它不如采信兜底像素（宁可漏一半，不要错一半）
+  out.ok = out.rows.length >= 2;
+  if (!out.ok && !out.rowsRejected.length) out.rowsRejected.push({ row: -1, why: "too_few_rows" });
+  return out;
+}
+
+const median = (xs) => {
+  const s = [...xs].filter((n) => Number.isFinite(n)).sort((a, b) => a - b);
+  return s.length ? s[Math.floor(s.length / 2)] : 0;
+};
+
+/**
+ * 把几票同意的槽位几何合成一套：**逐位置取中位数**。
+ * 取最新那票会对抖动零容忍（一格偏 0.01 就整票作废），取中位数能吸收单帧的读偏，
+ * 而它不会像均值那样把"少报一格"和"多报一格"平均成一个半真半假的栅格。
+ */
+export function medianCells(list) {
+  if (!Array.isArray(list) || !list.length) return [];
+  const m = Math.min(...list.map((r) => Array.isArray(r) ? r.length : 0));
+  const rows = [];
+  for (let i = 0; i < m; i++) {
+    const row = { y: median(list.map((r) => r[i].y)), cells: [] };
+    const k = Math.min(...list.map((r) => (r[i]?.cells || []).length));
+    for (let j = 0; j < k; j++) row.cells.push(median(list.map((r) => (r[i]?.cells || [])[j])));
+    rows.push(row);
+  }
+  return rows;
+}
+
+/** 一次模型调用拿到卡组槽位几何。`vlm` = ego-vlm-decide 的模块（需要 call + extractJson）。 */
+export async function proposeDeckCells(vlm, provider, b64, spec, img, opts = {}) {
+  const prompt = buildDeckCellsPrompt(spec, opts);
+  const text = await vlm.call(provider, b64, prompt, opts.callOpts || {});
+  let json = text;
+  if (typeof text === "string") {
+    try { json = vlm.extractJson ? vlm.extractJson(text) : JSON.parse(text); } catch { json = null; }
+  }
+  const parsed = parseDeckCells(json ?? text, spec, img);
+  return { ...parsed, prompt, text };
+}
+
 // ---------------------------------------------------------------- 投票与缓存
 
 /**
@@ -514,6 +683,64 @@ export class LayoutTracker {
     return { promoted: false, votes };
   }
 
+  // ── 「每格中心点」形状的投票（2026-10-01 新增，与上面的框投票**两套并存**）──
+  //
+  // ⚠️ 为什么不能复用 `observe`：它拿 IoU 判"两帧是不是同一块区域"，而中心点不是框 ——
+  //    7 个点和一个 4 元组之间没有 IoU 可言。槽位几何的"同意"判据得按它自己的形状定：
+  //    **同排数 + 同格数 + 首格够近 + 间距够近**（`sameCells`）。
+  //    判据定松一点会攒出"每次都近一点"的假稳票（采信一个歪半格的栅格比用兜底更糟），
+  //    所以这里按**格宽的比例**判，而不是拍一个绝对值常数。
+
+  /** 两帧报的槽位几何算不算"同一处"。 */
+  sameCells(a, b) {
+    if (!Array.isArray(a) || !Array.isArray(b) || !a.length || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+      const p = a[i], q = b[i];
+      if (!p || !q) return false;
+      if (Math.abs((p.y || 0) - (q.y || 0)) > 0.02) return false;
+      const cx = p.cells, dx = q.cells;
+      if (!Array.isArray(cx) || !Array.isArray(dx) || cx.length !== dx.length || cx.length < 2) return false;
+      if (Math.abs(cx[0] - dx[0]) > 0.05) return false;
+      const pa = (cx[cx.length - 1] - cx[0]) / (cx.length - 1);
+      const pb = (dx[dx.length - 1] - dx[0]) / (dx.length - 1);
+      if (!(pa > 0) || Math.abs(pa - pb) / pa > 0.25) return false;
+    }
+    return true;
+  }
+
+  /** 投一帧的槽位几何票。返回 { promoted, votes }。 */
+  observeCells(name, rows) {
+    if (!Array.isArray(rows) || !rows.length || !this.specs.has(name)) return { promoted: false, votes: 0 };
+    const arr = this.pending.get(name) || [];
+    arr.push(rows);
+    const agree = arr.filter((c) => this.sameCells(c, rows));
+    const keep = agree.length >= Math.max(2, Math.ceil(this.need / 2)) ? agree : arr.slice(-this.need * 2);
+    this.pending.set(name, keep);
+    const votes = agree.length;
+    if (votes >= this.need) {
+      const cur = this.state.regions[name];
+      const merged = medianCells(agree);
+      this.state.regions[name] = {
+        cells: cur && (cur.votes || 0) >= this.need ? cur.cells : merged,
+        source: "model", votes, fails: 0, at: Date.now(),
+      };
+      this.pending.set(name, []);
+      if (!cur || !this.sameCells(cur.cells || [], this.state.regions[name].cells)) this.dirty = true;
+      return { promoted: true, votes };
+    }
+    return { promoted: false, votes };
+  }
+
+  /** 该采信的槽位几何（稳票才有；没有就返回 null —— 由调用方掉回兜底像素路）。 */
+  cellsOf(name) {
+    const r = this.state.regions[name];
+    if (r && r.source === "model" && (r.votes || 0) >= this.need && Array.isArray(r.cells)) return r.cells;
+    return null;
+  }
+
+  /** 闭环回报：消费者在这套槽位几何上到底读出东西没有。 */
+  reportOutcomeCells(name, ok) { return this.reportOutcome(name, ok); }
+
   /** 闭环回报：消费者在这个框里到底识别出东西没有。 */
   reportOutcome(name, ok) {
     const r = this.state.regions[name];
@@ -577,8 +804,12 @@ export class LayoutTracker {
   snapshot() {
     const regions = {};
     for (const name of this.specs.keys()) {
+      const cells = this.cellsOf(name);
       regions[name] = {
         box: this.boxOf(name), source: this.sourceOf(name),
+        // ⚠️ 只有槽位几何型区域才有 `cells`，没有就别塞 undefined —— 下游 `Object.keys`
+        //    判断与日志对账都按"字段在不在"走，凭空多一个 undefined 会被当成"有但空"。
+        ...(cells ? { cells: cells.map((r) => ({ y: +r.y.toFixed(4), cells: r.cells.map((x) => +x.toFixed(4)) })) } : {}),
         votes: this.state.regions[name]?.votes || 0,
         fails: this.state.regions[name]?.fails || 0,
       };

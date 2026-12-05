@@ -41,6 +41,10 @@
 // 由调用方退回像素结论（reconcile 里 pixel 值原样返回）。绝不把"没复核"当成"模型反对"。
 
 import { cropToBase64 } from "../../ego-browser-core/scripts/pixels.mjs";
+// 天赋作用知识（2026-10-01：让模型在"点哪个天赋"时知道自己在买什么）。
+// 放在 review 层而不是业务层，是为了让**任何**调用方（不止天赋分配）都能拿到同一份作用说明；
+// 认不出名字时 `describeNode` 返回 null → 下面那行自动退回「只报位置」，不会瞎编作用误导模型。
+import { laneHint as talentLaneHint, describeNode as describeTalentNode } from "./talenttree.mjs";
 
 // ---------------------------------------------------------------- 纯函数（可单测）
 
@@ -239,17 +243,27 @@ export function pickFromChoice(cands, o) {
  * @param opts.goal 培养目标描述（来自策略层：模式名 + 说明），越具体越好
  * @returns {{pick:object|null, index:number|null, raw:any, source:string, why:string|null}}
  */
-export async function chooseTalentNode(vlm, provider, img, cands, { goal = "", scale = 1, extra = "" } = {}) {
+export async function chooseTalentNode(vlm, provider, img, cands, { goal = "", scale = 1, extra = "", nameOf, laneHint = true } = {}) {
   const base = { pick: null, index: null, raw: null, source: "none", why: null };
   if (!vlm?.call || !provider || !img?.width || !cands?.length) return { ...base, why: "缺输入（VLM/图像/候选）" };
   // 候选位置用**相对百分比**描述：模型对"左上 / 中下"这种定性位置远比绝对像素稳。
-  const lines = cands.map((c, i) =>
-    `候选${i + 1}: 位于画面 (${Math.round((c.cx / img.width) * 100)}%, ${Math.round((c.cy / img.height) * 100)}%)`);
+  // 🔴 2026-10-01：只报位置 = 让模型按坐标盲选（"保守求生"和"极限输出"在它眼里一模一样）。
+  //    现在每个候选额外带一句**它是什么天赋、加什么效果**（认不出名字就只报位置，绝不编）。
+  //    `nameOf(cand, i)` 是命名钩子（默认关）：将来接上 OCR/节点命名后，模型就能按作用挑。
+  const lines = cands.map((c, i) => {
+    const at = `位于画面 (${Math.round((c.cx / img.width) * 100)}%, ${Math.round((c.cy / img.height) * 100)}%)`;
+    const name = nameOf ? nameOf(c, i) : null;
+    const d = name ? describeTalentNode({ ...c, width: img.width }, name) : null;
+    return `候选${i + 1}: ${at}${d ? `；这里是「${d}」` : ""}`;
+  });
   const prompt = "这是一张 florr.io **天赋树整屏**截图（已放大）。"
     + "玩家当前的培养目标是：" + (goal || "均衡发展（攻防并重，先补核心）") + "。\n"
     + "下面是**已经确认还没投资过**的候选节点，你只能从这些里挑一个：\n" + lines.join("\n") + "\n"
+    // 各支路的作用速查 —— 不给这张表，模型只能"看图标猜"，换 goal 也换不出不同选择。
+    + (laneHint ? talentLaneHint() + "\n" : "")
     + "只输出 JSON，不要解释：" + '{"pick": <序号>} —— '
-    + "挑一个**最符合上述培养目标**、现在最该投资的节点。"
+    + "挑一个**最符合上述培养目标**、现在最该投资的节点：先看每个候选在哪条支路上（按上面那张表判断它的作用），"
+    + "再按培养目标挑最值那 1 点天赋的。"
     + "（这些候选的位置**已经由像素判据确认过还没投资**，你只管按培养目标挑，不必再自己判断投没投资过。）"
     + "只有当你根本看不清这些位置、或画面不是天赋树时，才输出 {\"pick\": null}，**不要随便挑一个**。" + extra;
   const o = await askCrop(vlm, provider, img, [0, 0, img.width, img.height], prompt, { scale });

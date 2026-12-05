@@ -6,7 +6,7 @@
 //
 // 跑法：node test-strategy.mjs
 
-import { decideStrategy, baselineLevelMs, directivesFor, strategyEffectiveness, describeEffectiveness, buildStrategyBlock, MODE_LABEL } from "./strategy.mjs";
+import { decideStrategy, baselineLevelMs, representativeLevelMs, directivesFor, strategyEffectiveness, describeEffectiveness, buildStrategyBlock, MODE_LABEL } from "./strategy.mjs";
 
 let pass = 0, fail = 0;
 function check(name, cond, extra = "") {
@@ -27,6 +27,30 @@ check("4 级时取到最接近的 3 级基线", b?.level === 3 && b?.ms === 1200
 check("样本只有 1 个的 5 级不被采用", baselineLevelMs({ levelSpeed: { 5: { n: 1, medianMs: 300000 } } }, 5) === null);
 check("完全没有基线时返回 null", baselineLevelMs({ levelSpeed: {} }, 3) === null);
 
+console.log("[1b] representativeLevelMs：给死亡惩罚折算用的时间代表值");
+// 存在的理由（2026-09-30 实测踩到）：等级 27 在经验库里只有 n=1 → baselineLevelMs 返回 null
+// → γ 兜底成 1（= "死亡≈丢一级"那条被推翻的旧假设）。所以要有这个"退一步"的代表值。
+check("完全没有数据 → null", representativeLevelMs({ levelSpeed: {} }) === null
+  && representativeLevelMs(null) === null && representativeLevelMs({}) === null);
+check("只有 n=1 的等级段 → 仍不给（样本不够不作数）",
+  representativeLevelMs({ levelSpeed: { 27: { n: 1, medianMs: 431000 } } }) === null);
+// 两个合格段：n 大的那个（200s, n=100）应当胜出，而不是简单取中位数
+const rep = representativeLevelMs({ levelSpeed: { 10: { n: 100, medianMs: 200000 }, 11: { n: 3, medianMs: 900000 } } });
+check("按样本量加权：n=100 的段压过 n=3 的段 → 200s", rep === 200000, String(rep));
+check("加权中位数落在实际存在的样本值上（不是插值出来的幻数）",
+  [200000, 900000].includes(rep), String(rep));
+// 真实形态：等级 27 只有 n=1，但 14/15 段样本很多 —— 代表值必须能取到
+const realish = representativeLevelMs({
+  levelSpeed: {
+    14: { n: 148, medianMs: 704000 }, 15: { n: 742, medianMs: 911000 },
+    20: { n: 32, medianMs: 752000 }, 27: { n: 1, medianMs: 431000 },
+  },
+});
+check("真实形态：27 段样本不足但 14/15/20 够 → 仍能给出代表值", Number.isFinite(realish) && realish > 0, String(realish));
+check("代表值落在 700~1000 秒量级（不会退化成 431s 或 null）", realish >= 700000 && realish <= 1000000, String(realish));
+check("非法 medianMs（0 / 负 / 非数字）被过滤",
+  representativeLevelMs({ levelSpeed: { 10: { n: 9, medianMs: 0 }, 11: { n: 9, medianMs: -5 }, 12: { n: 9, medianMs: "x" } } }) === null);
+
 console.log("[2] 四种模式的基本判定");
 const base = { now: 1000000, lifeMs: 300000, level: 3, levelStart: 3, sinceLevelUpMs: 60000, recentDeaths: 0, activeMode: null, modeSince: 0 };
 const farm = decideStrategy(base, summary);
@@ -35,7 +59,12 @@ check("首次进入算 switched", farm.switched === true);
 
 const rb = decideStrategy({ ...base, lifeMs: 8000 }, summary);
 check("刚复活 8 秒 → rebuild", rb.mode === "rebuild", rb.mode);
-check("rebuild 的指令提到先站起来", rb.directives.join(" ").includes("先站起来"), rb.directives.join(" "));
+check("rebuild 的指令把目标定成\"归位\"（复活丢的是位置，不是等级/装备）",
+  rb.directives.join(" ").includes("把位置补回来"), rb.directives.join(" "));
+// 回归护栏：rebuild 原来写"装备和血量都是最弱的时候 / 优先捡地上掉落的花瓣"，前提是"死亡掉装备"。
+// 实测死亡不掉等级、PVE 也不掉花瓣 —— 这条前提被推翻后，指令必须跟着改，别又写回去。
+check("rebuild 不再宣称\"死亡后最弱/要捡回装备\"",
+  !/最弱|捡到装备|捡地上掉落的花瓣/.test(rb.directives.join(" ")), rb.directives.join(" "));
 
 const ca = decideStrategy({ ...base, recentDeaths: 3 }, summary);
 check("近期死 3 次 → cautious", ca.mode === "cautious", ca.mode);

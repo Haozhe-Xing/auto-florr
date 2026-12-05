@@ -229,11 +229,18 @@ export async function runDaemon(cfg) {
   // 现在改成：模型先把画面切成几个**大块**（区域描述在 games.json::ui.regions），像素只在
   // 块内做细活。采信顺序是 **模型稳票 → 注册表 fallback（就是原来那段常量）→ 旧默认**，
   // 所以"模型一次都没答对"时行为与今天完全相同 —— 这是这一层敢上线的唯一理由。
+  // ⚠️ `deckCells` 是**槽位几何**型区域（模型给的是每格中心点，不是 4 元组框），
+  //    所以它不在 `regionSpecsFromDef` 那条表里（`sanitizeBox` 会把点列当框 → 假几何）。
+  //    单独 register 一次，走 `proposeDeckCells` 那条独立通道。
+  const CELLS_REGION = "deckCells";
+  const cellsSpec = uiLayoutMod.deckCellsSpecFromDef(def);
+  if (cellsSpec) cellsSpec.name = CELLS_REGION;
   const layout = new uiLayoutMod.LayoutTracker({
     path: `${core.RUNS_DIR}/ui-layout.json`,
     fs,
     need: Number(cfg.regionVotes) > 0 ? Number(cfg.regionVotes) : 2,
-  }).register(uiLayoutMod.regionSpecsFromDef(def));
+  }).register(uiLayoutMod.regionSpecsFromDef(def))
+    .register(cellsSpec ? [cellsSpec] : []);
   await layout.load();
   // 🔴 配额是**每次运行**的，不是"永久"的。`attempts` 会落盘（重启后继续数），如果只累加不清零，
   //    那么历史上问满 `regionMaxAttempts` 次之后，这一整层就**再也不问模型**了 —— UI 之后真的
@@ -389,6 +396,8 @@ export async function runDaemon(cfg) {
   // 用什么花瓣时最危险；实测数据才有这个上下文。
   const know = await import("./knowledge.mjs");
   const strategy = await import("./strategy.mjs");
+  const rl = await import("./rl.mjs");        // 定量强化学习层（奖励 + 安全钉死 Bandit）
+  const zones = await import("./zones.mjs");  // 地图/区域目录（给操控层注入"当前区域"上下文）
   // 知识块每次刷新有成本（读文件 + 聚合），不必每步都重算
   const knowledgeEveryMs = cfg.knowledgeEveryMs ?? 60000;
   let knowledgeAt = 0;
@@ -432,6 +441,70 @@ export async function runDaemon(cfg) {
   let lastScreen = null;        // 上一步模型报的 screen：只有确认在局内才谈得上"目标地点"
   let lastStrategyRes = null;   // 上一步的策略结果（给规划提示词当背景：当前打法 + 原因）
   const strategyHistory = [];       // 本局依次用过哪些打法（收尾汇报用）
+
+  // ---- 定量强化学习（rl.mjs）：奖励 + 安全钉死 Bandit ----
+  // 两条奖励信号：等级提升（每命可观测） + 卡牌效率（每次背包扫描可观测）。
+  // Bandit 只学 farm↔explore 哪个赚的奖励多；cautious/rebuild/濒危 由策略层按"安全>效率"独占。
+  const rlPath = `${core.RUNS_DIR}/rl.json`;
+  let rlState = null;              // { Q, n }，持久化到 rl.json（跨重启不丢学习）
+  let rlLastEff = null;            // 上一次观察到的效率，算扫描增量用
+  let rlLastEffGain = null;        // 最近一次背包扫描的效率增量（给 planner 判"攒卡是否还在增长"）
+  const rlWeights = { alpha: cfg.rlAlpha ?? 1, beta: cfg.rlBeta ?? 1, gamma: cfg.rlGamma ?? null };
+  // 死亡惩罚的时间口径 γ（推导见 rl.mjs::deathGamma）。
+  // 旧值 γ=4 建立在"死亡清零等级+花瓣"这条**被实测推翻**的前提上：2000 条命实测死亡→复活
+  // 等级比值中位数 = 1.000（99 次里 48 次完全相同），官方 Wiki 也写明 PVE 死亡不掉花瓣。
+  // 真实代价只有停机时间（实测 death→life_start 中位 46s），于是按
+  //   γ = 死亡停机 60s ÷ 当局升一级的中位时长
+  // 折算成"少刷几级"。等级越高、一级越慢 → γ 越小，正是"高级别不该过度保守"的数学表达。
+  const rlDeathGammaFor = (level) => {
+    if (Number.isFinite(rlWeights.gamma)) return rlWeights.gamma;   // 显式配置优先（--rl-gamma）
+    let levelMs = null;
+    try {
+      // 先试"就近等级"的基线；取不到（该等级样本 <2，实测等级 27 就是这种）
+      // 就退到"按样本量加权的代表值" —— 否则 γ 会掉回兜底 1，等于把旧假设请回来。
+      levelMs = strategy.baselineLevelMs(knowledgeSummary, level)?.ms
+        ?? strategy.representativeLevelMs(knowledgeSummary)
+        ?? null;
+    } catch {}
+    return rl.deathGamma({ downtimeMs: cfg.deathDowntimeMs, levelMs });
+  };
+  const rlLr = cfg.rlLr ?? 0.2;
+  const rlEps = cfg.rlEps ?? 0.15;
+  const rlMinN = cfg.rlMinN ?? 5;
+  // 载入持久化 Q 表时先做**口径迁移/离群清洗**（rl.mjs::migrateQ）：
+  //   · 口径变了（本次引入效率归一 → RL_SCHEMA 2）→ 旧 Q 与新 Q 不可比，必须重置。
+  //     实测旧 rl.json 是 Q.farm=18.99 / Q.explore=17.96 / Q.cautious=−2.76e32 —— 前两个是被
+  //     未归一化的 Δeff 撑起来的，最后一个是一次 3.37e33 离群读数留下的。它们既会让 Bandit
+  //     比错数，又会被 describeReward 拼进提示词误导决策模型。
+  //   · 口径没变 → 只把 |Q| 离谱的单臂归零，不牵连健康臂。
+  let rlLoaded = null;
+  try { rlLoaded = JSON.parse(await fs.readFile(rlPath, "utf8")); } catch { rlLoaded = null; }
+  // ⚠️ 这里**不能**直接 `await emit(...)`：`emit` 要到本函数后半段（"逐行实时可见"那段）才定义，
+  //    在它之前调用会抛 `ReferenceError: Cannot access 'emit' before initialization`（TDZ），
+  //    daemon 直接起不来 —— 2026-10-01 真踩过，日志里只有一行 ReferenceError + "exited with code 1"。
+  //    所以先攒成事件对象，等 emit 定义好再补发（见下面 flushRlMigration）。
+  let rlMigrationEvent = null;
+  {
+    const mig = rl.migrateQ(rlLoaded);
+    if (mig.reset || mig.dropped.length) {
+      rlMigrationEvent = {
+        event: "rl_q_sanitized", reset: mig.reset, reason: mig.reason, dropped: mig.dropped,
+        before: rlLoaded && rlLoaded.Q ? rlLoaded.Q : null, after: mig.state.Q, schema: rl.RL_SCHEMA,
+      };
+    }
+    rlState = mig.state;
+  }
+  const persistRl = async () => { try { await fs.writeFile(rlPath, JSON.stringify(rlState)); } catch {} };
+  // 一条命结束（死亡或活到收尾）→ 用「等级增量 − 死亡惩罚」更新 Q[activeMode]
+  const rlOnLifeEnd = async (level, levelStart, died) => {
+    const lg = (Number(level) || 0) - (Number(levelStart) || 0);
+    const gamma = rlDeathGammaFor(level);   // 时间口径的死亡惩罚（不是那个被推翻的常数 4）
+    const R = rl.lifeReward({ levelGain: lg, effGain: 0, deaths: died ? 1 : 0 }, { ...rlWeights, gamma });
+    rlState = rl.updateQ(rlState, activeMode, R, rlLr);
+    // gamma 单独落盘：奖励口径变了要能事后复算，不然"Q 为什么变负"没法追溯。
+    await emit({ ...rl.rewardEvent("life", activeMode, R, { levelGain: lg, deaths: died ? 1 : 0 }, rlState), gamma: Number(gamma.toFixed(4)) });
+    await persistRl();
+  };
   // —— 玩家指令（instruct.mjs）：dsh 对话 → 决策模型的写方向 ——
   //  玩家在外面看着画面，可以随时插一句"去沙漠刷""别捡 Rose 了"；daemon 每步取一次，
   //  注入提示词最末尾，并回写状态（面板/CLI 看得到"已生效"回执）。
@@ -466,6 +539,16 @@ export async function runDaemon(cfg) {
   const petalStatsRetryMs = cfg.petalStatsRetryMs ?? 60000;
   let lastPetalStatsAt = 0;
   let petalStatsTotal = 0;
+
+  // ---- 进阶：统计背包里所有卡牌的数量 + 稀有度（只读、不动卡组）----
+  // 比 petal-stats 更轻：只认每格"名字 + 稀有度"，不点开详情面板、不逐张读数。
+  // 默认**关**：要显式 --bag-inventory on。它仍要开背包、站着不动读图，且消耗 VLM 认名。
+  // 时机纪律 2026-10-01 改：不再追"刚复活"（无死亡惩罚，见 3060 那段长注释），
+  // 只保 panelSafe + 死亡宽限 —— 判定抽在 petalstats.bagInventoryDue（纯函数、可单测）。
+  const bagInventoryEveryMs = cfg.bagInventoryEveryMs ?? 600000;   // 默认 10 分钟扫一次
+  const bagInventoryRetryMs = cfg.bagInventoryRetryMs ?? 60000;
+  let lastBagInventoryAt = 0;
+  let bagInventoryTotal = 0;
 
   // ---- 区域地图：认出"现在在哪个区域"，按区域累计停留/升级/死亡 ----
   //
@@ -700,6 +783,10 @@ export async function runDaemon(cfg) {
     }
     console.log(line);
   };
+  // rl 口径迁移事件在这里补发（初始化时 emit 还没定义，见上面 rlMigrationEvent 的说明）。
+  // 同时**立刻落盘一次**：面板读的是 rl.json 而不是内存里的 Q —— 不落盘的话，洗干净的 Q 要等到
+  // 第一次计奖才出现，中间这段时间面板还在显示被污染的那份（Q.cautious = −2.76e32）。
+  if (rlMigrationEvent) { await emit(rlMigrationEvent); rlMigrationEvent = null; await persistRl(); }
 
   /**
    * 重放入口步骤 —— **4 处重启路径统一走这里，永不冒泡**。
@@ -779,6 +866,10 @@ export async function runDaemon(cfg) {
       // 不是"代码里写了一段 OCR"。理由和上面 flags 一样的"开关快照"纪律：
       // 想确认"重启后到底带没带 OCR"，看 start 事件里的 `flags.ocr` 就行，别去读代码。
       ocr: ocrOn,
+      // ⚠️ 放在 ocr 之后不是随手排的：test-daemon 用"`flags:` 起 400 字符内必须出现 `ocr: ocrOn`"
+      //    来防这个字段被删（见 test-daemon.mjs 的 start 事件断言）。往中间插字段会把 ocr 挤出
+      //    那个窗口、让闸门变红 —— 新字段一律往 `ocr: ocrOn` **后面**加。
+      bagInventory: cfg.bagInventory === true,
     },
   });
   if (urlFix) {
@@ -989,6 +1080,8 @@ export async function runDaemon(cfg) {
     // 只在模式真的变了时才记账 —— 否则日志会被同一种模式刷屏。
     if (cfg.strategy !== false) {
       const now = Date.now();
+      // 强化学习：Bandit 在 farm↔explore 间 ε-greedy 选一个建议（样本不足时 enough=false → 不偏置）
+      const rlChoice = rlState ? rl.chooseMode(rlState, { minN: rlMinN, eps: rlEps }) : null;
       const res = strategy.decideStrategy({
         now,
         lifeMs: now - lifeStartAt,
@@ -1001,7 +1094,7 @@ export async function runDaemon(cfg) {
         // 上一~几步被模型判定为"几秒内会死" → 让慢层立刻转保守求生、绕过 90 秒滞回。
         // 用的是**上一步**的值：策略在每步开头算，而 danger 要等模型回话后才有。
         imminentDanger: dangerStreak >= 2,
-      }, knowledgeSummary, { minDwellMs: cfg.strategyMinDwellMs ?? 90000 });
+      }, knowledgeSummary, { minDwellMs: cfg.strategyMinDwellMs ?? 90000 }, rlChoice);
 
       if (res.mode !== activeMode) {
         await emit({
@@ -1013,6 +1106,9 @@ export async function runDaemon(cfg) {
         strategyHistory.push(res.mode);
       }
       strategyBlock = strategy.buildStrategyBlock({ ...res, mode: activeMode, label: strategy.MODE_LABEL[activeMode] });
+      // 强化学习：把"哪种打法奖励更高"这句定量结论拼进策略块（提示词末位 = 注意力最强）
+      const rlHint = rlState ? rl.describeReward(rlState, { minN: rlMinN }) : null;
+      if (rlHint) strategyBlock += "\n" + rlHint;
       lastStrategyRes = res;   // 规划层要拿"当前打法 + 为什么"当背景（planner.buildPlannerPrompt）
     }
 
@@ -1134,6 +1230,53 @@ export async function runDaemon(cfg) {
         });
       } catch (e) {
         await emit({ event: "ui_layout", i, src: "model", ok: false, error: String(e.message || e) });
+      }
+    };
+
+    // ★ 卡组槽位几何：**单独一次提问**（2026-10-01 用户定调「不要根据像素识别」）。
+    //   不走 `ensureLayoutGroup` 的理由与 minimap 那条同源，但更硬：
+    //   「每格中心点」和「4 元组框」根本不是同一种答案形状，`parseLayout` 会把它当框
+    //   → 要么静默产出假几何、要么整条被判 missing。**两套通道必须分开。**
+    //   它独占一个组（group = "deckcells"）：攒不到票只影响卡组自己，不占 `ingame` 那 2 次配额。
+    //
+    //   🔴「不占 ingame 配额」这件事**在节流键上也要兑现**（2026-10-01 线上实测）：
+    //     deckcells 排在 ensureUiLayout **前面**，若两者共用 `askState.ingame`，那么每次
+    //     该问 ingame 的时刻，闸门都被前面那一个刚写进的时间戳压住（`regionRetryMs` = 10min），
+    //     等 10 分钟闸门松开时 deckcells 的 TTL 也刚好到期、又排在前面把它抢走 —— 两边 TTL
+    //     相同、顺序固定，结果就是**永久互斥**：ingame 组一次都问不出来（实测 6 分钟 0 次）。
+    //     所以给它一个**自己的**节流键（与 minimap 那条同源的做法），两门互不占位。
+    const DECK_CELLS_GROUP = cellsSpec ? cellsSpec.group || "deckcells" : null;
+    const DECK_CELLS_KEY = "deckcells";                  // 节流键：只服务于槽位这一门
+    const ensureDeckCells = async () => {
+      if (cfg.regionClassify === "off" || !cellsSpec || !DECK_CELLS_GROUP) return;
+      layout.setViewport([img.width, img.height]);
+      if (!layout.needsRefresh(DECK_CELLS_GROUP)) return;
+      const now = Date.now();
+      if (now - (askState[DECK_CELLS_KEY] || 0) < regionRetryMs) return;
+      if (layout.attemptsIn(DECK_CELLS_GROUP) >= regionMaxAttempts) return;
+      askState[DECK_CELLS_KEY] = now;
+      layout.noteAttempt(DECK_CELLS_GROUP);
+      try {
+        const r = await uiLayoutMod.proposeDeckCells(vlm, regionProvider, b64, cellsSpec, img, {
+          context: def.ui?.regionsContext || "",
+          callOpts: { router: !regionProviderName, ...(regionTimeoutMs > 0 ? { timeoutMs: regionTimeoutMs } : {}) },
+        });
+        const v = r.ok ? layout.observeCells(CELLS_REGION, r.rows) : { promoted: false, votes: 0 };
+        await layout.save();
+        await emit({
+          event: "ui_layout", i, src: "model", ok: !!r.ok, group: DECK_CELLS_GROUP,
+          asked: 1, model: regionProvider.model, providerNote: regionProviderNote,
+          viewport: [img.width, img.height],
+          got: r.ok ? [CELLS_REGION] : [], rejected: r.rowsRejected || [], unknown: [],
+          // 🔴 把模型**给的原始点**也记下来：解析/配排/落点那几道闸一旦拒了，
+          //    没有原话就只能对着 `too_few_cells` 这种词猜（是模型少报，还是我这道闸太严）。
+          raw: String(r.text ?? "").slice(0, 300),
+          cells: r.rows ? r.rows.map((row) => ({ y: +row.y.toFixed(4), cells: row.cells.map((x) => +x.toFixed(4)) })) : null,
+          observed: { votes: v.votes, promoted: v.promoted },
+          regions: layout.snapshot().regions,
+        });
+      } catch (e) {
+        await emit({ event: "ui_layout", i, src: "model", ok: false, group: DECK_CELLS_GROUP, error: String(e.message || e) });
       }
     };
 
@@ -1362,7 +1505,10 @@ export async function runDaemon(cfg) {
         const deckTotal = Math.max((deck.slots || []).length, 1);
         const deckSeen = (deck.slots || []).filter((s) => s.ok).length;
         const deckSeenFrac = deckSeen / deckTotal;
-        // 0.7 = 14 格里至少 10 格读到。正常局内帧实测 14/14；只有整排被盖住才会掉到这个线下。
+        // 0.7 意味着 10 格里至少 7 格读到底色。分母是 `deck.slots.length`，会随游戏改版走：
+        // 旧 UI 是 7+7=14（实测能读满 14/14），2026-10-01 天赋刷新改版后是 2×5=10，
+        // 于是同一条 0.7 变成「读到 ≥7 格」—— 比例口径不变，别照着旧日志里的 `deckSeen:"10/14"`
+        // 去反推阈值，那个分母已经不存在了。
         // ⚠️ 用 `??` 兜底：0 是"永远不挡"的合法值，不能被 Number(...) > 0 吞掉。
         const deckSeenMin = cfg.hudDeckSeenMin ?? 0.7;
         if (deckSeenFrac < deckSeenMin) {
@@ -1536,6 +1682,12 @@ export async function runDaemon(cfg) {
         return isOk(b) ? { ...b, regionSrc: "fallback" } : { ...a, regionSrc: "model" };
       };
 
+      // ★ `ensureDeckCells` 放在 `ensureUiLayout` **前面**：卡组是这一帧唯一"几何错了就整排读错"的
+      //   区域（首个采样框压草地 → 其余 4 格读到左邻格，一次错 5 格），而 `ingame` 那组是"框宽一点
+      //   窄一点都无所谓"的普通框 —— 抢同一轮那一次提问时，先救代价大的那边。
+      //   两者**各自的节流键**（`DECK_CELLS_KEY` vs `"ingame"`），所以谁问都不占对方闸门：
+      //   本轮问槽位不耽误下一轮问区域框。共用一键的写法看着更"省"，实际是永久互斥（见上面那段）。
+      await ensureDeckCells();
       await ensureUiLayout();
       await ensureZoneLayout();          // 小地图单独一次（分组的理由见 games.json 的 $groupComment）
 
@@ -1566,8 +1718,16 @@ export async function runDaemon(cfg) {
       // 卡组同理：模型给的"底部那两排"框 → 读不到就退回注册表那段常量带。
       // ⚠️ 判"成没成"用 `valid > 0` 而不是 `ok`：`ok` 要求 ≥7 格（决策门槛），
       //    而"框选对了没有"这件事只要**读出了格子**就算成立 —— 门槛不同，别混用。
-      const deck = readRegion("deck", (roi) => mon.readDeck(img, { roi }),
+      //    `roi` 那条路只作兜底 —— 像素缝探测在新 UI 下会把整排钉在过期常量上（见 monitor.mjs
+      //    的 `modelRowsToGeometry` 长注释），宁可用常量几何也不要用"缝探测 + 常量互校"。
+      // ⚠️ 判"成没成"用 `valid > 0` 而不是 `ok`：`ok` 还带着"≥7 格"这种**时代门槛**，
+      //    而"几何选对了没有"这件事只要**读出了格子**就算成立 —— 门槛不同，别混用。
+      const cells = layout.cellsOf(CELLS_REGION);
+      const deck = readRegion("deck", (roi) => mon.readDeck(img, { roi, ...(cells ? { cells } : {}) }),
         (r) => !!r.probed || r.valid > 0);
+      // 闭环：只在这一帧**真的用了模型几何**时才回报 —— 用了模型几何却在错位置采不到底色，
+      // 说明模型给的是"看着像槽位的另一处"，该撤票重攒（否则它会一直稳着不动）。
+      if (cells) layout.reportOutcomeCells(CELLS_REGION, deck.valid > 0);
       const st = hudTracker.push(deck);
       if (st.first) {
         run.deck = st.stable;
@@ -1812,6 +1972,13 @@ export async function runDaemon(cfg) {
               talentPoints: lastTalentPoints,
               bagMsSince: lastBagAt > 0 ? Date.now() - lastBagAt : null,
               lastPlanText: planState.planText || "",
+              // 地图 / 区域（2026-09-30）：当前所在区域 + 等级 → planner 生成"能去哪 / 还差几级解锁"。
+              zoneRaw: zoneCurrent,
+              // 阶段目标（升级 vs 攒卡）的判据：是否停滞、停滞多久、卡牌效率最近是否还在增长、RL 的 Q 表。
+              stalled: lastStrategyRes?.stalled === true,
+              sinceLevelUpMs: lastLevelUpAt == null ? null : Date.now() - lastLevelUpAt,
+              effGain: rlLastEffGain,
+              rl: rlState,
             }), { router: false, timeoutMs: planTimeout });
             const plan = planner.normalizePlan(JSON.parse(vlm.extractJson(String(raw || ""))));
             if (!plan) throw new Error("plan shape invalid");
@@ -1821,7 +1988,13 @@ export async function runDaemon(cfg) {
             };
             await emit({
               event: "plan", i, model: regionProvider.model, ms: Date.now() - pt0,
+              madeAt: planState.at,
               target: plan.target, attack: plan.attack, collect: plan.collect,
+              // 卡组构筑思路 / 点天赋思路：planner 给决策模型的"为什么"，面板要呈现（见 dashboard.py）。
+              // 整组可选 —— 模型答不出来就是 null，不影响计划其它部分。
+              build: plan.build, talent: plan.talent,
+              // 本阶段目标（升级/攒卡/均衡，2026-09-30）；null = 模型没表态。
+              focus: plan.focus,
             });
           } catch (err) {
             // 失败：旧计划照旧生效（如果有），只是把下次尝试推迟一个周期 —— 别每步都撞 122B。
@@ -1851,6 +2024,9 @@ export async function runDaemon(cfg) {
       vlmMeta = null;
       action = await vlm.decide(cfg.provider, withCursor(sp.img, sp.b64, cursorAt), def, {
         knowledge: knowledgeBlock, strategy: strategyBlock,
+        // 地图/区域短提示（2026-09-30）：只讲"当前区域适不适配"，免得 3B 把"等级过高导致画面变暗"
+        // 误判成死亡/加载。认不出区域时 buildZoneHint 返回空串 → 等于没有这一块。
+        map: zones.buildZoneHint({ level: run.lastLevel, currentRaw: zoneCurrent }),
         // 作战计划每步都注入（玩家定的节奏）：哪怕内容没变也要再提一遍 ——
         // 3B 会在几步之内把没再提的目标忘掉。只有上一帧确认在局内才注入。
         plan: lastScreen === "ingame" ? planner.planBlock(planState.plan, Date.now(), { madeAt: planState.at }) : "",
@@ -2346,6 +2522,8 @@ export async function runDaemon(cfg) {
           runId, cause, level: run.lastLevel, levelStart: lifeStartLevel, livedMs,
           strategy: activeMode,
         });
+        // 强化学习：这条命以死亡结束 → 等级增量 − 死亡惩罚 更新 Bandit Q[activeMode]
+        await rlOnLifeEnd(run.lastLevel, lifeStartLevel, true);
 
         // 反思循环：让模型对**这一局**写一条可复用经验（跨轮注入后续决策）。
         // 答不出 / 重复 / 写成空话 → reflectOnLife 返回 null，这里跳过，**绝不硬塞一条垃圾进库**。
@@ -2862,6 +3040,99 @@ export async function runDaemon(cfg) {
       }
     }
 
+    // ---- 进阶：统计背包里所有卡牌的数量 + 稀有度（只读、不动卡组）----
+    // 比 petal-stats 轻：只认每格"名字 + 稀有度"，不点开详情面板。
+    //
+    // ⚠️ 时机纪律（2026-10-01 改）：**不再追"刚复活"窗口**，只保两道闸。
+    //   旧纪律要 `lifeMsNow <= freshMs`（复活 90 秒内才肯开背包），再配 10 分钟一次的重扫
+    //   节奏 —— 这两个窗口几乎撞不上：真机一轮里 bag_inventory 只 fired **1 次**、
+    //   bag_inventory_deferred **41 次**，统计等于没跑。
+    //   根因是纪律本身想错了：florr.io **没有死亡惩罚**（死了不掉卡、不回退进度，
+    //   只是原地重开一条命），所以「死亡后必须重新统计一次」是个无效动作 ——
+    //   背包内容不会因为死亡而变化，真正需要的只是**不断刷新**到最新一帧。
+    //   于是这里只留：① 模型说当前安全（panelSafe，开背包要站着不动）；
+    //   ② 死亡后宽限 bagInventoryGraceMs（死亡页 / 复活过渡页上根本开不了背包面板，
+    //   见 petal-census SKILL.md「点了没开，但那不是点击失效，是不在能开背包的画面上」）。
+    //   代价：扫描时可能正在打架 → 但没惩罚，死了原地重生，代价只是那几十秒。
+    //   统计本身仍受决策模型 bag.want 管（读背包要开背包，同 loadout 那套语义）。
+    //
+    //   "到底扫不扫" 这套判定抽在 petalstats.bagInventoryDue（纯函数，test-petalstats 盯着）：
+    //   这里只负责调它、写回计时器、发光标事件。
+    if (cfg.bagInventory === true) {
+      const due = petalStatsMod.bagInventoryDue({
+        now: Date.now(), lastAt: lastBagInventoryAt, everyMs: bagInventoryEveryMs,
+        retryMs: bagInventoryRetryMs,
+        panelSafe, deathAt: deathAt[deathAt.length - 1] || 0,
+        graceMs: cfg.bagInventoryGraceMs,
+        bagWant: planState.plan?.bag?.want ?? null,
+        bagWhy: planState.plan?.bag?.why || "",
+      });
+      if (!due.scan) {
+        lastBagInventoryAt = due.nextAt;
+        await emit({
+          event: "bag_inventory_deferred", i, kind: due.kind,
+          danger: lastDanger, streak: dangerStreak,
+          source: due.kind === "planner" ? "planner" : undefined,
+          reason: due.reason,
+        });
+      } else {
+        // ⚠️ 扫完**必须**推进计时器：旧代码把这句写在 defer 分支里，成功路径不推进，
+        //    于是刚扫完的下一轮 cadence 判定又是 `now - 0 >= everyMs` → 立刻再扫一次（热循环）。
+        lastBagInventoryAt = due.nextAt;
+        try {
+          // ⚠️ 读清单要用**强模型**（regionProvider，默认 qwen3.5-122b）：3B 读不出格子右上角的
+          //    数量徽标（实测全读成 x0）。这里传的是**克隆**，readBagPanel 会再把 maxTokens 拉到
+          //    4000 —— providers.json 里 local-region 只有 512，30 格的 JSON 会被截断成坏 JSON。
+          //    克隆的意义：绝不动共享的 regionProvider（它还要服务区域分类与规划）。
+          const r = await petalStatsMod.scanBagInventory(page, def, core, vlm, cfg.provider, {
+            key, cachePath: uiCachePath,
+            bagProvider: { ...regionProvider },
+            timeoutMs: cfg.bagReadTimeoutMs ?? 150000,
+            // 清单是**可滚动**的，一屏只是切片（真帧实测：滑块在 y381/366/435 之间移动，
+            // 同一天 22:14 看得见 3 行史诗、22:50 只剩 1 行）。所以默认**回到顶 + 逐屏翻到底**，
+            // 把整包读完再报数。maxViews 上限 3：翻屏期间 bot 是停着的，不能无限翻。
+            scroll: cfg.bagScroll !== false,
+            maxViews: cfg.bagMaxViews ?? 3,
+          });
+          if (r.attempted) {
+            bagInventoryTotal += r.total || 0;
+            if (r.opened) lastBagAt = Date.now();   // 刚翻过背包
+            // ⚠️ emit 里的 `ms` 是**相对 t0 的耗时**（见 emit 定义），不是 epoch；面板要算"几秒前"
+            //    就必须有绝对时间。用 `at`（与 afk_ready 同约定）带 epoch 毫秒。
+            await emit({ event: "bag_inventory", i, at: Date.now(), ...r });
+            await flushStats(false);
+            // 强化学习：每次背包扫描是效率可观测点（仅 panel-read 真数量可信）。
+            // 效率增量 → 更新 Bandit Q[activeMode]；等级/死亡已在每命那条流里计过，这里只算效率。
+            if (r.via === "panel-read") {
+              const effNow = Number(r.efficiency) || 0;
+              if (rlLastEff != null && Number.isFinite(effNow)) {
+                const eg = effNow - rlLastEff;
+                // 物理可能性门：|Δeff| 超过 EFF_DELTA_MAX(5000) 判为**读数异常**，整条观测丢弃。
+                // 实测相邻扫描 Δeff = 11/88/114；而 3.37e33 那种量级（weightOf 的 2^99 bug 产物）
+                // 曾直接落进 Q 表留下 Q.cautious=−6.74e32。**只钳制不做拒绝是不够的** ——
+                // 把一个 3.37e33 钳到 +10 等于凭空注满一次满分奖励。
+                // 丢弃时仍推进基线 rlLastEff（自愈：坏基线最多再制造一次被拒的差分，不会永久锁死）。
+                if (!rl.effDeltaOk(eg)) {
+                  await emit({ event: "rl_scan_rejected", reason: "delta_out_of_range",
+                    effNow: effNow, effPrev: rlLastEff, deltaEff: eg, limit: rl.EFF_DELTA_MAX });
+                } else {
+                  const R = rl.lifeReward({ levelGain: 0, effGain: eg, deaths: 0 }, rlWeights);
+                  rlState = rl.updateQ(rlState, activeMode, R, rlLr);
+                  rlLastEffGain = eg;   // 记最近一次效率增量 → planner 据此判"攒卡是否还在增长"
+                  await emit(rl.rewardEvent("scan", activeMode, R, { effGain: eg }, rlState,
+                    { effScale: rl.EFF_SCALE_DEFAULT }));
+                  await persistRl();
+                }
+              }
+              rlLastEff = effNow;
+            }
+          }
+        } catch (err) {
+          await emit({ event: "bag_inventory_fail", i, error: String(err.message || err) });
+        }
+      }
+    }
+
     // 点掉界面元素（教程弹窗等）—— 不点掉它会一直挡着画面。
     // 但有些浮层是「死」的：按钮画出来了却不响应（florr.io 的教程『继续』实测如此，
     // 39×19px 的小按钮，点正中心也没反应）。那就别再一遍遍点它 —— 记进 inertClicks
@@ -2957,6 +3228,8 @@ export async function runDaemon(cfg) {
       runId, cause: null, level: run.lastLevel, levelStart: lifeStartLevel,
       livedMs: Date.now() - lifeStartAt, survived: true, strategy: activeMode,
     });
+    // 强化学习：这条命活到了收尾（没死）→ 等级增量（无死亡惩罚）更新 Bandit Q[activeMode]
+    await rlOnLifeEnd(run.lastLevel, lifeStartLevel, false);
   }
   await know.prune(key, cfg.experienceMax ?? 2000);
   await know.pruneMistakes(key, cfg.mistakeMax ?? 3000);

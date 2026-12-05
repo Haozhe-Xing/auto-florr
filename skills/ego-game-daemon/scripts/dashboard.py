@@ -24,7 +24,7 @@ import sys
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-RUNS = os.path.expanduser(os.environ.get("EGO_RUNS_DIR") or "~/.workbuddy/ego-game-runs")
+RUNS = os.path.expanduser(os.environ.get("EGO_RUNS_DIR") or "~/.ego-game/runs")
 
 # 事件 → 面板上的中文标签。没列到的走 event 原名。
 LABELS = {
@@ -67,6 +67,9 @@ LABELS = {
     "zone_named": "区域命名",
     "petal_stats": "读花瓣数值",
     "petal_stats_fail": "读花瓣数值失败",
+    "bag_inventory": "背包卡牌统计",
+    "bag_inventory_deferred": "背包统计推迟",
+    "bag_inventory_fail": "背包统计失败",
     # 反思循环（让大模型积累经验）：模型自己写下的经验
     "lesson": "新经验",
     "lesson_none": "没反思出经验",
@@ -325,7 +328,7 @@ def read_instruct(game, runs_dir=None):
 
     runs_dir 用**正在跑的 daemon 那个家**（日志所在目录），不要只信全局 RUNS：
     从仓库里起面板时 RUNS 会被解析成仓库自带的 florr-runs/，而 daemon 在
-    ~/.workbuddy/ego-game-runs —— 读错目录就永远显示"没有指令"（实测踩过）。
+    ~/.ego-game/runs —— 读错目录就永远显示"没有指令"（实测踩过）。
 
     判据必须和 instruct.mjs 的 classify/pick 一致：生效中的优先（取最新），
     否则取最早排队的；过期/撤销的一律不显示（显示了会让人以为还在生效）。
@@ -362,6 +365,24 @@ def read_instruct(game, runs_dir=None):
         r = min(pendings, key=lambda x: x.get("at") or 0)
         return {"state": "pending", "text": r.get("text") or "", "leftMs": None}
     return {"state": "none"}
+
+
+def _clean_plan_obj(obj):
+    """把模型误答的字符串 'null'/'none'/'无'/'nil' 归一成 None（历史 bug 事件的防御）。
+
+    决策模型有时把"没有"答成字面字符串 "null"，planner 修好前发出的 plan 事件会带这种脏值；
+    面板层在这里兜一道，避免原样吐出「换掉 null」「因为：null」。
+    """
+    if not isinstance(obj, dict):
+        return obj
+    out = {}
+    for k, v in obj.items():
+        if isinstance(v, str):
+            s = v.strip()
+            if s == "" or s.lower() in ("null", "none", "nil", "无"):
+                v = None
+        out[k] = v
+    return out
 
 
 def snapshot(game):
@@ -453,6 +474,102 @@ def snapshot(game):
     # 玩家指令（dsh 对话 → 决策模型）：面板只读，回执来自 instruct.mjs 写回的状态。
     # 用日志所在目录当 runs —— 那就是**正在跑的那个 daemon**的家。
     state["instruct"] = read_instruct(game, os.path.dirname(log) if log else None)
+
+    # 作战计划（planner）：决策模型低频定的"卡组构筑思路 / 点天赋思路"。
+    # build / talent 是 2026-09-28 起加的字段，只有 plan 事件才带（daemon.mjs 的 plan emit）。
+    # 整组可选：模型答不出来时这两个字段是 null，面板据此显示"模型未给出"。
+    plans = [e for e in ev if e.get("event") == "plan"]
+    if plans:
+        lp = plans[-1]
+        made_at = lp.get("madeAt")
+        # madeAt 由 daemon 以毫秒（Date.now()）写入；本函数 now 是秒，需归一。
+        # 阈值 1e11 区分单位（2026 年秒级 epoch ≈ 1.79e9，毫秒级 ≈ 1.79e12）。
+        made_at_s = (made_at / 1000.0) if (made_at and made_at > 1e11) else made_at
+        state["plan"] = {
+            "i": lp.get("i"),
+            "model": lp.get("model"),
+            "ms": lp.get("ms"),
+            "madeAgoSec": max(0, int(now - made_at_s)) if made_at_s else None,
+            # 防御：历史 plan 事件里模型误答的 "null" 字符串，面板层也归一掉
+            "build": _clean_plan_obj(lp.get("build")) if lp.get("build") else None,
+            "talent": _clean_plan_obj(lp.get("talent")) if lp.get("talent") else None,
+        }
+
+    # 背包卡牌统计（数量 + 稀有度）：daemon 周期开背包认一遍所有格子。
+    # 事件名 bag_inventory；只读最新一条（轮内多次扫描取最近一次）。
+    bi = next((e for e in reversed(ev) if e.get("event") == "bag_inventory"), None)
+    if bi:
+        # ⚠️ 时间戳陷阱（2026-09-29 踩）：daemon 的 emit 写入的 `ms` 是**相对 t0 的耗时**
+        #    （见 daemon.mjs emit：JSON.stringify({ ms: Date.now() - t0, ...obj })），
+        #    **不是 epoch** —— 拿它当 epoch 去减会得到 ~1.79e9 秒的垃圾。
+        #    正确来源：优先事件显式带的 `at`（epoch 毫秒，新 daemon 才有）；
+        #    否则用「日志起始 epoch + 相对毫秒」还原（log 文件名 daemon-<epoch>.log 即 daemon 启动时刻）。
+        at_s = None
+        at_ms = bi.get("at")
+        if at_ms:
+            at_s = (at_ms / 1000.0) if at_ms > 1e11 else float(at_ms)
+        else:
+            try:
+                base = int(os.path.basename(log).split("-")[1].split(".")[0])
+                rel = bi.get("ms")
+                if rel is not None:
+                    at_s = base + rel / 1000.0
+            except Exception:
+                at_s = None
+        state["bag"] = {
+            "total": bi.get("total"),
+            "stacks": bi.get("stacks"),
+            "slots": bi.get("slots"),
+            # 卡牌收集效率（数量 × 2^稀有度rank 的几何加权）—— 强化学习奖励信号之一。
+            # 由 daemon 的 scanBagInventory 算好随 bag_inventory 事件带过来（rl.mjs::efficiencyOf 同源口径）。
+            "efficiency": bi.get("efficiency"),
+            # via="panel-read" 才是**真数量**（读到格子右上角的 xN 徽标）；
+            # via="identify" 是兜底，只有名字/稀有度、没有数量（每格按 1 计）—— 面板要明说。
+            "via": bi.get("via"),
+            "model": bi.get("model"),
+            "countGuessed": bi.get("countGuessed"),
+            # 覆盖面：清单是**可滚动**的，一屏只是切片（真帧实测滑块在 y381/366/435 之间移动，
+            # 同一天 22:14 看得见 3 行史诗、22:50 只剩 1 行）。所以必须把"读了几屏 / 有没有读全"
+            # 一起报出来 —— 数字本身对，但它可能只覆盖一部分背包。
+            "views": bi.get("views"),
+            "swept": bi.get("swept"),
+            "scrollable": bi.get("scrollable"),
+            "complete": bi.get("complete"),
+            "rarityFromTile": (bi.get("panel") or {}).get("rarityFromTile"),
+            "byRarity": bi.get("byRarity") or {},
+            "byPetal": bi.get("byPetal") or {},
+            "reason": bi.get("reason"),
+            "agoSec": max(0, int(now - at_s)) if at_s else None,
+        }
+
+    # 强化学习状态：Q 表（来自最新 rl_reward 事件的 q 字段，或持久化的 rl.json）+ 最近一次奖励
+    lr = next((e for e in reversed(ev) if e.get("event") == "rl_reward"), None)
+    rl_q = None
+    if lr and lr.get("q"):
+        rl_q = lr["q"]
+    else:
+        # 老一点没带 q 字段时，直接读 rl.json（与 daemon 同源持久化）
+        try:
+            import json as _json
+            with open(os.path.join(RUNS, "rl.json"), "r", encoding="utf-8") as _f:
+                rl_q = _json.load(_f).get("Q")
+        except Exception:
+            rl_q = None
+    if rl_q is not None:
+        # 奖励口径：R = α·Δlevel + β·Δeff − γ·death（详见 rl.mjs）
+        # γ 从 2026-09-30 起**不再是常数**：它按「死亡停机时长 ÷ 升一级时长」折算
+        # （实测 γ≈0.066，而旧口径写死 4 —— 差 60 倍）。所以面板必须读事件里 daemon
+        # 实际用的那个 gamma，不能写死；否则面板显示"− 4·死亡"、线上却是"− 0.066·死亡"。
+        _lr_gamma = (lr or {}).get("gamma")
+        state["rl"] = {
+            "Q": rl_q,
+            "lastReward": lr.get("reward") if lr else None,
+            "lastKind": lr.get("kind") if lr else None,
+            "lastParts": (lr or {}).get("parts"),
+            "gamma": _lr_gamma,
+            "weights": {"alpha": 1, "beta": 1,
+                        "gamma": _lr_gamma if isinstance(_lr_gamma, (int, float)) else None},
+        }
 
     # 等级曲线：给面板画 sparkline 用
     state["levels"] = levels[-120:]
@@ -696,6 +813,14 @@ HTML = r"""<!DOCTYPE html>
         <div id="deck"></div>
       </div>
       <div class="card" style="margin-bottom:14px">
+        <h2>背包卡牌统计 <span class="deckmeta" id="bagMeta"></span></h2>
+        <div id="bag"></div>
+      </div>
+      <div class="card" style="margin-bottom:14px">
+        <h2>强化学习 <span class="deckmeta" id="rlMeta"></span></h2>
+        <div id="rl"></div>
+      </div>
+      <div class="card" style="margin-bottom:14px">
         <h2>事件流</h2>
         <div class="feed" id="feed"></div>
       </div>
@@ -760,9 +885,9 @@ function sparkline(levels) {
     `<text x="${w - pad}" y="${h - 2}" text-anchor="end" font-size="9" fill="currentColor" opacity=".55">${lo}</text>`;
 }
 
-// 「决策在想什么」：当前打法 + 为什么、模型上一句话、玩家指令的回执。
+// 「决策在想什么」：当前打法 + 为什么、卡组构筑思路、点天赋思路、玩家指令的回执。
 // 面板是只读的 —— 这里只**呈现**决策链路，下指令走 florr-say（instruct.mjs）。
-function thinkCard(strategy, ins) {
+function thinkCard(strategy, ins, plan) {
   const el = $("think");
   if (!el) return;
   const esc = (v) => String(v == null ? "" : v).replace(/</g, "&lt;");
@@ -773,6 +898,28 @@ function thinkCard(strategy, ins) {
       esc(strategy.label || strategy.mode || "?") +
       (strategy.reason ? `　<span style="color:var(--dim)">因为：${esc(strategy.reason)}</span>` : "") +
       (strategy.stalled ? '　<span style="color:var(--warn)">（判定为停滞）</span>' : "")]);
+  }
+
+  // 卡组构筑思路 / 点天赋思路：决策模型在 plan 事件里给的"为什么"。
+  // 这两段是用户最想看的 —— 决策模型准备把卡组往哪走、这阶段要不要去点天赋。
+  if (plan && (plan.build || plan.talent)) {
+    const b = plan.build || {};
+    const bits = [];
+    if (b.archetype) bits.push(`走「${esc(b.archetype)}」`);
+    if (b.want) bits.push(`优先补 ${esc(b.want)}`);
+    if (b.swap) bits.push(`换掉 ${esc(b.swap)}`);
+    if (b.why) bits.push(esc(b.why));
+    const ago = (plan.madeAgoSec == null) ? "" :
+      `　<span style="color:var(--dim)">（决策模型 ${plan.madeAgoSec} 秒前制定）</span>`;
+    if (bits.length) rows.push(['卡组思路', bits.join('；') + ago]);
+    if (plan.talent) {
+      const t = plan.talent;
+      rows.push(['点天赋',
+        (t.want ? '本阶段去点' : '本阶段不去点') +
+        (t.why ? `　因为：${esc(t.why)}` : '')]);
+    }
+  } else if (plan) {
+    rows.push(['卡组思路', '<span style="color:var(--dim)">模型这一份计划没给出（可选字段，答不出就省略）</span>']);
   }
 
   const insState = (ins && ins.state) || "none";
@@ -844,6 +991,147 @@ function zoneCard(zones, cur, calls) {
   meta.textContent = cur ? `当前：${cur}` : "";
 }
 
+function bagCard(bag) {
+  const el = $("bag"), meta = $("bagMeta");
+  if (!bag) {
+    el.innerHTML = '<div class="empty" style="padding:12px 0">还没统计过背包（开启 --bag-inventory 后，每次刚复活会扫一次）</div>';
+    meta.textContent = "";
+    return;
+  }
+  const esc = (t) => String(t == null ? "" : t).replace(/&/g, "&amp;").replace(/</g, "&lt;");
+  // 稀有度色（与 deckCard 的格子底色同源，仅用于文字着色）
+  const RC = {
+    common: "#2e7d32", unusual: "#b59f00", rare: "#5b6bd6", epic: "#9333ea",
+    legendary: "#dc2626", mythic: "#0891b2", ultra: "#db2777", super: "#14b8a6",
+  };
+  const RANK = { common: 0, unusual: 1, rare: 2, epic: 3, legendary: 4, mythic: 5, ultra: 6, super: 7 };
+  const rank = (r) => (r in RANK ? RANK[r] : 99);
+  const color = (r) => RC[r] || "var(--dim)";
+
+  const byR = bag.byRarity || {};
+  const rarChips = Object.keys(byR).sort((a, b) => rank(a) - rank(b))
+    .map((r) => `<span class="chip" style="color:${color(r)}">${esc(r)} <b>${byR[r]}</b></span>`).join("");
+
+  const byP = bag.byPetal || {};
+  // 透视表：每行一种卡牌，每列一个稀有度（按稀有度排序），末列合计。
+  // 这样「同一朵花在不同稀有度下各几张」一眼可见，比平铺列表好读（用户要的就是这个视角）。
+  const RC_CN = { epic: "史诗", rare: "稀有", unusual: "罕见", common: "普通",
+                  legendary: "传说", mythic: "神话", ultra: "究极", super: "超级" };
+  const piv = {};
+  for (const k of Object.keys(byP)) {
+    const i = k.lastIndexOf("|");
+    if (i < 0) continue;
+    const nm = k.slice(0, i), rar = k.slice(i + 1);
+    (piv[nm] = piv[nm] || {})[rar] = byP[k];
+  }
+  const cols = Object.keys(byR).sort((a, b) => rank(a) - rank(b) || a.localeCompare(b));
+  const headCols = cols.map((r) =>
+    `<th style="text-align:center;color:${color(r)}">${RC_CN[r] || esc(r)}</th>`).join("");
+  const pTotal = (nm) => Object.values(piv[nm]).reduce((x, y) => x + y, 0);
+  const rows = Object.keys(piv).sort((a, b) => pTotal(b) - pTotal(a) || a.localeCompare(b))
+    .map((nm) => {
+      const cells = cols.map((r) => {
+        const v = piv[nm][r] || 0;
+        return v
+          ? `<td style="text-align:center;color:${color(r)};font-weight:600">${v}</td>`
+          : `<td style="text-align:center;color:var(--dim)">·</td>`;
+      }).join("");
+      return `<tr><td>${esc(nm)}</td>${cells}<td style="text-align:center;font-weight:700">${pTotal(nm)}</td></tr>`;
+    }).join("");
+
+  // 卡牌收集效率：数量 × 稀有度权重。权重 = 2^稀有度rank（普通1 / 罕见2 / 稀有4 / 史诗8 …），
+  // 几何加权让越稀有的卡越「值钱」（史诗 ≈ 8 张普通），更符合「收集效率」语义。
+  // 想整体调权重就改下面这张表（key 必须和 rarity 名一致）。
+  const RARITY_WEIGHT = { common: 1, unusual: 2, rare: 4, epic: 8, legendary: 16, mythic: 32, ultra: 64, super: 128 };
+  const W = (r) => RARITY_WEIGHT[r] != null ? RARITY_WEIGHT[r] : Math.pow(2, rank(r));
+  let eff = 0;
+  const contrib = Object.keys(byR).sort((a, b) => rank(b) - rank(a)).map((r) => {
+    const c = byR[r] || 0, w = W(r), e = c * w;
+    eff += e;
+    return { r, c, w, e };
+  });
+  const effChips = contrib.map((x) =>
+    `<span class="chip" style="color:${color(x.r)}">${RC_CN[x.r] || esc(x.r)} <b>${x.e.toLocaleString()}</b></span>`).join("");
+
+  // 数据来源必须写在脸上：via="panel-read" 才是**真数量**（读到格子右上角的 xN 徽标）；
+  // via="identify" 只是兜底，只有名字/稀有度、没有数量（每格按 1 计）—— 绝不能让"14 张"那种
+  // 看不出问题的错值冒充准确统计（这正是本卡这次被修的原因）。
+  const fallback = bag.via !== "panel-read";
+  const guessed = bag.countGuessed || 0;
+  const warn = fallback
+    ? '<div class="cap" style="color:#dc2626">⚠️ 这次走的是**兜底识别**：只有名字/稀有度，'
+      + '**没有数量**（每格按 1 计），不是真实数量。</div>'
+    : (guessed
+      ? `<div class="cap" style="color:#b45309">⚠️ ${guessed} 堆没读到数量徽标，已按 1 计。</div>`
+      : "");
+
+  // 覆盖面必须如实写：清单可滚动，一屏只是切片。只有"回到顶 + 翻到底"才敢说读全了。
+  const views = bag.views == null ? 1 : bag.views;
+  const tileRar = bag.rarityFromTile;
+  const rarNote = (tileRar != null && !fallback)
+    ? `　· 稀有度按格子底色逐格读出（${tileRar}/${bag.stacks ?? "?"} 格；不采信模型按分区标题的推断）`
+    : "";
+  let coverage;
+  if (fallback) {
+    coverage = '<div class="cap">覆盖面：本次为兜底识别，只覆盖可见格。</div>';
+  } else if (bag.scrollable === false) {
+    coverage = `<div class="cap">覆盖面：清单一屏装得下，**已读全**${rarNote}</div>`;
+  } else if (bag.complete) {
+    coverage = `<div class="cap">覆盖面：清单可滚动，已**从顶翻到底**读完 ${views} 屏（${bag.swept ?? 0} 次翻屏）${rarNote}</div>`;
+  } else {
+    coverage = `<div class="cap" style="color:#b45309">⚠️ 覆盖面：清单可滚动，本次只读到 ${views} 屏`
+      + `${bag.scrollable ? "（未翻到底）" : ""} —— **不是整包**${rarNote}</div>`;
+  }
+
+    `<div class="cap" style="margin-top:6px">卡牌收集效率（数量 × 2^稀有度权重）：<b style="font-size:15px;color:#1f2430">${eff.toLocaleString()}</b>` +
+    `　<span class="dim">权重 普通1/罕见2/稀有4/史诗8/传说16…</span></div>` +
+    `<div class="chips" style="margin-top:4px">${effChips}</div>` +
+    warn +
+    coverage;
+
+  const ago = bag.agoSec == null ? "" : `　· ${bag.agoSec} 秒前`;
+  const src = fallback ? "兜底识别（无数量）" : `整屏阅读 ${bag.model || ""}`.trim();
+  meta.textContent = `${src}${ago}`;
+  meta.title = bag.reason || "";
+}
+
+// 强化学习卡：把 Bandit 的 Q 表（各模式累计奖励）和最近一次奖励画出来，可观测、可审计。
+function rlCard(rl) {
+  const el = $("rl"), meta = $("rlMeta");
+  if (!el) return;
+  if (!rl || !rl.Q) {
+    el.innerHTML = '<div class="empty">强化学习还没数据（要等几条命 / 一次背包扫描后才有 Q 表）</div>';
+    if (meta) meta.textContent = "";
+    return;
+  }
+  const L = { farm: "正常刷怪", explore: "换区域探索" };
+  const Q = rl.Q;
+  const modes = Object.keys(Q);
+  const maxV = Math.max(1, ...modes.map(m => Math.abs(Q[m] || 0)));
+  const rows = modes.map(m => {
+    const v = Q[m] || 0;
+    const w = Math.max(4, Math.round((Math.abs(v) / maxV) * 100));
+    const col = v >= 0 ? "#16a34a" : "#dc2626";
+    const bar = `<div style="height:8px;width:${w}%;background:${col};border-radius:4px"></div>`;
+    return `<div class="rlrow"><span class="rlm">${L[m] || m}</span>` +
+      `<span class="rlbar">${bar}</span><span class="rlv" style="color:${col}">${v.toFixed(2)}</span></div>`;
+  }).join("");
+  const w = rl.weights || { alpha: 1, beta: 1 };
+  // γ 不是常数：daemon 按「死亡停机 ÷ 升一级时长」折算（实测 ≈0.066）。读不到就显示推导式本身，
+  // 绝不回退成写死的 4 —— 那正是 2026-09-30 被推翻的旧口径，显示出来等于误导。
+  const gTxt = (w.gamma == null) ? "停机时长÷升一级时长" : (+w.gamma).toFixed(4);
+  const lp = rl.lastParts || {};
+  const last = rl.lastReward == null ? "—" : `${rl.lastReward >= 0 ? "+" : ""}${rl.lastReward}` +
+    `（${rl.lastKind === "scan" ? "效率增量" : "这条命"}：等级+${lp.levelGain || 0}` +
+    `${lp.effGain ? "，效率+" + lp.effGain : ""}${lp.deaths ? "，死亡-" + lp.deaths : ""}）`;
+  el.innerHTML =
+    `<div class="rlrows">${rows}</div>` +
+    `<div class="cap" style="margin-top:6px">奖励口径：R = ${w.alpha}·Δ等级 + ${w.beta}·Δ效率 − <b>${gTxt}</b>·死亡</div>` +
+    `<div class="cap">最近一次奖励：<b>${last}</b></div>` +
+    `<div class="cap dim">Bandit 只在「正常刷怪 ↔ 换区域探索」间择优；保命模式（保守/重建）永远优先。</div>`;
+  if (meta) meta.textContent = "安全钉死的多臂 Bandit（rl.mjs）";
+}
+
 function render(s) {
   const st = s.status || {};
   // 自检告警条：health_check 从事件流里反推出来的"代码 bug 正静默拖累效率"模式
@@ -872,8 +1160,10 @@ function render(s) {
   }
 
   // 模型上一句话已经在「最近在干什么」里了，这里不重复渲染
-  thinkCard(s.strategy, s.instruct);
+  thinkCard(s.strategy, s.instruct, s.plan);
   deckCard(s.deck, s.deckStale);
+  bagCard(s.bag);
+  rlCard(s.rl);
   zoneCard(s.zones, s.zoneCurrent, s.zoneCalls);
 
   if (s.shot) {

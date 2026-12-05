@@ -79,12 +79,31 @@ const NAME_GREEN = [128, 192, 64];
 //   而漏改的表现是**静默**的（新格读不到、配装只优化半副卡组）。
 //   所以现在改成：**下面这组只是"初值/兜底"，运行时用 `probeDeck(img)` 从像素里
 //   真的数出有几格、每格在哪**（见该函数）。`count` 只在探测失败时才会被用到。
-const DECK_ROWS = [
-  // 上排：大槽（真帧格 69×69，中心距 79.5）
-  // ⚠️ x0 = **716**（真·首格中心，1px 级实测）。写 795.5 会整排右移一格 → 最左「石头」读不到。
-  { y: 724 / BASE_H, x0: 716 / BASE_W, pitch: 79.5 / BASE_W, size: 69 / BASE_W, count: 7 },
-  // 下排：小槽，带 [1]..[7] 键位（真帧格 49×49，中心距 56.5）
-  { y: 794 / BASE_H, x0: 784.5 / BASE_W, pitch: 56.5 / BASE_W, size: 49 / BASE_W, count: 7 },
+// ⚠️⚠️ `count` 是 **fallback 上限**，不是"现在有几格"（2026-10-01 改）：
+//   它同时被 `probeDeck` 当成格数硬顶（`count = min(探测值, 本排常量)`）。
+//   原来写 7，于是 2026-10-01 的真机帧（天赋改版后卡组变成 **2×5**）被放过去 13 个假槽。
+//   ✅ **5 = 2026-10-01 真机逐帧实测**（装备排 玻璃/豌豆/豌豆/豌豆/刺，
+//      卡组排 豌豆/玫瑰/轻/花粉/蜂蜡，两排各 5 格，pitch 仍是 79.5/56.5 没变）。
+//   UI 真改成别的格数时，改这一行 + 跑一次 `probeDeck` 的真机对撞，别写进探测里。
+// ⚠️⚠️ 2026-10-01 **再**修正（这次是天赋刷新改版，不是量歪了）：
+//   2026-10-01 之前这两排还是「7+7」，首格中心 716 / 784.5（上面那批注释拍的）。
+//   天赋刷新后卡组变成 **2×5**，而**整排往右挪了一个 pitch**：真机 8/8 帧逐像素实测
+//     · 上排 首格中心 x = **795.5**（格宽 70，稳定），即旧值 716 + 79.5 = +1 pitch
+//     · 下排 首格中心 x = **841.5**（格宽 49，稳定），即旧值 784.5 + 57 = +1 pitch
+//   而像素缝探测在新 UI 下探不出新位置，`probeDeck` 里「探测值与兜底常数互相校验」那步
+//   （见 653 行那段）反而把 x0 **钉回这个过期常量** → 首格采样框压在草地上（ok=false、
+//   rarity:"?"），i=1..4 采到的是**左邻那格** = 整排错位一格。
+//   也就是说：光改 `count` 7→5 **不够**，x0 不改的话格数对了、位置全错。
+//   ⚠️ 这不是"凭感觉调数"：下面 modelRowsToGeometry 的兜底/校验全靠这组值当先验，
+//   所以**模型主路失效时**必须能靠它兜住；而它过期就等价于主路 + 兜底一起瞎。
+// ⚠️ 导出只为测试：test-monitor/test-layout 要拿这组常量当"先验"去造模型答的几何，
+//    不导出就只能把 795.5/841.5 抄一遍，抄歪了测试还绿 —— 那等于没测。
+export const DECK_ROWS = [
+  // 上排：大槽（真帧格 70×70，中心距 79.5）
+  // ⚠️ x0 = **795.5**（2026-10-01 真机重测的首格中心）。写 716 会整排左移一格 → 最左那格读不到。
+  { y: 724 / BASE_H, x0: 795.5 / BASE_W, pitch: 79.5 / BASE_W, size: 69 / BASE_W, count: 5 },
+  // 下排：小槽，带 [1]..[5] 键位（真帧格 49×49，中心距 56.5）
+  { y: 794 / BASE_H, x0: 841.5 / BASE_W, pitch: 56.5 / BASE_W, size: 49 / BASE_W, count: 5 },
 ];
 
 // ---------------------------------------------------------------- 卡组几何探测（动态）
@@ -100,6 +119,27 @@ const DECK_ROWS = [
 //      并如实把 `probed:false` 报出去，别假装知道。
 //
 // 返回 { ok, rows:[{y,x0,pitch,size,count}], why }，坐标系是**归一化比例**（和其它几何一致）。
+
+/**
+ * 上一次**成功探测**出来的卡组格数（跨帧记忆）。
+ *
+ * 用途见 `probeDeck` 里「格数只能涨不能跌」那条防抖：它的 floor 必须取这个
+ * **真数出来的**值，而不是可能被游戏改版过期的 `DECK_ROWS[].count`。
+ * 只有一帧没探全时不该丢格（用 floor 兜住），但也不能让过期的常量把新格数压回去。
+ *
+ * ⚠️⚠️ 2026-10-01 补的坑（`__lastRowsImg`）：这个 floor 是**跨帧**记忆，而"跨帧"必须
+ * 以**帧（img）为单位**才安全。原先只存一个裸数字，结果 `readDeck` 变成了
+ * **带历史的非纯函数**：真机上同一张旧夹具，进程内第一次探得 `valid=6`（floor 还没被
+ * 抬起来），之后再探同一个文件却是 `valid=10`（floor 已经被前面几帧抬到 5）。
+ * 同一份输入、同一条 band、两次读数不一致 —— 排查时「到底是帧不同还是记忆串味」根本分不清，
+ * 而 `test-layout` 的「退化等价」断言正是被它打红的（同带两次、valid 6 vs 7）。
+ * ✅ 现在 floor 记的是 `(上一帧的 img, 数字)`：
+ *    · **同一张图（引用相同）** → 用这一帧自己刚算出的 floor，**同帧幂等**，读数可复现；
+ *    · **换了一帧** → 才继承上一次的 floor，只增不减的防抖语义原样保留。
+ */
+let __lastRowsCount = null;
+/** 上一次 floor 是哪一帧算出来的（配合 `__lastRowsCount` 用，见上面的坑）。 */
+let __lastRowsImg = null;
 
 /** 草地/泥土底色判定：卡组栏背后的地板色（实测 ≈ 89,63,43 与 80,48,32 两种深棕）。 */
 const isGround = (p) =>
@@ -357,9 +397,51 @@ export function probeDeck(img, opts = {}) {
   let pick = null;
   for (const [n, arr] of [...byCount.entries()].sort((a, b) => b[0] - a[0])) {
     if (arr.length < 2) continue;
-    pick = { n, arr: arr.slice().sort((a, b) => (b.votes * b.len) - (a.votes * a.len)).slice(0, 2) };
+    // ⚠️⚠️ 必须取**最上 + 最下**各一个，不能取"投票数最高的前 2 个"（2026-10-01 真机踩到）：
+    //    同一排会被图标/花瓣**切成多个簇**（前面 mergedClusters 只并了同 pitch 的相邻簇），
+    //    于是"投票数最高"的两个簇很可能**都来自同一排**（y 差几十 px、缝中心一模一样）。
+    //    那两"排"被当成上下两排用 → 采样框一半重叠一半在草地上，而 `ok:true` 一路放行。
+    //    按 y0 排序取首/末，保证是**两个不同高度**的排（上下各一）。
+    const byY = arr.slice().sort((a, b) => a.y0 - b.y0);
+    pick = { n, arr: [byY[0], byY[byY.length - 1]] };
     break;
   }
+  // 🔴 2026-10-01「单排兜底」—— 别因为对面那一排没看清就把**能看清的这排也扔了**。
+  //
+  // 为什么加：florr 卡组栏是**两排同步解锁**的（7+7 / 5+5），格数必然相同，所以原代码
+  // 拿"两排缝数一致"当最硬的判据。但真机实测（12:50 帧，天赋面板开着）上排能扫出 6 条缝、
+  // 下排能扫出 9 条（图标/花瓣把缝压掉几条、又 spurious 冒出几条）→ 缝数不等 →
+  // `no_two_aligned_rows` → 整帧探测作废 → 回落写死的 DECK_ROWS（count=7）→
+  // **在 7 格的位置上采样，而屏幕上其实只有 5 格** → 识别出 14 个槽、读到底色的 10 个
+  // （`deckSeen:"10/14"`，对数但对不上号）。
+  // ⚠️ 这两行是**当时的**真机读数，分母 14 属于旧 UI；2026-10-01 天赋刷新改版后卡组是
+  //    2×5=10，`deckSeen` 的分母自动跟着变 10，别照着 "10/14" 反推任何阈值或断言。
+  //
+  // 认少几格（漏 2 个槽）顶多少认两个花瓣；**按错误的格数采样是更糟的错**：
+  // 采到的"格"其实是草地/横幅，于是凭空造出 14 个假槽位，日志里看得出"格数不对"但
+  // 排查方向全被带偏。所以这里：**只要有一排缝数 ≥3、pitch 合理，就认这一排。**
+  // ⚠️⚠️ **缝数不一致时也必须能配出"两排"**（2026-10-01，上面那段配对的前提失效）：
+  //    florr 上下两排的图标不同（上排大格「玻璃/豌豆/刺」、下排小格「玫瑰/花粉」），
+  //    图标压缝的程度也不一样 —— 合成帧实测**上排只探到 4 条缝、下排探到 5 条**，
+  //    真机也见过 6 vs 9。于是"必须同缝数才配对"这条判据一条都配不出来 →
+  //    直接掉进下面的单排兜底 → **整排丢掉**（合成帧只剩 5 格，readDeck 读到 5/10）。
+  //    「两排」真正可靠的证据是 **≥2 个 y 簇**（两排永远同时存在，同一个绝不会自己裂成两簇），
+  //    缝数只该用来决定"每排有几格"，不该用来决定"能不能配对"。
+  //    配对后仍由后面的 `sameCenters` / `sepOk` / pitch 比三条几何校验把关。
+  if (!pick && mergedClusters.length >= 2) {
+    const all = [];
+    for (const c of mergedClusters) {
+      const freq = new Map();
+      for (const x of c) freq.set(x.n, (freq.get(x.n) || 0) + 1);
+      const [n] = [...freq.entries()].sort((a, b) => b[1] - a[1])[0];
+      if (n >= 3) all.push({ n, cluster: c, y0: c[0].y, y1: c[c.length - 1].y });
+    }
+    const byY = all.slice().sort((a, b) => a.y0 - b.y0);
+    const a = byY[0], b = byY[byY.length - 1];
+    // 取到的是同一簇（被判成两簇但其实是同一排）→ 退回单排兜底
+    if (a && b && a.cluster !== b.cluster) pick = { n: Math.min(a.n, b.n), arr: [a, b], mixed: true };
+  }
+  // 🔴 2026-10-01「单排兜底」—— 别因为对面那一排没看清就把**能看清的这排也扔了**。
   if (!pick) return { ok: false, why: "no_two_aligned_rows", rows: null, clusters: mergedClusters.length, band, roi: !!roi };
   // 排的 y 与格高：**用"该簇里缝数 == 众数"的那些行的首尾中点**（这些行确实是格）。
   // ⚠️ 但这个中点有系统偏差（真机实测：上排探到 730 而真值 723.5，偏 **6.5px**）。
@@ -374,7 +456,18 @@ export function probeDeck(img, opts = {}) {
     const solid = a.cluster.filter((x) => x.n === a.n);
     const rowsUsed = solid.length ? solid : a.cluster;
     const y0 = rowsUsed[0].y, y1 = rowsUsed[rowsUsed.length - 1].y;
-    const g = DECK_ROWS[k] || DECK_ROWS[DECK_ROWS.length - 1];
+    // ⚠️⚠️ 参考栅格要选**离探测位置最近的那排**，不能按 `DECK_ROWS[k]` 的下标配（2026-10-01）：
+    //    单排兜底 / 只有下排探到时，`k=0` 会把下排配到**上排的常量**上 → 下面的 y 互校
+    //    判它"偏了 63px（> 0.4 格高）"→ 硬拉回上排的 724 → 整排采在**对面那排**上。
+    //    实测就是这个 bug 让合成帧"读到 5 格却读的是上排"。
+    //    y 间距（70px）远大于单排的抖动（≤7px），取最近的一定是同一排。
+    const detY = (a.y0 + a.y1) / 2;
+    let gi = 0, gd = Infinity;
+    for (let qi = 0; qi < DECK_ROWS.length; qi++) {
+      const d = Math.abs(DECK_ROWS[qi].y * H - detY);
+      if (d < gd) { gd = d; gi = qi; }
+    }
+    const g = DECK_ROWS[gi];
     let y = (y0 + y1) / 2;
     // 与兜底常数的 y 互相校验：偏差 > 0.4 个格高 → 采信兜底常数（探测被横幅拉偏了）
     // 🔴 **roi 生效时不许做这一条**（2026-09-26，test-layout 抓到的真 bug）：互校的容差是
@@ -442,8 +535,74 @@ export function probeDeck(img, opts = {}) {
     }
     return tot ? n / tot : 0;
   };
+  /**
+   * ⚠️ 同上，但**只数"真·格底色"**（把草地/杂色也算进去的那一版会让 grass 也得分）。
+   *
+   * 为什么单独来一版：卡组栏**下面就是草地**，而 `isSlotFill2` 的判据（高饱和 + 中亮）
+   * 草地同样满足（亮草 110,190,105：差 85、lum 162）→ 光靠它分不出"格"和"草地"。
+   * 真正的分界线是 `isJunkBg`：草地在杂色名单里、格底色不在。
+   * 于是"这个中心到底压在格上还是草上"这个问题才问得动。
+   */
+  const chipFracAt = (cx, y0, y1, pitch) => {
+    const hw = Math.round(pitch * 0.35);           // ⚠️ 窗口要比图标宽：图标（白/浅色）不算格底色
+    const h = y1 - y0;
+    const ya = y0 + h * 0.58, yb = y0 + h * 0.70;   // 竖直方向避开图标（上 36%）和名字条（下 72~88%）
+    let n = 0, tot = 0;
+    for (let y = Math.round(ya); y <= Math.round(yb); y++) {
+      for (let x = Math.round(cx) - hw; x <= Math.round(cx) + hw; x++) {
+        tot++;
+        const c = pixels.rgbAt(img, x, y);
+        if (isSlotFill2(c) && !isJunkBg(c)) n++;
+      }
+    }
+    return tot ? n / tot : 0;
+  };
+  // 🔴🔴 **相位二选一**（2026-10-01，合成帧实测抓到，真机也同源）：
+  //    `centers` 是怎么来的？假设 **每条 mid 都是"两格之间那条缝"** → 格心 = mid ± pitch/2，
+  //    首格 = mid[0] − pitch/2（外推），末格 = mid[last] + pitch/2（外推）。
+  //    但"缝"这件事有个陷阱：**图标和底色同色时，格心自己也会被当成一条缝**
+  //    （实测下排：785 是第 1 格的**格心**，却和 841/954/1011 一起被当成缝）→
+  //    整排相位**错半格** → 首格被外推到 757（真值 785，偏 28px = 半格）→
+  //    所有采样框压在缝/草上 → 掩膜退化成 `0000` / `3333` → 同一张卡算出三种编码。
+  //    两套相位在几何上都自洽（缝 vs 格心，间距一样），**只有像素能分**：
+  //    · 相位 A：首格在 `centersRaw[0]`（= 第一条缝 − pitch/2）
+  //    · 相位 B：首格就在 `centersRaw[0] + pitch/2`（= 第一条缝**本身**是格心）
+  //    各自数一遍"这个中心压的是真·格底色还是草地"，取分高的；都为 0（卡组被面板/暗罩
+  //    压死，读不出底色）→ 保持 A（就是改之前的行为，别在信息不足时乱动）。
   for (const r of rows) {
     const y0 = r.y0 * H, y1 = r.y1 * H;
+    const pitch = r.pitchRaw || 0;
+    if (pitch && r.centersRaw.length) {
+      // ① 先看"外推出来的首格"（= 第一条缝 − pitch/2）站不站得住：整格窗口压在格上 ≈0.6+，
+      //    只压住半边（≈0.3，正好落在缝/草的边上）→ 那个"缝"其实是**格心**，整排要挪半格。
+      const head = r.centersRaw[0];
+      const alt = r.centersRaw.map((_, k) => head + pitch / 2 + k * pitch);
+      const sHead = chipFracAt(head, y0, y1, pitch);
+      const sAlt = chipFracAt(alt[0], y0, y1, pitch);
+      // 兜底常数的首格（**同一个判据选最近那排**，别按下标 —— 见上面 reps 里那条同样的坑）。
+      let stat = null, sd = Infinity;
+      for (const gr of DECK_ROWS) {
+        const d = Math.abs(gr.y * H - (y0 + y1) / 2);
+        if (d < sd) { sd = d; stat = gr; }
+      }
+      const staticX0 = stat ? stat.x0 * W : head;
+      if (process.env.DECK_DEBUG) console.log(`   [phase] head=${Math.round(head)} s=${sHead.toFixed(2)} alt=${Math.round(alt[0])} s=${sAlt.toFixed(2)} static=${Math.round(staticX0)}`);
+      if (sHead < 0.45) {
+        // 外推格站不住 → 整排重建（两级：先试"缝本身是格心"，再退回兜底常数的首格）
+        // ⚠️ roi 生效时**不许用兜底常数当锚**：框已经说了卡组在哪，常量只当参考。
+        // ⚠️⚠️ 2026-10-01 修正这条禁令的**写法**（禁令本身要留，别删）：
+        //    原写法是 `else if (!roi)` —— 只要这一帧带了 roi 就**禁用常数锚**。
+        //    后果很实：相位判不出来（sHead/sAlt 都 < 0.45）的帧会白白丢掉**整排**
+        //    （真机/夹具实测：同一张图不传 roi 读 10 格、传 roi 只读 8 格，a/b 对不上）。
+        //    常数不是"答案"，它只是一个**先验位置**：落在本帧探测带内 → 配当锚；
+        //    落在带外（UI 改版、卡组挪了家）→ 它已经过期，当锚会把栅格拉到空地上采假槽，
+        //    那才是真禁令要防的事。所以判定条件从"有没有 roi" 换成 "锚在带内吗"。
+        const anchorUsable = !Array.isArray(band) || band.length !== 4
+          || (staticX0 >= band[0] * W - pitch && staticX0 <= band[2] * W + pitch);
+        if (sAlt >= 0.45) r.centersRaw = alt;
+        else if (anchorUsable) r.centersRaw = r.centersRaw.map((_, k) => staticX0 + k * pitch);
+      }
+    }
     // 左端：假的就 shift
     while (r.centersRaw.length > 3) {
       if (fillFracAt(r.centersRaw[0], y0, y1, r.pitchRaw) >= 0.25) break;
@@ -453,6 +612,17 @@ export function probeDeck(img, opts = {}) {
     while (r.centersRaw.length > 3) {
       if (fillFracAt(r.centersRaw[r.centersRaw.length - 1], y0, y1, r.pitchRaw) >= 0.25) break;
       r.centersRaw.pop();
+    }
+    // 🔴 **中间的假缝也要剔**（2026-10-01，上面两段只管两端）：
+    //    卡在中间、由"图标与背景同色"造出来的假缝不会被 shift/pop 碰到，
+    //    于是 `count = centers.length` 直接把它算成格 —— 真机实测下排扫出 9 条缝
+    //    → count=10，而那一排其实只有 **5 格**（天赋改版后的 2×5 布局）。
+    //    逐格问一次"这个中心下面有没有格底色"就够了（≤12 次采样，可忽略）。
+    //    全都不通过（整排被冷却暗罩/面板压死，底色判据失效）→ **留原样**，
+    //    宁可多算几格，也不能因为暗罩把已有格全扔了（这就是上面那段 while 的同一取舍）。
+    if (r.centersRaw.length > 3) {
+      const keep = r.centersRaw.filter((cx) => fillFracAt(cx, y0, y1, r.pitchRaw) >= 0.25);
+      if (keep.length >= 3) r.centersRaw = keep;
     }
   }
   // ⑥ 精度说明（**不做额外"精修搜索"**，那条路是错的）：
@@ -487,7 +657,13 @@ export function probeDeck(img, opts = {}) {
     // x0：以探测到的首格中心为基准，但必须与兜底常数对齐（差 < 0.6 格才采信探测）
     // 🔴 **roi 生效时不许硬拉回常量**（同一个 bug 的横向版本）：卡组横着搬了家（> 半个格）时，
     //    这条会把整排拽回旧位置 → 7 个格子全部错位（而 readDeck 只会报 valid 变低，不会报错）。
-    let x0 = centers[0];
+    // 🔴 最左那个 `centers[0]` 是**外推格**（= 第一条缝 − pitch/2），它本来就是"猜"的：
+    //    真机上排真值 716，而那一帧的外推给 619 —— 619 那里是**天赋面板的红色边缘**
+    //    （`isSlotFill2` 只问"是不是高饱和中亮色"，红面板和传说红格都过 → 误判成格）。
+    //    拿它当地基 → 整排往左偏 97px，第一格采在面板上、hash 全丢。
+    //    修法：**外推格离兜底常量太远（> 0.6 格）就别信它**，改用**第一个真正的格中点**
+    //    （centers[1] = 相邻两缝的中点，它是量出来的不是外推的）。
+    let x0 = Math.abs(centers[0] - staticX0) > usePitch * 0.6 ? centers[1] : centers[0];
     if (!roi && Math.abs(x0 - staticX0) > usePitch * 0.6) x0 = staticX0;
     // ⚠️ 更稳的做法：把探测到的 centers 整体"归位"到兜底栅格上 ——
     //   取"离每个探测中心最近的兜底栅格点"，用它们的**平均偏移**当统一修正量 δ，
@@ -507,44 +683,170 @@ export function probeDeck(img, opts = {}) {
     return {
       y: r.y, x0: x0 / W, pitch: usePitch / W,
       size: Math.max(0.01, (usePitch - Math.max(6, 0.005 * W)) / W),
-      count: centers.length,                        // ★ 格数 = 缝数 + 1（剔掉假的之后）
+      // ★ 格数 = 缝数 + 1（剔掉假的之后），**再被兜底常数的 count 钳住**：
+      //   探测会把"半 pitch 的图标假缝"当成格（真机实测：上排扫出 13 个候选中心，
+      //   间距 33px，而真 pitch 是 79.5）→ 不钳就是 13 格、钳到 5 才是真实的 5 格。
+      //   宁可少算一格（漏读一个便宜的花瓣），也不要按错误的格数采出一堆假槽位 ——
+      //   后者会污染认名投票表，而且日志上只看得到"格数不对"，排查方向全被带偏。
+      //   UI 真把格数改大时，同步把 `DECK_ROWS[].count` 改大即可（那里有真机实测注释）。
+      count: g ? Math.min(centers.length, g.count) : centers.length,
       y0: r.y0, y1: r.y1,
     };
   });
   // ⑥ 两排格数应当相同；若不等，取**较小**的那个（多的那排一定是把花瓣/怪物凑成了缝）
-  let nmin = Math.min(rows2[0].count, rows2[1].count);
-  // ⚠️⚠️ **格数只能涨、不能跌**（2026-09-24 定稿，很重要）：
-  //   `count` 是"账号解锁到几格"，它在游戏里是**只增不减**的。
-  //   所以探测出来的 count **低于兜底常数**时，一定是"这一帧没探测全"（花瓣压住缝、
-  //   图标与背景同色、暗罩…），而不是"槽位变少了"。真机踩到：某帧只探到 n=[4,4]，
-  //   `valid` 从 14 掉到 8 —— 白丢 6 个格。
-  //   修法：`count = max(探测值, 兜底常数的 count)`。这样：
-  //     · 探测**多**了（未来解锁新格）→ 用探测值（这是这个机制存在的意义）；
-  //     · 探测**少**了（本帧不全）→ 用兜底常数的值（宁可多算几格，也不丢已有格）。
-  const floorN = Math.min(
-    ...DECK_ROWS.map((g, k) => (rows2[k] ? g.count : g.count)),
-  );
-  nmin = Math.max(nmin, floorN);
+  //    ⚠️ 2026-10-01：单排兜底时 `rows2` 只有 1 排，不能再按下标 `rows2[1].count` 取（会抛
+  //    `Cannot read properties of undefined`）—— 整个天赋面板挡住下排的帧都会走这条路。
+  let nmin = rows2.length ? Math.min(...rows2.map((r) => r.count)) : 0;
+  // ⚠️⚠️ **格数基本只增不减**（2026-09-24 定稿，防抖仍然要保留）：
+  //   `count` 一般只随解锁变，所以探测出来的 count **低于历史值**时，多半是"这一帧没探测全"
+  //   （花瓣压住缝、图标与背景同色、暗罩…），而不是"槽位变少了"。真机踩到：某帧只探到
+  //   n=[4,4]，`valid` 从 14 掉到 8 —— 白丢 6 个格。
+  //
+  //   🔴🔴 但这条防抖 **2026-10-01 必须改**（原写法是 `max(探测值, DECK_ROWS.count)`）：
+  //     floor 取的是**兜底常量里的写死 count（历史值 7）**，于是只要常量过期，
+  //     探测老老实实数出来的 5 会被 `max(5, 7)` 抬回 7 → 拿 7 格的栅格去采 5 格的屏幕 →
+  //     认出 14 个假槽位（`deckSeen:"10/14"`，对数但全错位）。真机 12:50 就栽在这。
+  //     （同样地：`10/14` 是旧 UI 时代的读数，2×5=10 之后分母是 10。）
+  //   ✅ 现在的 floor = **上一次真探测出来的 count**（`__lastRowsCount`）：
+  //     · 有上一帧 → 本帧探少了（4 < 5）就用上一帧的 5，防抖照旧，格数只会在**真涨**时才涨；
+  //     · 没有上一帧（进程刚起 / 之前一直在失败） → **信这一帧的探测值**，
+  //       常量里的 count 只当 y/pitch/size 的参考值，不许拿它的过期数字压住探测。
+  //   🔴 同帧优先：`__lastRowsCount` 归给**那一帧自己**（`__lastRowsImg`），
+  //     于是同一张图上反复调用（readDeck → slotBoxes → readDeck）读到的是同一个 floor。
+  //     只有真的换了一帧，才把上一次的 floor 接过来当起点（= 原来的只增不减防抖）。
+  if (__lastRowsImg === img) {
+    nmin = Math.max(nmin, __lastRowsCount ?? 0);
+  } else {
+    if (__lastRowsCount) nmin = Math.max(nmin, __lastRowsCount);
+    __lastRowsImg = img;
+    __lastRowsCount = nmin;
+  }
   for (const r of rows2) { r.count = nmin; }
+  // 🔴🔴 **两排不能是同一排**（2026-10-01，真机带 roi 的帧实测抓到）：
+  //     `byCount` 会把**同一排的不同行区间**当成两个独立簇（`pick` 取前 2 个就收下了），
+  //     于是 rows2 有"两排"、缝中心却一模一样（同一排的缝当然重合）→ y=708/738。
+  //     两排挤在一格里 ⇒ 10 个采样框一半互相重叠、一半落在草地上 → 读数全错，
+  //     而 `ok:true` 会让它一路过关，日志上只看得到"格数不对"，排查方向全被带偏。
+  //     这两条校验都是**几何事实**，不是新业务规则：
+  //       ① 两排的缝中心不能相同（相同 = 同一排被数了两遍）；
+  //       ② 上排（大格）与下排（小格）的 y 间距 ≈ 常量实测间距（70px），太近 = 选重了。
+  if (rows2.length >= 2 && rows.length >= 2 && rows[0] && rows[1]) {
+    const sameCenters = JSON.stringify(rows[0].centersRaw) === JSON.stringify(rows[1].centersRaw);
+    const ySep = Math.abs(rows[1].y - rows[0].y) * H;
+    const expect = Math.abs(DECK_ROWS[1].y - DECK_ROWS[0].y) * H;   // 实测 70px
+    const sepOk = ySep > expect * 0.5 && ySep < expect * 1.8;
+    if (sameCenters || !sepOk) {
+      // 失败也把两排的缝中心带出去：这条校验拦的是"选重了排"，
+      // 而它到底是不是真重，只有看这两串数字才判断得了。
+      return {
+        ok: false, rows: null, band,
+        why: sameCenters ? `same_row_twice_${JSON.stringify(rows[0].centersRaw.map(Math.round))}` : `rows_too_close_${Math.round(ySep)}`,
+        dbg: { nRows: rows2.length, raw: rows.map((r) => (r && r.centersRaw ? r.centersRaw.map((c) => Math.round(c)) : null)), sep: Math.round(ySep) },
+      };
+    }
+  }
   // 收敛性校验：两排的 pitch 比例应当接近"格宽比例"（上排大格 / 下排小格 ≈ 1.4）
-  const pr = rows2[0].pitch / rows2[1].pitch;
-  if (!(pr > 1.1 && pr < 1.9)) return { ok: false, why: "pitch_ratio_" + pr.toFixed(2), rows: null, band };
+  //   单排兜底时没有"两排"可比，跳过这条（那时比 pitch 比例没有意义，会直接 NaN 拒掉）。
+  // ⚠️ 2026-10-01：这里的 pitch 必须取**探测出来的**（`rows[].pitchRaw`）。
+  //    原来取的是 `rows2[].pitch`，而那个值就是 `DECK_ROWS` 的常量本身 →
+  //    比值恒等于 79.5/56.5 = 1.41 → 这条校验**永远为真**，是个空判据
+  //    （写着"两排 pitch 比例应当接近 1.4"，实际一句都没拦）。
+  const pr = rows2.length >= 2 && rows[0]?.pitchRaw && rows[1]?.pitchRaw
+    ? rows[0].pitchRaw / rows[1].pitchRaw : 0;
+  if (rows2.length >= 2 && pr && !(pr > 1.1 && pr < 1.9)) return { ok: false, why: "pitch_ratio_" + pr.toFixed(2), rows: null, band };
   return { ok: true, rows: rows2, why: "ok", band, roi: !!roi,
-           tops: rows2.map((r) => [r.x0, r.pitch, r.size, r.count]) };
+           tops: rows2.map((r) => [r.x0, r.pitch, r.size, r.count]),
+           // 内部诊断（排查用）：每排剔完假缝还剩哪些格中心、聚类覆盖了哪些 y。
+           // 只在临时探针里读，线上没人消费 —— 留着是为了"下次卡住不用再复制一遍这套逻辑"。
+           dbg: { nRows: rows2.length, raw: (rows || []).map((r) => (r && r.centersRaw ? r.centersRaw.map((c) => Math.round(c)) : null)) } };
 }
 
 /**
- * 这一帧该用哪套卡组几何：**先探测、探测不出才回落兜底常数**。
- * @returns { rows, probed, why }
+ * 这一帧该用哪套卡组几何 —— **优先级：模型 > 像素缝探测 > 上一次记忆 > 常量**。
+ *
+ * ⚠️ 顺序是被真机事故定死的（2026-10-01）：天赋刷新把卡组从 7+7 挪成 2×5 且两排各右移一 pitch，
+ *    而 `probeDeck` 里「x0 与兜底常数差距过大就采信常量」那句会把**过期常量**当成"缝探测的结果"，
+ *    于是像素路和常量互相确认，把整排钉死在旧位置（首格框压在草地上，其余 4 格读到左邻格）。
+ *    所以像素路**只能是兜底**，主路必须是模型，「模型答得离谱」宁可退回常量也不能退回"缝探测+常量互校"。
+ *
+ * @returns { rows, probed, why, … }  `why` ∈ opts | static | model-cells | probe | …（失败时）
  */
+/**
+ * 上一次**真探测成功**的卡组几何（含数出来的 count），跨帧复用。
+ *
+ * ⚠️ 为什么需要这个记忆：卡组栏的 `count` 只能从像素里数，数不准的代价是**按错格数采样**
+ * （见过 7 格常量被拿去采样只有 5 格的屏幕）。而几何本身（y / pitch / size / 格数）
+ * 在一局之内几乎不动，探测又允许失败（面板、死亡黑屏、加载页）。
+ * 所以：**成功就记住，失败就复用上一次的** —— 这比回落写死常量诚实得多，
+ * 而且 `stale:true` 会留在事件里，不会假装这一帧真的数过。
+ */
+let __lastDeckRows = null;
+
+/**
+ * 把 122B 给的「每排中心点」翻译成 `deckGeometry` 要的 rows。
+ *
+ * ⚠️ 这里**必须过闸，不能照单全收**：模型 geometries 一旦错，产物不是"识别不出"而是
+ *    **按错位置采出一堆假槽位**（比读不到更坑 —— 日志上看是 valid 掉了，排查方向全被带偏）。
+ *    四条闸，任一条不过 → 返回 null → 交给兜底像素路（而不是硬用）：
+ *    ① **配排**：每排取 y 最接近常量那一行，|Δy| > 3% 视口当作这一排没指到（别硬凑）；
+ *    ② **格数**：≥3 且 ≤ 该排常量 `count`（上溢 = 又是"半 pitch 图标被当成缝"那类假格）；
+ *    ③ **落点**：每格 x 必须落在视口 0.25~0.9（卡片在底部中间那一段，别让它报去天上）；
+ *    ④ **间距**：首末推出的 pitch 与常量 pitch 相对误差 ≤ 35%（布局真变了才会超）。
+ *
+ * @param cellsRows `[{y, cells:[x…]}]`（layout.parseDeckCells 的输出）
+ * @returns rows | null
+ */
+function modelRowsToGeometry(cellsRows, img) {
+  if (!Array.isArray(cellsRows) || cellsRows.length < 2) return null;
+  const out = [];
+  for (let r = 0; r < DECK_ROWS.length; r++) {
+    const c = DECK_ROWS[r];
+    let best = null, bd = Infinity;
+    for (const row of cellsRows) {
+      const d = Math.abs((row.y ?? NaN) - c.y);
+      if (Number.isFinite(d) && d < bd) { bd = d; best = row; }
+    }
+    if (!best || bd > 0.03) return null;
+    const n = (best.cells || []).length;
+    if (n < 3 || n > c.count) return null;
+    for (const x of best.cells) if (!(x >= 0.25 && x <= 0.9)) return null;
+    const pitch = n >= 2 ? (best.cells[n - 1] - best.cells[0]) / (n - 1) : 0;
+    if (!(pitch > 0) || Math.abs(pitch - c.pitch) / c.pitch > 0.35) return null;
+    out.push({ y: c.y, x0: best.cells[0], pitch, size: c.size, count: n });
+  }
+  return out;
+}
+
 export function deckGeometry(img, opts = {}) {
-  if (opts.rows) return { rows: opts.rows, probed: false, why: "opts" };
-  if (opts.staticOnly) return { rows: DECK_ROWS, probed: false, why: "static" };
-  const p = probeDeck(img, opts);
+  // ⚠️ `geoWhy` **每条分支都必须带**：`hud_deck` / `petal_names` 事件直接把它打进日志，
+  //    缺一条分支就等于"模型主路生效了"这件事在日志里**永远看不见**（退化了也看不见）。
+  if (opts.rows) return { rows: opts.rows, probed: false, why: "opts", geoWhy: "opts" };
+  if (opts.staticOnly) return { rows: DECK_ROWS, probed: false, why: "static", geoWhy: "static" };
+  // ★ 主路：122B 直给的槽位几何（2026-10-01 用户定调「不要根据像素识别，直接让模型定位」）。
+  //   过闸才用，不过闸就掉回下面的像素缝探测 —— 而不是拿假几何硬采。
+  const cellsRows = opts.cells;
+  if (Array.isArray(cellsRows) && cellsRows.length >= 2) {
+    const rows = modelRowsToGeometry(cellsRows, img);
+    if (rows) return { rows, probed: true, why: "model-cells", geoWhy: "model-cells", cells: cellsRows };
+  }
+  const p = probeDeck(img, opts.cells ? { ...opts, cells: undefined } : opts);
   // band/roi 一路带出去：**"这一帧用的是模型给的框还是常量带"** 必须能在事件里看到，
   // 否则「区域分类到底生效没有」就只能靠猜（这个项目已经栽过很多次"看不出来"的亏）。
-  if (p.ok) return { rows: p.rows, probed: true, why: "probe", band: p.band, roi: p.roi };
-  return { rows: DECK_ROWS, probed: false, why: p.why, band: p.band, roi: p.roi };
+  if (p.ok) {
+    __lastDeckRows = p.rows;
+    return { rows: p.rows, probed: true, why: "probe", geoWhy: "probe", band: p.band, roi: p.roi, n: p.rows[0]?.count ?? null };
+  }
+  // 🔴 探测失败时**不要直接回落 DECK_ROWS**：那是写死的格数（历史值 7），
+  //    而 florr 的卡组栏是随解锁/UI 改版变的（现在实测就是 5 格）。
+  //    回落成错的格数 ≠ "认不出来"，而是在错位置采样出一堆假槽位，静默且更坑。
+  const used = __lastDeckRows || DECK_ROWS;
+  return {
+    rows: used, probed: false, why: p.why, band: p.band, roi: p.roi,
+    n: used[0]?.count ?? null,
+    stale: !!__lastDeckRows,        // true = 用的是上一帧的记忆值，这一帧并没数出来
+    fellBack: !__lastDeckRows,      // true = 连记忆都没有，只能退回写死常量
+    geoWhy: p.why,
+  };
 }
 /** 每排的槽位数（可被 opts.rows 覆盖，供"槽位又解锁了"时快速改数而不用动几何）。 */
 const rowCount = (g, r, opts) => (opts?.rows?.[r]?.count ?? g.count ?? 5);
@@ -1174,39 +1476,84 @@ const hueDist = (a, b) => { const d = Math.abs(a - b) % 360; return d > 180 ? 36
  *   换成正中央一小块、只统计"和底色明显不同的像素"的**总体类别**，噪声被平均掉，
  *   而不同的花瓣本来就落在不同的（色相档, 饱和度档）格里：
  *     基本=白(无色相)  豌豆=黄绿 高饱和  玉米=黄 高饱和  玫瑰=粉/洋红 中饱和
+ *
+ * 🔴 2026-10-01：上面那套**不够用** —— 它只记"图标主要是什么颜色"，形状一点没记。
+ *    florr 里有一批图标就是**近白色的一坨**（基本/轻/米/花粉/刺…），它们的颜色向量几乎一样，
+ *    于是全挤在同一个指纹上。真机实证（ 2045 个日志、224 帧 `hud_deck`、2456 帧 `petal_names`、
+ *    27984 个带名槽位）：身份键 `稀有度|指纹` 里光 **`史诗|1w` 一个键就吸了 98 个不同的名字**
+ *    （米 820 / 轻 697 / 花粉 500 / 石头 459 / 玫瑰 317 …）。它压根不是"这张卡的身份证"，
+ *    而是一张"这类图标都是白的"的集体照 —— 用它做投票表主键，等于把十来种花瓣塞进一个桶里
+ *    抢票，赢家通吃，其余的全被静默吞掉。
+ *
+ * ⚠️ 所以这次**补上形状**，但必须绕开上面那段"6×6 栅格会翻位"的教训：
+ *    · 格子只有 **4×4**（不是 6×6）—— 格子越大，一格里的像素越多，多数投票越稳；
+ *    · 一格算"有墨"的条件是**过半像素是墨**（`ink*2 >= tot`），不是"格心/首个像素"；
+ *     单像素级的边界抖动翻不掉一个过半的格，这是抗抖动的**唯一机制**；
+ *    · 墨的判据沿用上面那一条（与底色明显不同），所以**冷却暗罩同样免疫**（乘性压暗不改
+ *      色相/饱和度分布，墨/非墨该是还是是）。
+ *
+ * 最终指纹 = `覆盖度 + 主色类 + 4×4 形状掩膜（4 位十六进制）`，形如 `1w-8c3f`。
  */
-function iconSig(img, box, bg) {
+const ICON_MASK_GX = 4, ICON_MASK_GY = 4;
+
+export function iconSig(img, box, bg) {
   const [x0, y0, x1, y1] = box;
   const w = x1 - x0 + 1, h = y1 - y0 + 1;
-  // 只取**图标那一条**：左右各内缩 22%，上下取 [10%, 62%]。
+  // 只取**图标那一条**：左右各内缩 28%，上下取 [15%, 55%]。
   // 下半部分是卡片名字（白字），它会被误当成"白色图标"，把豌豆这种图标的类别冲掉。
-  const bx0 = x0 + Math.max(1, Math.round(w * 0.22)), bx1 = x1 - Math.max(1, Math.round(w * 0.22));
-  const by0 = y0 + Math.round(h * 0.1), by1 = y0 + Math.round(h * 0.62);
+  //
+  // ⚠️ 这组数字是**量出来的，不是拍的**（/tmp/tune-icongrid.mjs，扫 6 种栅格 × 3 档左右内缩
+  //   × 2 档纵向区间 = 36 组，各自在合成的 1910×842 卡组上打分）：
+  //     · 内缩 22% / 纵向 [10,62]（初版）：同一张「白圆」画在上排 68px 槽给 `2w-6ff6`、
+  //       画在下排 48px 槽给 `2w-6ff7` —— 只差左上角那一格。身份键一分为二，投票被自己劈开。
+  //       真机锁盒跨帧也只有 9/10。
+  //     · 内缩 28% / 纵向 [15,55]：合成场景 14 格里「同一种卡 → 同一个码」零反例，
+  //       同类的 8 个白圆格**全部归一**（maxBucket=8，初版是 4+4 对半劈），真机锁盒跨帧 10/10。
+  //   一句话：**样本窗越小、离图标边缘越远，边界像素占一格的比例越低，过半投票就越不会在
+  //   亚像素抖动 / 槽位尺寸差上翻位**。内缩更多会开始吃掉图标本身（掩膜退化成常量），
+  //   28% 是实测还能保住 16 位区分度的那个点。
+  const bx0 = x0 + Math.max(1, Math.round(w * 0.28)), bx1 = x1 - Math.max(1, Math.round(w * 0.28));
+  const by0 = y0 + Math.max(1, Math.round(h * 0.15)), by1 = y0 + Math.round(h * 0.55);
   const bgc = hueSat(bg[0], bg[1], bg[2]);
   const votes = new Map();
   let icon = 0, tot = 0;
+  // 4×4 墨迹掩膜的计数器：cellInk 是"墨"、cellAll 是"总像素"，逐格过半才判墨。
+  const cellInk = new Int32Array(ICON_MASK_GX * ICON_MASK_GY);
+  const cellAll = new Int32Array(ICON_MASK_GX * ICON_MASK_GY);
+  const gw = Math.max(1, bx1 - bx0 + 1), gh = Math.max(1, by1 - by0 + 1);
+  const cellW = gw / ICON_MASK_GX, cellH = gh / ICON_MASK_GY;
   for (let y = by0; y <= by1; y++) {
     for (let x = bx0; x <= bx1; x++) {
       const p = pixels.rgbAt(img, x, y);
       if (!p) continue;
       tot++;
       const c = hueSat(p[0], p[1], p[2]);
+      let isInk = false;
       if (c.s < 0.15) {
         // 近白/近灰：花瓣图标（基本那种）或卡片名字的文字
-        if (bgc.s >= 0.15) { icon++; votes.set("w", (votes.get("w") || 0) + 1); }
-        continue;
-      }
-      if (hueDist(c.h, bgc.h) > 30 || Math.abs(c.s - bgc.s) > 0.18) {
-        icon++;
+        if (bgc.s >= 0.15) { isInk = true; votes.set("w", (votes.get("w") || 0) + 1); }
+      } else if (hueDist(c.h, bgc.h) > 30 || Math.abs(c.s - bgc.s) > 0.18) {
+        isInk = true;
         const k = `h${Math.min(7, Math.floor(c.h / 45))}s${c.s < 0.35 ? 1 : c.s < 0.55 ? 2 : 3}`;
         votes.set(k, (votes.get(k) || 0) + 1);
       }
+      // 掩膜计数与颜色投票共用同一趟像素遍历 —— 不额外截图、不额外解码。
+      const gx = Math.min(ICON_MASK_GX - 1, Math.floor((x - bx0) / cellW));
+      const gy = Math.min(ICON_MASK_GY - 1, Math.floor((y - by0) / cellH));
+      const gi = gy * ICON_MASK_GX + gx;
+      cellAll[gi]++;
+      if (isInk) { icon++; cellInk[gi]++; }
     }
   }
   if (!tot) return "0-";
+  let bits = 0;
+  for (let i = 0; i < ICON_MASK_GX * ICON_MASK_GY; i++) {
+    if (cellAll[i] > 0 && cellInk[i] * 2 >= cellAll[i]) bits |= 1 << i;   // 过半即墨
+  }
+  const mask = bits.toString(16).padStart(4, "0");
   const cov = Math.min(3, Math.round((icon / tot) * 3));
   const top = [...votes.entries()].sort((a, b) => b[1] - a[1])[0];
-  return `${cov}${top ? top[0] : "-"}`;
+  return `${cov}${top ? top[0] : "-"}-${mask}`;
 }
 
 /**

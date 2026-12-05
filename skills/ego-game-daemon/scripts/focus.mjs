@@ -48,9 +48,6 @@ export function recommendFocus(input = {}) {
   const {
     level, nextUnlock: nu = null, stalled = false, sinceLevelUpMs = 0,
     effGain = null, bagMsSince = null, rl = null,
-    // ★ 2026-10-04：当前所在区域对 bot 而言**已等级过高**（在花园/沙漠蹲着却升不动的根因）。
-    //   此时"经验几乎喂不动"是结构性事实，不必等 stalled 才推 level——直接强推升级、逼它搬家。
-    currentOverleveled = false,
   } = input;
 
   let levelScore = 0;
@@ -61,12 +58,6 @@ export function recommendFocus(input = {}) {
   if (stalled) {
     levelScore += 3;
     why.push(`已经 ${Math.round((Number(sinceLevelUpMs) || 0) / 1000)} 秒没升级（停滞后当前区域的经验已经喂不动了）`);
-  }
-  // ★ 2026-10-04：当前区域等级过高 → 这里刷不到经验是确定的，强推"优先升级 + 搬家"。
-  //   权重 4 高于 stalled 的 3：哪怕刚升过级、没到 stalled 阈值，也要让它离开平凡怪区去吃经验。
-  if (currentOverleveled) {
-    levelScore += 4;
-    why.push("当前区域已等级过高、经验几乎喂不动，本阶段必须优先升级、搬到适配区刷级");
   }
   // ⚠️ `Number(null) === 0` —— 等级未知时必须当 null，不能当成 0 级去算"还差几级解锁"。
   const lv = (level == null || level === "" || typeof level === "boolean") ? null : Number(level);
@@ -136,11 +127,6 @@ export function buildFocusBlock(input = {}) {
   const L = [];
   L.push("【阶段目标：优先升级 还是 优先攒卡】—— 本计划**必须**在 focus 字段里表态：");
   L.push(`- 现状：${bits.length ? bits.join("；") : "（数据不足，按画面自行判断）"}。`);
-  // ★ 2026-10-04：等级过高时**明确下令搬家**，与 zones.buildZoneBlock 的"立刻离开去经验最多的区"呼应。
-  if (input.currentOverleveled) {
-    L.push("- ⚠️ 你当前**等级过高、在这片几乎刷不到经验**：本阶段 focus 必须选 \"level\"，"
-      + "且 target 必须指向适配区（见【地图/区域】块里加粗的「首选冲级区」），别在平凡怪区磨蹭。");
-  }
   L.push(`- 建议倾向：**${rec.label}** —— ${rec.reason}${rec.rlHint ? `；${rec.rlHint}` : ""}。`);
   L.push('- focus 填 "level"（优先升级：去经验多、等级适配的区域，尽快升级早点解锁新地图）/'
     + ' "cards"（优先攒卡：去能掉你想要的那张卡的区域，哪怕升级慢一点）/ "balanced"（两者兼顾）。');

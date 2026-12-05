@@ -17,8 +17,8 @@
 // "带 roi 与不带 roi 结果一致"（若夹具不在就跳过，不算失败）。
 //
 // 用法： node test-layout.mjs
-const __SKILLS_SELF = decodeURIComponent(new URL("../..", import.meta.url).pathname.replace(/\/$/, ""));   // 技能目录：相对自身定位，不再拼 ~/.workbuddy/skills
-const S = __SKILLS_SELF;
+// 技能根（<…>/skills）：相对本文件推导，不绑死 ~/.workbuddy/skills。
+const S = process.env.SKILLS_ROOT || new URL("../../", import.meta.url).pathname.replace(/\/$/, "");
 const { readFileSync, existsSync, readdirSync, statSync } = await import("node:fs");
 const layout = await import(`${S}/ego-ui-locate/scripts/layout.mjs`);
 const mon = await import(`${S}/ego-game-daemon/scripts/monitor.mjs`);
@@ -488,7 +488,9 @@ console.log("== 分组：面板类区域不许把局内那两组的闸门拖死�
   // 再是**实际清单**（把顺序钉死，加区域时必须在这里露个面、顺手确认一遍）。
   const registered = [...new Set(t.specList.map((s) => layout.groupOf(s)))];
   ok(deq(t.groups(), registered), "groups()：按登记顺序去重");
-  ok(deq(t.groups(), ["ingame", "minimap", "talent", "petals", "panel"]),
+  // ⚠️ 清单里现在有 `deckcells`（2026-10-01 新增的模型定位通道）。它的位置（ingame 之后、
+  //    minimap 之前）就是注册表里 deckCells 的相对次序 —— 加区域时这里会红，逼你确认归到哪一组。
+  ok(deq(t.groups(), ["ingame", "deckcells", "minimap", "talent", "petals", "panel"]),
     "groups() 的实际顺序（注册表新增区域会在这里红，逼你确认归到哪一组）",
     `实际 ${JSON.stringify(t.groups())}`);
   ok(deq(t.specsIn(null), t.specList), "specsIn() 不传组 = 全部");
@@ -530,14 +532,23 @@ console.log("== 分组：面板类区域不许把局内那两组的闸门拖死�
 
 console.log("== 端到端：卡组挪了家 ==");
 {
-  // 真帧 1px 级实测的卡组几何（**独立写一份**，探测层要能自己认出来）
+  // 真帧 1px 级实测的卡组几何（**独立写一份**，探测层要能自己认出来）。
+  // ⚠️⚠️ 首格中心目前是 **795.5 / 841.5**（2026-10-01 天赋刷新后整排右移了一个 pitch）；
+  //    旧的 716 / 784.75 是刷新**之前**的位置。这里画哪一处，就必须按哪一处断言 ——
+  //    画旧位置还期望读到真值，等价于"用新常量读旧帧"，正是线上 valid=8/10 那个 bug 的样子。
   const REAL_ROWS = [
-    { cy: 724, x0: 716, pitch: 79.5, size: 69 },
-    { cy: 794, x0: 784.75, pitch: 56.5, size: 49 },
+    { cy: 724, x0: 795.5, pitch: 79.5, size: 69 },
+    { cy: 794, x0: 841.5, pitch: 56.5, size: 49 },
   ];
   const GRASS = [69, 154, 92];       // 真帧实测草色：饱和度 85 < 100，不会被当成「格」
+  // ⚠️ 每排 **5 格**（2026-10-01 天赋改版后实测：2×5，旧 UI 是 7+7=14）。
+  //    这里画几格就必须按几格断言 —— 曾因画 7 格却只认 5 格，
+  //    把「探测层认 5、测试期望 14」的矛盾留在红灯里好几天。
+  const N_PER_ROW = 5;
   const cells = (dy) => REAL_ROWS.flatMap((g, r) =>
-    Array.from({ length: 7 }, (_, i) => ({ cx: g.x0 + i * g.pitch, cy: g.cy + dy, size: g.size, r, i })));
+    Array.from({ length: N_PER_ROW }, (_, i) => ({ cx: g.x0 + i * g.pitch, cy: g.cy + dy, size: g.size, r, i })));
+  const N_SLOTS = N_PER_ROW * REAL_ROWS.length;               // 10
+  const slotsLabel = `${N_PER_ROW}+${N_PER_ROW}=${N_SLOTS}`;
   const drawDeck = (dy) => {
     const img = makeImg(W0, H0, GRASS);
     for (const c of cells(dy)) {
@@ -561,8 +572,8 @@ console.log("== 端到端：卡组挪了家 ==");
   // ① 原位置：兜底常量带就该读得到（不回归）
   const imgHome = drawDeck(0);
   const homePlain = mon.readDeck(imgHome);
-  ok(homePlain.probed === true && homePlain.ok && homePlain.valid === 14,
-    `原位置的卡组：探测成功且 14 格全读到（valid=${homePlain.valid}, why=${homePlain.geoWhy}）`);
+  ok(homePlain.probed === true && homePlain.ok && homePlain.valid === N_SLOTS,
+    `原位置的卡组：探测成功且 ${slotsLabel} 格全读到（valid=${homePlain.valid}, why=${homePlain.geoWhy}）`);
   const homeRoi = mon.readDeck(imgHome, { roi: [0.30, 0.76, 0.78, 0.995] });   // 兜底当 roi 传进去
   ok(homeRoi.probed === homePlain.probed && homeRoi.valid === homePlain.valid
     && deq(homeRoi.geoBand, homePlain.geoBand),
@@ -580,14 +591,15 @@ console.log("== 端到端：卡组挪了家 ==");
   const ROI = roiOf(DY);
   const fixed = mon.readDeck(imgMoved, { roi: ROI });
   ok(fixed.probed === true, `给上模型框 → 探测成功（why=${fixed.geoWhy}）`);
-  ok(fixed.valid === 14 && fixed.ok, `给上模型框 → 14 格全部读到（valid=${fixed.valid}）`);
+  ok(fixed.valid === N_SLOTS && fixed.ok, `给上模型框 → ${slotsLabel} 格全部读到（valid=${fixed.valid}）`);
   ok(fixed.geoRoi === true, "geoRoi=true（事件里能看出这次用的是模型框）");
   // 几何细节要看 deckGeometry 的返回值（readDeck 返回的 `rows` 是"每排找到几个"的统计）
   const geo = mon.deckGeometry(imgMoved, { roi: ROI });
   ok(geo.probed === true && geo.roi === true && geo.why === "probe",
     `deckGeometry 也认（why=${geo.why}, roi=${geo.roi}）`);
   const x0px = geo.rows?.[0] ? geo.rows[0].x0 * W0 : NaN;
-  ok(near(x0px, 716, 8), `首格中心仍归位到 716（实际 ${x0px.toFixed(1)}）`);
+  ok(near(x0px, 795.5, 8), `首格中心仍归位到真值 795.5（实际 ${x0px.toFixed(1)}）`,
+    "归到旧值 716 说明常量过期：整排左移一格、最左那格压在草地上");
   // band 是"四舍五入到整像素"之后再回到比例的，所以容差给到半个像素（1/1910 ≈ 5e-4）
   ok(boxNear(geo.band, ROI, 0.002), "geoBand 就是这次用的那条带（排查靠它）", JSON.stringify(geo.band));
   // 🔴 决定性的一条（2026-09-26 抓到过真 bug）：**采样用的 y 必须是探测到的 556，不能是旧常量 724**。
@@ -611,22 +623,34 @@ console.log("== 端到端：卡组挪了家 ==");
   // ④ 走完整链路：没有它 → 读不到；模型答对一次 → 立刻恢复
   const t = new layout.LayoutTracker({ need: 1, iou: 0.75 }).register(SPECS);
   const before = mon.readDeck(imgMoved, { roi: t.boxOf("deck") });
-  ok(!before.ok && !before.probed && t.sourceOf("deck") === "registry",
-    "只有兜底框时：挪位帧读不到（= 今天线上遇到 UI 改版的样子）");
+  // ⚠️ 判据从 `!ok` 改成 `!probed`（2026-10-01）：卡组几何现在有**跨帧记忆**（`__lastDeckRows`），
+  //    上一帧刚在新位置数出过几何时，这一帧即使探测失败也会用记忆把 10 格读出来（`ok=true`）。
+  //    那是**救场不是假成功**（位置是对的），但绝不许假装"这一帧数过" —— 所以"读不到"的
+  //    信号点是 `probed=false`，不是 `ok=false`。闭环问询（daemon 的 needsRefresh/配额）
+  //    本来就是 daemon 主动发起的，不吃这个信号，这里钉的就是"别把 stale 说成 probe"。
+  ok(before.probed === false && t.sourceOf("deck") === "registry",
+    "只有兜底框时：本帧没数出来（= 今天线上遇到 UI 改版的样子）");
+  ok(before.ok === true ? before.probed === false : true,
+    "stale 救场也不许冒称 probe：ok=true 的那几帧必然 probed=false"
+    + `（ok=${before.ok} probed=${before.probed} valid=${before.valid}）`);
   t.observe("deck", ROI);
   const after = mon.readDeck(imgMoved, { roi: t.boxOf("deck") });
-  ok(after.ok && after.valid === 14 && t.sourceOf("deck") === "model",
-    "模型答对一次 → 同一帧立刻读到 14 格（这就是这一层存在的意义）");
+  ok(after.ok && after.probed && after.valid === N_SLOTS && t.sourceOf("deck") === "model",
+    `模型答对一次 → 同一帧立刻 ${slotsLabel} 格**并且真的数过**（valid=${after.valid}, probed=${after.probed}）`);
 
   // ⑤ 🔴 "假成功"的破绽（2026-09-26 真帧实测）：模型常给一个**只框住半屏、压根没框到卡组**
-  //    的粗框（实测 [0.03,0.50,1.0,0.87]，而卡组在 y 0.86~1.0）。这种框在 roi 里探不到卡组
-  //    → readDeck **静默回落静态常数** → 照样读出 14 格、`ok=true`。
-  //    读数本身没错（是常数救的），但"这个框成了"是**假成功** —— 闭环从此再也纠不动它，
-  //    等 UI 真改版那天它还会假装在工作。唯一的破绽就是 `probed:false`。
+  //    的粗框（实测 [0.03,0.50,1.0,0.87]，而卡组在 y 0.86~1.0）。当时 readDeck **静默回落
+  //    静态常数** → 照样读出 14 格、`ok=true` —— 读数没错（是常数救的），但"这个框成了"
+  //    是**假成功**：闭环再也纠不动它，UI 真改版那天它还会假装在工作，唯一破绽是 `probed:false`。
+  //
+  //    ⚠️ 2026-10-01 这条的性质变了（别照着旧注释去"修回假成功"）：卡组几何现在有跨帧记忆，
+  //    而记忆那几排的 y 压根落在这个框外 → 同样的框现在得到的是**显式失败**
+  //    （valid=0 / ok=false / probed=false），比当年更诚实。所以这里钉的是
+  //    "框没框到 → 不许读出任何看起来像成功的结果"，判定放宽到
+  //    `!(ok && probed)`：只要 `ok=true` 就必须是真探测，否则必须 `ok=false`。
   const loose = mon.readDeck(imgHome, { roi: [0.03, 0.50, 1.0, 0.87] });
-  ok(loose.valid === 14 && loose.ok === true && loose.probed === false,
-    `没框到卡组的粗框照样 ok=true / 14 格（这就是假成功），只有 probed=false 能识破`
-    + `（valid=${loose.valid} probed=${loose.probed}）`);
+  ok(!(loose.ok && loose.probed) && loose.valid === 0,
+    `没框到卡组的粗框 → 不许读成成功（valid=${loose.valid} ok=${loose.ok} probed=${loose.probed}）`);
   ok(loose.geoWhy === "no_two_aligned_rows", `并如实报出失败原因（geoWhy=${loose.geoWhy} geoRoi=${loose.geoRoi}）`);
 }
 
@@ -685,11 +709,21 @@ console.log("== 真机夹具：带 roi 与不带 roi 必须一致（夹具不在
     const pixels = await import(`${S}/ego-browser-core/scripts/pixels.mjs`);
     const img = pixels.decodePng(readFileSync(real));
     const a = mon.readDeck(img);
+    // ⚠️⚠️ 这里**不再要求**「a.valid === b.valid」（2026-10-01 实测改的，别改回去假装一致）：
+    //    传 roi 与不传 roi 走的**规则本来就不是同一条** —— `probeDeck` 里有两处
+    //    `!roi` 条件的"与兜底常数互校"（把探测出的 y / x0 在偏差超阈值时拉回常量），
+    //    那是 2026-09-26 真 bug 的刻意修复：卡组真搬了家时，"拉回旧常量"会把**正确位置**
+    //    悄悄换回老地方（band 是新带、读数还是老格子，完全静默）。
+    //    于是兜底帧靠常量救场能读满、带 roi 的帧信探测只读 8 格 —— 两条路结果不同是**设计**，
+    //    不是回归。所以「兜底盒当 roi 的退化等价」这条性质由上面合成帧 ① 钉（那里两条都干净）；
+    //    真机夹具这条只钉一句底线：**两条路径都不许空手**（否则 "/" 前面那个数会莫名变小）。
     const b = mon.readDeck(img, { roi: REGIONS.deck.fallback, minValid: 7 });
-    ok(a.probed === b.probed && a.valid === b.valid,
-      `真帧上「兜底框当 roi」与「不传 roi」结果一致（probed=${a.probed}, valid=${a.valid}）`,
+    ok(a.probed === true && b.probed === true,
+      `真帧两条路径都探测成功（probed: a=${a.probed} b=${b.probed}）`,
+      JSON.stringify([a.geoWhy, b.geoWhy]));
+    ok(a.valid >= 8 && b.valid >= 8,
+      `真帧都读到 ≥8 格（a=${a.valid} b=${b.valid}；2×5=10 是上限，旧 7+7 夹具只可能被读前 5 格）`,
       JSON.stringify([a.geoWhy, b.geoWhy, a.geoBand, b.geoBand]));
-    ok(a.valid >= 9, `真帧仍然读到 ≥9 格（valid=${a.valid}）`);
   } else console.log("  - 跳过：真机卡组夹具不存在");
 }
 
@@ -728,7 +762,10 @@ console.log("== 接线：daemon 里这几根线一根都不能断（断了就是
   // （2026-09-27：`learned: hudColors` 那个「色号→稀有度」字典已删除，只剩 `roi`。
   //   删它的理由见 monitor.mjs 里那段 —— 它没有任何反对意见的来源，形状上是"越跑越准"、
   //   实际上是"越跑越脏"。替代物是 colorvec 的锚点。）
-  has(/mon\.readDeck\(img, \{ roi \}\)/, "readDeck 走区域框");
+  // 🔴 卡组的 `readDeck` 调用点**同时带 roi 和 cells**（2026-10-01）：`cells` = 122B 直给的每格
+  //    中心（主路），`roi` = 区域分类给的整块框（兜底）。旧断言只匹配 `{ roi }`，改完之后它
+  //    会静默假绿 —— 源码级断言最怕这种"改了源码、测试还绿"。
+  has(/mon\.readDeck\(img,\s*\{ roi,[\s\S]{0,120}cells \}/, "readDeck 同时收 roi（兜底）与 cells（模型每格中心，主路）");
   has(/regionSrc/, "事件里带 regionSrc（一眼看出用的是模型框还是兜底框）");
   has(/uiRegions: layout\.snapshot\(\)/, "汇总里带区域快照（排查用）");
   // 🔴 诊断字段（2026-09-26 线上教训）：只记 `got` 的名字时，「答对了却 votes:0」无从解释。
@@ -889,6 +926,166 @@ console.log("== 接线：daemon 里这几根线一根都不能断（断了就是
     "每步决策那条仍然停在 qwen2.5vl:3b（122B 只走区域分类这条慢路）");
 }
 
+// ── 「每格中心点」通道（2026-10-01 用户定调「不要根据像素识别，直接让 122B 定位」）────
+//
+// 为什么必须**单独一条通道**、不能并进 `proposeLayout`：
+//   `parseLayout` 只认 4 元组框，而槽位几何答案是"每排一串 x 中心 + 一排 y" —— 拿去喂它，
+//   点列会被当成「坐标对」凑成一个假框，产出的是**看起来正常、实际是假几何**的东西。
+//   所以这一段的断言钉的是三条性质：
+//     ① **形状隔离**：点列走 `parseDeckCells` 那条路，绝不被 4 元组解析器拆成框；
+//     ② **不许半途采信**：少一排、格数不对、抖动过大都不许攒出稳票；
+//     ③ **闭环**：在这套几何上真的采不到底色 → 撤票回兜底（否则它会一直稳着不动）。
+console.log("== deckCells：122B 直给的每格中心点（独立通道）==");
+{
+  const CELL_SPEC = layout.deckCellsSpecFromDef(REG);
+  ok(!!CELL_SPEC, "games.json 里有 ui.regions.deckCells（没有这一层就整体 no-op）");
+  ok(CELL_SPEC && typeof CELL_SPEC.desc === "string" && CELL_SPEC.desc.includes("中心点"),
+    "desc 把「报每格中心」说清楚了（说「框」的话模型会报方框）");
+  ok(CELL_SPEC && CELL_SPEC.group === "deckcells", `独立分组（实际 ${CELL_SPEC && CELL_SPEC.group}）`);
+  ok(deq(layout.deckCellsSpecFromDef({}), null) && deq(layout.deckCellsSpecFromDef({ ui: {} }), null),
+    "没有 deckCells 的游戏 → null（调用方 no-op）");
+  ok(deq(layout.deckCellsSpecFromDef({ ui: { regions: { deckCells: "oops" } } }), null),
+    "规格不是对象 → null（别让 desc 缺失的脏数据混进来）");
+
+  // 提示词：只问"每格中心"，而且要明说别报方框/边角/缝
+  const prompt = layout.buildDeckCellsPrompt(CELL_SPEC, { context: "补充上下文" });
+  ok(prompt.includes(CELL_SPEC.desc), "提示词带上注册表里那版 desc（desc 是唯一事实来源）");
+  ok(/0~1/.test(prompt) && /别报像素|0~1 的小数/.test(prompt), "提示词要求 0~1 小数（122B 会混着报像素）");
+  ok(/正中间/.test(prompt) && /方框/.test(prompt), "提示词点明要格心、别报方框");
+  ok(prompt.includes("补充上下文") && layout.buildDeckCellsPrompt(CELL_SPEC).indexOf("补充") < 0,
+    "context 拼进去、不传就不拼");
+
+  // 解析：真机会撞的抖动形状，逐条容忍
+  const img = makeImg(1910, 842);
+  const good = [{ y: 724 / 842, cells: [0.416, 0.458, 0.5, 0.542, 0.584] },
+                { y: 794 / 842, cells: [0.441, 0.47, 0.5, 0.53, 0.559] }];
+  ok(layout.parseDeckCells({ rows: good }, CELL_SPEC, img).ok === true, "标准两排 → 采信");
+  ok(deq(layout.parseDeckCells(good, CELL_SPEC, img).rows.map((r) => r.cells).map((c) => c[0]),
+    [0.416, 0.441]), "裸数组也认（模型偶尔不包 rows）");
+  ok(layout.parseDeckCells([{ cy: 0.86, xs: [0.6, 0.4, 0.5] }, { y: 0.94, points: [0.5, 0.5, 0.5] }],
+    CELL_SPEC, img).rows[0].cells[0] === 0.4, "行/列键名都容忍（cy/xs/points）");
+  ok(deq(layout.parseDeckCells([{ y: "0.86", cells: ["0.42", "0.44", "0.46"] }, { y: "0.94", cells: [0.5, 0.5, 0.5] }],
+    CELL_SPEC, img).rows[0].cells, [0.42, 0.44, 0.46]), "字符串数字 → 数字");
+  ok(layout.parseDeckCells([{ y: 0.86, cells: [{ x: 0.5 }, { x: 0.3 }, { x: 0.4 }] }, { y: 0.94, cells: [0.5, 0.5, 0.5] }],
+    CELL_SPEC, img).rows[0].cells[0] === 0.3, "点对象 {x:…} 也认");
+  // 🔴 报像素这条是真机踩过的：122B 有时给 795.5 这种像素值
+  ok(near(layout.parseDeckCells([{ y: 0.86, cells: [795.5, 875, 954] }, { y: 0.94, cells: [841, 898, 954] }],
+    CELL_SPEC, img).rows[0].cells[0], 795.5 / 1910, 1e-6), "报像素（>1.5）→ 除以视口");
+  ok(near(layout.parseDeckCells([{ y: 724, cells: [795, 875, 954] }, { y: 794, cells: [841, 898, 954] }],
+    CELL_SPEC, img).rows[0].y, 724 / 842, 1e-6), "y 报像素 → 除以视口高");
+  ok(deq(layout.parseDeckCells([{ y: 0.86, cells: [0.5, 0.3, 0.4] }, { y: 0.94, cells: [0.5, 0.5, 0.5] }],
+    CELL_SPEC, img).rows[0].cells, [0.3, 0.4, 0.5]), "点序乱着给 → 强制升序（后面的间距校验靠它）");
+  // 拒：情形都是"给了假几何"，宁可回落兜底像素也不要硬采
+  const rej = layout.parseDeckCells;
+  ok(rej([{ y: 0.86, cells: [0.4, 0.5] }], CELL_SPEC, img).rowsRejected[0]?.why?.startsWith("too_few_cells"),
+    "少于 3 格 → 拒（半格图标凑出来的假缝）");
+  ok(rej([good[0]], CELL_SPEC, img).ok === false && rej([good[0]], CELL_SPEC, img).rowsRejected.length > 0,
+    "只给一排 → 整体不采信（宁可漏一半，不要错一半）");
+  ok(rej({ rows: [] }, CELL_SPEC, img).ok === false, "rows:[] → 不采信（不在对局中）");
+  ok(rej([{ y: 0.86, cells: [0.4, 0.5, 0.6] }, { y: 0.94, cells: [0.5, 0.5, 0.5] }], CELL_SPEC, img).rows.length === 2
+    && rej([{ y: 0.86, cells: [0.4, 0.5, 0.6] }], CELL_SPEC, img).rows.length === 1, "不采信 ≠ 把行全扔了（已解析的行仍带出去）");
+  // 🔴 y 越界必须**真的拒掉**：曾经这条判据写在 push **之后**（死代码）—— 一行进了 rows、
+  //    行数照样凑够 2、`ok` 照样 true，`rowsRejected` 里却多一条永远没人看的 y_out_of_range。
+  //    判据是"两种读法都不落画面内"：0~1 读法（v ≤ 1）与"报像素"读法（v ≤ 视口高）。
+  const oob = rej([{ y: 2000, cells: [0.4, 0.5, 0.6] }, { y: 0.94, cells: [0.5, 0.5, 0.5] }], CELL_SPEC, img);
+  ok(oob.ok === false && oob.rows.length === 1 && oob.rowsRejected[0]?.why?.startsWith("y_out_of_range"),
+    "y 既不像 0~1、除完也不在画面内 → 拒（且整份不采信）", JSON.stringify([oob.ok, oob.rows.length, oob.rowsRejected]));
+  // ⚠️ 边界说明（别照着"1.8 就该被拒"去改代码）：`y:1.8` 在 1910×842 上**两种读法都成立**
+  //    （1.8 是越界的 0~1 值，但 1.8/842=0.002 是个画面内的坐标）—— 解析器无法区分
+  //    "模型把 1.8 当小数写错"和"模型报 1.8px"，硬判哪一种是**替模型做假设**。
+  //    这类畸形值不该在解析层兜：`modelRowsToGeometry` 的「|Δy| > 0.03 → 拒」那道闸会拦住它。
+  ok(rej([{ y: 0.002, cells: [0.4, 0.5, 0.6] }, { y: 0.94, cells: [0.5, 0.5, 0.5] }], CELL_SPEC, img).rows.length === 2,
+    "两种读法都成立的值（1.8 → 0.002）留给下游那道 y 闸判，不在解析层硬拒");
+  ok(rej("这不是 JSON", CELL_SPEC, img).rowsRejected[0]?.why === "unparsable", "纯垃圾文本 → unparsable");
+  ok(rej([{ y: 2000, cells: [0.4, 0.5, 0.6] }, { y: 0.94, cells: [0.5, 0.5, 0.5] }], CELL_SPEC, img).rows.length === 1,
+    "y 越界那行被拒、另一行留下（逐行判，不连带）");
+
+  // 合成：逐位置取中位数（单票抖动进不来，也不会像均值那样把"少一格"平均成半真半假）
+  const merged = layout.medianCells([
+    [{ y: 0.860, cells: [0.40, 0.46, 0.50, 0.54, 0.58] }],
+    [{ y: 0.860, cells: [0.42, 0.46, 0.50, 0.54, 0.58] }],
+    [{ y: 0.862, cells: [0.41, 0.46, 0.50, 0.54, 0.58] }],
+  ]);
+  ok(near(merged[0].y, 0.860, 1e-9) && near(merged[0].cells[0], 0.41, 1e-9), "中位数：抖动被吸收、真值留住");
+  // 格数不齐：按**最短那排**切齐，绝不补格（补出来的格中心是小数平均出来的假点）
+  const ragged = layout.medianCells([
+    [{ y: 0.86, cells: [0.10, 0.20, 0.30] }, { y: 0.94, cells: [0.40, 0.50] }],
+    [{ y: 0.86, cells: [0.12, 0.22, 0.32] }, { y: 0.94, cells: [0.42, 0.52] }],
+  ]);
+  ok(ragged.length === 2 && ragged[0].cells.length === 3 && ragged[1].cells.length === 2,
+    "每排各自按**自己**的格数切齐（上排 3 格、下排 2 格）",
+    JSON.stringify(ragged.map((r) => r.cells.length)));
+  ok(ragged.every((r) => r.cells.every((v) => Number.isFinite(v))), "切齐后不留 undefined/NaN");
+  ok(deq(layout.medianCells([]), []), "空票 → 空（别抛）");
+
+  // 投票：与框投票是两套判据（点列没有 IoU 可言）
+  const t = new layout.LayoutTracker({ need: 2 });
+  t.register(SPECS).register([{ ...CELL_SPEC, name: "deckCells" }]);
+  ok(t.groups().includes("deckcells"), "deckCells 独占一个组（攒不到票不占 ingame 那 2 次配额）");
+  ok(t.namesIn("deckcells").join() === "deckCells", "组内只有它自己");
+  ok(t.namesIn("ingame").indexOf("deckCells") < 0, "不与局内那组混在一起");
+  const v1 = t.observeCells("deckCells", [
+    { y: 0.86, cells: [0.4165, 0.458, 0.5, 0.5415, 0.583] }, { y: 0.9435, cells: [0.441, 0.47, 0.5, 0.529, 0.559] }]);
+  ok(v1.promoted === false && v1.votes === 1, "单票不采信（与框通道同一条规矩）");
+  ok(t.cellsOf("deckCells") === null, "没稳票时 cellsOf 返回 null（调用方据此掉回兜底像素）");
+  const v2 = t.observeCells("deckCells", [
+    { y: 0.8605, cells: [0.4172, 0.4585, 0.5, 0.542, 0.5835] }, { y: 0.944, cells: [0.4415, 0.4705, 0.5, 0.5295, 0.5595] }]);
+  ok(v2.promoted === true && v2.votes === 2, "两票抖 ±0.005 仍算同意 → 采信");
+  const got = t.cellsOf("deckCells");
+  ok(!!got && got.length === 2 && got[0].cells.length === 5, "cellsOf 给出稳住的两排几何");
+  ok(near(got[0].cells[0], 0.417, 0.002), "采信的是中位数合并结果，不是最后一次的抖动值");
+  // 抖动过大 = 不是同一处：采信它比用兜底更糟（歪半格的栅格会按错位置采出假槽）
+  ok(t.sameCells([{ y: 0.86, cells: [0.55, 0.6, 0.65] }], [{ y: 0.86, cells: [0.44, 0.5, 0.56] }]) === false,
+    "首格差 > 0.05 → 判为两处（不许攒成稳票）");
+  ok(t.sameCells([{ y: 0.80, cells: [0.5, 0.55, 0.6] }], [{ y: 0.86, cells: [0.5, 0.55, 0.6] }]) === false,
+    "y 差 > 0.02 → 判为两处");
+  ok(t.sameCells([{ y: 0.86, cells: [0.5, 0.55] }], [{ y: 0.86, cells: [0.5, 0.55, 0.6] }]) === false,
+    "格数不同 → 判为两处");
+  ok(t.sameCells([{ y: 0.86, cells: [0.5, 0.55, 0.6] }], [{ y: 0.86, cells: [0.5, 0.62, 0.74] }]) === false,
+    "间距差 > 25% → 判为两处");
+  // 闭环：在这套几何上真的采不到 → 撤票回兜底
+  for (let k = 0; k < 6; k++) t.reportOutcomeCells("deckCells", false);
+  ok(t.cellsOf("deckCells") === null, "连读 6 帧失败 → 撤掉模型几何回兜底（否则它会一直稳着不动）");
+  ok(t.observeCells("deckCells", [{ y: 0.86, cells: [0.5, 0.55, 0.6] }]).votes === 1,
+    "撤票后重新开始攒票");
+  // snapshot：只在真有稳票时才展开 cells（凭空塞 undefined 字段 = 日志对不上）
+  t.observeCells("deckCells", [{ y: 0.86, cells: [0.5, 0.55, 0.6] }, { y: 0.94, cells: [0.5, 0.55, 0.6] }]);
+  t.observeCells("deckCells", [{ y: 0.86, cells: [0.5, 0.55, 0.6] }, { y: 0.94, cells: [0.5, 0.55, 0.6] }]);
+  const snap = t.snapshot().regions.deckCells;
+  ok(snap && Array.isArray(snap.cells) && snap.cells.length === 2 && typeof snap.cells[0].y === "number",
+    "snapshot 里带出稳住的 cells（模型来源要在日志里看得见）");
+  ok(snap.source === "model" && snap.votes >= 2, "source=model（与常量兜底区分得开）");
+}
+
+// ── 源码级：deckCells 这一层必须**真的被问**，否则整套通道白写 ────────────────────
+// 同一类坑的第三批（前两批：计数器只声明没累加 / 只累加没进 summary）：
+//   `ensureDeckCells` 曾经只有定义、帧循环里没调用 → deckcells 组**永远不会被提问**，
+//   而日志上、面板上、测试里都会显示"一切正常"（因为其余分支本来就是 no-op）。
+console.log("== deckCells：定义必须同时被「调用」（只定义不调用 = 整层睡死）==");
+{
+  const src = readFileSync(`${S}/ego-game-daemon/scripts/daemon.mjs`, "utf8");
+  ok(/const ensureDeckCells = async \(\)/.test(src), "daemon.mjs 里定义了 ensureDeckCells");
+  ok(/await ensureDeckCells\(\)/.test(src), "帧循环里真的调用了 ensureDeckCells（只定义不调用 = 永远不提问）");
+  ok(/layout\.cellsOf\(CELLS_REGION\)/.test(src), "读取卡组时消费了模型几何");
+  ok(/reportOutcomeCells/.test(src), "用了模型几何就回报闭环（否则撤票逻辑永不触发）");
+  ok(/deckCellsSpecFromDef/.test(src), "规格从 games.json 取（不写死在代码里）");
+  ok(/proposeDeckCells/.test(src), "走的是 deckCells 专用提问函数（不是 4 元组那条 proposeLayout）");
+  ok(!/await ensureUiLayout\(\);\s*\n\s*await ensureDeckCells/.test(src),
+    "顺序上 deckcells 排在 ingame 之前（卡组几何错了整排读错，代价更大）");
+  // 🔴 同一类坑的第四批（比"只定义不调用"更隐蔽）：deckcells 排在前面**又共用 ingame 的节流键** →
+  //   每次闸门松开时都是它先抢到、把时间戳写进去，于是 ingame 那组被压住整整一个 regionRetryMs；
+  //   等它松开时 deckcells 的 TTL 也刚好到期、又排在前面 —— 两边 TTL 相同、顺序固定 ⇒ 永久互斥，
+  //   ingame 组**一次都问不出来**（2026-10-01 线上实测 6 分钟 0 次提问，测试里锁死它别回来）。
+  ok(/askState\[DECK_CELLS_KEY\] = now/.test(src),
+    "节流时间戳写进 deckcells 自己的键（写 askState.ingame = 会永久饿死局内那组）");
+  // 把 ensureDeckCells 这一整段抠出来单独验：里面**任何一处**都不许碰 askState.ingame
+  const body = src.slice(src.indexOf("const ensureDeckCells"), src.indexOf("const ensureUiLayout"));
+  ok(body.indexOf("askState.ingame") < 0,
+    "ensureDeckCells 整段不引用 askState.ingame（前占后留 = 后者永远轮不到）");
+  ok(/const ensureUiLayout = \(\) => ensureLayoutGroup\(UI_GROUP, "ingame"\)/.test(src),
+    "ingame 那组仍用自己那把钥匙（这两把必须分开）");
+}
+
 // ── overlay 副本：与 skills 的开关漂移（手工副本的唯一保障）─────────────────────
 // 这两份是**手工维护**的（overlay/scripts/ 不是生成的），漂移的后果完全静默：
 // dsh 通道（= 线上真正在跑的那份）调不到新开关，而 WorkBuddy 通道一切正常 ——
@@ -920,9 +1117,22 @@ console.log("== overlay 副本：手工副本的开关漂移（离线先红，�
   if (!REPO) console.log("  - 跳过（没找到仓库；可用 FLORR_REPO=<仓库根> 指定）");
   else {
     console.log(`  · 仓库：${REPO}`);
+    // ⚠️ 只比**代码里的开关**，注释里提到的开关不算（2026-10-01 必改）：
+    //    曾经 skills/…/daemon.sh 的注释里写了 "`--runs` 那条注释"，而 overlay 那边没有
+    //    这个字符串 → 守卫报"缺少 --runs"，可 `--runs` 根本不是 daemon.sh 的开关（它是
+    //    autopilot 层的参数，autopilot 调 daemon.sh 之前就把它滤掉了）。
+    //    守卫一旦乱报，下次真漂移就会被当成噪声忽略掉 —— 假阳性比漏检更贵。
+    const switchesOf = (p) => {
+      const src = readFileSync(p, "utf8");
+      const code = src
+        .split("\n")
+        .map((l) => l.replace(/(^|\s)#.*$/, ""))   // 去掉整行/行尾注释
+        .join("\n");
+      return new Set(code.match(/--[a-z][a-z0-9-]+/g) || []);
+    };
     for (const [a, b] of pairs) {
-      const fa = new Set(readFileSync(`${S}/${a}`, "utf8").match(/--[a-z][a-z0-9-]+/g) || []);
-      const fb = new Set(readFileSync(`${REPO}/${b}`, "utf8").match(/--[a-z][a-z0-9-]+/g) || []);
+      const fa = switchesOf(`${S}/${a}`);
+      const fb = switchesOf(`${REPO}/${b}`);
       const miss = [...fa].filter((x) => !fb.has(x));
       ok(miss.length === 0, `${b.split("/").pop()}（overlay）开关与 skills 一致`,
         `缺少 ${JSON.stringify(miss)} —— dsh 通道上调不到`);

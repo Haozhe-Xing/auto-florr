@@ -26,3 +26,6 @@ tools/evidence/
 
 # Node
 node_modules/
+
+# compiled binary (source: bin/ocr-text.swift)
+skills/ego-game-daemon/bin/ocr-text

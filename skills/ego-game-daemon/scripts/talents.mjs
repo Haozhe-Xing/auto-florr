@@ -353,6 +353,102 @@ async function nodesOf(img, def, state, askRegion, opts = {}) {
 }
 
 /**
+ * 给"当前可见的天赋节点集合"算一个**稳定签名**，用来判断滚轮之后节点布局有没有真的变化。
+ *
+ * 为什么需要（天赋面板比视口高，必须翻屏才读得全）：滚轮之后必须验证"布局真的变了"
+ * 才算数 —— 没变 = 面板不滚 / 已经滚到底 → 立刻停手，绝不空转。
+ *
+ * ⚠️ **只比坐标（cx,cy），不比状态**：调用方在"翻屏前/后"用的可能是**不同判据**
+ * （颜色判据带 chroma 状态、模型判据没有状态）。如果签名里掺了状态，两次对**同一屏**
+ * 用不同判据测出来就会不一样 → 被误判成"滚动生效了"→ 上层又去翻、又去试，可能空转甚至
+ * 重复按节点。坐标在两种判据下都一致，所以只靠坐标判断"有没有翻屏"最稳。
+ * （状态另有 `pickFresh` 把关，这里不重复承担。）
+ *
+ * 滚动会让节点整屏平移（cy 变了），或把下面一屏的新节点带进来 → 签名随之改变；
+ * 而"没滚动 / 滚动无效（回弹到原处）"时节点坐标不变 → 签名一致。
+ */
+export function nodeSig(items) {
+  if (!Array.isArray(items) || items.length === 0) return "EMPTY";
+  return items.map((n) => `${Math.round(n.cx)},${Math.round(n.cy)}`).sort().join("|");
+}
+
+/**
+ * 定位**天赋红面板**的实际矩形框（整轮只调用一次，翻屏全程复用）。
+ *
+ * 为什么需要：面板本身不动（动的只是树的内容），所以滚轮落点（面板中心）和
+ * "截图前把指针移开节点"的停靠点都必须固定到面板内、且**整轮一致** ——
+ * 每屏重检测会因"这一屏可见的节点排布不同"而漂掉（见 petalstats 的 detectBagPanelBox 注释）。
+ *
+ * 做法：在注册表的 `talents.panel.box`（搜索带）里扫红色像素 [216,72,72]（容差 28），
+ * 取红像素的**外接矩形**当面板框；红像素太少（=面板没开/没渲染好）就退回
+ * 注册表那串 `panel.box` 原值（宁可落到搜索带中心，也不给 null 让上层崩）。
+ *
+ * @returns [x0,y0,x1,y1] 像素坐标（已内缩一丢丢，避免把指针停到边缘/滚动条上）
+ */
+export function detectTalentPanelBox(img, def) {
+  const P = def?.talents?.panel;
+  const color = P?.color || [216, 72, 72];
+  const tol = P?.tol ?? 28;
+  const fallback = (Array.isArray(P?.box) && P.box.length >= 4) ? P.box : [0, 0, img.width, img.height];
+  const bx0 = Math.max(0, Math.min(img.width, Math.round(fallback[0])));
+  const by0 = Math.max(0, Math.min(img.height, Math.round(fallback[1])));
+  const bx1 = Math.max(0, Math.min(img.width, Math.round(fallback[2])));
+  const by1 = Math.max(0, Math.min(img.height, Math.round(fallback[3])));
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity, n = 0;
+  for (let y = by0; y < by1; y += 2) {
+    for (let x = bx0; x < bx1; x += 2) {
+      const c = rgbAt(img, x, y);
+      if (!c) continue;
+      if (Math.abs(c[0] - color[0]) + Math.abs(c[1] - color[1]) + Math.abs(c[2] - color[2]) <= tol) {
+        if (x < minX) minX = x;
+        if (y < minY) minY = y;
+        if (x > maxX) maxX = x;
+        if (y > maxY) maxY = y;
+        n++;
+      }
+    }
+  }
+  // 红像素太少 → 多半是面板没开 / 这一帧没渲染好 → 退回注册表搜索带（不会更好也不会更糟）
+  if (!Number.isFinite(minX) || n < 500) return [bx0, by0, bx1, by1];
+  // 内缩 ~4%：滚轮落点 / 停靠点都该在面板**内部**，避开边缘那圈边框和可能的滚动条
+  const padX = Math.round((maxX - minX) * 0.04);
+  const padY = Math.round((maxY - minY) * 0.04);
+  return [minX + padX, minY + padY, maxX - padX, maxY - padY];
+}
+
+/**
+ * 在天赋面板里**下滚一屏**（滚轮 = 滑动列表，与局内滚轮=缩放相反）。
+ *
+ * 流程：把指针移到面板中心 → 滚轮向下 → 等重绘 → 把指针移到面板顶部正中
+ * （避开节点，收掉"悬停详情卡"，否则它会盖住下一屏的节点）→ 截一帧返回解码图。
+ *
+ * ⚠️ 任何一步失败都返回 **null**（调用方据此判"滚轮对这个 canvas 无效"并停手），
+ * 绝不抛异常把整条天赋流程打断。
+ *
+ * @returns 滚动后的解码帧，或 null（失败 / 不支持）
+ */
+async function scrollTalentDown(page, core, def, key, scrollWaitMs, wheelDy, panelBox, img) {
+  if (!panelBox || !core?.at || !page?.mouse?.move || !page?.mouse?.wheel) return null;
+  try {
+    // 滚轮落点：面板中心（相对坐标，与分辨率无关）
+    const fx = (panelBox[0] + panelBox[2]) / 2 / img.width;
+    const fy = (panelBox[1] + panelBox[3]) / 2 / img.height;
+    const [ax, ay] = await core.at(page, fx, fy);
+    await page.mouse.move(ax, ay);
+    await page.mouse.wheel(0, wheelDy);
+    await page.waitForTimeout(scrollWaitMs);
+    // 停到面板顶部正中那一带（标题/开关区，没有节点）→ 收掉悬停详情卡再截图
+    const [px, py] = await core.at(page, fx, Math.max(2, panelBox[1] + 24) / img.height);
+    await page.mouse.move(px, py);
+    const s = await core.shot(page, key, "talent-scroll");
+    const buf = await (await import("node:fs/promises")).readFile(s.screenshot);
+    return decodePng(buf);
+  } catch {
+    return null;
+  }
+}
+
+/**
  * 把可用的天赋点分配掉。
  *
  * 每按一个节点都重新读点数，用"点数有没有下降"来确认这次按对了：
@@ -472,6 +568,17 @@ export async function allocateTalents(page, def, core, opts = {}) {
     const budget = points;
 
     let modelFallback = false;
+    // 天赋树比视口高 → **跨屏扫描**（2026-09-30 补，用户确认天赋面板可用滚轮滑动列表）。
+    //   · 面板本身不动（动的只是内容），所以面板框**整轮只定位一次**，翻屏全程复用同一框去滚。
+    //   · 每翻一屏都**验证节点布局真的变了**才算数：没变 = 面板不滚 / 已滚到底 → 立刻停手，绝不空转。
+    //   · 屏数上限（默认 3）：翻屏期间 bot 是停着的，不能无限翻。
+    //   · 面板内滚轮 = 滑动列表（不是缩放），与局内语义相反；滚轮落点在面板内、用完移开避免悬停卡。
+    let pageIdx = 0;
+    const maxPages = T.maxTalentPages ?? 3;
+    const scrollOn = opts.scroll !== false;
+    const scrollWaitMs = T.scrollWaitMs ?? 650;
+    const wheelDy = T.wheelDy ?? 600;
+    const panelBox = detectTalentPanelBox(img, def);   // 红面板框，整轮只定位一次
     // 硬过滤：**只按 `fresh`（暗彩色）那一档**。三档各有各的理由：
     //   · invested（发亮彩色）：按下去**必然是撤销** → 绝不按（老代码就是把这个当"可点"，按出 283 次装回）；
     //   · locked（中性灰  : 前置天赋没点，按了**什么都不发生** → 也别浪费按压
@@ -501,7 +608,32 @@ export async function allocateTalents(page, def, core, opts = {}) {
         out.nodesSeen = again.items.length;
         out.log.push(`模型判据下重新识别到 ${out.nodesSeen} 个可点节点`);
       }
-      if (!fresh.length) { out.reason = "没有未试过的可点节点"; break; }
+      if (!fresh.length) {
+        // 本屏没有可投节点 → 滚轮**下滚一屏**再扫（天赋树比视口高，不滚就读不全、点数花不出去）。
+        //   验证滚后节点布局**真的变了**（否则面板不滚 / 已滚到底）→ 停手，绝不空转。
+        if (pageIdx >= maxPages || !scrollOn) {
+          out.reason = "没有未试过的可点节点"; break;
+        }
+        const preSig = nodeSig(again.items);
+        const simg = await scrollTalentDown(page, core, def, key, scrollWaitMs, wheelDy, panelBox, img);
+        if (!simg) {
+          out.log.push("滚轮对天赋面板无效（无法滚动）→ 停止扫描");
+          out.reason = "没有未试过的可点节点"; break;
+        }
+        img = simg;
+        // 翻屏后：模型圈的区域是屏幕绝对坐标、已失效 → 下次重新问；颜色判据仍是主角（屏幕相对框），
+        // 所以把 modelFallback 也复位，让下一屏优先走颜色判据而不是沿用上屏的模型区域。
+        state.region = null;
+        modelFallback = false;
+        const post = await nodesOf(img, def, state, askRegion, { preferModel: modelFallback });
+        if (nodeSig(post.items) === preSig || post.items.length === 0) {
+          out.log.push("滚轮下滚后节点布局未变化（面板不滚或已滚到底）→ 停止扫描");
+          out.reason = "没有未试过的可点节点"; break;
+        }
+        out.log.push(`已下滚至第 ${pageIdx + 1} 屏，继续扫描可投节点（本屏 ${post.items.length} 个候选）`);
+        pageIdx += 1;
+        continue;   // 重新进循环，nodesOf 会扫新的一屏
+      }
 
       // ---- 让模型在**安全候选集**里挑"最该投资的"（build-aware 决策）----
       // 玩家 2026-09-21 明确把这个决策交给模型（纯代码默认取"最上最左"，与培养目标无关）。

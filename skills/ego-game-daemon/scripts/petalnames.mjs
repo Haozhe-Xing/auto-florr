@@ -131,6 +131,32 @@ export function canonName(raw) {
 export const SHORT_OK = new Set(Object.values(CANON).filter((v) => [...v].length === 1));
 
 /**
+ * 界面文案黑名单：**这些词永远不是花瓣名**，认出来也必须丢掉。
+ *
+ * 为什么需要（2026-10-01 真帧实测，24 张 talent 帧逐格取证）：
+ *   卡组格栅下面那一排（row1）根本不是花瓣行，而是**快捷键提示条**：
+ *   `[R]`、`[Q] 转`、`[E]`，最左边 i=0 那格压在 **「重置」按钮**上。它们的字被识别器读出来后，
+ *   会顺着"OCR 读到就采信"的路径走进 `petals.json` 的候选里：
+ *     · `转` / `R` / `Q` / `E` → 一个字，被 truncatedName 拦下（现有护栏，侥幸挡住）；
+ *     · **`重置`（2 字）→ 现有护栏完全拦不住**，实测 `usableName("重置") === "重置"`。
+ *   同理可穿的还有「继续」「天赋」「背包」这类同样长度的界面词。
+ *   一份被污染的 petals.json 会把 `重置|<稀有度>` 当成一张真卡参与排序和配卡 —— 静默、且难查。
+ *
+ * 判据只能是"**确切是界面文案**"，不能写成"像 UI 就丢"：真正的花瓣名有单字也有两字，
+ * 用长度/词形去猜会把真名一起误杀。所以这里只列**在真帧里实际取证过**的界面词。
+ */
+export const UI_LABEL_STOPLIST = new Set([
+  "重置",        // 卡组面板左下角的按钮（真帧取证：row1.i0 压在它上面）
+  "转",          // 旋转快捷键提示 `[Q] 转`
+  "继续",        // 死亡结算页按钮
+  "开始", "确定", "取消", "关闭", "返回", "设置",
+  "天赋", "背包", "卡组", "图鉴", "商店", "排行榜",
+]);
+
+/** 认出来的文案是不是界面词（→ 必须丢弃）。 */
+export const isUiLabel = (name) => !!name && UI_LABEL_STOPLIST.has(name);
+
+/**
  * 这个名字是不是**疑似被截断**（单字、且不在表内单字名单里）。
  *
  * 为什么必须拦：真机实测 row0.i1 连续 4 次被念成「基」（＝「基本」被砍掉一个字），
@@ -147,23 +173,58 @@ export const truncatedName = (name) =>
  * 归一和截断判定要**只在一处做**：`digest` 和 `resolveNames` 都得用，两边口径一旦不一致
  * （digest 丢掉的「基」又被 resolveNames 当"单次猜测"显示回来），后面就会有人在
  * `slots[].name` 上直接拿它写 `petals.json` —— 又是一条只在真机才会咬人的缝。
+ *
+ * 界面词（`重置` / `转` …）与截断名一样，在**这一处**拦死：见 UI_LABEL_STOPLIST。
  */
 export const usableName = (raw) => {
   const n = canonName(raw);
-  if (!n || truncatedName(n)) return null;
+  if (!n || truncatedName(n) || isUiLabel(n)) return null;
   return n;
 };
 
 /**
+ * 这个指纹是不是**零信息**的：一个墨点都没有 ⇒ 形状位和颜色位全是缺省值。
+ *
+ * ⚠️ 2026-10-01 真机实测（8 个日志 / 54 帧 `petal_names` / 530 个带名槽位）抓到的头号问题：
+ *    `0--0000` 是**全场出现次数最多的单一指纹**（103/530 ≈ 19%），而且 66 个退化槽里
+ *    已经有一半攒到 `stable`。这个码的含义是"图标那一条里一个墨点都没读到"（`iconSig`
+ *    里 mask 的每一位都要"过半像素是墨"才置位，全零 ⇒ 那一带根本没内容），
+ *    它和"没有指纹"是**同一件事**：既不能证明 A=B，也不能把两格归成一张卡。
+ *    拿它当主键，`普通|0--0000` 就成了一个**杂物桶** —— 那一格换了卡、旧票还压在
+ *    旧名下，`resolveNames` 的护栏 B（表 ≥2 票压过文字）会拿一堆过期票把新卡的名字盖掉。
+ *
+ * 判据**只认形状位全零**，而且要求这串**确实是 iconSig 那格格式**（`覆盖度+颜色类-形状位`）：
+ *    · `0--0000`（`0-` 那两位是"覆盖度 + 颜色类"，缺省字面就是 `-`）：退化 ← 真机主体；
+ *    · `0h3s1-0c00`（形状位有 bit）：**不算退化** —— 它至少说明那儿有个偏左下角的东西，
+ *      虽然覆盖度被舍成 0（iconSig 里 cov=Math.round(icon/tot*3)，一两个墨像素就舍 0），
+ *      但形状位是真的在描述图样。真机见过：`刺` 那格就是 `0h3s1-0c00`；
+ *    · `0-`（iconSig 里 `tot===0` 的早退哨兵，一格像素都没取到）：退化；
+ *    · 压根不是那格式的码（2026-10-01 之前那种 `1h2s2`，或单测里的假件 `A1`）：**不判退化**。
+ *      新代码产出的码一律带 `-`，所以走不到这条；让它"原样当身份证"只是保守 —— 来源不明
+ *      的码一旦被当成退化，反而会把真能用的身份键（不透明串也可能是别的来源算出来的）
+ *      一起废掉，那是把自己绕进去。宁可漏判，别误杀。
+ */
+export function isDegenerateHash(hash) {
+  if (!hash || typeof hash !== "string") return true;
+  if (hash === "0-" || hash === "0--" || hash === "0--0000") return true;
+  const m = /-([0-9a-f]{1,8})$/i.exec(hash);
+  if (!m) return false;                // 不透明码：来源不明，按老行为原样用
+  return m[1].toLowerCase() === "0000";
+}
+
+/**
  * 一个槽位的**投票主键**。
  *
- * ⚠️ 底色读不到（`hash == null`）的格子用 `slot:r:i` 兜底：**不参与跨槽聚合**。
- *    iconSig  Fingerprint 相同 ⇒ 一定是同一张卡（这是本表的立论）；
- *    但 fingerprint 为 null 时我们手里没有任何证据，硬要按"同一张卡"处理就是瞎猜。
+ * ⚠️ 三重兜底，一律**不参与跨槽聚合** —— 没有证据就别假装"这是同一张卡"：
+ *    ① 底色读不到（`hash == null`）；
+ *    ② 指纹是零信息的（见 `isDegenerateHash`，真机 19% 的槽位落在这一类）；
+ *    ③ 整帧退化（`collapse`，见 `fingerprintCollapses`）。
+ *    三者出口都是 `slot:r:i`：**只有格位**这一个共同点，绝不带指纹，所以不同格不会
+ *    被并成一条主键、也就不存在"互抵"。
  */
 export function keyOf(slot) {
   const rar = slot.rarity || "?";
-  if (slot.hash) return `${rar}|${slot.hash}`;
+  if (slot.hash && !isDegenerateHash(slot.hash)) return `${rar}|${slot.hash}`;
   return `slot:${slot.row}:${slot.i}`;
 }
 
@@ -475,6 +536,24 @@ export function resolveNames(deck, named, reg) {
     }
     if (w && w.votes >= 2) {
       // 护栏 B：表攒够 2 票却和这一帧的字不一致 → 信表（单帧读错是常态，跨帧才是证据）
+      //
+      // ⚠️ **唯一例外：这格的指纹是零信息的**（`isDegenerateHash`）。
+      //    护栏 B 的立论是"上次见过的那张卡＝这帧这一格"，它成立的前提是**指纹能证明是同一张卡**。
+      //    退化指纹（`0--0000`，真机 19% 的槽位）什么都没证明，它的表项是"这一格以前被念成 X"，
+      //    而这一格**随时可能换了卡**（换卡组、死亡重生、洗牌）—— 换卡之后旧票就成了纯噪声，
+      //    还照样 ≥2 票、照样 table-wins，把新卡的名字永久盖死（真机 `普通|0--0000` 攒到 20 票）。
+      //    所以退化格**不许用表压字**：这一帧的字是不可证伪的最直接证据，永远压得住过期票。
+      const degraded = !s.hash || isDegenerateHash(s.hash);
+      if (degraded) {
+        return {
+          row: s.row, i: s.i,
+          name: text, rarity: s.rarity && s.rarity !== "?" ? s.rarity : raw?.rarity || null,
+          icon: s.hash, key: k,
+          // 票只作**参考**报出去（排查要看得见"这条旧票还在"），不参与结论
+          votes: w.votes, stable: true, isNew: false,
+          why: "degraded-fp",
+        };
+      }
       return {
         ...fromTable(),
         name: w.name, votes: w.votes, stable: true, isNew: false, why: "table-wins",

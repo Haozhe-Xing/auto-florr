@@ -13,7 +13,7 @@
 //
 // 用法：
 //   node crop-montage.mjs <目录> <文件名正则> <x0,y0,x1,y1> [--scale 2] [--last 6] [--out 路径]
-//   node crop-montage.mjs ~/.workbuddy/ego-game-runs/florr.io 'talent-after\.png$' 95,185,325,245 --scale 3
+//   node crop-montage.mjs ~/.ego-game/runs/florr.io 'talent-after\.png$' 95,185,325,245 --scale 3
 //
 // 默认输出 /tmp/<区域名>-montage.png，并在 stdout 打印每张的来源文件名（钉证据时用得上）。
 

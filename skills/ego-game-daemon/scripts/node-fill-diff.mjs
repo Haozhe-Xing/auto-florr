@@ -11,7 +11,7 @@
 // 用法：
 //   node node-fill-diff.mjs <A.png> <B.png>
 //   node node-fill-diff.mjs <A.png> <B.png> --all       # 连"没变的"也打出来
-// 两帧都可以是绝对路径，或 `~/.workbuddy/ego-game-runs/florr.io/` 下的文件名。
+// 两帧都可以是绝对路径，或 `~/.ego-game/runs/florr.io/` 下的文件名。
 //
 // 输出：在 A 的候选节点坐标上比较填充色，只列出**真的变了**的那些（chroma 差 >= 8）。
 // 一眼就能看出"这一按把哪一格从哪一档推到了哪一档"。
@@ -21,7 +21,7 @@ import path from "node:path";
 import { decodePng } from "../../ego-browser-core/scripts/pixels.mjs";
 import { nodeFill, findNodeBlobs } from "./talents.mjs";
 
-const RUNS = (process.env.HOME || "") + "/.workbuddy/ego-game-runs/florr.io";
+const RUNS = (process.env.HOME || "") + "/.ego-game/runs/florr.io";
 const REG = JSON.parse(fs.readFileSync(new URL("../../ego-game-registry/games.json", import.meta.url), "utf8"));
 const T = REG.games["florr.io"].talents, N = T.node;
 const opts = { vividMin: T.nodeVividMin ?? 20, investedMax: T.nodeVividMax ?? 80 };
