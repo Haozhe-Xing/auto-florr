@@ -492,6 +492,22 @@ console.log("== 接线：daemon 里这几根线一根都不能断（断了就是
   has(/uiRegions: layout\.snapshot\(\)/, "汇总里带区域快照（排查用）");
   // `readRegion` 的兜底必须**当帧**生效：模型框读不到时立刻用兜底框重读一次
   has(/const fb = layout\.fallbackOf\(name\)/, "模型框当帧失败 → 立刻用兜底框重读一次");
+  // ⚠️ 数值型开关必须用 `> 0 ? … : 默认`（daemon.sh 用字符串插值只能给具体值，没设的项会
+  //    被透传成 0，而 `0 ?? 90000` 是 0 → "每帧都问一次模型"）。
+  ok(!/cfg\.regionRetryMs \?\?/.test(src) && /Number\(cfg\.regionRetryMs\) > 0/.test(src),
+    "regionRetryMs 用 `> 0 ? … : 默认`（`??` 会把透传来的 0 当成「每帧都问」）");
+  ok(!/cfg\.regionMaxAttempts \?\?/.test(src) && /Number\(cfg\.regionMaxAttempts\) > 0/.test(src),
+    "regionMaxAttempts 同理");
+
+  // 开关要一路透到 cfg —— daemon.sh 自己写着"新增 cfg 项必须在这里透传，否则永远是 undefined"
+  const sh = readFileSync(`${S}/ego-game-daemon/scripts/daemon.sh`, "utf8");
+  const ap = readFileSync(`${S}/ego-game-daemon/scripts/autopilot.sh`, "utf8");
+  ok(/--region-classify\)/.test(sh), "daemon.sh 认得 --region-classify");
+  for (const k of ["regionClassify", "regionVotes", "regionRetryMs", "regionMaxAttempts"])
+    ok(new RegExp(`${k}:`).test(sh), `daemon.sh 把 ${k} 透传进 cfg（漏了就永远是 undefined）`);
+  ok(/^REGION_CLASSIFY="on"/m.test(ap),
+    "autopilot.sh 顶部给了默认值（无人值守挂机真正生效的是这一份）");
+  ok(/--region-classify "\$\{REGION_CLASSIFY/.test(ap), "autopilot.sh 把开关传给 daemon.sh");
 }
 
 console.log(`\n${fail === 0 ? "全部通过" : "有失败"}：${pass} 通过 / ${fail} 失败`);

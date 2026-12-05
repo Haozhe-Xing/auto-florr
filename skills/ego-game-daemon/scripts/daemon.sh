@@ -62,6 +62,12 @@ REFLECT="on"
 AFK="on"
 HUD="on"
 HUD_MS=""
+# 区域分类（模型先把 UI 分块）。⚠️ 这里是**单轮** daemon.sh 的默认，无人值守挂机由
+# autopilot.sh 拼参数，那边顶部那组赋值才是真正生效的默认值（见 autopilot.sh 的说明）。
+REGION_CLASSIFY="on"
+REGION_VOTES=""
+REGION_RETRY=""
+REGION_MAX=""
 FORCE=false
 GUIDES=""
 
@@ -92,6 +98,10 @@ while [ $# -gt 0 ]; do
     --afk) AFK="$2"; shift 2 ;;
     --hud) HUD="$2"; shift 2 ;;
     --hud-ms) HUD_MS="$2"; shift 2 ;;
+    --region-classify) REGION_CLASSIFY="$2"; shift 2 ;;
+    --region-votes) REGION_VOTES="$2"; shift 2 ;;
+    --region-retry) REGION_RETRY="$2"; shift 2 ;;
+    --region-max) REGION_MAX="$2"; shift 2 ;;
     --guides) GUIDES=on; shift ;;
     -h|--help)
       echo "usage: daemon.sh <game> [--minutes M] [--steps N] [--model M] [--provider P] [--api URL]"
@@ -102,6 +112,15 @@ while [ $# -gt 0 ]; do
       echo "                  [--talent-busy MS] [--talent-busy-cap N]"
       echo "                  [--loadout on|off] [--loadout-every MS] [--petal-stats on|off] [--reflect on|off] [--force]"
       echo "                  [--afk on|off] [--hud on|off] [--hud-ms MS]"
+      echo "                  [--region-classify on|off] [--region-votes N] [--region-retry MS] [--region-max N]"
+      echo ""
+      echo "  --region-classify on  区域分类：让模型先把画面切几个**大块**（卡组栏、左上 HUD），"
+      echo "                 像素识别只在块内做。默认 on —— 写死的搜索带一旦碰上 UI 改版就会"
+      echo "                 **静默**读错位置（探不到就回落常量、读不到就报 no_bar，都不报错）。"
+      echo "                 采信顺序是 模型稳票 → 注册表 fallback（就是原来那段常量）→ 旧默认，"
+      echo "                 所以模型一次都没答对时行为与关闭这一层完全相同。"
+      echo "                 --region-votes N 要连续几帧 IoU 一致才采信（默认 2）。"
+      echo "                 --region-retry MS 重试间隔（默认 90000）、--region-max N 每次运行最多问几次（默认 8）。"
       echo ""
       echo "  --afk on       自动解除游戏的挂机检测（AFK Check：把圆球沿灰色通道拖到圆环）。"
       echo "                 默认 on —— 不解除就会被踢下线，挂着也是白挂。"
@@ -230,6 +249,14 @@ console.log(JSON.stringify(await runDaemon({
   sideLimit: ${SIDE_LIMIT:-0},
   sideBudgetMs: ${SIDE_BUDGET_MS:-0},
   sideTotalMs: ${SIDE_TOTAL_MS:-0},
+  // ---- 区域分类（模型先把 UI 分块，像素只在块内做细活）----
+  // ⚠️ 见上面那条说明：**新增 cfg 项必须在这里透传**，否则永远是 undefined。
+  //    "off" 关掉整层（退回写死的常量带）；其余任何值都当开启。0 表示"用 daemon.mjs 的默认"
+  //    （daemon.mjs 里那三处是 `> 0 ? … : 默认`，别改成 `??`，否则 0 会被当成"每帧都问"）。
+  regionClassify: $(q "${REGION_CLASSIFY:-on}"),
+  regionVotes: ${REGION_VOTES:-0},
+  regionRetryMs: ${REGION_RETRY:-0},
+  regionMaxAttempts: ${REGION_MAX:-0},
   stopFile: $(q "$RUNS/STOP"),
   logFile: $(q "$LOG"),
 }), null, 2));

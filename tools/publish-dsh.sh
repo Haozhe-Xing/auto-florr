@@ -220,6 +220,32 @@ for f in scripts/autopilot.sh scripts/daemon.sh scripts/stop-daemon.sh \
   echo "   $f"
 done
 
+# ⚠️🔴 overlay/scripts/ 是**手工维护的副本**（不是从 skills/ 生成的）→ 两边的开关会漂移。
+#   漂移的后果**完全静默**：dsh 通道（= 线上真正在跑的那份）上调不到这个开关，而 WorkBuddy
+#   通道一切正常 —— 变成"在 WorkBuddy 里验证通过、在线上关不掉"。2026-09-26 加区域分类开关
+#   （--region-classify）时就踩到了这个：vendor 里的新代码已经生效，overlay 却还在用旧参数。
+#   所以这里**硬失败**：skills 里有的开关，overlay 必须也有（真不要就显式写进下面的白名单）。
+if [ -z "$DRY" ]; then
+  /usr/bin/env python3 - "$SRC" "$OVL" <<'PY' || fail "overlay 与 skills 的开关漂移（见上；补 overlay 或写进白名单）"
+import re, sys
+src, ovl = sys.argv[1], sys.argv[2]
+IGNORE = set()          # 有意只在 WorkBuddy 通道存在的开关写这里
+pairs = [("ego-game-daemon/scripts/daemon.sh", "scripts/daemon.sh"),
+         ("ego-game-daemon/scripts/autopilot.sh", "scripts/autopilot.sh")]
+bad = 0
+for a, b in pairs:
+    fa = set(re.findall(r"--[a-z][a-z0-9-]+", open(f"{src}/{a}", encoding="utf-8").read()))
+    fb = set(re.findall(r"--[a-z][a-z0-9-]+", open(f"{ovl}/{b}", encoding="utf-8").read()))
+    miss = sorted((fa - fb) - IGNORE)
+    if miss:
+        bad += 1
+        print("   ✗ " + b + " 缺少 " + str(miss) + " —— dsh 通道上调不到这些开关")
+    else:
+        print("   ✓ " + b + " 的开关与 skills 一致（" + str(len(fa)) + " 个）")
+sys.exit(1 if bad else 0)
+PY
+fi
+
 # ── 4. shim：便利脚本（转发壳）改造为 dsh 原生 ────────────────────────────────
 # 这些脚本原本转发到 ~/.workbuddy/skills/…。改造只有两件事：
 #   ① 把"去哪儿找实现"指向本 skill 的 vendor/

@@ -1,4 +1,8 @@
 #!/bin/bash
+# ⚠️ 本文件是 **dsh 通道的手工副本**（overlay/scripts/），**不是**从 skills/ 生成的：
+#    skills/ego-game-daemon/scripts/ 里加了参数/开关，这里必须同步 —— 否则 dsh 通道
+#    （= 线上真正在跑的那份）上根本调不到它，而 WorkBuddy 通道一切正常，于是变成
+#    "在 WorkBuddy 里验证通过、在线上关不掉"。publish-dsh.sh 会核对两边的开关并直接失败。
 # daemon.sh —— 启动常驻后台自动游玩（detached）。**dsh 原生版**。
 #
 #   daemon.sh florr.io --minutes 60
@@ -93,6 +97,12 @@ REFLECT="on"
 AFK="on"
 HUD="on"
 HUD_MS=""
+# 区域分类（模型先把 UI 分块，像素只在块内做细活）。⚠️ 这里是**单轮**默认；
+# 无人值守挂机由 autopilot.sh 拼参数，那边顶部那组赋值才是真正生效的默认值。
+REGION_CLASSIFY="on"
+REGION_VOTES=""
+REGION_RETRY=""
+REGION_MAX=""
 FORCE=false
 GUIDES=""
 
@@ -123,6 +133,10 @@ while [ $# -gt 0 ]; do
     --afk) AFK="$2"; shift 2 ;;
     --hud) HUD="$2"; shift 2 ;;
     --hud-ms) HUD_MS="$2"; shift 2 ;;
+    --region-classify) REGION_CLASSIFY="$2"; shift 2 ;;
+    --region-votes) REGION_VOTES="$2"; shift 2 ;;
+    --region-retry) REGION_RETRY="$2"; shift 2 ;;
+    --region-max) REGION_MAX="$2"; shift 2 ;;
     --guides) GUIDES=on; shift ;;
     -h|--help)
       echo "usage: daemon.sh <game> [--minutes M] [--steps N] [--model M] [--provider P] [--api URL]"
@@ -234,6 +248,13 @@ console.log(JSON.stringify(await runDaemon({
   sideLimit: ${SIDE_LIMIT:-0},
   sideBudgetMs: ${SIDE_BUDGET_MS:-0},
   sideTotalMs: ${SIDE_TOTAL_MS:-0},
+  // ---- 区域分类（模型先把 UI 分块，像素只在块内做细活）----
+  // ⚠️ 新增 cfg 项必须在这里透传，否则永远是 undefined。0 表示"用 daemon.mjs 的默认"
+  //    （daemon.mjs 里那几处是 `> 0 ? … : 默认`，别改成 `??`，否则 0 会变成"每帧都问"）。
+  regionClassify: $(q "${REGION_CLASSIFY:-on}"),
+  regionVotes: ${REGION_VOTES:-0},
+  regionRetryMs: ${REGION_RETRY:-0},
+  regionMaxAttempts: ${REGION_MAX:-0},
   stopFile: $(q "$RUNS/STOP"),
   logFile: $(q "$LOG"),
 }), null, 2));
