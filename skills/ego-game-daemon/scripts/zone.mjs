@@ -157,30 +157,107 @@ export function inkMask(img, box) {
 }
 
 /**
- * ★ 探一次区域名：按"局内大面板 → 标题页小面板"的顺序试两个候选框，取第一个墨迹占比合理的。
+ * 从**区域层给的** `minimap` 框推出名字行（像素框）。
  *
- * 为什么敢用"两个候选 + 占比判据"而不是"先把小地图面板找出来再推导":
- *   实测这两个候选的占比分布**完全不重叠**（0.18~0.30 vs 0.00 / 0.97），比任何面板探测都稳；
- *   而面板探测（低饱和连通域）在**死亡页**会整块失效 —— 那一页整个世界被压成中灰，
- *   面板的迷宫线和灰色世界连成一片，分不出来。两个候选框根本不需要"看出面板在哪"。
+ * ── 🔴 只用那个框的**一条边**：下边界 `y1`（2026-09-26 真帧探针实测逼出来的）──
  *
- * @returns {{sig:Uint8Array, box:number[], panel:number[], side:number, ratio:number}|null}
+ * 最初写的是"底边 = 名字行的底边（因为提示词要求把面板和它下面那行字一起框住）"。
+ * **真模型一测就塌**：在真帧上连问 36 次，模型给的框**下边界就是面板自己的底边**
+ * （实测 319/320/319/314 vs 面板底 317，4/4 误差 ≤7px），它并没有把那行字框进去。
+ * 于是旧写法推出来的是"面板底边往上 15px"的一条 —— 正好压在**面板自己的白边框**上，
+ * 墨迹占比 0.125 蒙过了 0.04 的闸：**位置全错却判成功**，比读不出来更坏（闭环会把错框锁死）。
+ *
+ * 改成"`y1` = **面板底边**"之后同四条样本全部对上（推出来的行 y 落在 322~337，
+ * 真字在 321~334），而面板**是不是正方形、贴不贴顶**这两件事本来就有实测支撑（见文件头），
+ * 于是：
+ *
+ *     side = y1 - panelTop + 1      （正方形、贴屏幕顶 → 边长 = 底 − 顶；+1 是 zoneBoxes 的约定）
+ *     cx   = panelRight - side / 2  （贴屏幕右 → 中轴由右边界与边长定）
+ *     name = [cx ± 34, y1 + 3, y1 + 18]
+ *
+ * 为什么**不用**模型框的 `x`：同批实测里 `x1`（右边界）误差 −9~+21px 尚可，`x0` 误差
+ * **51~321px**（提示词要求"宁大勿小"，它就把左边界一路放宽）。而面板贴右上的边距是
+ * 20px、两套布局都不变 —— 用常数比用模型那只飘的左手更准，且不影响"换地图"的意图
+ * （面板尺寸/纵向位置一变，`y1` 立刻跟着变）。
+ *
+ * 喂注册表里那条 `fallback`（`[1591,20,1889,335]` @1910×842）：`y1`=335 → side=316 → cx=1731，
+ * **不是**今天用的那个框 —— 所以 `fallback` 只用来当搜索带/闭环基准，**不要**拿它喂这个函数
+ * 去假装"退化等价"。真正的退化等价由"`panelBox` 为 null 时一个候选都不加"保证（见 `zoneProbe`）。
+ *
+ * @param {number[]} normBox 归一化框 [x0,y0,x1,y1]（`LayoutTracker.boxOf` 给的就是这个）
+ * @returns {number[]} 像素框 [x0,y0,x1,y1]
  */
-export function zoneProbe(img) {
+export function nameRowFor(img, normBox) {
+  const W = img.width, H = img.height;
+  const pb = Math.round(normBox[3] * H);                    // 模型框的下边界 = 面板底边
+  const top = Math.round(ZONE_GEOM.panelTop * H);
+  const side = pb - top + 1;                                // 正方形 + 贴顶
+  const hw = Math.round(ZONE_GEOM.nameHalfW * W);
+  const cx = Math.round(ZONE_GEOM.panelRight * W) - side / 2;
+  const dy0 = Math.round(ZONE_GEOM.nameDy[0] * H);
+  const dy1 = Math.round(ZONE_GEOM.nameDy[1] * H);
+  return [
+    Math.max(0, Math.round(cx - hw)), Math.max(0, pb + dy0),
+    Math.min(W, Math.round(cx + hw)), Math.min(H, pb + dy1),
+  ];
+}
+
+/**
+ * ★ 探一次区域名。候选框按**可靠性**排：模型稳票的那个 → 局内大面板 → 标题页小面板，
+ * 取第一个墨迹占比合理的。
+ *
+ * 为什么敢用"候选 + 占比判据"而不是"先把小地图面板找出来再推导":
+ *   实测这两个写死候选的占比分布**完全不重叠**（0.18~0.30 vs 0.00 / 0.97），比任何面板探测都稳；
+ *   而面板探测（低饱和连通域）在**死亡页**会整块失效 —— 那一页整个世界被压成中灰，
+ *   面板的迷宫线和灰色世界连成一片，分不出来。候选框根本不需要"看出面板在哪"。
+ *
+ * ── 模型框（2026-09-26 用户定调："先交个模型来和代码投票，后面换地图后就会有变化"）──
+ *   这是"模型和代码投票"里**代码那一半仍然在投**的地方：模型给的框只是**排在最前的一个候选**，
+ *   它不合格时自动落回那两个写死的候选，所以"模型答错"退化成"没有这一层"，不会更坏。
+ *   而它的价值是**将来**：哪天地图/UI 挪了家，写死的候选全落空（`no_name_row`），
+ *   而模型框会投出一个新位置并被采信 —— 有路可走，而不是只能靠人来改常数。
+ *
+ *   🔴 **2026-09-26 真模型实测（36 次，8 张真帧，本地 qwen2.5vl:3b）—— 现有的模型一个都用不上**：
+ *     · **6/9** 能把名字逐字答对（`"minimap"`；剩下 3 条答 `迷宫图` / `固定不动的 UI 区域` /
+ *       `正方形小地图面板` 这种**改名**，`parseLayout` 只能记 `unknown` → 整条作废）；
+ *     · 名字答对的那 9 条里，**框的下边界 4/4 准**（误差 ≤7px），`x0` 误差 51~321px；
+ *     · 按现在这条"只取下边界"的推导，其中 **2/3 张局内帧推出了正确的名字行**（能读），
+ *       其余的框下边界差太远 → 推出来的行没有墨 → **自动回落**（不是错答案，是没答案）。
+ *     ⚠️ 所以这一层**今天是 no-op**（`usedModel` 永远为假）—— 这是**预期内**的，不是接错了：
+ *       它是一条"等换地图/换大模型时才生效"的路，代价为 0（候选全落空时行为与本改动前逐字相同）。
+ *       真要它现在就出力，得给 `--region-provider` 配一个比 3b 强的模型（daemon 已支持）。
+ *     📌 顺带量出来的提示词规律：**desc 里的中文名词越少，3b 越不会拿它当区域名**
+ *       （V1 名词最少 → 6/9 答对；V3 塞了"正方形/三分之一/面板" → 3/9）。
+ *       要调 desc 就往"更短、更少名词"的方向调，别往"更详细"的方向调。
+ *
+ * ⚠️ 传 `panelBox` 时**返回里多了 `src`**（`"model"` / `"candidate"`）：调用方靠它回答
+ *    "这一帧的签名到底是哪个框算出来的"，并据此走闭环（见 daemon 的 `reportOutcome` 那一行）。
+ *
+ * @param {object} img
+ * @param {{panelBox?: number[]|null}} o `panelBox` = 区域层给的 `minimap` 归一化框
+ * @returns {{sig:Uint8Array, box:number[], panel:number[]|null, side:number|null,
+ *            ratio:number, src:"model"|"candidate"}|null}
+ */
+export function zoneProbe(img, { panelBox = null } = {}) {
+  const cands = [];
+  if (panelBox) cands.push({ box: nameRowFor(img, panelBox), src: "model", panel: null, side: null });
   const [big, small] = zoneBoxes(img);
-  for (const b of [big, small]) {
-    const r = inkMask(img, b.name);
-    if (r) return { sig: r.sig, ratio: r.ratio, box: b.name, panel: b.panel, side: b.side };
+  for (const b of [big, small]) cands.push({ box: b.name, panel: b.panel, side: b.side, src: "candidate" });
+  for (const c of cands) {
+    const r = inkMask(img, c.box);
+    if (r) return { sig: r.sig, ratio: r.ratio, box: c.box, panel: c.panel, side: c.side, src: c.src };
   }
   return null;
 }
 
 /**
  * 区域指纹（保持旧签名：`Uint8Array|null`）。需要框的时候用 `zoneProbe`。
+ * @param {object} img
+ * @param {{panelBox?: number[]|null}} [opts] 同 `zoneProbe`
  * @returns {Uint8Array|null} null = 这一帧没有可用的区域名
  */
-export function zoneSignature(img) {
-  const p = zoneProbe(img);
+export function zoneSignature(img, opts) {
+  const p = zoneProbe(img, opts);
   return p ? p.sig : null;
 }
 
@@ -354,11 +431,13 @@ export function voteZoneName(reads, { minVotes = ZONE_NAME_MIN_VOTES } = {}) {
  * 识别器缺失/没编时返回 `why:"no_ocr"` —— 调用方据此**逐字退回旧行为**（问模型）。
  *
  * @param {object} img 解码后的整帧
+ * @param {object} o
+ * @param {number[]|null} o.panelBox 区域层给的 `minimap` 归一化框（没有就传 null = 今天的行为）
  * @returns {{name:string|null, box:number[]|null, votes:[string,number][], agree:number,
- *            conf:number, why:string|null, reads?:string[], error?:string}}
+ *            conf:number, why:string|null, src?:string, reads?:string[], error?:string}}
  */
-export function readZoneName(img, { scales = OCR_SCALES, minVotes = ZONE_NAME_MIN_VOTES, bin } = {}) {
-  const p = zoneProbe(img);
+export function readZoneName(img, { scales = OCR_SCALES, minVotes = ZONE_NAME_MIN_VOTES, bin, panelBox = null } = {}) {
+  const p = zoneProbe(img, { panelBox });
   if (!p) return { name: null, box: null, votes: [], agree: 0, conf: 0, why: "no_name_row" };
   // 识别器没编就**别去 spawn**（省一次必然失败的进程 + 一堆临时文件），直接交给模型。
   if (!ocrAvailable(bin)) return { name: null, box: p.box, votes: [], agree: 0, conf: 0, why: "no_ocr" };
@@ -372,6 +451,9 @@ export function readZoneName(img, { scales = OCR_SCALES, minVotes = ZONE_NAME_MI
   return {
     ...v,
     box: p.box,
+    // ★ 这一帧的框到底是谁给的（`"model"` = 区域层那条 `minimap` 框，`"candidate"` = 写死候选）。
+    //   调用方靠它走闭环：模型框**这一帧被墨迹闸采信**才算成功，否则记一笔（攒够就撤掉重新投）。
+    src: p.src,
     // 每个倍率读了什么，原样带上 —— "识别器为什么没读出来"只能靠这个事后查
     reads: reads.map((r) => `${r.text == null ? "∅" : r.text}@${(Number(r.conf) || 0).toFixed(2)}`),
   };
@@ -413,17 +495,27 @@ export function zoneTracker({ sameMin = 0.92, maxUnknown = 24 } = {}) {
 
   /**
    * 喂一帧。
-   * @returns {{sig:Uint8Array|null, same:boolean, id:string|null, isNew:boolean, why?:string}}
+   * @param {object} img
+   * @param {{panelBox?: number[]|null}} [opts] 区域层给的 `minimap` 框 —— **必须和后面
+   *   `readZoneName(img, opts)` 用的是同一个**：签名和读数必须来自同一个框，
+   *   否则"settle 记下的指纹"和"读出来的名字"对不上（换框那次签名会抖一下，
+   *   代价只是多读一次，但两边不同步会让去重逻辑没法解释）。
+   * @returns {{sig:Uint8Array|null, same:boolean, id:string|null, isNew:boolean,
+   *            src?:string|null, side?:number|null, why?:string}}
    *   `same=false` 就是"该去问模型了"；`id` 是仅在复用旧读数时给出的现成区域标识。
+   *   `src`/`side` 是这一帧**实际选中的那个框**的来源与面板边长 —— 调用方（daemon）
+   *   拿它走闭环（"模型框这一帧赢了没有"）并区分局内/标题页两套布局。
    */
-  const push = (img) => {
-    const sig = zoneSignature(img);
-    if (!sig) return { sig: null, same: false, id: null, isNew: false, why: "no_name_row" };
+  const push = (img, opts) => {
+    const probe = zoneProbe(img, opts);
+    const sig = probe ? probe.sig : null;
+    const meta = { src: probe ? probe.src : null, side: probe ? probe.side : null };
+    if (!sig) return { sig: null, same: false, id: null, isNew: false, why: "no_name_row", ...meta };
     if (lastSig && sigSim(lastSig, sig) >= sameMin) {
       const id = lastName || (lastAnon != null ? `区域#${lastAnon}` : null);
-      return { sig, same: true, id, isNew: false };
+      return { sig, same: true, id, isNew: false, ...meta };
     }
-    return { sig, same: false, id: null, isNew: true };
+    return { sig, same: false, id: null, isNew: true, ...meta };
   };
 
   /** 把模型的读数记下来（之后同区域就复用，不再问）。 */
@@ -464,9 +556,10 @@ export function zoneTracker({ sameMin = 0.92, maxUnknown = 24 } = {}) {
  * @param {object} img      解码后的整帧
  * @param {object} o
  * @param {number} o.scale  放大倍数（原始字高只有 13~14px，放大到 6 倍才好认中文）
+ * @param {number[]|null} o.panelBox 区域层给的 `minimap` 归一化框（`readZoneName` 传下来的那个）
  */
-export async function nameZone(vlm, provider, img, { scale = 6, hint = "" } = {}) {
-  const p = zoneProbe(img);
+export async function nameZone(vlm, provider, img, { scale = 6, hint = "", panelBox = null } = {}) {
+  const p = zoneProbe(img, { panelBox });
   if (!p) return { ok: false, name: null, error: "no_name_row" };
   const [nx0, ny0, nx1, ny1] = p.box;
   const pad = Math.round((nx1 - nx0) * 0.35);

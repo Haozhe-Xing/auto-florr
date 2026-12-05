@@ -242,7 +242,9 @@ export async function runDaemon(cfg) {
   //    这一组的闸门从此永远为假 → 面板类区域**跨重启永久静默失效**。
   //    注意上面那条断言只钉了 `state.attempts`，钉不到这里 —— 所以这行必须有它自己的断言。
   layout.state.groupAttempts = {};
-  let layoutAskedAt = 0;                 // 上一次真的问了模型是什么时候（节流用）
+  // 两组提问**各花各的**节流时间戳（键对应 `ensureLayoutGroup` 的 `markKey`）。为什么不能共用一个：
+  //   `state.lastAt` 是全局的，共用的话"刚问过 ingame"会让 minimap 那组的 TTL 分支永远命中。
+  const askState = { ingame: 0, minimap: 0 };
 
   // 区域分类可以**单独用一个更强的模型**（2026-09-26 用户定调：「降低使用频率，提高模型大小」）。
   //
@@ -462,6 +464,13 @@ export async function runDaemon(cfg) {
   const zoneMod = await import("./zone.mjs");
   const zoneTracker = zoneMod.zoneTracker({ sameMin: cfg.zoneSameMin ?? 0.92 });
   const zoneLedger = zoneMod.zoneLedger();
+  // ★ 区域层里"小地图面板"那一条的名字（`games.json::ui.regions.minimap`）。
+  //   为什么要把它交给模型（2026-09-26 用户定调"先交个模型来和代码投票，后面换地图后就会有变化"）：
+  //   那两个写死的名字框是**照着今天这套 UI 量的**，地图/UI 一挪家就双双落空（`no_name_row`），
+  //   而那时候只能靠人来改常数。多一个模型框当候选 = 那时候有路可走。
+  //   🔴 但**它不是决定权**：`zoneProbe` 拿它推出名字行之后还要过墨迹闸，不合格就落回写死候选 ——
+  //      "模型答错"退化成本层不存在，只是没有这一层。代价为 0 是它敢上线的唯一理由。
+  const ZONE_REGION = "minimap";
   // 跨轮累计：上一轮去过的区域 + 待了多久，读进来接着算
   const zonePath = `${dir}/zones.json`;
   try {
@@ -1300,16 +1309,30 @@ export async function runDaemon(cfg) {
       //    而且日志里只剩一个 `attempts: 2`，看起来像"问过了没答对"。
       //    闸门必须按组分，理由见 layout.mjs 的 `groupOf` 注释。
       const UI_GROUP = uiLayoutMod.DEFAULT_GROUP;
-      const ensureUiLayout = async () => {
-        if (cfg.regionClassify === "off" || !layout.names.length) return;
+      // ★ 小地图**单独一次提问**（2026-09-26，理由见 games.json 里 `minimap.$groupComment`）：
+      //   标题页那块小面板与局内那块大面板是**两套几何**，塞进同一次提问里模型会在两个框之间
+      //   反复横跳 → 永远攒不够票 → 顺手把 `ingame` 那 2 次配额耗光，`deck`/`hudXp` 一起停问。
+      //   拆成两次的代价只是"每 10 分钟多一次调用"，而省下的正是"一个区域卡死整组"这个坑。
+      const ZONE_GROUP = ZONE_REGION;                 // = "minimap"，这一组只装这一条区域
+      /**
+       * 问**一组**区域。
+       *
+       * 🔴 一次只问一组，不是省事：3b 一次被要求写满 3 个框时明显更容易写崩（那个 `unanswered`
+       *    字段就是为这种"问了但一个都没落到"准备的），拆开只是多花每 10 分钟一次的一次调用。
+       *
+       * `markKey` = 节流时间戳存在 `askState` 里的哪个键。两组**各花各的**节流：`state.lastAt`
+       *   是全局的（TTL 分支），共用一个时间戳会让"刚问过 ingame"把 minimap 那组的闸门压住。
+       */
+      const ensureLayoutGroup = async (group, markKey) => {
+        const askSpecs = layout.specsIn(group);
+        if (cfg.regionClassify === "off" || !askSpecs.length) return;
         layout.setViewport([img.width, img.height]);
-        if (!layout.needsRefresh(UI_GROUP)) return;
+        if (!layout.needsRefresh(group)) return;
         const now = Date.now();
-        if (now - layoutAskedAt < regionRetryMs) return;
-        if (layout.attemptsIn(UI_GROUP) >= regionMaxAttempts) return;
-        layoutAskedAt = now;
-        layout.noteAttempt(UI_GROUP);
-        const askSpecs = layout.specsIn(UI_GROUP);
+        if (now - askState[markKey] < regionRetryMs) return;
+        if (layout.attemptsIn(group) >= regionMaxAttempts) return;
+        askState[markKey] = now;
+        layout.noteAttempt(group);
         const askNames = askSpecs.map((s) => s.name);
         try {
           const r = await uiLayoutMod.proposeLayout(vlm, regionProvider, b64, askSpecs, img, {
@@ -1331,7 +1354,7 @@ export async function runDaemon(cfg) {
             // ⚠️ `ok` 要跟着**解析结果**走（`r.ok`），不能恒为 true：模型整段没输出 JSON 时
             //    事件里会是 `got: []`, `rejected: [{…unparsable}]` —— 恒 true 的话，"模型没答好"
             //    与"答了但一个都没被采信"在日志里就分不开了。`asked` 用来对账收没收到全。
-            event: "ui_layout", i, src: "model", ok: !!r.ok, group: UI_GROUP, asked: askNames.length,
+            event: "ui_layout", i, src: "model", ok: !!r.ok, group, asked: askNames.length,
             // ⚠️ 记下**是哪个模型答的**：区域分类允许单独用大模型（见 regionProvider），
             //    不记这个字段就没法回答"这次烂答案是小模型还是大模型给的"，改配置等于盲改。
             model: regionProvider.model, providerNote: regionProviderNote,
@@ -1358,6 +1381,9 @@ export async function runDaemon(cfg) {
           await emit({ event: "ui_layout", i, src: "model", ok: false, error: String(e.message || e) });
         }
       };
+
+      const ensureUiLayout = () => ensureLayoutGroup(UI_GROUP, "ingame");
+      const ensureZoneLayout = () => ensureLayoutGroup(ZONE_GROUP, "minimap");
 
       /**
        * 同一帧里"先按模型框读、读不到就退回兜底框再读一次"。
@@ -1390,6 +1416,7 @@ export async function runDaemon(cfg) {
       };
 
       await ensureUiLayout();
+      await ensureZoneLayout();          // 小地图单独一次（分组的理由见 games.json 的 $groupComment）
 
       const xp = readRegion("hudXp", (roi) => mon.readXp(img, { roi }));
       if (xp.ok) {
@@ -1468,8 +1495,27 @@ export async function runDaemon(cfg) {
      */
     const readZone = async () => {
       const { img } = await shotPix();
-      const p = zoneTracker.push(img);
+      // ★ 区域层给的 `minimap` 框 → 推出名字行（见 zone.mjs 的 `nameRowFor`）。
+      //   ⚠️ 只有**模型真答对过**才把它当候选排在最前：`boxOf` 没票时返回的是注册表那条
+      //      `fallback`，而它就是面板本身的框、推出来的名字行与写死候选**逐像素相同** ——
+      //      无条件传的话每一帧都顶着 `src:"model"`（日志骗人），闭环还会把它记成一次成功。
+      //      "模型没答对 → 一个候选都不加"这道闸由 `sourceOf === "model"` 保证，
+      //      逐像素退化等价由 `test-zone.mjs` 钉住。
+      const panelBox = layout.sourceOf(ZONE_REGION) === "model" ? layout.boxOf(ZONE_REGION) : null;
+      const p = zoneTracker.push(img, { panelBox });
       if (!p.sig) return null;                 // 不在局内（menu/loading/结算页）
+
+      // 闭环：模型框**这一帧被墨迹闸采信**（`src === "model"`）才算成功，否则记一笔；
+      // 记够 `maxFails` 次 `LayoutTracker` 会把框撤掉、退回注册表并重新攒票。
+      // 🔴 **只在局内帧上评价**（读代码时发现的必然坑，不是保险）：标题页的小地图是另一套几何
+      //    （面板边长 99 vs 298），那一帧模型框**永远不可能**赢 → 每读一次就记一笔失败 →
+      //    攒够就被撤 → 回局内重新攒票 → 在"局内没错、标题页全错"之间**反复横跳**，
+      //    而日志上看起来只是"模型不太行"。判据用 `p.side`：只有这一帧选中的是**局内大面板**
+      //    时，模型框输了才算真的输了。
+      if (p.src === "model") layout.reportOutcome(ZONE_REGION, true);
+      else if (p.src === "candidate" && p.side === zoneMod.zoneBoxes(img)[0].side) {
+        layout.reportOutcome(ZONE_REGION, false);
+      }
 
       const now = Date.now();
       let name = p.id;                          // 像素说"没变"时这里带着上次的名字
@@ -1479,7 +1525,7 @@ export async function runDaemon(cfg) {
         // ★ 识别器优先：印在屏幕上的字交给专用识别器，这一路 0 次模型调用。
         //   2026-09-26 七张真帧实测 6/6 全对（含死亡页的灰遮罩那张）；同一时期旧路径 82% 答 null。
         zoneOcrTried += 1;
-        const zn = zoneMod.readZoneName(img);
+        const zn = zoneMod.readZoneName(img, { panelBox });
         // `err` 与 `miss` 分开记：`err` 是**机器坏了**（没编/被删/抛异常），
         // `miss` 只是**这一帧没读出来**（画面问题）。两者的修法完全不同，混成一个数就白记了。
         const ocrBroken = zn.why === "no_ocr" || zn.why === "ocr_error";
@@ -1490,6 +1536,10 @@ export async function runDaemon(cfg) {
           zoneKnown.add(zn.name);              // 也喂给模型的参考表，帮它的兜底认字
           await emit({
             event: "zone_named", i, name: zn.name, ok: true, src: "ocr",
+            // ⚠️ `src` 说的是"这个名字是谁读的"，`boxSrc` 说的是"这一帧的**框**是谁给的"
+            //    （`"model"` = 区域层那条 minimap 框，`"candidate"` = 写死候选）。
+            //    两个字段混成一个就没法回答"这次读错，是名字读错还是框给错"。
+            boxSrc: p.src,
             agree: zn.agree, votes: zn.votes, reads: zn.reads, asked: zoneCalls,
           });
         } else {
@@ -1507,7 +1557,7 @@ export async function runDaemon(cfg) {
           }
           zoneCalls += 1;
           const hint = [...zoneKnown].slice(-6).join("、");
-          const r = await zoneMod.nameZone(vlm, cfg.provider, img, { hint });
+          const r = await zoneMod.nameZone(vlm, cfg.provider, img, { hint, panelBox });
           name = zoneTracker.settle(p.sig, r.name);
           if (r.name) {
             zoneKnown.add(r.name);

@@ -210,7 +210,11 @@ console.log("== 解析模型输出：名字抖动容忍，答错的分得清 =="
     + '{"name":"hudXp","box":[0.0,0.09,0.26,0.26]}]}\n```';
   const r1 = layout.parseLayout(t1, SPECS, IMG0);
   ok(r1.ok && !!r1.regions.deck && !!r1.regions.hudXp, "正常输出 → 两块都解析出来");
-  ok(r1.rejected.length === 0, `没有误判为 missing（${JSON.stringify(r1.rejected)}）`);
+  // ⚠️ 别写成 `r1.rejected.length === 0`（2026-09-26 加 `minimap` 时红过）：那句话的真实意图是
+  //    "**答上来的那两个**没被误判成 missing"，而不是"注册表里每个区域都答了"。
+  //    写死长度 = 每加一个区域这条就假红一次，而它红得毫无信息量。
+  ok(!r1.rejected.some((x) => x.name === "deck" || x.name === "hudXp"),
+    `答上来的 deck/hudXp 没被误判为 missing（${JSON.stringify(r1.rejected)}）`);
   ok(r1.regions.deck[0] < 0.3 && r1.regions.deck[3] <= 1, "框经过外扩/收拢仍合法");
 
   // 对象形式（`{"regions":{…}}`）
@@ -464,12 +468,22 @@ console.log("== 分组：面板类区域不许把局内那两组的闸门拖死�
     "groupOf：带 group 的用它、不带的落到默认组");
 
   const t = new layout.LayoutTracker({ need: 2, iou: 0.75 }).register(TWO);
+  // ⚠️ 别写成 `SPECS.map(s => s.name)`：现在注册表里有**不属于默认组**的区域（minimap），
+  //    那样写等于把"分组"这个性质本身取消掉，这条断言就永远绿了。
+  const INGAME = SPECS.filter((s) => layout.groupOf(s) === layout.DEFAULT_GROUP).map((s) => s.name);
   ok(deq(t.namesIn(null), t.names), "namesIn() 不传组 = 全部（旧语义逐字不变）");
-  ok(deq(t.namesIn("ingame"), SPECS.map((s) => s.name)) && !t.namesIn("ingame").includes("talentPanel"),
+  ok(deq(t.namesIn(layout.DEFAULT_GROUP), INGAME) && !t.namesIn(layout.DEFAULT_GROUP).includes("talentPanel"),
     "namesIn('ingame') 只有局内那几组，面板区域不在里面");
+  // ★ 注册表的 `minimap` 也不许在里面：标题页那块小面板和局内那块大面板是**两套几何**，
+  //   混进一个票池 → 它永远攒不到票（IoU 对不上）→ `needsRefresh('ingame')` 永久为真，
+  //   两次就把 `regionMaxAttempts` 耗光 → `deck`/`hudXp` 一起停问（见 games.json 的 $groupComment）。
+  ok(!t.namesIn(layout.DEFAULT_GROUP).includes("minimap"),
+    "★ minimap 不在 ingame 组（两套几何 + 单独配额，把它混进来会拖死局内那两组）");
+  ok(deq(t.specsIn(layout.DEFAULT_GROUP).map((s) => s.name), INGAME),
+    "specsIn('ingame') 能直接喂 proposeLayout（一次只问这一组）");
   ok(deq(t.specsIn("panel").map((s) => s.name), ["talentPanel"]),
     "specsIn('panel') 能直接喂 proposeLayout（一次只问这一组）");
-  ok(deq(t.groups(), ["ingame", "panel"]), "groups()：按登记顺序去重");
+  ok(deq(t.groups(), ["ingame", "minimap", "panel"]), "groups()：按登记顺序去重");
   ok(deq(t.specsIn(null), t.specList), "specsIn() 不传组 = 全部");
 
   // ★ 核心：局内那两组喂饱票之后，面板区域没票**不该**再要求提问
@@ -683,10 +697,17 @@ console.log("== 接线：daemon 里这几根线一根都不能断（断了就是
   has(/await layout\.load\(\)/, "启动时读回落盘的框");
   has(/layout\.setViewport\(\[img\.width, img\.height\]\)/, "每帧同步视口（变了要作废）");
   has(/layout\.state\.attempts = 0/, "**每次拉起重置配额**（否则问满 N 次之后这一层永久静默失效）");
-  // ★ 2026-09-26：闸门按**组**分（面板类区域只在面板开着时才能答对，见上面"分组"那一节）
-  has(/needsRefresh\(UI_GROUP\)/, "daemon 只对 UI_GROUP 这一组判断「要不要问」");
-  has(/specsIn\(UI_GROUP\)/, "提问时只把这一组的规格交给模型（一次只问一组）");
-  has(/attemptsIn\(UI_GROUP\)/, "配额按组分账（不分账 = 面板区域耗光配额、局内那组一起停）");
+  // ★ 2026-09-26：闸门按**组**分，而提问**一次只问一组**（面板类区域只在面板开着时能答对；
+  //   minimap 那条在标题页/局内是两套几何，混进同一次提问会互相拆票）。两件事现在都收在
+  //   `ensureLayoutGroup(group, markKey)` 一处实现，所以钉的是"它按参数里的组跑、且两组都跑到了"。
+  has(/const ensureLayoutGroup = async \(group, markKey\)/,
+    "闸门与提问收在一处，且只认**参数里的那一组**");
+  has(/needsRefresh\(group\)/, "该不该问 = 看**这一组**欠不欠票（写 needsRefresh() 会被别的组拖死）");
+  has(/specsIn\(group\)/, "提问时只把这一组的规格交给模型（一次只问一组）");
+  has(/attemptsIn\(group\)/, "配额按组分账（不分账 = 面板区域耗光配额、局内那组一起停）");
+  has(/ensureLayoutGroup\(UI_GROUP/, "局内那一组仍有自己的一次提问");
+  has(/ensureLayoutGroup\(ZONE_GROUP/, "★ 小地图单独一次提问（不是塞进 ingame 那一次）");
+  has(/noteAttempt\(group\)/, "提问时给**这一组**记配额");
   // 上面只钉了 `state.attempts`；分组配额是**另一个**字段，必须一起清零 ——
   // 不清的话它会从 ui-layout.json 读回上次的 2，然后跨重启永久静默失效（更狠的那一版）。
   has(/layout\.state\.groupAttempts = \{\}/, "**每次拉起重置分组配额**（不清 = 跨重启永久静默失效）");
