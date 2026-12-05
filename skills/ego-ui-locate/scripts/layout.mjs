@@ -194,6 +194,25 @@ export function regionSpecsFromDef(def) {
     .map(([name, v]) => ({ name, ...v }));
 }
 
+/**
+ * 把某个区域的框**写进 def 的副本**，交给"把 def 当唯一数据源"的子系统
+ * （`def.talents.node.box` / `def.loadout.petalStatsBox` 都是这么读的）。
+ *
+ * 为什么做成"改副本"而不是给每个子系统加参数：退化等价由**构造**保证 ——
+ * 没有模型票时传进来的 `box` 就是注册表里那条 fallback，也就是调用方今天在用的那串常量，
+ * 写回去等于什么都没写；而一旦有票，写进去的就是模型那一块。
+ *
+ * ⚠️ 返回新对象，**绝不就地改 def**：def 还要给同一帧里的其它步骤用，
+ *    就地改会让"这一帧用的是模型框还是兜底框"变成跨调用的隐藏状态。
+ *
+ * @param pick (normalizedBox) → 要合并进 def 的一层补丁；返回 null = 这次不改（原样返回 def）
+ */
+export function defWithRegionBox(def, pick, box) {
+  if (!def || !pick || !box) return def;
+  const patch = pick([...box]);
+  return patch ? { ...def, ...patch } : def;
+}
+
 /** 不写 `group` 的区域默认属于这一组（= 老行为：所有区域一起问）。 */
 export const DEFAULT_GROUP = "ingame";
 

@@ -155,6 +155,25 @@ export function nodeFill(img, t, opts = {}) {
  *
  * @returns 合并去重后的节点块（含 cx,cy,w,h,x0,y0,x1,y1,n）。
  */
+/**
+ * 把 0..1 归一化的搜索带换成**这张帧**的绝对像素。
+ *
+ * 为什么必须在消费处换算、不能在 daemon 里算好：同一台机器上并存两种截图分辨率
+ * （DPR 1 的 955×421 与 DPR 2 的 1910×842，见下面 `panel.box` 那条注释），
+ * 提前按某一档换算出来就会在另一档上整体错位 —— 而区域层给的框天生是归一化的。
+ *
+ * ⚠️ 结果必须取整（下面 `Math.round` 就是为这个）：归一化 × 帧尺寸换回来天生是浮点
+ * （`[60.00265, 160.0019, 780.00007, 849.997]` —— 2026-09-26 的实测值），而 `findBlobs`
+ * 拿这些数当下标算术用，**小数下标返回 `undefined`** → 整张掩膜取到的像素全是 undefined
+ * → 一个连通块都不剩（真帧实测 18 → 0）。所以这里 round 到"这个归一化值指的是哪个像素"，
+ * 退化等价才是**逐值相同**，而不是"差不多"。（像素层另有一道 `rgbAt/x|=0` 兜底，
+ * 但这里取整之后，打印出来、传给别的消费方（裁剪、计数）都拿的是同一个整数框。）
+ */
+export const normBoxToPx = (b, W, H) =>
+  (Array.isArray(b) && b.length >= 4
+    ? [Math.round(b[0] * W), Math.round(b[1] * H), Math.round(b[2] * W), Math.round(b[3] * H)]
+    : null);
+
 export function findNodeBlobs(img, N) {
   if (!N) return [];
   const box = N.box;
@@ -312,7 +331,11 @@ async function nodesOf(img, def, state, askRegion, opts = {}) {
   // —— 长按后被判 revoked（撤销）、装回，然后"没有未试过的可点节点"就收工了，
   // 手里那 1 点天赋**永远花不出去**。
   if ((N?.color || (Array.isArray(N?.colors) && N.colors.length)) && !opts.preferModel) {
-    const items = findNodeBlobs(img, N)
+    // ★ 区域层给的搜索带（`ui.regions.talentNodes`）是 **0..1 归一化**，这里是它唯一的消费点，
+    //   所以在这一行换算成**这一张帧**的绝对像素（换算函数见 `normBoxToPx`）。
+    //   `boxNorm` 缺省（= 注册表没配区域层）= 老行为，用 `def.talents.node.box` 那串原值。
+    const N2 = N?.boxNorm ? { ...N, box: normBoxToPx(N.boxNorm, img.width, img.height) } : N;
+    const items = findNodeBlobs(img, N2)
       // 给每个候选节点贴上**三档状态**标签（见 nodeFill 的长注释）：
       // **`state==="fresh"`（暗彩色）才是唯一该按的**；`invested`（亮彩）按了是撤销、
       // `locked`（中性灰）按了什么都不发生 —— 两档模型（"发灰就能按"）是错的。

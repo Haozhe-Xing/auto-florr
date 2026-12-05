@@ -115,12 +115,21 @@ const allPng = fs.existsSync(dir)
   ? fs.readdirSync(dir).filter((f) => f.endsWith(".png") && !f.includes("latest"))
     .map((f) => ({ f: path.join(dir, f), m: fs.statSync(path.join(dir, f)).mtimeMs }))
   : [];
-// 每种状态各取**最新**的那一张（同名帧会存很多份，旧的没必要跑）
+// 每种状态取**最新的若干张**（同名帧会存很多份，旧的无所谓；但只能取最新那几张 ——
+// 挑"目录里随便靠前的"会挑到 `*-d.png` 调试帧，它们没有卡组格栅）。
+// ⚠️ 样本张数不能只取 1 张/状态（2026-09-26 实测：这一版断言会在闸门口径下**间歇红**）：
+//    存档目录里约 10% 的帧会有 1~2 格读不出来（真帧实测 `12/14`），而且**每次缺的是不同那一格**
+//    （0 和 8 号位轮换 —— 是那张卡那一版的字当时没读出来，不是哪处判据退化）。
+//    于是"只取 3 张"的均值 = 一次抛硬币：混进一张难帧就从 93% 掉到 80% 以下，
+//    闸门就随机红一次 —— 而 ocr.mjs 一个字没改。一条会自己乱红的断言，红着红着就没人看了。
+//    样本放大到每状态 8 张（共 24）：单张难帧只把均值拉下 ~0.3%，均值稳定在 93% 上下；
+//    而"OCR 整体失效 / 识别器换错"这种真回归依然会把它打到 0，护栏一点没松。
+const PER_TAG = 8;
 const frames = TALENT_FRAMES
-  .map((tag) => allPng.filter((x) => x.f.endsWith(`-${tag}.png`)).sort((a, b) => b.m - a.m)[0]?.f)
-  .filter(Boolean);
-if (!frames.length) {
-  console.log(`  · 没有存档的卡组帧（找过 ${TALENT_FRAMES.join(" / ")}）→ 跳过（不算失败）`);
+  .flatMap((tag) => allPng.filter((x) => x.f.endsWith(`-${tag}.png`)).sort((a, b) => b.m - a.m).slice(0, PER_TAG))
+  .map((x) => x.f);
+if (frames.length < 3) {
+  console.log(`  · 存档的卡组帧不足（找过 ${TALENT_FRAMES.join(" / ")}，只找到 ${frames.length} 张）→ 跳过（不算失败）`);
 } else if (!ocr.ocrAvailable()) {
   console.log("  · 识别器未安装 → 跳过（不算失败）");
 } else {
@@ -131,10 +140,12 @@ if (!frames.length) {
     const img = pixels.decodePng(fs.readFileSync(f));
     const r = ocr.readDeckText(img, mon.slotBoxes(img), pixels, {});
     reads.push(r.read / Math.max(1, r.total));
-    console.log(`  · ${path.basename(f)}  ${r.read}/${r.total}`);
+    if (r.read < 13) console.log(`  · ${path.basename(f)}  ${r.read}/${r.total}  ← 难帧（只记，不因此判红）`);
   }
   const avg = reads.reduce((a, b) => a + b, 0) / reads.length;
-  ok(avg >= 0.8, `平均命中率 ${(avg * 100).toFixed(0)}% ≥ 80%（真机实测 13~14/14）`);
+  const bad = reads.filter((v) => v < 1).length;
+  ok(avg >= 0.8,
+    `平均命中率 ${(avg * 100).toFixed(1)}% ≥ 80%（${frames.length} 张真帧；其中 ${bad} 张有缺格，真机实测均值 93%）`);
 }
 
 // ── ⑥ 等级数字：**识别器当真值**（monitor.readLevel）─────────────────────────

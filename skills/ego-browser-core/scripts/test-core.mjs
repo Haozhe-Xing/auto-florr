@@ -336,7 +336,60 @@ console.log("\n== findNameField：起名页的输入框与「确定」（纯几�
   } else console.log("  - 跳过：真·标题页截图不存在");
 }
 
-// ─────────────────────────── STEP_TYPES 与实现不许漂移
+// ─────────────────────────── 小数坐标必须被像素层自己接住
+// 起因（2026-09-26 真事故）：区域层的 0..1 归一化框 × 帧尺寸 = `[60.003, 160.0008, …]`，
+// 喂给 `findBlobs` 之后**一个连通块都不剩**（真帧实测 18 → 0）。根因是**类型化数组的小数
+// 下标不报错，只静默返回 `undefined`** → 每个像素都比成 NaN → 容差比较恒假。
+// 更危险的是 `countColor` 那一路：数出 0 个匹配像素**一声不响** = "面板没开" = 跳过点击，
+// 形状和 2026-09-18「海水被当成背包面板」完全一样：**不报错的错误判断**。
+// 所以这里不只测 `findBlobs`，还要测 `countColor` —— 后者才是会让人白跑一整轮的那条。
+console.log("\n== 像素层：**小数坐标**不许退化成「什么都没找到」（NaN 比较恒假那种）==");
+{
+  // 一块 60×60 的目标色圆饼，放在 [100,100,160,160)
+  const img = mkImg(200, 200, (fill, set) => {
+    fill(0, 0, 199, 199, [0x45, 0x9a, 0x5c]);
+    for (let y = 100; y < 160; y++) for (let x = 100; x < 160; x++) set(x, y, [0x6c, 0x6c, 0x6c]);
+  });
+  const BOX = [100, 100, 160, 160];
+  const RED = [0xeb, 0xeb, 0xeb];   // 框内没有的颜色
+
+  const P = await import(`${S}/ego-browser-core/scripts/pixels.mjs`);
+
+  // ① rgbAt 必须自己把小数坐标收回去
+  ok(JSON.stringify(P.rgbAt(img, 50.9, 50.9)) === JSON.stringify([0x45, 0x9a, 0x5c]),
+    "rgbAt 把小数坐标 floor 到整数像素（否则索引变成 undefined）");
+  ok(JSON.stringify(P.rgbAt(img, 100.9, 100.9)) === JSON.stringify([0x6c, 0x6c, 0x6c]),
+    "rgbAt(100.9,100.9) 取到的是 (100,100) 这个像素（floor 语义，不是四舍五入）");
+  ok(P.rgbAt(img, NaN, 0) === null && P.rgbAt(img, -1, 0) === null
+    && JSON.stringify(P.rgbAt(img, 199.99, 199.99)) === JSON.stringify([0x45, 0x9a, 0x5c]),
+    "rgbAt 越界与 NaN 一律 null（NaN 不许当成有效像素）");
+
+  // ② findBlobs：整数框 vs 小数框必须得到同一批块
+  const intB = P.findBlobs(img, GREY, 20, BOX, 1);
+  const fracB = P.findBlobs(img, GREY, 20, BOX.map((v, i) => v + (i === 0 ? 0.003 : 0.0007)), 1);
+  ok(intB.length === 1, `整数框找到 ${intB.length} 个块`, JSON.stringify(intB));
+  ok(fracB.length === intB.length && fracB[0] && intB[0]
+    && fracB[0].cx === intB[0].cx && fracB[0].cy === intB[0].cy && fracB[0].n === intB[0].n,
+    `小数框**同样**找到 ${fracB.length} 个块、位置与像素数一致（真机上这里是 18 → 0）`,
+    `frac=${JSON.stringify(fracB.map((b) => [b.cx, b.cy, b.n]))}`);
+
+  // ③ countColor：这是会「静默判定界面状态」的那一路，必须一并钉住
+  const intC = P.countColor(img, RED, 20, BOX);
+  const fracC = P.countColor(img, RED, 20, BOX.map((v, i) => v + (i === 0 ? 0.003 : 0.0007)));
+  ok(intC === 0 && fracC === 0,
+    `countColor 在两版框上都老实返回 0（框内没这个色），而不是 NaN 比较恒假漏出奇怪的数：${intC} / ${fracC}`);
+  const hitC = P.countColor(img, GREY, 20, BOX.map((v, i) => v + (i === 0 ? 0.003 : 0.0007)));
+  ok(hitC === intB[0].n, `countColor 数到的命中像素 = 连通块大小 ${hitC}`);
+
+  // ④ toMask 的下标算术同样要求整数框
+  const m = P.toMask(img, () => true, BOX.map((v) => v + 0.4));
+  ok(m.w === 60 && m.h === 60 && m.mask.reduce((a, v) => a + v, 0) === 3600,
+    `toMask 吃掉小数框、w/h 仍是整数 60×60（小数 w 会让掩膜写入整个失效）：${m.w}×${m.h}`);
+  const mf = P.toMask(img, () => true, BOX);
+  ok(m.w === mf.w && m.h === mf.h && m.x0 === mf.x0, "toMask 的整数框结果与小数框一致");
+}
+
+
 // 这条是真机教训：注册表里写错一个 type 名（或加了新类型却忘了在 runSteps 里实现）
 // 过去只会**静默 skip**，表现为"这一步莫名其妙没生效"，非常难查。
 // 现在 STEP_TYPES 是单一真值，注册表测试照它校验；这里保证它和 switch 实现一致。

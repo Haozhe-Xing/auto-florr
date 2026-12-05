@@ -244,7 +244,7 @@ export async function runDaemon(cfg) {
   layout.state.groupAttempts = {};
   // 两组提问**各花各的**节流时间戳（键对应 `ensureLayoutGroup` 的 `markKey`）。为什么不能共用一个：
   //   `state.lastAt` 是全局的，共用的话"刚问过 ingame"会让 minimap 那组的 TTL 分支永远命中。
-  const askState = { ingame: 0, minimap: 0 };
+  const askState = { ingame: 0, minimap: 0, talent: 0, petals: 0 };
 
   // 区域分类可以**单独用一个更强的模型**（2026-09-26 用户定调：「降低使用频率，提高模型大小」）。
   //
@@ -471,6 +471,22 @@ export async function runDaemon(cfg) {
   //   🔴 但**它不是决定权**：`zoneProbe` 拿它推出名字行之后还要过墨迹闸，不合格就落回写死候选 ——
   //      "模型答错"退化成本层不存在，只是没有这一层。代价为 0 是它敢上线的唯一理由。
   const ZONE_REGION = "minimap";
+  // ★ 面板类区域的两条名字（`games.json::ui.regions`）。**按需问**的那一对，理由与 ZONE_REGION
+  //   同类但更极端：这两块只在**面板开着的那一帧**才可能被模型答对，而天赋面板一局只开几分钟、
+  //   详情面板只在扫描那几秒存在。放进主循环随同一次提问发出去，就等于"在游戏里 99% 的时间
+  //   问一个屏幕上不存在的东西" → 永远攒不到票 → 见 `games.json` 里每条面板区域的 `$groupComment`。
+  //
+  //   为什么这两条可以交给模型（对比 `minimap` 那条的判据是一样的：模型答错 → 退化成本层不存在）：
+  //     · `TALENT_REGION` → 天赋**节点搜索带**：`findNodeBlobs` 只把它当搜索范围，框大只是多扫
+  //       一点、框小只是少几个候选，两边都不会静默读错位置；
+  //     · `PETAL_REGION`  → 详情面板**裁剪框**：框错的表现是模型读到 null、`petals.json` 一直空，
+  //       而那本来就是"位置没量准"时的既有失败模式，扫描下一轮会再试。
+  //   ⚠️ 反过来，`def.talents.panel.box` / `def.backpack.panel.box` **不在这批里**：它们参与的是
+  //      "面板开没开"的**判定**，把框交给模型意味着把判定口径也交出去 —— 而"采纳一个更大的框"
+  //      会放大颜色计数口径，2026-09-18 背包那条就是这么在海水中翻车的（详见 games.json 里的
+  //      `$tolWhy`）。那条路要动的是"minPx 也从绝对像素变成相对占比"，得单独标定一轮真帧。
+  const TALENT_REGION = "talentNodes";
+  const PETAL_REGION = "petalStats";
   // 跨轮累计：上一轮去过的区域 + 待了多久，读进来接着算
   const zonePath = `${dir}/zones.json`;
   try {
@@ -1384,6 +1400,29 @@ export async function runDaemon(cfg) {
 
       const ensureUiLayout = () => ensureLayoutGroup(UI_GROUP, "ingame");
       const ensureZoneLayout = () => ensureLayoutGroup(ZONE_GROUP, "minimap");
+      // 面板类区域：由消费者（天赋 / 花瓣数值那两步）在**要用它之前**喊一声，这里才去问。
+      // 两个参数分开传是因为 `markKey` 是"节流用的键"（与 `askState` 一一对应），
+      // 而 `group` 是"配额 / 闸门算哪一组" —— 两者在面板区这里恰好同名，但语义不是一回事。
+      const ensurePanelLayout = (group, markKey) => ensureLayoutGroup(group, markKey);
+
+      /**
+       * 把区域层采信的框**写进 def 的副本**，再交给面板类子系统。
+       *
+       * 为什么是"改一份 def 副本"而不是给 talents / petalstats 各加一个参数：
+       * 那两个子系统都是把 `def` 里那串数字当**唯一数据源**读的（`def.talents.node.box` /
+       * `def.loadout.petalStatsBox`），所以"覆盖 def 的这一格"是它们唯一认识的注入方式。
+       * 而这样做的好处恰恰也是退化等价由构造保证 —— **没有模型票时 `boxOf` 返回的正是注册表里
+       * 那条 fallback，也就是它们今天在用的那串常量**，写回去等于什么都没写。
+       *
+       * ⚠️ 必须返回新对象，**绝不能就地改原 def**：def 在这一步还要给关闭面板、`uiCtx`、
+       *    点击守卫用，就地改会让"这一帧用的是模型框还是兜底框"变成跨调用的隐藏状态，
+       *    而出错的那一帧往往正是出事的那一帧。
+       *
+       * @param region 区域名
+       * @param pick   拿到归一化框，返回要写进 def 的内容（可以返回 null 表示"这次不改"）
+       */
+      const defWithRegion = (region, pick) =>
+        uiLayoutMod.defWithRegionBox(def, pick, layout.boxOf(region));
 
       /**
        * 同一帧里"先按模型框读、读不到就退回兜底框再读一次"。
@@ -1708,6 +1747,16 @@ export async function runDaemon(cfg) {
       await page.waitForTimeout(5000);
       continue;
     }
+
+    // ★ `st` = 模型这一帧回报的现场数据（= `action.stats`），必须在**步骤作用域**里绑一次。
+    //   ⚠️ 2026-09-26 事故（新起的 daemon **每步都抛** `ReferenceError: st is not defined`，
+    //      连续 6 次；而 315 步的老进程一点事都没有 —— 它不是老代码有问题，是老进程跑在
+    //      "抽取之前"那版代码上）：等级识别器那一路引用 `st.level`，可 `const st` 只存在于
+    //      `readHud` 内部 —— 2026-09-24 把 `readHud` 挪进旁路队列（`side.schedule`）时把 `st`
+    //      **一起带走了**，步骤主循环里再引用就是未绑定标识符。
+    //      `node --check` 照不出来（这是作用域问题，不是语法问题），只能靠真机跑起来才曝光。
+    //      教训：**把函数搬进回调里，别把它内部的局部量留在调用方**。
+    const st = action.stats || {};
 
     // 模型发生了切换（主模型挂了降级 / 冷却结束恢复）就单独记一条：
     // 静默降级和"表面在跑其实一直在用备胎"是无人值守最难发现的问题。
@@ -2472,8 +2521,14 @@ export async function runDaemon(cfg) {
       // 也只是 30 秒后再来一次，而**不会每一步都去点 [X]**。
       // 面板真的打开了，下面再把它推满一整轮。
       lastTalentAt = Date.now() - talentEveryMs + talentRetryMs;
+      // 面板类区域**按需问**：天赋面板就要开这一刻才问区域，不开就不问
+      // （它不在屏幕上时问了也答不对，只会把这一组的配额白白耗掉）。
+      await ensurePanelLayout("talent", "talent");
+      const talentDef = defWithRegion(TALENT_REGION, (box) => ({
+        talents: { ...def.talents, node: { ...def.talents.node, boxNorm: box } },
+      }));
       try {
-        const r = await talents.allocateTalents(page, def, core, {
+        const r = await talents.allocateTalents(page, talentDef, core, {
           key, vlm, provider: cfg.provider, cachePath: uiCachePath, ctx: uiCtx,
           // 培养目标：喂给"让模型挑下一个该投资的天赋节点"（build-aware 决策，见 review.mjs）。
           // 打法模式是模型最该知道的上下文（保守求生时优先生存向天赋，正常刷怪时优先输出向）。
@@ -2499,7 +2554,11 @@ export async function runDaemon(cfg) {
         if (r.attempted) {
           talentsTotal += r.allocated;
           talentFailStreak = 0;                 // 这次没抛异常 = 流程本身是通的
-          await emit({ event: "talents", i, ...r });
+          // 闭环：这一步到底在区域层给的框里认出东西没有。`reportOutcome` 只在 `source==="model"`
+          // 时才有动作 —— 用兜底框时它有一行 `if (!r || r.source !== "model") return` 直接退掉，
+          // 所以这里无条件报也不会污染局内那两组。连着 6 次失败会把模型框判 stale、退回兜底。
+          layout.reportOutcome(TALENT_REGION, r.nodesHow === "color" && r.nodesSeen > 0);
+          await emit({ event: "talents", i, ...r, regionSrc: layout.sourceOf(TALENT_REGION) });
           await flushStats(false);
           if (r.allocated > 0) continue;
         }
@@ -2584,11 +2643,17 @@ export async function runDaemon(cfg) {
         });
       } else {
         lastPetalStatsAt = Date.now() - petalStatsEveryMs + petalStatsRetryMs;
+        // 详情面板只在扫描的那几秒存在 → 同样按需问（理由见 TALENT_REGION 处那段长注释）。
+        await ensurePanelLayout("petals", "petals");
+        const petalDef = defWithRegion(PETAL_REGION, (box) => ({
+          loadout: { ...def.loadout, petalStatsBox: box },
+        }));
         try {
-          const r = await petalStatsMod.scanPetalStats(page, def, core, vlm, cfg.provider, {
+          const r = await petalStatsMod.scanPetalStats(page, petalDef, core, vlm, cfg.provider, {
             key, cachePath: uiCachePath,
           });
           if (r.attempted) {
+            layout.reportOutcome(PETAL_REGION, r.scanned > 0);
             petalStatsTotal += r.scanned;
             await emit({ event: "petal_stats", i, ...r });
             await flushStats(false);
