@@ -97,6 +97,8 @@ REFLECT="on"
 AFK="on"
 HUD="on"
 HUD_MS=""
+# 等级数字用专用识别器读（屏幕上的那个数字 = 真值），模型读数降级成兜底。off = 退回旧行为。
+LEVEL_OCR="on"
 # 区域分类（模型先把 UI 分块，像素只在块内做细活）。⚠️ 这里是**单轮**默认；
 # 无人值守挂机由 autopilot.sh 拼参数，那边顶部那组赋值才是真正生效的默认值。
 REGION_CLASSIFY="on"
@@ -138,6 +140,7 @@ while [ $# -gt 0 ]; do
     --afk) AFK="$2"; shift 2 ;;
     --hud) HUD="$2"; shift 2 ;;
     --hud-ms) HUD_MS="$2"; shift 2 ;;
+    --level-ocr) LEVEL_OCR="$2"; shift 2 ;;
     --region-classify) REGION_CLASSIFY="$2"; shift 2 ;;
     --region-votes) REGION_VOTES="$2"; shift 2 ;;
     --region-retry) REGION_RETRY="$2"; shift 2 ;;
@@ -149,7 +152,7 @@ while [ $# -gt 0 ]; do
       echo "usage: daemon.sh <game> [--minutes M] [--steps N] [--model M] [--provider P] [--api URL]"
       echo "                  [--interval MS] [--loading-wait MS] [--loading-restart-after N]"
       echo "                  [--talents on|off] [--loadout on|off] [--petal-stats on|off]"
-      echo "                  [--reflect on|off] [--afk on|off] [--hud on|off] [--guides] [--force]"
+      echo "                  [--reflect on|off] [--afk on|off] [--hud on|off] [--level-ocr on|off] [--guides] [--force]"
       echo ""
       echo "  环境变量：EGO_RUNS_DIR / EGO_CHROME_PROFILE（透传给 ego lite 的 profile）"
       exit 0 ;;
@@ -266,6 +269,12 @@ console.log(JSON.stringify(await runDaemon({
   regionMaxAttempts: ${REGION_MAX:-0},
   regionProvider: $(q "${REGION_PROVIDER:-local-region}"),
   regionTimeout: ${REGION_TIMEOUT:-0},
+  // ---- 等级读数：用**专用识别器读屏幕上的数字**当真值（判据见 monitor.readLevel）----
+  // 为什么要有这个开关：模型回报的 stats.level 有一个**系统性误读** —— florr 的等级是像素风
+  // 字体，那个 8 在 3B 眼里就是 3（真值 28 被稳定答成 23，实测占全部等级回报的 43%），
+  // 而记账里那道「只能 +1」的跳级护栏于是拦下了**正确值**（实测 230 次误杀）。
+  // 传 off 退回旧行为（等级只信模型 + 跳级护栏），保留它是为了对照与排障。
+  levelOcr: $(q "${LEVEL_OCR:-on}"),
   stopFile: $(q "$RUNS/STOP"),
   logFile: $(q "$LOG"),
 }), null, 2));

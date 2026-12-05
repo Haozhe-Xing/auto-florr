@@ -24,6 +24,9 @@ const SCRIPTS_DIR = SELF.slice(0, SELF.lastIndexOf("/"));
 const SKILL_DIR = SCRIPTS_DIR.slice(0, SCRIPTS_DIR.lastIndexOf("/"));
 const SKILLS_ROOT = SKILL_DIR.slice(0, SKILL_DIR.lastIndexOf("/"));
 const pixels = await import(`${SKILLS_ROOT}/ego-browser-core/scripts/pixels.mjs`);
+// 等级数字靠**专用识别器**读（见下方 `readLevel` 的长注释）—— 与卡名认字共用同一套
+// "多尺度裁剪 → 一次进程识别"的原语。识别器没编时整条链路 fail-soft，不报错、只退化。
+const ocrMod = await import(`${SCRIPTS_DIR}/ocr.mjs`);
 
 const BASE_W = 1910, BASE_H = 842;
 
@@ -720,6 +723,112 @@ export function readXp(img, opts = {}) {
   const ratio = Math.max(0, Math.min(1, (fillX - ix0) / Math.max(1, ix1 - ix0)));
   return { ok: true, ratio, barBox: [bar.x0, bar.y0, bar.x1, bar.y1], fillX, barW: bar.w,
            box, roi: !!roi };
+}
+
+// ---------------------------------------------------------------- 等级数字（识别器读，不是模型读）
+
+/**
+ * ★ 等级数字画在**经验条正中** —— 所以不需要另找锚点，`readXp()` 给的 `barBox` 就够。
+ *
+ * 真帧实测（2026-09-26 @1910×842，4 张局内帧完全一致）：
+ *   `readXp().barBox` = `[114,130,278,147]`（宽 164 / 高 17）
+ *   `28级` 的字身      = `[177,133]-[210,147]`（宽 33 / 高 14）
+ *   → **横向居中**在条上（字心 193.5 ≈ 条心 196），纵向也基本居中。
+ *   那个数字压在"填充 / 空槽"的分界上（实测填充 0.42 时数字正好骑在分界），
+ *   所以它是"白字 + 深描边"，两种底色上都要能认 —— 识别器不受影响。
+ *
+ * 半宽取 `max(38, 0.28×条宽)`：38 是给三位数级（`100级` ≈ 48px 宽）留的余量；
+ * 0.28 来自实测"字宽 33 / 条宽 164 ≈ 0.20"再加两侧余量。
+ */
+export function levelBox(barBox) {
+  const [x0, y0, x1, y1] = barBox;
+  const cx = Math.round((x0 + x1) / 2), cy = Math.round((y0 + y1) / 2);
+  const halfW = Math.max(38, Math.round((x1 - x0) * 0.28));
+  const halfH = Math.round((y1 - y0) / 2) + 4;
+  return [cx - halfW, cy - halfH, cx + halfW, cy + halfH];
+}
+
+/**
+ * 从任意文本里抠出等级数：`"28级"` / `"28"` / `28` → `28`；抠不出 → `null`。
+ *
+ * 两个用途共用同一个函数（有意的）：
+ *   ① 洗**识别器**的读数（图上那一行是 `28级`）；
+ *   ② 洗**模型**回报的 `stats.level` —— 实测 3b 绝大多数时候回的是**字符串** `"14级"`
+ *      （一份日志里 99 次字符串 / 66 次数字），而旧代码用 `typeof st.level === "number"` 卡，
+ *      **字符串形态整个被静默丢掉了**。
+ */
+export function parseLevelText(s) {
+  const m = String(s ?? "").match(/(\d{1,3})/);
+  return m ? Number(m[1]) : null;
+}
+
+/** 参与投票的放大倍率。原始字高只有 13~14px；6~10 倍都读得出，但**各倍率会犯不同的错**。 */
+export const LEVEL_SCALES = [6, 8, 10];
+
+/**
+ * ★ 用专用文字识别读等级数字 —— **等级的唯一可信来源**。
+ *
+ * 为什么必须换掉"模型回报等级"（2026-09-26 真帧实测，代价是 230 次误杀）：
+ *   florr 的等级用的是**像素风字体**，那个 `8` 在 3B 眼里就是 `3` —— 真值 `28级`
+ *   被稳定答成 `23级`/`23`（8 轮日志里 899 次，占全部等级回报的 43%）。
+ *   而记账里有一道"等级只能 +1"的跳级护栏（本意是挡"画面跑偏到别的网页上读 HUD"），
+ *   于是它拦下的其实是**正确值**：`level_up_rejected` 230 次，`from→to` 全是 `→23`。
+ *   后果：`level_up` 事件、升级时刻（`lastLevelUpAt` —— 天赋点数的排期就靠它）、
+ *   `gameStats.best.level`、经验曲线里的 `level` 字段**全是错的**。
+ *
+ * 识别器为什么可信（同一批真帧实测）：
+ *   · 6/8/10 三个倍率在 **14 张真帧**上有 **13 张**凑出 ≥2 票一致，且**一致的值全部是真值 28**；
+ *   · 唯一没凑够票的那张是 `[28×1, 2×1, 23×1]` —— 注意 `x10` 那一票读的正是 `23`，
+ *     即**识别器在低倍率下会犯和 3B 一样的 8→3 错**。所以"多倍率投票"是必需的，不是锦上添花；
+ *   · 下面那条**单调性**还能把这帧救回来（等级只增不减 → `2`/`23` 两票直接作废）；
+ *   · 成本：离线、一次进程 ~100ms、**不调模型**。
+ *
+ * 采信门槛（两档，故意的）：
+ *   · `≥2` 票一致 → 采信；
+ *   · **单票**只有在"说的就是没变"（`=== prev`）时才采信 —— 单票说"没变"判错的代价是零
+ *     （本来就该是 `prev`），而单票说"变了"判错会污染升级曲线，必须凑够 2 票。
+ *     与 `ocr.mjs::voteSlots` 给单票开高门槛口子是同一种思路。
+ *   · 单调性：`prev` 已知时，**读出来比它小的票全部作废**（同一账号等级只增不减）。
+ *     这是白捡的过滤器，专门挡 `8→3`、`28→2` 这类"变小"的误读。
+ *
+ * @param {object} img 解码后的整帧
+ * @param {object} o
+ * @param {number[]} o.barBox 经验条框（`readXp().barBox`）
+ * @param {number|null} o.prev 上一个已采信的等级（用于单调过滤 + 单票"没变"例外）
+ * @returns {{ok:boolean, level:number|null, box:number[]|null, votes:number[][], reads:string[],
+ *            agree:number, single:boolean, unchanged:boolean, why:string|null}}
+ */
+export function readLevel(img, { barBox, prev = null, scales = LEVEL_SCALES, bin } = {}) {
+  const miss = (why) => ({ ok: false, level: null, box: null, votes: [], reads: [], agree: 0, single: false, unchanged: false, why });
+  if (!Array.isArray(barBox) || barBox.length !== 4) return miss("no_bar_box");
+  const box = levelBox(barBox);
+  const raw = ocrMod.readBoxesText(img, [{ id: "lvl", box }], pixels, { scales, bin }).get("lvl") || [];
+  const tally = new Map();
+  for (const r of raw) {
+    const n = parseLevelText(r.text);
+    if (n == null) continue;
+    if (!tally.has(n)) tally.set(n, { num: n, votes: 0, conf: 0 });
+    const t = tally.get(n);
+    t.votes += 1;
+    t.conf = Math.max(t.conf, r.conf);
+  }
+  let ranked = [...tally.values()].sort((a, b) => (b.votes - a.votes) || (b.conf - a.conf) || (a.num - b.num));
+  if (prev != null) {
+    // 全被滤掉时保留原样：宁可报"弱票"（上层退回模型）也不要凭空造一个值出来。
+    const notLower = ranked.filter((t) => t.num >= prev);
+    if (notLower.length) ranked = notLower;
+  }
+  const top = ranked[0] || null;
+  const reads = raw.map((r) => `x${r.scale}:${r.text ?? "-"}@${r.conf.toFixed(2)}`);
+  if (!top) return { ...miss("no_digit"), box, reads };
+  const unchanged = prev != null && top.num === prev;
+  const ok = top.votes >= 2 || unchanged;
+  return {
+    ok, level: ok ? top.num : null, box, reads,
+    votes: ranked.map((t) => [t.num, t.votes]),
+    agree: top.votes, single: top.votes === 1, unchanged,
+    why: ok ? null : "weak_vote",
+  };
 }
 
 // ---------------------------------------------------------------- 卡组
