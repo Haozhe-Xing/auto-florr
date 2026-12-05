@@ -82,6 +82,10 @@ REGION_RETRY=""
 REGION_MAX=""
 REGION_PROVIDER="local-region"
 REGION_TIMEOUT=""
+# 作战计划（决策层 122B 低频定"去哪/打谁/捡谁"，操控层每步注入）。off = 关掉整层（退回无计划）。
+PLANNER="on"
+PLAN_EVERY=""
+PLAN_TIMEOUT=""
 FORCE=false
 GUIDES=""
 
@@ -119,6 +123,9 @@ while [ $# -gt 0 ]; do
     --region-max) REGION_MAX="$2"; shift 2 ;;
     --region-provider) REGION_PROVIDER="$2"; shift 2 ;;
     --region-timeout) REGION_TIMEOUT="$2"; shift 2 ;;
+    --planner) PLANNER="$2"; shift 2 ;;
+    --plan-every) PLAN_EVERY="$2"; shift 2 ;;
+    --plan-timeout) PLAN_TIMEOUT="$2"; shift 2 ;;
     --guides) GUIDES=on; shift ;;
     -h|--help)
       echo "usage: daemon.sh <game> [--minutes M] [--steps N] [--model M] [--provider P] [--api URL]"
@@ -145,6 +152,11 @@ while [ $# -gt 0 ]; do
       echo "                 --region-provider NAME 单独给这一层指定 providers.json 里的条目（默认 local-region"
       echo "                 = qwen3.5-122b）。传 none 则走主 provider（每步决策那个模型）。"
       echo "                 --region-timeout MS 单次超时（默认 0 = 用默认值；大模型慢就想放大这里）。"
+      echo "  --planner on|off  作战计划：决策层（122B）低频（默认 3 分钟一次，换命/换打法提前）定"
+      echo "                 「目标地点 / 优先攻击 / 优先收集」，操控层每步注入执行。默认 on ——"
+      echo "                 3B 单帧视野定不了'接下来几分钟去哪'，坚持不了一个方向。"
+      echo "                 代价：每 3 分钟一次 15~20s 的阻塞调用（与区域分类同款）。off = 整层关掉。"
+      echo "                 --plan-every MS 规划间隔（默认 180000）；--plan-timeout MS 单次超时（默认 90000）。"
       echo ""
       echo "  --afk on       自动解除游戏的挂机检测（AFK Check：把圆球沿灰色通道拖到圆环）。"
       echo "                 默认 on —— 不解除就会被踢下线，挂着也是白挂。"
@@ -292,6 +304,14 @@ console.log(JSON.stringify(await runDaemon({
   //    provider"要显式传 none / off / -（daemon.mjs 三个都认）。
   regionProvider: $(q "${REGION_PROVIDER:-local-region}"),
   regionTimeout: ${REGION_TIMEOUT:-0},
+  // ---- 作战计划（决策层 → 操控层，见 planner.mjs）----
+  // planner: 决策层低频（默认 3 分钟一次，换命/换打法会提前）定「目标地点 / 优先攻击 /
+  //    优先收集」，操控层**每步**都注入（3B 会把几步没再提的目标忘掉）。
+  //    这是一次阻塞调用（122B 一次 15~20s），和区域分类同款代价；off = 整层关掉。
+  // planEveryMs / planTimeoutMs: 0 = 用 daemon.mjs 的默认（180000 / 90000）。
+  planner: $([ "$PLANNER" = "off" ] && echo false || echo true),
+  planEveryMs: ${PLAN_EVERY:-0},
+  planTimeoutMs: ${PLAN_TIMEOUT:-0},
   // ---- 等级读数：用**专用识别器读屏幕上的数字**当真值（判据见 monitor.readLevel）----
   // 为什么要有这个开关：模型回报的 stats.level 有一个**系统性误读** —— florr 的等级是像素风
   // 字体，那个 8 在 3B 眼里就是 3（真值 28 被稳定答成 23，实测占全部等级回报的 43%），

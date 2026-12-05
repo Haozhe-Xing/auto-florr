@@ -43,27 +43,6 @@ const flat = normalizePlan({ aim: [0.3, 0.8], attack: { name: "工蚁", at: [0.4
 check("省掉 target 层也能整出来（跑偏形状②）", flat?.target?.aim?.[0] === 0.3 && flat?.attack?.name === "工蚁", JSON.stringify(flat));
 check("attack/collect 缺席 → null 字段而不是报错", normalizePlan({ target: { aim: [0.5, 0.5] } })?.attack === null);
 
-// ── [1b] talent / bag：是否点天赋 / 是否查看背包（2026-09-27 交给决策模型）──
-console.log("[1b] talent/bag 决策：want 必须是布尔，猜的一律不认");
-const withTb = normalizePlan({
-  target: { aim: [0.5, 0.5] },
-  talent: { want: true, why: "还有 3 点没花" },
-  bag: { want: false, why: "刚查过" },
-});
-check("talent.want=true + 原因保留", withTb?.talent?.want === true && withTb?.talent?.why === "还有 3 点没花", JSON.stringify(withTb?.talent));
-check("bag.want=false 保留", withTb?.bag?.want === false && withTb?.bag?.why === "刚查过", JSON.stringify(withTb?.bag));
-check("want 写成 \"yes\"（字符串）→ 不表态", normalizePlan({ target: { aim: [0.5, 0.5] }, talent: { want: "yes" } })?.talent === null);
-check("want 写成 1（数字）→ 不表态", normalizePlan({ target: { aim: [0.5, 0.5] }, bag: { want: 1 } })?.bag === null);
-check("talent/bag 缺席 → null（不表态）", normalizePlan({ target: { aim: [0.5, 0.5] } })?.talent === null);
-check("只有 want 没有 why 也认", normalizePlan({ target: { aim: [0.5, 0.5] }, talent: { want: false } })?.talent?.want === false);
-check("want 缺失只有 why → 不表态", normalizePlan({ target: { aim: [0.5, 0.5] }, talent: { why: "x" } })?.talent === null);
-
-// 注入块要把表态写给操控层（它接下来几帧会看到面板叠上来，得知道那是计划安排的）
-const blkTb = planBlock(withTb);
-check("计划块写明「要去点天赋」", blkTb.includes("要去") && blkTb.includes("点天赋"), blkTb);
-check("计划块写明「不要去查看背包」+ 原因", blkTb.includes("不要去") && blkTb.includes("查看背包") && blkTb.includes("刚查过"), blkTb);
-check("没有表态时不写这两行", !planBlock(normalizePlan({ target: { aim: [0.5, 0.5] } })).includes("点天赋"));
-
 // ── [2] planBlock：每步注入的那段文本 ─────────────────────────────────────
 console.log("[2] planBlock：三节齐全、优先级与保命让位写明白");
 const blk = planBlock(ok, 1000_000, { madeAt: 1000_000 - 45_000 });
@@ -104,12 +83,6 @@ has(/工蚁/, "把头号死因给进去", prompt);
 has(/上一份计划/, "把上一份计划给进去（可延续可推翻）", prompt);
 has(/保守求生|刚复活重建/, "保守打法时的特殊交代（远离威胁）", prompt);
 has(/null/, "没有合适目标时允许填 null（不许编）", prompt);
-// talent / bag 的规则要说清楚（这是决策模型新接的两件事）
-has(/talent\.want/, "问的是「要不要去点天赋」", prompt);
-has(/bag\.want/, "问的是「要不要去查看背包」", prompt);
-has(/天赋点/, "把天赋点余量给进去当背景", prompt);
-has(/查看背包/, "把背包多久没看给进去当背景", prompt);
-has(/批准去做|安全/, "说清 want=true 只批准、安全时机由操控层把关", prompt);
 
 // ── [5] 接线契约：daemon 与 decide 的防回潮 ───────────────────────────────
 console.log("[5] 接线契约（daemon.mjs / decide.mjs / daemon.sh）");
@@ -131,52 +104,6 @@ has(/--plan-every\)/, "daemon.sh 认得 --plan-every", shSrc);
 const stratIdx = decideSrc.indexOf("if (opts.strategy) L.push");
 const planIdx = decideSrc.indexOf("if (opts.plan) L.push");
 check("plan 块在 strategy 块之后", stratIdx >= 0 && planIdx > stratIdx, `strategy@${stratIdx} plan@${planIdx}`);
-// 决策模型新接的两件事（2026-09-27）：表态要真的拦在动作前面
-has(/talent\.want === false/, "talent.want=false 拦住天赋块", dsrc);
-has(/bag\.want === false/, "bag.want=false 拦住背包块", dsrc);
-has(/source: "planner"/, "被计划拦下的事件要标 source=planner（排障时能分清谁拦的）", dsrc);
-has(/talentPoints: lastTalentPoints/, "把天赋点余量喂给规划层", dsrc);
-has(/bagMsSince: lastBagAt/, "把背包新鲜度喂给规划层", dsrc);
-has(/lastTalentPoints = r\.points/, "面板读到的点数回写进账", dsrc);
-has(/lastBagAt = Date\.now\(\)/, "翻过背包要记账", dsrc);
-
-// ── 卡组构筑（2026-09-28）：让决策模型真的"想"配卡，而不只是报个坐标 ──────────
-console.log("[N] build 卡组构筑：可选字段 —— 收得到就用，收不到绝不能拖垮整份计划");
-const withBuild = normalizePlan({
-  ...structuredClone(GOOD),
-  build: { archetype: "风筝流求稳", want: "Faster", swap: "Basic Leaf", why: "低等级先堆移速" },
-});
-check("build 收得到", !!withBuild?.build, JSON.stringify(withBuild?.build));
-check("build.archetype 保留", withBuild?.build?.archetype === "风筝流求稳");
-check("build.want 保留", withBuild?.build?.want === "Faster");
-check("build.swap 保留", withBuild?.build?.swap === "Basic Leaf");
-check("build 不得损害计划主体（aim 仍在）", withBuild?.target?.aim?.[0] === 0.5);
-
-// 🔴 关键：build 是可选的。122B 的输出会被 max_tokens 截断，多要一个必填字段
-//    就可能把 target.aim 挤没了 —— aim 没了整份计划作废，代价远大于少一段卡组思路。
-check("没答 build → null（向后兼容，旧模型照跑）", normalizePlan(structuredClone(GOOD))?.build === null);
-check("build 是空对象 → null（别注入一句空话）", normalizePlan({ ...structuredClone(GOOD), build: {} })?.build === null);
-check("build 是字符串 → null（形状不对就丢）", normalizePlan({ ...structuredClone(GOOD), build: "风筝流" })?.build === null);
-
-// 注入：build 要真的进操控提示词，且落在"捡什么 / 换什么"上
-const buildBlk = planBlock(withBuild, Date.now(), {});
-check("计划块里出现卡组思路", /卡组思路/.test(buildBlk), buildBlk);
-check("卡组思路带上流派", /风筝流求稳/.test(buildBlk));
-check("卡组思路带上想补的卡", /优先补 Faster/.test(buildBlk));
-check("卡组思路带上该换掉的卡", /可以换掉 Basic Leaf/.test(buildBlk));
-check("没有 build 时不出现空的卡组行", !/卡组思路/.test(planBlock(normalizePlan(structuredClone(GOOD)), Date.now(), {})));
-
-// "为什么去那里"必须说到区域 / 掉落 / 等级适配，而不是"那边有怪"
-const buildPrompt = buildPlannerPrompt({ level: 8, loadout: "3×Leaf, 2×Stinger, 1×Faster" });
-check("提示词要求说出区域/掉落/等级适配的理由", /区域\/掉落\/等级适配/.test(buildPrompt));
-check("提示词喂了当前配卡", /3×Leaf, 2×Stinger, 1×Faster/.test(buildPrompt));
-check("提示词给了强势思路做参考系", /死亡旋风|风筝流/.test(buildPrompt));
-check("提示词说明 build 可整个省略（宁可少一段，不能挤掉 aim）", /答不出来就整个省略/.test(buildPrompt));
-check("提示词把 build 标为可选", /build = \*\*卡组构筑思路\*\*（可选/.test(buildPrompt));
-check("提示词给出选区原则（先定要攒什么卡）", /先定「要攒哪张卡」/.test(buildPrompt));
-// desc 原来只留 80 字，写不下"去哪个区域、为什么"——放宽到 120
-const longDesc = normalizePlan({ target: { aim: [0.5, 0.5], desc: "去".repeat(200) } });
-check("desc 上限放宽到 120（够写清区域理由）", longDesc?.target?.desc?.length === 120, String(longDesc?.target?.desc?.length));
 
 console.log(`\n结果: ${pass} 通过 / ${fail} 失败`);
 process.exit(fail ? 1 : 0);

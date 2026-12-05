@@ -110,6 +110,11 @@ REGION_MAX=""
 #    实测：3b 给 deck 的框 0/4 命中且方差极大；122B 4/4 覆盖真值、14~18s。
 REGION_PROVIDER="local-region"
 REGION_TIMEOUT=""
+# 作战计划（决策层 122B 低频定"去哪/打谁/捡谁"，操控层每步注入）。off = 关掉整层（退回无计划）。
+# 默认值必须与 skills/ego-game-daemon/scripts/daemon.sh 一致（publish-dsh.sh 会核对开关）。
+PLANNER="on"
+PLAN_EVERY=""
+PLAN_TIMEOUT=""
 FORCE=false
 GUIDES=""
 
@@ -147,6 +152,9 @@ while [ $# -gt 0 ]; do
     --region-max) REGION_MAX="$2"; shift 2 ;;
     --region-provider) REGION_PROVIDER="$2"; shift 2 ;;
     --region-timeout) REGION_TIMEOUT="$2"; shift 2 ;;
+    --planner) PLANNER="$2"; shift 2 ;;
+    --plan-every) PLAN_EVERY="$2"; shift 2 ;;
+    --plan-timeout) PLAN_TIMEOUT="$2"; shift 2 ;;
     --guides) GUIDES=on; shift ;;
     -h|--help)
       echo "usage: daemon.sh <game> [--minutes M] [--steps N] [--model M] [--provider P] [--api URL]"
@@ -269,6 +277,14 @@ console.log(JSON.stringify(await runDaemon({
   regionMaxAttempts: ${REGION_MAX:-0},
   regionProvider: $(q "${REGION_PROVIDER:-local-region}"),
   regionTimeout: ${REGION_TIMEOUT:-0},
+  // ---- 作战计划（决策层 → 操控层，见 planner.mjs）----
+  // planner: 决策层低频（默认 3 分钟一次，换命/换打法会提前）定「目标地点 / 优先攻击 /
+  //    优先收集」，操控层**每步**都注入（3B 会把几步没再提的目标忘掉）。
+  //    这是一次阻塞调用（122B 一次 15~20s），与区域分类同款代价；off = 整层关掉。
+  // planEveryMs / planTimeoutMs: 0 = 用 daemon.mjs 的默认（180000 / 90000）。
+  planner: $([ "$PLANNER" = "off" ] && echo false || echo true),
+  planEveryMs: ${PLAN_EVERY:-0},
+  planTimeoutMs: ${PLAN_TIMEOUT:-0},
   // ---- 等级读数：用**专用识别器读屏幕上的数字**当真值（判据见 monitor.readLevel）----
   // 为什么要有这个开关：模型回报的 stats.level 有一个**系统性误读** —— florr 的等级是像素风
   // 字体，那个 8 在 3B 眼里就是 3（真值 28 被稳定答成 23，实测占全部等级回报的 43%），

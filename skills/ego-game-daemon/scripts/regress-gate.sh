@@ -38,12 +38,12 @@ QUIET=0
 #   无识别器时行为与旧版一致。这些都是**静默**规则 —— 破了不会报错，只会让名字重新变糊，
 #   所以必须有离线断言兜着。真识别器缺失时它自己会跳过真帧那一段（不算失败）。
 # test-colorvec = 颜色的向量空间（19 套，2026-09-27 新增，用户定调"颜色不再考虑具体的名字，
-#   而是通过转为 RGB 的向量在向量空间中找相似"）。它钉的是三条**实测标定**，每条都带反证：
-#     ① 用原始 RGB、不做亮度归一化（归一化会让蓝紫距离从 59.9 掉到 31.6，分离度反而变差）；
-#     ② 用最近邻、**不是**单连接聚类（聚类会被蓝紫之间那串连续变体 chaining 成一个簇）；
-#     ③ 判据是边距、不是绝对距离（真底色的暗变体离锚点 71，但它的边距是正的）。
-#   以及"杂色必须全部判未知"、和锚点准入闸（污染进不来、新配色进得来）。
-#   这些全都是**静默**性质：破了不会报错，只会让稀有度悄悄判错，进而带歪换装决策。
+#   而是通过转为 RGB 的向量在向量空间中找相似"）。它钉死三条实测标定（原始 RGB 不归一化 /
+#   最近邻不做聚类 / 判据是边距）+ 锚点准入三道闸 + 落盘回装。
+# test-planner = 作战计划层（20 套，2026-09-27 新增，用户定调"决策这种频率不高的都用 122B"）。
+#   它钉死：坏形状的计划一律拒收（出界坐标不夹回、像素坐标不猜回）、注入块带保命让位条款、
+#   重规划触发（到期/换命/换打法）与失败退避（别拿 122B 当心跳）。
+#   这些全都是**静默**性质：破了不会报错，只会让操控层拿着坏计划/旧计划跑。
 # test-layout = 区域分类层（18 套，2026-09-26 新增，用户点题"UI 改变导致像素错位"）。
 #   模型先把画面切成几个大块，像素识别只在块内做。它钉的是三条**性质**：
 #     ① 退化等价 —— 模型一次都没答对时，采信的框逐字等于原来那段写死的常量；
@@ -51,7 +51,7 @@ QUIET=0
 #     ③ 闭环 —— 模型框在框里认不出东西就撤掉退回常量。
 #   上线当天它就抓到两个"整层形同虚设"的真 bug（见本 skill 的 MEMORY/日志）：
 #     采信了模型框、却把探测到的位置又吸回旧常量；以及贴着搜索带边缘的假缝让两排缝数对不上。
-SUITES=(test-talents test-loadout test-afk test-monitor test-strategy test-daemon test-knowledge test-review test-prompts test-dashboard test-zone test-petalstats test-petalnames test-reflection test-sidetasks test-ocr test-layout test-colorvec "$HOME/.workbuddy/skills/petal-census/scripts/test-petal-census")
+SUITES=(test-talents test-loadout test-afk test-monitor test-strategy test-daemon test-knowledge test-review test-prompts test-dashboard test-zone test-petalstats test-petalnames test-reflection test-sidetasks test-ocr test-layout test-colorvec test-planner "$HOME/.workbuddy/skills/petal-census/scripts/test-petal-census")
 
 pass=0; fail=0; failed_names=()
 for s in "${SUITES[@]}"; do
