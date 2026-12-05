@@ -596,20 +596,14 @@ const SEED_ANCHORS = [
 export const RARITY_ANCHORS = SEED_ANCHORS.flatMap(({ label, rank, refs }) =>
   refs.map((vec) => ({ vec, label, rank, src: "seed" })));
 
-/** 模型回传的「底色 → 稀有度」映射落盘后接着用，越跑越准。 */
-export async function loadColors(path, fs) {
-  try { return JSON.parse(await fs.readFile(path, "utf8")) || {}; } catch { return {}; }
-}
-
-export function mergeColors(learned, pairs) {
-  let n = 0;
-  for (const { hex, rarity } of pairs || []) {
-    // 模型没认出来（null/"?"）或者只回了个色号的，都不要往学习表里塞
-    if (!hex || !isRarityName(rarity)) continue;
-    if (learned[hex] !== rarity) { learned[hex] = rarity; n++; }
-  }
-  return n;
-}
+// ── 🔴 `loadColors` / `mergeColors` / `colorPairs` 已于 2026-09-27 **删除** ──
+//   它们维护的是一张「色号 → 稀有度名」的字典（盘上 `hud-colors.json`），
+//   而这张字典正是稀有度判错的**污染源**：
+//     · 模型把黄/蓝/紫**全部学成"普通"**（实测 16 条学习记录里只有绿色对）；
+//     · 同一个 #409050（草地背景）被先后学成 普通/罕见/神话 **三档** —— 因为它每次都只"见过一次"。
+//   替代它的是 `colorvec` 的**锚点**：从认出身份的卡牌身上长出来，进门要过三道闸
+//   （必须认出是哪张卡 / 见过 ≥2 次 / 向量空间不反对），并且跨 run 落盘。
+//   ⚠️ 别把它们加回来：形状上是"越跑越准"，实际上是"越跑越脏"，因为它没有任何反对意见的来源。
 
 export const hexOf = (c) => (c ? `#${c.map((v) => v.toString(16).padStart(2, "0")).join("")}` : null);
 
@@ -655,14 +649,12 @@ export function isJunkBg(c) {
  * 这个底色是**哪一档** —— 现在是向量空间里的**最近邻查询**（2026-09-27 改版）。
  *
  * @param {number[]} bg
- * @param {object} [learned] ⚠️ **已废弃，传了也不看**（保留参数是为了调用点不用改）。
- *   它原来是"认不出就查 hex→稀有度 字典去猜"，而那条字典正是污染源（实测把黄/蓝/紫
- *   全学成"普通"，同一个 #409050 被先后学成普通/罕见/神话三档）。
- *   替代路径是 `colorvec.anchorsFromCards`：**先看清楚是哪张卡，再拿它的颜色建锚点**，
- *   而锚点进门要过 `admitAnchor`（向量空间不同意就拒）。
  * @returns {string} 稀有度名，或 `"?"`（认不出 —— **绝不猜**）。
+ *   ⚠️ 认不出时**不查任何字典**：旧的「色号 → 稀有度名」字典已删除（它是污染源，见上方）。
+ *   现在"认不出"的唯一补救是让锚点集长大 —— `mergeCardAnchors`（先看清楚是哪张卡，
+ *   再拿它的颜色建锚点），进门过三道闸。
  */
-function rarityOf(bg, learned = {}) {
+function rarityOf(bg) {
   if (!bg) return "?";
   const got = cv.identify(cv.vecOf(bg), anchorsFor());
   return got.label || "?";
@@ -1314,7 +1306,6 @@ function slotBg(img, box) {
  */
 export function readDeck(img, opts = {}) {
   const W = img.width, H = img.height;
-  const learned = opts.learned || {};
   const { rows: ROWS, probed, why: geoWhy, band: geoBand, roi: geoRoi } = deckGeometry(img, opts);
   const slots = [];
   const rows = [];
@@ -1351,7 +1342,7 @@ export function readDeck(img, opts = {}) {
         bg, share: junk ? 0 : b.share, dark: b.dark,
         clipped: clippedX || clippedY,      // 仅信息字段：这一格被屏幕边缘裁掉了
         junk,                                // 仅信息字段：本帧挑中的是杂色（背景/图标色）
-        rarity: ok ? rarityOf(bg, learned) : "?",
+        rarity: ok ? rarityOf(bg) : "?",
         // ★ 认不出名字时也要有**身份**：同一片颜色每次得到同一个 id（`QA-12-04-16`），
         //   账本照旧能按"同一种颜色"分组 —— 这是"不再猜名字"的另一半：没名字 ≠ 没身份。
         colorId: ok ? colorIdOf(bg) : null,
@@ -1864,27 +1855,18 @@ export async function nameDeck(vlm, provider, img, opts = {}) {
   return { ok: final.length > 0, slots: final, asked: only ? only.length : total, box, raw: String(raw).slice(0, 400) };
 }
 
-/** 把模型认出的"槽位底色 → 稀有度"配成学习对（供 mergeColors 落盘）。 */
-export function colorPairs(deck, named) {
-  const out = [];
-  for (const s of named?.slots || []) {
-    if (!s.rarity) continue;
-    const slot = deck.slots.find((d) => d.row === s.row && d.i === s.i);
-    if (slot?.bg) out.push({ hex: hexOf(slot.bg), rarity: s.rarity });
-  }
-  return out;
-}
-
 /**
  * 把模型认出的名字贴回槽位，得到一份可以直接展示/落盘的卡组清单。
  * 模型没认出的格子 name 记为 null —— **不要**用像素类别去"猜"名字。
  *
- * 稀有度反过来：**像素学到过就听像素的**。
- * 理由：底色→稀有度这条映射是像素侧、多帧、多数票攒出来的（hud-colors.json），
- * 它稳定、可复现；而模型每认一次的稀有度是单帧单次判断，会飘 —— 真机上同一套
- * 全普通的卡，模型偏偏把「玫瑰」那格说成「罕见」，底色却和旁边 9 格一模一样。
- * 所以：像素认得这个底色（rarity != "?"）就用像素的；底色没见过（新色号）才采信模型，
- * 顺便让这次认卡把它学下来 —— 下一帧起就归像素管了。
+ * 稀有度反过来：**像素认得就听像素的**。
+ * 理由：底色→稀有度是像素侧的**向量空间**判的（见 `colorvec`），稳定、可复现；
+ * 而模型每认一次的稀有度是单帧单次判断，会飘 —— 真机上同一套全普通的卡，
+ * 模型偏偏把「玫瑰」那格说成「罕见」，底色却和旁边 9 格一模一样。
+ * 所以：像素认得这个底色（`rarity !== "?"`）就用像素的；底色没见过才采信模型。
+ * ⚠️ 2026-09-27：原来这里还会"顺便让这次认卡把它学下来"（`colorPairs` + `mergeColors`
+ *   写 hud-colors.json），那条路**已删除** —— 它没有任何反对意见的来源，
+ *   形状上是"越跑越准"，实际上是"越跑越脏"。现在"认不出"靠 `mergeCardAnchors` 补。
  */
 export function slotNames(deck, named) {
   return deck.slots.map((s) => {

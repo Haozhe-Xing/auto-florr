@@ -851,7 +851,6 @@ export async function runDaemon(cfg) {
   // 用 deckTracker 而不是单帧比较：冷却暗罩/特效会让个别格子单帧读错（见 monitor.mjs），
   // 单帧比较会在打架时疯狂误报"卡组变了"。投票 + 连续确认之后，实测真机 8 帧零误报。
   const hudEveryMs = cfg.hudEveryMs ?? 4000;
-  const hudColorsPath = `${core.RUNS_DIR}/hud-colors.json`;
   // 颜色向量空间的**长出来的锚点**（2026-09-27）：跨 run 持久化，否则重启就退回种子锚点，
   // "越跑越全"等于没说。装载时**重过一遍准入闸**（盘上的老锚点可能与后来新长的打架）。
   const colorAnchorsPath = `${core.RUNS_DIR}/hud-color-anchors.json`;
@@ -865,7 +864,8 @@ export async function runDaemon(cfg) {
   }
   let hudAt = 0;
   let hudTracker = mon.deckTracker();
-  let hudColors = await mon.loadColors(hudColorsPath, fs).catch(() => ({}));
+  // （`hud-colors.json` 那条「色号→稀有度」的字典已于 2026-09-27 删除 —— 它是判错的污染源，
+  //   替代它的是下面这个锚点文件：从认出身份的卡牌身上长出来，进门过三道闸。）
   // 认名投票表（petalnames.mjs）：**跨 run 持久化**，所以重启之后已有结论不会丢，
   // 新一局开局读到同一副卡组能直接复用 —— 这正是"认名稳定性"和"别重复花模型调用"两头都要的。
   const petalNamesPath = `${core.RUNS_DIR}/petal-names.json`;
@@ -1294,8 +1294,12 @@ export async function runDaemon(cfg) {
      *
      * 成本控制的核心在卡组这一侧：
      *   ① 像素先判"变没变"（几乎零成本，且已用多帧投票把误报压到实测 0）；
-     *   ② **只有真变了**才调模型认一次"这几个格子是什么花瓣"，而且认完把
-     *      「底色 → 稀有度」的对应关系落盘（hud-colors.json），下次直接用。
+     *   ② **只有真变了**才调模型认一次"这几个格子是什么花瓣"，而且认完之后
+     *      **可以**从这批观测里长颜色锚点（`mergeCardAnchors`，2026-09-27 起）——
+     *      必须认得出是哪张卡、同色见过 ≥2 次、且向量空间不反对，才落进
+     *      `hud-color-anchors.json`，下次直接用。
+     *      （更早的做法是把「底色 → 稀有度」直接落盘成字典 hud-colors.json，
+     *        已于 2026-09-27 删除：它没有任何反对意见的来源，越跑越脏。）
      */
     const readHud = async () => {
       const { img } = await shotPix();
@@ -1386,8 +1390,9 @@ export async function runDaemon(cfg) {
             ocr: ocrRes,
           });
           if (!round.named.ok) { await emit({ event: "petal_names", ok: false, raw: round.named.raw }); return; }
-          const learnedN = mon.mergeColors(hudColors, mon.colorPairs(deck, round.named));
-          if (learnedN) { try { await core.writeJson(hudColorsPath, hudColors); } catch { /* 落盘失败不影响 */ } }
+          // （这里原来是 `mergeColors` 把「色号→稀有度」写进 hud-colors.json，2026-09-27 删除：
+          //   它没有任何反对意见的来源，模型把黄/蓝/紫全学成"普通"就是这么来的。
+          //   现在"认不出"靠下面 `mergeCardAnchors` 补 —— 先看清楚是哪张卡，再建锚点。）
           // ⚠️ 落盘结果必须**看得见**：以前是 `try {...} catch {}`，写失败也一声不响 →
           //    日志上"投票在跑"，盘上却一个字节都没有，排查时完全无从下手。
           //    2026-09-24 实锤过一次：`saveReg(路径, 表)` 少传了 fs → `FsLike(undefined)` →
@@ -1445,7 +1450,7 @@ export async function runDaemon(cfg) {
             });
           }
           await emit({
-            event: "petal_names", slots, learned: learnedN,
+            event: "petal_names", slots,
             votes: round.votes, refined: round.refined, conflicts: round.conflicts || [],
             stable: slots.filter((s) => s.stable).length,
             // 🔴 「查不到＝新卡」必须看得见：这张卡是不是**这一轮才第一次认出来**，
@@ -1543,7 +1548,7 @@ export async function runDaemon(cfg) {
       // 卡组同理：模型给的"底部那两排"框 → 读不到就退回注册表那段常量带。
       // ⚠️ 判"成没成"用 `valid > 0` 而不是 `ok`：`ok` 要求 ≥7 格（决策门槛），
       //    而"框选对了没有"这件事只要**读出了格子**就算成立 —— 门槛不同，别混用。
-      const deck = readRegion("deck", (roi) => mon.readDeck(img, { learned: hudColors, roi }),
+      const deck = readRegion("deck", (roi) => mon.readDeck(img, { roi }),
         (r) => !!r.probed || r.valid > 0);
       const st = hudTracker.push(deck);
       if (st.first) {
