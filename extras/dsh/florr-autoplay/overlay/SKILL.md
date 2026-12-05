@@ -160,8 +160,8 @@ scripts/*.sh                    dsh 原生入口（调 ego-browser，不依赖�
 vendor/<skill>/                 6 个能力层的镜像：
                                 ego-browser-core / ego-game-daemon / ego-game-registry /
                                 ego-vlm-decide / ego-ui-locate / petal-census
-vendor/ego-browser-core/scripts/core.mjs       ego lite 后端（**原样**，与 WorkBuddy 侧同一份；
-                                                发布时就地补一行 EGO_RUNS_DIR）
+vendor/ego-browser-core/scripts/core.mjs       ego lite 后端（**原样**，与 WorkBuddy 侧同一份）
+vendor/ego-browser-core/scripts/core-pure.mjs  同内容副本 + 一行 EGO_RUNS_DIR 补丁
 ```
 
 设计要点：`core.mjs` 那 900 行（`clickAt` / `holdAt` / `dragAt` / `pumpFrame` / `shot` /

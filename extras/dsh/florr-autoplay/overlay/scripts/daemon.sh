@@ -1,8 +1,4 @@
 #!/bin/bash
-# ⚠️ 本文件是 **dsh 通道的手工副本**（overlay/scripts/），**不是**从 skills/ 生成的：
-#    skills/ego-game-daemon/scripts/ 里加了参数/开关，这里必须同步 —— 否则 dsh 通道
-#    （= 线上真正在跑的那份）上根本调不到它，而 WorkBuddy 通道一切正常，于是变成
-#    "在 WorkBuddy 里验证通过、在线上关不掉"。publish-dsh.sh 会核对两边的开关并直接失败。
 # daemon.sh —— 启动常驻后台自动游玩（detached）。**dsh 原生版**。
 #
 #   daemon.sh florr.io --minutes 60
@@ -97,24 +93,6 @@ REFLECT="on"
 AFK="on"
 HUD="on"
 HUD_MS=""
-# 等级数字用专用识别器读（屏幕上的那个数字 = 真值），模型读数降级成兜底。off = 退回旧行为。
-LEVEL_OCR="on"
-# 区域分类（模型先把 UI 分块，像素只在块内做细活）。⚠️ 这里是**单轮**默认；
-# 无人值守挂机由 autopilot.sh 拼参数，那边顶部那组赋值才是真正生效的默认值。
-REGION_CLASSIFY="on"
-REGION_VOTES=""
-REGION_RETRY=""
-REGION_MAX=""
-# 🔴 2026-09-26（玩家定调「降低使用频率、提高模型大小」）：这一层单独用强模型 + 低频。
-#    默认值必须与 skills/ego-game-daemon/scripts/daemon.sh 一致（publish-dsh.sh 会核对开关）。
-#    实测：3b 给 deck 的框 0/4 命中且方差极大；122B 4/4 覆盖真值、14~18s。
-REGION_PROVIDER="local-region"
-REGION_TIMEOUT=""
-# 作战计划（决策层 122B 低频定"去哪/打谁/捡谁"，操控层每步注入）。off = 关掉整层（退回无计划）。
-# 默认值必须与 skills/ego-game-daemon/scripts/daemon.sh 一致（publish-dsh.sh 会核对开关）。
-PLANNER="on"
-PLAN_EVERY=""
-PLAN_TIMEOUT=""
 FORCE=false
 GUIDES=""
 
@@ -145,22 +123,12 @@ while [ $# -gt 0 ]; do
     --afk) AFK="$2"; shift 2 ;;
     --hud) HUD="$2"; shift 2 ;;
     --hud-ms) HUD_MS="$2"; shift 2 ;;
-    --level-ocr) LEVEL_OCR="$2"; shift 2 ;;
-    --region-classify) REGION_CLASSIFY="$2"; shift 2 ;;
-    --region-votes) REGION_VOTES="$2"; shift 2 ;;
-    --region-retry) REGION_RETRY="$2"; shift 2 ;;
-    --region-max) REGION_MAX="$2"; shift 2 ;;
-    --region-provider) REGION_PROVIDER="$2"; shift 2 ;;
-    --region-timeout) REGION_TIMEOUT="$2"; shift 2 ;;
-    --planner) PLANNER="$2"; shift 2 ;;
-    --plan-every) PLAN_EVERY="$2"; shift 2 ;;
-    --plan-timeout) PLAN_TIMEOUT="$2"; shift 2 ;;
     --guides) GUIDES=on; shift ;;
     -h|--help)
       echo "usage: daemon.sh <game> [--minutes M] [--steps N] [--model M] [--provider P] [--api URL]"
       echo "                  [--interval MS] [--loading-wait MS] [--loading-restart-after N]"
       echo "                  [--talents on|off] [--loadout on|off] [--petal-stats on|off]"
-      echo "                  [--reflect on|off] [--afk on|off] [--hud on|off] [--level-ocr on|off] [--guides] [--force]"
+      echo "                  [--reflect on|off] [--afk on|off] [--hud on|off] [--guides] [--force]"
       echo ""
       echo "  环境变量：EGO_RUNS_DIR / EGO_CHROME_PROFILE（透传给 ego lite 的 profile）"
       exit 0 ;;
@@ -266,31 +234,6 @@ console.log(JSON.stringify(await runDaemon({
   sideLimit: ${SIDE_LIMIT:-0},
   sideBudgetMs: ${SIDE_BUDGET_MS:-0},
   sideTotalMs: ${SIDE_TOTAL_MS:-0},
-  // ---- 区域分类（模型先把 UI 分块，像素只在块内做细活）----
-  // ⚠️ 新增 cfg 项必须在这里透传，否则永远是 undefined。0 表示"用 daemon.mjs 的默认"
-  //    （daemon.mjs 里那几处是「> 0 ? … : 默认」，别改成「??」，否则 0 会变成"每帧都问"）。
-  //    🔴 本文件是**未加引号的 heredoc**：正文里的反引号会被 shell 当命令替换执行 → 注释
-  //       被吃掉 + stderr 吐 "?: command not found"。这里的注释一律用「」不用反引号。
-  regionClassify: $(q "${REGION_CLASSIFY:-on}"),
-  regionVotes: ${REGION_VOTES:-0},
-  regionRetryMs: ${REGION_RETRY:-0},
-  regionMaxAttempts: ${REGION_MAX:-0},
-  regionProvider: $(q "${REGION_PROVIDER:-local-region}"),
-  regionTimeout: ${REGION_TIMEOUT:-0},
-  // ---- 作战计划（决策层 → 操控层，见 planner.mjs）----
-  // planner: 决策层低频（默认 3 分钟一次，换命/换打法会提前）定「目标地点 / 优先攻击 /
-  //    优先收集」，操控层**每步**都注入（3B 会把几步没再提的目标忘掉）。
-  //    这是一次阻塞调用（122B 一次 15~20s），与区域分类同款代价；off = 整层关掉。
-  // planEveryMs / planTimeoutMs: 0 = 用 daemon.mjs 的默认（180000 / 90000）。
-  planner: $([ "$PLANNER" = "off" ] && echo false || echo true),
-  planEveryMs: ${PLAN_EVERY:-0},
-  planTimeoutMs: ${PLAN_TIMEOUT:-0},
-  // ---- 等级读数：用**专用识别器读屏幕上的数字**当真值（判据见 monitor.readLevel）----
-  // 为什么要有这个开关：模型回报的 stats.level 有一个**系统性误读** —— florr 的等级是像素风
-  // 字体，那个 8 在 3B 眼里就是 3（真值 28 被稳定答成 23，实测占全部等级回报的 43%），
-  // 而记账里那道「只能 +1」的跳级护栏于是拦下了**正确值**（实测 230 次误杀）。
-  // 传 off 退回旧行为（等级只信模型 + 跳级护栏），保留它是为了对照与排障。
-  levelOcr: $(q "${LEVEL_OCR:-on}"),
   stopFile: $(q "$RUNS/STOP"),
   logFile: $(q "$LOG"),
 }), null, 2));

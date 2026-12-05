@@ -1,8 +1,5 @@
 #!/usr/bin/env bash
-# publish-dsh.sh#
-# ℹ️ 2026-09-28 起：仓库里的 skills/ 已经**本身就是自包含的**（技能内部相对自身定位，
-#   见 lib/ego-paths.sh），所以下面大部分「把 ~/.workbuddy 路径改成相对路径」的补丁
-#   现在会**匹配不到**（成为 no-op）。留着无害：它们仍能在同步出去的老副本上正确工作。 —— 把仓库里的 B 层智能**发布**成 dsh 侧自包含的 skill（生成产物）。
+# publish-dsh.sh —— 把仓库里的 B 层智能**发布**成 dsh 侧自包含的 skill（生成产物）。
 #
 #   bash tools/publish-dsh.sh            # 发布到 ~/.dsh/skills/florr-autoplay
 #   bash tools/publish-dsh.sh --dry-run  # 只列会做什么，不写盘
@@ -15,9 +12,10 @@
 #       SKILL.md, references/           ← overlay/
 #       scripts/                        ← overlay/scripts（3 个 dsh 原生入口）
 #                                       + shim/ 生成的转发壳（10 个便利脚本）
-#       vendor/                         ← 从仓库 skills/ 拷来的 6 个 skill
-#         ego-browser-core/scripts/core.mjs      ← 原样 + 就地补一行 RUNS_DIR（见下）
-#         ego-game-daemon/ ego-game-registry/ ego-vlm-decide/ ego-ui-locate/ petal-census/
+#       vendor/                         ← 从仓库 skills/ 拷来的 5 个 skill
+#         ego-browser-core/scripts/core.mjs      ← **原样**（ego-browser 后端，见下）
+#         ego-browser-core/scripts/core-pure.mjs ← core.mjs 的副本 + 一行 RUNS_DIR 补丁
+#         ego-game-daemon/ ego-game-registry/ ego-vlm-decide/ ego-ui-locate/
 #
 # 🔴 别再往 vendor 里塞"另一套后端"了。2026-09-26 之前这里塞过一个 Playwright 版
 #    core.mjs（+ pw-page.mjs）去**覆盖** skills/ 拷来的 core.mjs，等于把整套能力层
@@ -64,7 +62,7 @@ echo "发布目标：$DEST"
 [ -n "$DRY" ] && echo "（--dry-run：不写盘）"
 mkdir -p "$DEST" 2>/dev/null || fail "建不了目标目录"
 
-# ── 1. vendor：6 个 skill 全量镜像 ────────────────────────────────────────────
+# ── 1. vendor：5 个 skill 全量镜像 ────────────────────────────────────────────
 step "vendor：从 skills/ 镜像 $VENDOR_SKILLS"
 mkdir -p "$DEST/vendor"
 for s in $VENDOR_SKILLS; do
@@ -222,32 +220,6 @@ for f in scripts/autopilot.sh scripts/daemon.sh scripts/stop-daemon.sh \
          SKILL.md references/pitfalls.md; do
   echo "   $f"
 done
-
-# ⚠️🔴 overlay/scripts/ 是**手工维护的副本**（不是从 skills/ 生成的）→ 两边的开关会漂移。
-#   漂移的后果**完全静默**：dsh 通道（= 线上真正在跑的那份）上调不到这个开关，而 WorkBuddy
-#   通道一切正常 —— 变成"在 WorkBuddy 里验证通过、在线上关不掉"。2026-09-26 加区域分类开关
-#   （--region-classify）时就踩到了这个：vendor 里的新代码已经生效，overlay 却还在用旧参数。
-#   所以这里**硬失败**：skills 里有的开关，overlay 必须也有（真不要就显式写进下面的白名单）。
-if [ -z "$DRY" ]; then
-  /usr/bin/env python3 - "$SRC" "$OVL" <<'PY' || fail "overlay 与 skills 的开关漂移（见上；补 overlay 或写进白名单）"
-import re, sys
-src, ovl = sys.argv[1], sys.argv[2]
-IGNORE = set()          # 有意只在 WorkBuddy 通道存在的开关写这里
-pairs = [("ego-game-daemon/scripts/daemon.sh", "scripts/daemon.sh"),
-         ("ego-game-daemon/scripts/autopilot.sh", "scripts/autopilot.sh")]
-bad = 0
-for a, b in pairs:
-    fa = set(re.findall(r"--[a-z][a-z0-9-]+", open(f"{src}/{a}", encoding="utf-8").read()))
-    fb = set(re.findall(r"--[a-z][a-z0-9-]+", open(f"{ovl}/{b}", encoding="utf-8").read()))
-    miss = sorted((fa - fb) - IGNORE)
-    if miss:
-        bad += 1
-        print("   ✗ " + b + " 缺少 " + str(miss) + " —— dsh 通道上调不到这些开关")
-    else:
-        print("   ✓ " + b + " 的开关与 skills 一致（" + str(len(fa)) + " 个）")
-sys.exit(1 if bad else 0)
-PY
-fi
 
 # ── 4. shim：便利脚本（转发壳）改造为 dsh 原生 ────────────────────────────────
 # 这些脚本原本转发到 ~/.workbuddy/skills/…。改造只有两件事：

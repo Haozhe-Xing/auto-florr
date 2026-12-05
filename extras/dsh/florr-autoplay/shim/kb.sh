@@ -9,8 +9,7 @@
 #   kb.sh florr.io mistakes   只看"踩过哪些坑、提炼出哪些别再犯"
 #   kb.sh florr.io block      打印实际注入提示词的那段原文（排障）
 set -u
-. "$(dirname "${BASH_SOURCE[0]}")/../../../../lib/ego-paths.sh"
-S="$EGO_SKILLS_DIR/ego-game-daemon/scripts"
+S="${HOME}/.workbuddy/skills/ego-game-daemon/scripts"
 if [ ! -f "$S/kb.sh" ]; then
   echo "没找到 $S/kb.sh" >&2
   echo "先安装 web-game-autoplay 专家（它带 ego-game-daemon skill），再重装本 skill：" >&2

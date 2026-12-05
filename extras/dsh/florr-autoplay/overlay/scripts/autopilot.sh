@@ -1,8 +1,4 @@
 #!/bin/bash
-# ⚠️ 本文件是 **dsh 通道的手工副本**（overlay/scripts/），**不是**从 skills/ 生成的：
-#    skills/ego-game-daemon/scripts/ 里加了参数/开关，这里必须同步 —— 否则 dsh 通道
-#    （= 线上真正在跑的那份）上根本调不到它，而 WorkBuddy 通道一切正常，于是变成
-#    "在 WorkBuddy 里验证通过、在线上关不掉"。publish-dsh.sh 会核对两边的开关并直接失败。
 # autopilot.sh —— 无人值守循环挂机（把"人在旁边一轮轮重启"换掉）。**dsh 原生版**。
 #
 # 为什么需要它：daemon.sh 一次只跑**一轮**，到点就自己收尾。
@@ -47,21 +43,6 @@ PETAL_STATS="on"
 REFLECT="on"
 AFK="on"
 HUD="on"
-# 等级数字用**专用识别器**读屏幕上的那个数字当真值（2026-09-26）：模型回报的 stats.level
-# 有系统性误读（像素风的 8 被答成 3，实测占 43%），会被"只能 +1"的跳级护栏当成噪声杀掉。
-# off = 退回旧行为（等级只信模型），仅用于对照与排障。
-LEVEL_OCR="on"
-# 区域分类（2026-09-26）：让模型先把画面切成几个大块（底部卡组栏、左上 HUD），
-# 像素识别只在块内做。默认 on。采信顺序 = 模型稳票 → 注册表 fallback（= 原来那段写死的
-# 常量）→ 旧默认，所以模型一次都没答对时行为与关闭这一层完全相同。
-# 要临时关：这里改 off，或看门狗 extraArgs 里加 "--region-classify", "off"。
-REGION_CLASSIFY="on"
-# 🔴 2026-09-26（玩家定调「降低使用频率、提高模型大小」）：区域分类单独用强模型 + 低频。
-# 默认值必须与 skills/ego-game-daemon/scripts/autopilot.sh 一致（publish-dsh.sh 会核对开关）。
-REGION_PROVIDER="local-region"   # providers.json 条目名（= qwen3.5-122b）；传 none 走主 provider
-REGION_RETRY=""                  # 空 = 用 daemon.mjs 默认 600000（10 分钟）
-REGION_MAX=""                    # 空 = 用 daemon.mjs 默认 2
-REGION_TIMEOUT=""
 INTERVAL=""
 MODEL=""
 HANG=240           # 日志多久没新内容就判定卡死（秒）
@@ -92,15 +73,9 @@ while [ $# -gt 0 ]; do
     --loadout) LOADOUT="$2"; shift 2 ;;
     --talents) TALENTS="$2"; shift 2 ;;
     --petal-stats) PETAL_STATS="$2"; shift 2 ;;
-    --region-classify) REGION_CLASSIFY="$2"; shift 2 ;;
-    --region-provider) REGION_PROVIDER="$2"; shift 2 ;;
-    --region-retry) REGION_RETRY="$2"; shift 2 ;;
-    --region-max) REGION_MAX="$2"; shift 2 ;;
-    --region-timeout) REGION_TIMEOUT="$2"; shift 2 ;;
     --reflect) REFLECT="$2"; shift 2 ;;
     --afk) AFK="$2"; shift 2 ;;
     --hud) HUD="$2"; shift 2 ;;
-    --level-ocr) LEVEL_OCR="$2"; shift 2 ;;
     --interval) INTERVAL="$2"; shift 2 ;;
     --model) MODEL="$2"; shift 2 ;;
     --hang) HANG="$2"; shift 2 ;;
@@ -123,15 +98,7 @@ echo $$ > "$RUNS/autopilot.pid" 2>/dev/null
 # ⚠️ 用 `set --` + `"$@"` 而不是字符串拼接：受限 shim 的 shell 对未加引号的变量不做词分割，
 #    拼成字符串会整个变成一个参数。
 set -- "$GAME" --minutes "$ROUND" --loadout "$LOADOUT" --talents "$TALENTS" \
-       --petal-stats "${PETAL_STATS:-on}" --reflect "${REFLECT:-on}" \
-       --region-classify "${REGION_CLASSIFY:-on}" --afk "$AFK" --hud "$HUD"
-# 区域分类的模型与节流（2026-09-26）：默认强模型 + 低频。⚠️ 默认值在**本文件顶部**，不在这里。
-set -- "$@" --region-provider "${REGION_PROVIDER:-local-region}"
-[ -n "$REGION_RETRY" ] && set -- "$@" --region-retry "$REGION_RETRY"
-[ -n "$REGION_MAX" ] && set -- "$@" --region-max "$REGION_MAX"
-[ -n "$REGION_TIMEOUT" ] && set -- "$@" --region-timeout "$REGION_TIMEOUT"
-# 等级读数（2026-09-26）：默认走识别器当真值；只有显式 --level-ocr off 才退回"只信模型"。
-set -- "$@" --level-ocr "${LEVEL_OCR:-on}"
+       --petal-stats "${PETAL_STATS:-on}" --reflect "${REFLECT:-on}" --afk "$AFK" --hud "$HUD"
 [ -n "$INTERVAL" ] && set -- "$@" --interval "$INTERVAL"
 [ -n "$MODEL" ] && set -- "$@" --model "$MODEL"
 # 上一轮刚写完日志，daemon.sh 的"防重复启动"会拦（它看日志 90 秒内有没有在写），

@@ -13,18 +13,15 @@ bash tools/publish-dsh.sh           # 仓库 skills/ → 这里
 | 路径 | 来源 |
 |---|---|
 | `ego-game-daemon/` | 仓库 `skills/ego-game-daemon/`（主循环与全部智能模块） |
-| `ego-browser-core/` | 仓库同名 skill（`core.mjs` 只补一行 `EGO_RUNS_DIR`，见下） |
+| `ego-browser-core/` | 仓库同名 skill（`core.mjs` **原样**；只额外生成 `core-pure.mjs` 副本补 `EGO_RUNS_DIR`） |
 | `ego-game-registry/` | 仓库同名 skill（`games.json`：UI 坐标 / 入口步骤 / 提示词素材） |
 | `ego-vlm-decide/` | 仓库同名 skill（模型网关与动作解析） |
 | `ego-ui-locate/` | 仓库同名 skill（UI 元素定位） |
 | `petal-census/` | 仓库同名 skill（花瓣盘点；回归闸门里也用它那一套测试） |
 
-发布时**就地**给 `vendor/ego-browser-core/scripts/core.mjs` 补一行 `EGO_RUNS_DIR`：
-`RUNS_DIR` 是**模块加载期**读的（`core.mjs` 顶层直接拼 `${HOME}/.workbuddy/ego-game-runs`），
-外层没法覆盖，而测试要能隔离日志目录。改成
-`process.env.EGO_RUNS_DIR || \`${HOME}/.workbuddy/ego-game-runs\``，**只动这一份、只动这一行**。
-2026-09-26 之前是"另存一份 `core-pure.mjs` 副本再补" —— 那份副本**没有任何代码 import 它**，
-是个死文件，RUNS_DIR 的隔离能力等于没有；已删除，一份代码一个开关。
+`core-pure.mjs` 是 `core.mjs` 的**同内容副本**，只补了一行 `EGO_RUNS_DIR` 入口
+——因为 `RUNS_DIR` 是**模块加载期**读的（`core.mjs` 顶层直接拼 `${HOME}/.workbuddy/…`），
+外部没法在外层覆盖，而测试要能隔离日志目录。`core.mjs` 本身**不改**，动的只有这一份副本。
 
 🔴 **`core.mjs` 就是 ego lite 里跑的那份，不要另做一套后端。** 它依赖的
 `taskSpace()` / `page.*` 全部由 ego lite 的运行时提供（`url/info/cdp/targetId/label/
