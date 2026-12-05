@@ -192,5 +192,102 @@ if (!lvFrames.length) {
   ok(lvNo.ok, "prev=null（本轮第一帧）也能读出来");
 }
 
+// ── ⑦ 等级读数的三处护栏：右边界证据 / 无基线时的三位数 / 跳级上界 ─────────────
+// 为什么这一节必须存在（2026-09-26 由 4 张真帧 + 逐帧像素实测确认，细节见 fixtures/level-trap/README.md）：
+//   识别器会把等级行里的「级」当成数字吃掉 → 读数 = **真值 + 一个粘连的尾数字**（`20级`→`204`、
+//   `11级`→`113`、`21级`→`214`）。它比真值大一个数量级、三档倍率犯**同一个**错、`conf` 分不开
+//   （都是 0.30）、单调性也挡不住（错值**更大**、不是更小）。
+//   危险在于"真值 20 被读成 204"与**真正的 204 级**在数值上无法区分。一旦它被当成基线写下去，
+//   真值 20…28 全部变成"回退"被拒 → **整轮等级记账卡死**（升级曲线 / 天赋点排期 / bestLevel 全废），
+//   而且**从那一刻起这条被污染的序列是自洽的**（204→205 会被当成一次正常升级）→ 事后看不出来。
+//   三处护栏各管一段，缺一个这条链就能复活：
+//     ① 读数层：带"数字右边界证据"的票优先（`levelReadClosed`）—— 让 `20$` 压过 `203`；
+//     ② 选择层：**还没有基线** + 三位数 + 无证据 + 模型不认 → 退回模型（`pickLevelRead`）；
+//     ③ 记账层：跳幅 ≤ `LEVEL_RESYNC_MAX` 才算"漏读后重新对齐"，否则拒收（`classifyLevelRead`）。
+section("⑦ 等级护栏：粘连尾数字 / 右边界证据 / 跳级上界");
+// ① 右边界证据：数字串后面必须紧跟着一个**非数字**
+eq(monS.levelReadClosed("28级"), true, "「28级」→ 有右边界证据");
+eq(monS.levelReadClosed("20$"), true, "「20$」→ 有（「级」被读成 $，但也算看见了边界）");
+eq(monS.levelReadClosed("203"), false, "「203」→ 没有（20 + 粘连的尾数字，与真值 204 形状无法区分）");
+eq(monS.levelReadClosed("2132"), false, "「2132」→ 没有");
+eq(monS.levelReadClosed("1135"), false, "「1135」→ 没有");
+eq(monS.levelReadClosed("①13"), false, "「①13」→ 没有（数字串在末尾，后面没字符）");
+eq(monS.levelReadClosed("Lv 28"), false, "「Lv 28」→ 没有（英文界面：退回「按票数排」的旧次序，由记账层兜住）");
+eq(monS.levelReadClosed(""), false, "空串 → 没有");
+eq(monS.levelReadClosed(null), false, "null → 没有");
+// ③ 跳级上界 + 五种动作
+eq(monS.LEVEL_RESYNC_MAX, 5, "跳幅上界 = 5（真漏读是个位数，误读是 +183~+194，差两个数量级）");
+eq(monS.classifyLevelRead({ from: null, seen: 20 }).action, "init", "还没有基线 → init");
+eq(monS.classifyLevelRead({ from: 20, seen: 20 }).action, "same", "没变 → same");
+eq(monS.classifyLevelRead({ from: 20, seen: 21 }).action, "step", "+1 → step");
+eq(monS.classifyLevelRead({ from: 20, seen: 25, src: "ocr" }).action, "resync", "识别器 +5 → resync（漏读几步后重新对齐）");
+eq(monS.classifyLevelRead({ from: 20, seen: 26, src: "ocr" }).action, "reject", "识别器 +6 → 超上界，拒收");
+eq(monS.classifyLevelRead({ from: 20, seen: 22, src: "model" }).action, "reject", "模型来源的跳级 → 拒收（那是噪声）");
+eq(monS.classifyLevelRead({ from: 20, seen: 19 }).action, "reject", "读数回退 → 拒收（等级只增不减）");
+eq(monS.classifyLevelRead({ from: 20, seen: 204, src: "ocr" }).action, "reject", "实测误读 +184 → 拒收");
+eq(monS.classifyLevelRead({ from: 20, seen: null }).action, "none", "这一帧没有读数 → none");
+ok(/不是漏读/.test(monS.classifyLevelRead({ from: 20, seen: 204, src: "ocr" }).why || ""),
+   "拒收理由里点明「不是漏读，是误读」（事后排障要一眼分开这两种成因）");
+// ② 选择层：还没有基线时的三位数
+const pOcrBase = monS.pickLevelRead({ ocr: 204, model: 23, closed: 0, from: 20 });
+eq(pOcrBase.level, 204, "有基线时仍按识别器优先（让记账层用跳幅去拦，选择层不越权）");
+eq(pOcrBase.suspect, false, "有基线 → 不标 suspect");
+const pNoBase = monS.pickLevelRead({ ocr: 204, model: 23, closed: 0, from: null });
+eq(pNoBase.suspect, true, "无基线 + 三位数 + 无证据 + 模型不认 → 标 suspect");
+eq(pNoBase.level, 23, "  → 退回模型的值");
+eq(pNoBase.src, "model", "  → 来源记成 model（日志里能看出来）");
+eq(monS.pickLevelRead({ ocr: 204, model: null, closed: 0, from: null }).level, null, "  → 模型也不说话：宁可不建基线");
+eq(monS.pickLevelRead({ ocr: 204, model: null, closed: 2, from: null }).level, 204, "真的三位数等级（带右边界证据）不受影响");
+eq(monS.pickLevelRead({ ocr: 204, model: 204, closed: 0, from: null }).level, 204, "模型也说是 204 → 两边互证，采信");
+eq(monS.pickLevelRead({ ocr: 23, model: 20, closed: 0, from: null }).level, 23, "无基线 + **两位数**不受这条规则影响（只有三位数可疑）");
+eq(monS.pickLevelRead({ ocr: null, model: 20, closed: 0, from: 20 }).level, 20, "识别器没读数 → 模型兜底");
+eq(monS.pickLevelRead({ ocr: null, model: null, closed: 0, from: 20 }).src, "none", "两边都没读数 → src=none，调用方不记任何东西");
+
+// 真帧：4 张"粘连尾数字"的帧跑过**真代码**（readLevel → pickLevelRead → classifyLevelRead）。
+// 模型那侧一律喂**真值**（对模型最有利的情形）—— 这三处护栏必须在"模型是对的"时候也成立。
+const TRAP_DIR = `${SKILLS_ROOT}/ego-game-daemon/fixtures/level-trap`;
+const TRAPS = [
+  ["level20-glued-204.png", 20, 204],
+  ["level20-glued-203.png", 20, 203],
+  ["level11-glued-113.png", 11, 113],
+  ["level21-glued-214.png", 21, 214],
+];
+const trapFrames = TRAPS.filter(([f]) => fs.existsSync(path.join(TRAP_DIR, f)));
+if (!trapFrames.length) {
+  console.log("  · 没有 fixtures/level-trap/ 夹具 → 跳过真帧那段（不算失败）");
+} else if (!ocr.ocrAvailable()) {
+  console.log("  · 识别器未安装 → 跳过真帧那段（不算失败）");
+} else {
+  const pxT = await import(`${SKILLS_ROOT}/ego-browser-core/scripts/pixels.mjs`);
+  for (const [f, truth, bogus] of trapFrames) {
+    const img = pxT.decodePng(fs.readFileSync(path.join(TRAP_DIR, f)));
+    const xp = monS.readXp(img);
+    ok(xp.ok && !!xp.barBox, `${f}：先读到经验条（等级字的锚点）`);
+    // 帧 1：**还没有基线** —— 这是整条污染链唯一的入口
+    const lv = monS.readLevel(img, { barBox: xp.barBox, prev: null });
+    const pick = monS.pickLevelRead({ ocr: lv.level, model: truth, closed: lv.closed, from: null });
+    const cls = monS.classifyLevelRead({ from: null, seen: pick.level, src: pick.src });
+    console.log(`    · ${f}  识别器=${lv.level ?? "-"}(closed=${lv.closed}) → 采信=${pick.level}(${pick.src}${pick.suspect ? ",suspect" : ""})   ${lv.reads.join("  ")}`);
+    ok(pick.level !== bogus, `${f}：基线绝不能被写成粘连尾数字 ${bogus}`);
+    eq(pick.level, truth, `${f}：这条链最终拿到真值 ${truth}`);
+    if (pick.level != null) {
+      ok(cls.action !== "reject", `${f}：这一步必须能建立基线（否则本轮永远没有等级）`);
+      ok(pick.level < 100, `${f}：真值是两位数 → 基线必须 < 100（实际 ${pick.level}）`);
+      // 基线建对之后，后续真值必须还能被接受 —— 这正是"整轮卡死"的反面
+      let prev = pick.level;
+      for (const nxt of [truth, truth + 1]) {
+        const c = monS.classifyLevelRead({ from: prev, seen: nxt, src: "ocr" });
+        ok(c.action !== "reject", `${f}：基线=${prev} 时读数 ${nxt} 不该被拒（被拒 = 等级记账卡死）`);
+        prev = nxt;
+      }
+    }
+    // 反证：没有这三处护栏时（直接把粘连尾数字当基线）真值永远回不来 —— 这条就是护栏存在的理由。
+    // 更阴的是：`204→205` 会被当成一次**正常升级**记进去，于是这条被污染的序列从此**自洽**，
+    // 事后翻日志根本看不出问题出在哪一帧。
+    eq(monS.classifyLevelRead({ from: bogus, seen: truth, src: "ocr" }).action, "reject",
+       `${f}：反证 —— 基线一旦被写成 ${bogus}，真值 ${truth} 再也回不来`);
+  }
+}
+
 console.log(`\n${fail === 0 ? "全部通过" : "有失败"}：${pass} passed, ${fail} failed`);
 process.exit(fail === 0 ? 0 : 1);

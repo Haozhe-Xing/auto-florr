@@ -704,16 +704,56 @@ console.log("== 接线：daemon 里这几根线一根都不能断（断了就是
   has(/mon\.readLevel\(img, \{ barBox: run\.barBox, prev: prevLevel \}\)/, "记账处用识别器读等级（锚点 = 经验条）");
   has(/const levelOcrOn = cfg\.levelOcr !== false && cfg\.levelOcr !== "off"/, "有独立开关（JS 的 false 与 shell 的 \"off\" 都认）");
   has(/const modelLevel = mon\.parseLevelText\(st\.level\)/, "模型的 stats.level 仍要洗出来当兜底");
-  has(/const seen = ocrLevel != null \? ocrLevel : modelLevel/, "**识别器优先、模型兜底**（退化等价）");
+  has(/const seen = pick\.level;/, "**识别器优先、模型兜底**的具体选法在 monitor.pickLevelRead 里（纯函数，可离线测）");
+  has(/mon\.pickLevelRead\(\{ ocr: ocrLevel, model: modelLevel, closed: lvClosed, from: prevLevel \}\)/,
+    "选择层带上「右边界证据」与「有没有基线」（三位数误读的唯一分界线）");
+  has(/lvClosed = lv\.closed \|\| 0/, "右边界证据来自 readLevel 的 closed（票里有没有「级」被认出来的证据）");
+  has(/const cls = mon\.classifyLevelRead\(\{ from, seen, src: seenSrc \}\)/, "记账策略也走纯函数（「误读污染整轮」那条链才能离线复现）");
   ok(!/typeof st\.level === "number"/.test(src),
     "不再用 typeof 卡 `stats.level`（实测 3b 多数时候回字符串「14级」，会被整个静默丢掉）");
   has(/event: "level_model_mismatch"/, "两边读数不一致要有事件（那 43% 误读的直接证据）");
   has(/event: "level_resync"/, "真值跳级 → level_resync（重新对齐）");
-  has(/const resync = levelJump && seenSrc === "ocr"/, "只有**识别器**给的跳级才当重新对齐（模型给的仍算噪声）");
-  has(/const reject = \(levelJump \|\| levelBack\) && !resync/, "跳级 / 回退 → 拒收；识别器真值除外");
-  has(/const levelBack = from != null && seen < from/, "读数**回退**也拒收（等级只增不减，旧代码没拦这一路）");
-  has(/if \(!reject\) \{\s*(?:\/\/[^\n]*\n\s*)*prevLevel = seen;/, "被拒的值不推进 prevLevel（基线只跟采信过的值走）");
-  has(/levelOcr: \{/, "summary 里带 levelOcr 对账表（tried/ok/miss/mismatch/resyncs）");
+  has(/event: "level_ocr_suspect"/, "无基线时的三位数误读 → level_ocr_suspect（止损留痕，事后能数出发生率）");
+  has(/const resync = cls\.action === "resync"/, "重新对齐只走 classifyLevelRead 那一档（跳幅上界在那边）");
+  has(/const reject = cls\.action === "reject"/, "拒收也只走那一档");
+  has(/why: rejectWhy, jump: from != null \? seen - from : null/, "拒收事件带 why + 跳幅（两种成因差两个数量级，日志里一眼分开）");
+  has(/if \(!reject\) \{[\s\S]{0,700}?prevLevel = seen;/, "被拒的值不推进 prevLevel（基线只跟采信过的值走）");
+  has(/if \(run\.bestLevel == null \|\| seen > run\.bestLevel\) run\.bestLevel = seen;[\s\S]{0,80}?prevLevel = seen;/,
+    "startLevel / lifeStartLevel / bestLevel 也只在采信后才写（旧代码无条件写 → 一次误读就能把 bestLevel 抬到三位数）");
+  has(/event: "level_up", from, to: seen/,
+    "level_up 的 from 用**旧值快照**（写 prevLevel 会得到 from === to，历史上所有升级事件都看不出起点）");
+  has(/suspects: levelSuspects/, "summary 里带 suspects（无基线时被拦下的次数）");
+  has(/levelOcr: \{/, "summary 里带 levelOcr 对账表（tried/ok/miss/mismatch/resyncs/suspects）");
+
+  // ---- 源码级：**累加变量必须在本文件里声明过** ----------------------------------
+  // 为什么必须有这一条（2026-09-26，代价是"下次启动 100% 全步失败"）：
+  //   `levelOcrTried/levelOcrOk/levelOcrMiss/levelOcrErrors/levelModelMismatch/levelResyncs` 这六个
+  //   计数器一度**只有使用、没有声明**（同一批里两次 Edit 相互覆盖，第二处把第一处盖掉了）。
+  //   后果不是"少记一个数"：ES module 是严格模式，`levelOcrTried += 1` 抛 `ReferenceError`，
+  //   被外面的 try 吞掉、catch 里 `levelOcrErrors += 1` 再抛一次 → **局内每一步都失败**。
+  //   而当时 229 项源码级断言 + 18 套离线闸门**全绿** —— 因为没有任何一条真的执行 daemon.mjs。
+  //   所以这里按"复合赋值的目标"逐个回查声明：`X += …` 里的自由变量必须在文件里被
+  //   `let/const/var` 声明过（含逗号列表），或是函数/catch 的参数。
+  {
+    const code = src.replace(/\/\*[\s\S]*?\*\//g, " ").replace(/^[ \t]*\/\/[^\n]*$/gm, " ");
+    const declared = new Set();
+    const addIfPlain = (nm) => { const t = nm.split("=")[0].trim().replace(/^[{[\]\s]+|[}\][\s]+$/g, ""); if (/^[A-Za-z_$][\w$]*$/.test(t)) declared.add(t); };
+    for (const m of code.matchAll(/^[ \t]*(?:let|const|var)\s+([^;\n]+)/gm)) for (const c of m[1].split(",")) addIfPlain(c);
+    for (const m of code.matchAll(/(?:function\s*\w*\s*|catch\s*)\(([^)]*)\)/g)) for (const c of m[1].split(",")) addIfPlain(c);
+    for (const m of code.matchAll(/^import\s+([A-Za-z_$][\w$]*|\{[^}]*\})/gm)) for (const c of m[1].replace(/[{}]/g, ",").split(",")) addIfPlain(c);
+    const bad = new Set();
+    for (const m of code.matchAll(/^[ \t]*([A-Za-z_$][\w$]*)\s*(?:\+=|-=|\*=|\/=|%=)/gm)) if (!declared.has(m[1])) bad.add(m[1]);
+    ok(bad.size === 0, `没有"累加变量从未声明"（漂了 = 局内每步抛 ReferenceError）：${[...bad].join(", ") || "无"}`);
+    // 反向：这几个计数器**既要有声明、又要进 summary** —— 只加不报 = 跑完一轮没有任何证据可对账
+    // （上一版就是"声明丢了"，所以"声明"这一半必须单独查；`code` 里已去注释，不怕注释里提过名字）。
+    const sumStart = code.indexOf("levelOcr: {");
+    const report = sumStart >= 0 ? code.slice(sumStart, sumStart + 400) : "";
+    const mustReport = ["levelOcrTried", "levelOcrOk", "levelOcrMiss", "levelOcrErrors",
+                        "levelModelMismatch", "levelResyncs", "levelSuspects"];
+    const missing = mustReport.filter((n) =>
+      !new RegExp(`^[ \\t]*let\\s+[^;\\n]*\\b${n}\\b`, "m").test(code) || !report.includes(n));
+    ok(missing.length === 0, `等级读数计数器既要有声明、又要进 summary（缺：${missing.join(", ") || "无"}）`);
+  }
   ok(/--level-ocr\)/.test(sh), "daemon.sh 认得 --level-ocr");
   ok(/levelOcr:/.test(sh), "daemon.sh 把 levelOcr 透传进 cfg（漏了就永远是 undefined）");
   ok(/^LEVEL_OCR="on"/m.test(ap), "autopilot.sh 顶部给了默认值（无人值守真正生效的是这一份）");
