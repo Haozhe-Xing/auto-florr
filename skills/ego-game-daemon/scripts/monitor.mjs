@@ -797,8 +797,62 @@ export function levelReadClosed(text) {
  */
 export const LEVEL_RESYNC_MAX = 5;
 
+/**
+ * 「基线自锁」出口的门槛：同一个"跳幅过大"的识别器读数**连续**被拒多少次之后，
+ * 认定错的是基线而不是读数（判据见 `classifyLevelRead` 的函数头）。
+ *
+ * 为什么是 3：模型的误读是抖动的、识别器的真值是稳定的 —— 取 3 意味着"随便哪一帧的异常
+ * 读数都不可能触发它"（要连中三次同一个值，且位数还要与基线相同）。实测那一轮的
+ * `14→23` 连续出现了 33 次，而粘连误读 `15→233` 虽然也连续（5 次）但**位数变了**，被另一条挡住。
+ */
+export const LEVEL_RESYNC_REPEATS = 3;
+
 /** 参与投票的放大倍率。原始字高只有 13~14px；6~10 倍都读得出，但**各倍率会犯不同的错**。 */
 export const LEVEL_SCALES = [6, 8, 10];
+
+/**
+ * 🔴 **粘连归并**：把 `233` / `234` 这类「真值后面多粘了一位」的票，并到那个**更短的**前缀上去
+ * （`23`）。这是 2026-09-26 线上**等级记账自锁**的出口 —— 判据见 `readLevel` 函数头那一整段，
+ * 这里只写实现的前提（两条都省不掉）：
+ *
+ *  ① 前缀必须**有某一票恰好等于它**，而且那一票**带右边界证据**（认出了「级」→ 位数可信）。
+ *     光看"所有读数的最长公共前缀"是不够的：`level11-glued-113` 那一帧读的是 `113` / `1135`
+ *     —— 粘掉的是"11"，公共前缀就是 `113`，归并会当场把 113 当成等级写下去。
+ *  ② 前缀**至少两位**。一位数前缀和"前导位被吃掉"在读数上长得一模一样
+ *     （`level21-glued-214` 那帧 x6 读的就是 `2级`）：`2` 既可能是真值也可能是残值，
+ *     没法分辨，所以**不下结论**（交给记账层 + 模型兜底）。
+ *
+ * 为什么这个方向是安全的：归并只会把**更长**的读法并给**更短**的前缀，结果必然 ≤ 任何原始读数。
+ * 万一归并错了（真值是三位数、前缀只有两位），那个偏小的值会被记账层的"等级只增不减"拒掉，
+ * 而不是被写进基线 —— **偏小会被拒，偏大才会污染**，而这一步只可能偏小。
+ *
+ * @param {Map<number, {num:number, votes:number, conf:number, closed:number}>} tally
+ * @returns {Map} 归并后的表（没有任何一条前提成立时原样返回）
+ */
+export function mergeGluedVotes(tally) {
+  const entries = [...(tally instanceof Map ? tally.values() : [])];
+  if (entries.length < 2) return tally;
+  // ① 所有读数的最长公共数字前缀
+  let prefix = String(entries[0].num);
+  for (const t of entries.slice(1)) {
+    const k = String(t.num);
+    let i = 0;
+    while (i < prefix.length && i < k.length && prefix[i] === k[i]) i += 1;
+    prefix = prefix.slice(0, i);
+  }
+  if (prefix.length < 2) return tally;   // ② 一位数前缀 = "前导位被吃掉"的形状，不下结论
+  // 由最长公共前缀的定义，每条读数必然等于它或以它开头；为省事直接全并，不必再筛一遍。
+  const attested = entries.some((t) => String(t.num) === prefix && t.closed >= 1);
+  if (!attested) return tally;           // ① 前缀本身没有任何一票认出右边界
+  const base = { num: Number(prefix), votes: 0, conf: 0, closed: 0, merged: 0 };
+  for (const t of entries) {
+    base.votes += t.votes;
+    base.conf = Math.max(base.conf, t.conf);
+    if (String(t.num) === prefix) base.closed += t.closed;
+    else base.merged += t.votes;         // 被并进来的那些"多粘了一位"的票
+  }
+  return new Map([[prefix, base]]);
+}
 
 /**
  * ★ 用专用文字识别读等级数字 —— **等级的唯一可信来源**。
@@ -825,17 +879,42 @@ export const LEVEL_SCALES = [6, 8, 10];
  *     与 `ocr.mjs::voteSlots` 给单票开高门槛口子是同一种思路。
  *   · 单调性：`prev` 已知时，**读出来比它小的票全部作废**（同一账号等级只增不减）。
  *     这是白捡的过滤器，专门挡 `8→3`、`28→2` 这类"变小"的误读。
+ *   · ★ 上面这些之前还有一道**粘连归并**（`mergeGluedVotes`）—— 见下面那段。
+ *
+ * 🔴 粘连归并是**线上自锁事故**逼出来的（2026-09-26 晚，7 号 daemon 日志实证）：
+ *   那一轮的读数分布（26 条 `level_ocr_weak`，共 78 票）是
+ *     `23级` 21 票 / `29级` 16 票 / `233` 17 票 / `2335` 9 票 / `2338` 6 票 / `234` 6 票
+ *   ——**25/26 帧至少有一档认出了「级」**。真值肉眼确认就是 `23级`（`fixtures` 里那套裁剪法）。
+ *   而带「级」的那一票**每次都是 `votes:1`**（三档里只有一档读得出它），于是被 `≥2 票`
+ *   判成 `weak_vote` → **退回模型**；模型在 3B 上把这行读成 13/14/15/16/25/5
+ *   （20 条 `level_model_mismatch` 里 `model=14` 占 14 条）。基线就这样被模型写成 14，
+ *   而真值是 23 → `14→23` 的跳幅 9 > `LEVEL_RESYNC_MAX` → 永久 `reject`（115 条）
+ *   → **prev 再也不可能被纠正**，整轮 `level_up` 只记到 1 次（14→15）。
+ *
+ *   为什么靠"归并"而不是"给带证据的单票开口子"：后者试过，当场被夹具挡下来 ——
+ *   `level21-glued-214.png` 那一帧 x6 读的是 `2级`（**把前导的「1」掉了**）：它也带右边界证据，
+ *   但值残缺。所以"带证据"只能证明**位数**可信，不能证明**数值**可信。
+ *   真正够格当证据的是**两个读法互相解释**：`233` 是 `23` 后面多粘了一位，
+ *   而 `23级` 恰好证明"这个 `23` 是真的" —— 一边给出位数、一边给出数值，缺一不可。
+ *   那个残缺的 `2级` 之所以被挡住，正是因为没有任何一票能去尾位得到 `2`。
+ *
+ *   归并本身的门槛见 `mergeGluedVotes` 的函数头（两条：前缀要**恰好有票读过**且带证据、前缀
+ *   **至少两位**），那两条不是保守，是被这两张夹具**逼出来的**：
+ *   · `level11-glued-113` 那一帧读的是 `113` / `1135` —— 最长公共前缀就是 `113`
+ *     （粘掉的是"11"），只看前缀会把粘连值当成等级；
+ *   · `level21-glued-214` 那一帧读的是 `2级` / `214` —— 一位数前缀就是"吃掉前导位"的形状。
  *
  * @param {object} img 解码后的整帧
  * @param {object} o
  * @param {number[]} o.barBox 经验条框（`readXp().barBox`）
  * @param {number|null} o.prev 上一个已采信的等级（用于单调过滤 + 单票"没变"例外）
  * @returns {{ok:boolean, level:number|null, box:number[]|null, votes:number[][], reads:string[],
- *            agree:number, single:boolean, closed:number, unchanged:boolean, why:string|null}}
- *   `closed` = 采信的那个值里，**带右边界证据**（见 `levelReadClosed`）的票数。
+ *            agree:number, single:boolean, closed:number, unchanged:boolean, merged:number, why:string|null}}
+ *   `closed` = 采信的那个值里，**带右边界证据**（见 `levelReadClosed`）的票数；
+ *   `merged` = 被并进来的"多粘了一位"的票数（`mergeGluedVotes`，排障时用它确认归并有没有真的发生）。
  */
 export function readLevel(img, { barBox, prev = null, scales = LEVEL_SCALES, bin } = {}) {
-  const miss = (why) => ({ ok: false, level: null, box: null, votes: [], reads: [], agree: 0, single: false, closed: 0, unchanged: false, why });
+  const miss = (why) => ({ ok: false, level: null, box: null, votes: [], reads: [], agree: 0, single: false, closed: 0, unchanged: false, merged: 0, why });
   if (!Array.isArray(barBox) || barBox.length !== 4) return miss("no_bar_box");
   const box = levelBox(barBox);
   const raw = ocrMod.readBoxesText(img, [{ id: "lvl", box }], pixels, { scales, bin }).get("lvl") || [];
@@ -850,10 +929,14 @@ export function readLevel(img, { barBox, prev = null, scales = LEVEL_SCALES, bin
     // 这一票有没有"数字到哪儿结束"的证据（「级」被当成数字吃掉的票没有）。
     if (levelReadClosed(r.text)) t.closed += 1;
   }
+  // ★ 先把"多粘了一位"的票并给它们共有的那个更短前缀（线上自锁的出口，判据见 `mergeGluedVotes`）。
+  //   不做这一步，线上那一轮 `x6:233 x8:23级 x10:233` 里带「级」的那一票（votes:1）永远凑不够 2 票，
+  //   真值 23 出不来 → 退回模型的 14 建立基线 → `14→23` 跳幅 9 > 5 → 永久 reject（115 条）。
+  const glued = mergeGluedVotes(tally);
   // 排序：**先看证据，再看票数**。带右边界证据的票说明识别器认得那个「级」、数字位数可信；
   // 只吐纯数字的票可能多带一个粘连的尾数字（`20级`→`203`）。实测中"证据"这一档能干净分开
   // `20$`(有证据) 与 `203`/`204`(无证据)，而两者的票数往往还是后者多。
-  let ranked = [...tally.values()].sort((a, b) => (b.closed - a.closed) || (b.votes - a.votes) || (b.conf - a.conf) || (a.num - b.num));
+  let ranked = [...glued.values()].sort((a, b) => (b.closed - a.closed) || (b.votes - a.votes) || (b.conf - a.conf) || (a.num - b.num));
   if (prev != null) {
     // 全被滤掉时保留原样：宁可报"弱票"（上层退回模型）也不要凭空造一个值出来。
     const notLower = ranked.filter((t) => t.num >= prev);
@@ -868,6 +951,7 @@ export function readLevel(img, { barBox, prev = null, scales = LEVEL_SCALES, bin
     ok, level: ok ? top.num : null, box, reads,
     votes: ranked.map((t) => [t.num, t.votes]),
     agree: top.votes, single: top.votes === 1, closed: top.closed, unchanged,
+    merged: top.merged || 0,
     why: ok ? null : "weak_vote",
   };
 }
@@ -907,18 +991,43 @@ export function pickLevelRead({ ocr = null, model = null, closed = 0, from = nul
  *   · `src="model"` 的跳级 = 模型噪声 → 保持原判（`action:"reject"`）；
  *   · 跳幅超过 `maxJump`（实测误读是 +183~+194，真漏读是个位数）→ **即便来自识别器也是 reject**。
  *
- * @returns {{action:"none"|"init"|"same"|"step"|"resync"|"reject", level:number|null, why:string|null}}
+ * 🔴 2026-09-26 晚补第二档 resync：**基线自锁**的出口（同一天的第二起实证，`repeats` 参数）。
+ *
+ *   上面那条"跳幅上界"有一个**没有出口的假设**：它假设 `prev` 是对的。可 `prev` 也可能被污染
+ *   （那一轮就是被模型的 14 建立的，真值 23），于是 `14→23` 的跳幅 9 > 5 → 永久 reject →
+ *   **真值再也进不来，基线再也出不去**（115 条 `level_up_rejected`，`level_up` 只记到 1 次）。
+ *   护栏把正确值挡在门外时，它就不再是护栏，而是故障本身。
+ *
+ *   出口为什么用"**同一个值连续出现 `repeats` 次**"当证据：模型的误读是**抖动**的
+ *   （同一段日志里 model 给出 14/13/15/16/25/5 六种），而识别器的真值是**稳定**的。
+ *   "反复说同一句话"本身就是最强的真值证据 —— 单帧的异常读数永远触发不了它。
+ *
+ *   ⚠️ 必须同时卡**位数不变**（`sameWidth`），否则会引入更糟的自锁：粘连误读 `15→233` 在那一轮
+ *   里**连续出现了 5 次**（i=188~192），只按"连续"判会把基线锁到 233 上 —— 那等于用这个补丁
+ *   亲手造一个一模一样的故障。位数变化 = 尾字被吃掉的形状 → 一律拒。
+ *
+ * @param {number} [o.repeats] 这个 `seen` 值**连续被拒**了几次（调用方跨帧维护）。
+ * @returns {{action:"none"|"init"|"same"|"step"|"resync"|"reject", level:number|null,
+ *            why:string|null, forced?:boolean}}
  *   `init` = 还没有基线，这条读数用来建立基线（不记事件）；
  *   `same` = 与基线相同（不记事件、不诊断）；`step` = +1 升级；
- *   `resync` / `reject` = 非 +1 的两条出路。
+ *   `resync` / `reject` = 非 +1 的两条出路；`forced:true` = 走的是"连续一致"那条自锁出口。
  */
-export function classifyLevelRead({ from = null, seen = null, src = "ocr", maxJump = LEVEL_RESYNC_MAX } = {}) {
+export function classifyLevelRead({ from = null, seen = null, src = "ocr", maxJump = LEVEL_RESYNC_MAX, repeats = 0 } = {}) {
   if (seen == null) return { action: "none", level: null, why: null };
   if (from == null) return { action: "init", level: seen, why: null };
   if (seen === from) return { action: "same", level: seen, why: null };
   if (seen === from + 1) return { action: "step", level: seen, why: null };
   const up = seen > from;
-  if (up && src === "ocr" && seen - from <= maxJump) return { action: "resync", level: seen, why: null };
+  if (up && src === "ocr") {
+    if (seen - from <= maxJump) return { action: "resync", level: seen, why: null };
+    // ★ 基线自锁的出口：同一个"跳幅过大"的识别器读数连续出现 → 错的是基线，不是读数。
+    //   位数必须不变（`14→23` 可以，`15→233` 不行）—— 理由见函数头那段。
+    const sameWidth = `${seen}`.length === `${from}`.length;
+    if (sameWidth && repeats >= LEVEL_RESYNC_REPEATS) {
+      return { action: "resync", level: seen, why: null, forced: true };
+    }
+  }
   return {
     action: "reject", level: seen,
     why: up
