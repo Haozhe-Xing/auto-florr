@@ -35,11 +35,12 @@ dsh（DeepSeek Harness）的「nuro-sama 式电脑自主控制」能力。**本�
 ```
 README.md                              本文件
 LICENSE                                MIT
-dsh-nuro-computer-control-plan.md      完整方案/架构/可行性/风险（含 §12 实测修正）
-dsh-interface-spec.md                  dsh 插件接口规范
-florr-loading-tls-diagnosis.md         「卡 loading」TLS 排障记录
+docs/                                  全部文档（根目录下散落的 .md 已归入此处）
 docs/DEPLOY.md                         从 0 部署指南（核心）
 docs/PLUGINS.md                        插件清单与说明
+docs/dsh-interface-spec.md              dsh 插件接口规范
+docs/dsh-nuro-computer-control-plan.md  完整方案/架构/可行性/风险（含 §12 实测修正）
+docs/florr-loading-tls-diagnosis.md     「卡 loading」TLS 排障记录
 config/settings.yaml.example           dsh 配置样例（token 走环境变量）
 config/ego-browser.config.yaml.example 浏览器插件配置样例（legacy：ego-browser 已弃用）
 extras/dsh/florr-guides/               dsh 插件：定期抓 florr 攻略写入知识库（自包含 · 自带定时 · 不依赖 WorkBuddy）

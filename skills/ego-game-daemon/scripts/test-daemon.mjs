@@ -671,5 +671,49 @@ console.log("== 步骤主循环用到的 `st` 必须真的绑过（作用域回�
     "这条绑定取的是 action.stats（= 模型这一帧回报的现场数据）");
 }
 
+console.log("== 作用域泄漏扫描（scope-scan，两次真事故）==");
+{
+  const { readFileSync } = await import("node:fs");
+  const { findScopeLeaks, tokenize } = await import(`${S}/ego-game-daemon/scripts/scope-scan.mjs`);
+  const src = readFileSync(`${S}/ego-game-daemon/scripts/daemon.mjs`, "utf8");
+  const r = findScopeLeaks(src);
+
+  // ① 现在这份必须是**零泄漏**。上一轮把 `ensurePanelLayout` / `defWithRegion` 从 readHud
+  //    里外移之后就应该是干净的；这里再报出来，说明又有人在嵌套函数里定义了别处用的东西。
+  ok(r.leaks.length === 0, "daemon.mjs 零作用域泄漏",
+    r.leaks.slice(0, 6).map((l) => `L${l.line} ${l.name}`).join(" , "));
+  ok(r.unbalanced === 0, "词法器括号配平（配不平说明切词漏了东西，整份结果都不可信）",
+    `差 ${r.unbalanced}`);
+
+  // ② 护栏不能是摆设：**自己被证明抓得到**，才配当护栏。
+  //    两条事故各写一个最小复现，必须都被报出来。
+  const c1 = findScopeLeaks(
+    "async function readHud() { const st = await snap(); return st.level; }\n" +
+    "for (;;) { if (st.level > 5) break; }\n");
+  ok(c1.leaks.some((l) => l.name === "st" && l.line === 2),
+    "★ 抓得到第 5 轮事故：`const st` 在 readHud 里、用法在步骤主循环");
+
+  const c2 = findScopeLeaks(
+    "async function readHud() {\n" +
+    "  const ensurePanelLayout = async (a, b) => ({ a, b });\n" +
+    "  const defWithRegion = (r, d) => d;\n" +
+    "}\n" +
+    "await ensurePanelLayout('talent', 'talent');\n" +
+    "const def = defWithRegion(TALENT_REGION, {});\n");
+  ok(c2.leaks.some((l) => l.name === "ensurePanelLayout" && l.line === 5)
+    && c2.leaks.some((l) => l.name === "defWithRegion" && l.line === 6),
+    "★ 抓得到第 6 轮事故：两个区域层助手定义在 readHud 里、调用在主循环");
+
+  // ③ 词法器回归：JSDoc 注释必须真的被吞掉。2026-09-26 的坑 ——
+  //    `/**` 前面紧跟模板字符串的收尾 `` ` `` 时，注释分支会被 `prevIsValue` 挡掉，
+  //    注释里的 `真/假` 被当成正则起点，一次吞掉 121 字符（中文字符变成 op token）。
+  const tok = tokenize("const a = `x`; /**\n * 中文注释里的 真/假 会被当正则起点吗\n */\nconst b = 2;\n");
+  const cjk = tok.filter((t) => t.type === "op" && /[一-鿿]/.test(t.value));
+  ok(cjk.length === 0, "★ 注释里的中文不会漏进代码通道（词法器注释分支回归）",
+    cjk.map((t) => t.value).join(""));
+  ok(findScopeLeaks(tok.length ? "const a = `x`;\n/** 注释 */\nconsole.log(a);\n" : "").leaks.length === 0,
+    "模板字符串后紧跟 JSDoc 不会污染作用域判定");
+}
+
 console.log(`\n${fail === 0 ? "全部通过" : "有失败"}：${pass} 通过 / ${fail} 失败`);
 process.exit(fail === 0 ? 0 : 1);
