@@ -7,15 +7,26 @@
 //   唯一带空间信息的 UI 是右上角那块小地图（黄玩家点 + **区域名文字**）。
 //   ⚠️ 黄色玩家点跨 20 分钟固定在 (1840,69)，疑似静态标记 —— **玩家位置热力图已否决**。
 //
-// ── 分工：**像素判"变没变"，模型判"叫什么"**（2026-09-22 定稿）──
+// ── 分工（2026-09-26 改版）：**像素判"变没变"，识别器判"叫什么"，模型只兜底** ──
 //
-//   像素只回答一个**粗问题**："这帧和上次问模型时比，变没变" —— 阈值取很高（0.92），
-//   只有"几乎一模一样"才复用旧名字，拿不准就问模型。判错的最坏后果是**多问一次模型**，
-//   不会记错账；区域名本身由 VLM 直接读文字 → 拿到的是真名字（"训练场"/"花园"）；
-//   再加一道**周期复核**（默认 10 分钟强制重问）：即使像素去重偶尔误判成"没变"，
-//   最多 10 分钟就会被模型的真读数纠正回来。
-//   模型读不出（null）时的兜底：按签名簇 id 记 `区域#N`，账照样分得开，只是没名字。
-//   ⚠️ 绝不让模型的抽风影响主流程：整段调用在 try/catch 里，失败只是"这帧没名字"。
+//   ① 像素只回答一个**粗问题**："这帧和上次读名字时比，变没变" —— 阈值取很高（0.92），
+//      只有"几乎一模一样"才复用旧名字，拿不准就往下走一步。判错的最坏后果只是**多读一次**，
+//      不会记错账；再加一道**周期复核**（默认 10 分钟强制重读）把像素去重的误判关进笼子里。
+//   ② 命名**先交给专用识别器**（`readZoneName` → ocr.mjs 的 macOS Vision，多尺度投票）。
+//      理由是全链最硬的一条：**屏幕上印着的那几个字是"位置类事实"，不是语义** ——
+//      它就在 `zoneProbe` 探到的这 68×15 里，何必绕一圈让 3B 模型去猜？
+//      2026-09-26 七张真帧实测（含死亡页那张灰遮罩）：识别器 **6/6 全对**
+//      （训练场 / 花园，都 ≥2 票；`fixtures/zone/` 就是这七张）。
+//      而同一时期线上日志里 `zone_named` 有 **82% 是 `ok:false`（模型答 null）** ——
+//      失败的原因从来不是几何（`zoneProbe` 12/12 选对框），而是"把印在屏幕上的字交给模型认"。
+//   ③ 识别器读不出（没编 / 投票不够 / 报错）→ **退回模型**（`nameZone`，逐字保留旧行为）。
+//      它既是兜底，也是**退化等价**的开关：识别器不可用时行为与本改动前完全一致。
+//   ④ 两条都读不出才走匿名兜底：按签名簇 id 记 `区域#N`，账照样分得开，只是没名字。
+//   ⚠️ 绝不让识别器/模型的抽风影响主流程：两条调用都在 try/catch 里，失败只是"这帧没名字"。
+//
+//   ── 历史（2026-09-22 初版）：曾定"模型判叫什么"。当时这么定是把它跟**卡组认名**的教训搞混了：
+//      卡名确实带语义歧义（"轻"和"玫瑰"在指纹表里真的错过），而区域名是**固定的少数几个词**、
+//      字还印得比卡名大 —— 属于"读出来就行"的那一类，OCR 才是对的工具。
 //
 // ── 🔴 2026-09-25 修正：**这套几何有两套布局，旧常数只对了一半** ──
 //
@@ -53,6 +64,10 @@ const SCRIPTS_DIR = SELF.slice(0, SELF.lastIndexOf("/"));
 const SKILL_DIR = SCRIPTS_DIR.slice(0, SCRIPTS_DIR.lastIndexOf("/"));
 const SKILLS_ROOT = SKILL_DIR.slice(0, SKILL_DIR.lastIndexOf("/"));
 const pixels = await import(`${SKILLS_ROOT}/ego-browser-core/scripts/pixels.mjs`);
+// 区域名改由**专用识别器**读（2026-09-26）。静态导入：同目录、只依赖 node 内置、无循环。
+// ⚠️ 别把 `SCALES` 抄一份常数进来 —— 它就是 `ocr.mjs` 那一组（3/4/5/6），
+//    两边分开维护迟早会漂（卡组认名的倍率组合是踩出来的，见 ocr.mjs 文件头 ①）。
+import { cleanOcrText, ocrAvailable, readBoxesText, SCALES as OCR_SCALES } from "./ocr.mjs";
 
 /**
  * 小地图 / 区域名的几何（**归一化**，真帧实测见文件头）。
@@ -193,6 +208,98 @@ export const sigToB64 = (sig) => Buffer.from(sig).toString("base64");
 export const b64ToSig = (s) => new Uint8Array(Buffer.from(String(s), "base64"));
 
 /**
+ * 区域名要**几票**才采信（多尺度投票）。
+ *
+ * 为什么是 2，而且**故意不给单票开后门**（卡组认名那边是开的：单票 + conf≥0.9 采信）：
+ *   两边判错的代价完全不对称 —— 卡名读岔了只是"这一格没名字"，指纹表下次还能纠；
+ *   区域名读岔了会**直接把账记歪**（停留时长/升级数/死亡次数全挂到一个不存在的区域上），
+ *   而事后从账本里根本看不出哪一笔是歪的。
+ *   而"拒绝单票"的成本几乎是零：退回模型就是**旧行为**，多花一次调用而已。
+ *   → 宁可多问一次模型，也不接受一条没法交叉验证的名字。
+ */
+export const ZONE_NAME_MIN_VOTES = 2;
+
+/**
+ * ★ 多尺度投票：区域名是哪几个字。
+ *
+ * 与 `ocr.voteSlots`（卡名）刻意分开的两个差异：
+ *   ① **用 `cleanOcrText` 洗**：区域名不含数字，而 `./区域名` 这类读数里的符号/数字
+ *      基本都是识别器把旁边的 UI 蹭进来了 —— 洗掉比留着强（卡名那边不能洗，卡名本身可能带数字）。
+ *   ② **不给单票开后门**（理由见上）。所以判定是"票数 ≥ minVotes **且** 严格领先"。
+ *      平票 = 自相矛盾 → 返回 null 交给模型，绝不"按字典序挑一个"。
+ *
+ * @param {{text:string|null, conf?:number, scale?:number}[]} reads 每个倍率一条读数
+ * @returns {{name:string|null, votes:[string,number][], agree:number, conf:number, scales:number[], why:string|null}}
+ */
+export function voteZoneName(reads, { minVotes = ZONE_NAME_MIN_VOTES } = {}) {
+  const tally = new Map();
+  for (const r of reads || []) {
+    const t = cleanOcrText(r && r.text);
+    if (!t) continue;
+    if (!tally.has(t)) tally.set(t, { name: t, votes: 0, conf: 0, scales: [] });
+    const v = tally.get(t);
+    v.votes += 1;
+    v.conf = Math.max(v.conf, Number(r.conf) || 0);
+    if (r.scale != null) v.scales.push(r.scale);
+  }
+  const ranked = [...tally.values()].sort(
+    (a, b) => (b.votes - a.votes) || (b.conf - a.conf) || a.name.localeCompare(b.name),
+  );
+  const votes = ranked.map((v) => [v.name, v.votes]);
+  const top = ranked[0] || null;
+  const second = ranked[1] || null;
+  const agree = !!top && top.votes >= minVotes && top.votes > (second ? second.votes : 0);
+  if (!agree) {
+    return {
+      name: null, votes, agree: 0,
+      conf: top ? top.conf : 0, scales: top ? top.scales : [],
+      why: top ? "weak_vote" : "no_read",
+    };
+  }
+  return { name: top.name, votes, agree: top.votes, conf: top.conf, scales: top.scales, why: null };
+}
+
+/**
+ * ★ 读一帧的区域名（命名的**第一来源**）。三步：探名字行 → 送识别器多尺度读 → 投票。
+ *
+ * 🔴 **一个字都不许外扩**（2026-09-26 逐帧实测，代价是把好帧读坏）：
+ *   `readBoxesText` 内部已经按框尺寸外扩 6%（`padFrac`）；对 68×15 的名字行就是
+ *   `[x0-4, y0-1, x1+4, y1+1]` = 76×17 —— **这个量刚好**。再自己外扩就过头了：
+ *     · 原框（走内部 6%）     → 训练场 ×4 / 花园 ×3、×2   **全对**
+ *     · 再外扩 [-4,-3,+4,+2]  → 「花园」只读出光秃秃一个「花」；灰遮罩那张直接空白
+ *     · 再外扩 [-6,-5,+6,+3]  → 「训练场」变「训练坳」、「花园」变「花 / 化區」
+ *   为什么外扩会读坏（不是玄学）：名字行**上下都是世界**，多带进来的每一行都是干扰；
+ *   而 `zoneProbe` 给的行框是"面板中轴 ±34px、面板底 +3..+18px"，本来就**比文字框宽**
+ *   （实测文字只占中间 31px），横向余量已经够识别器定位了。
+ *   ⚠️ 所以：别在这里加 pad，也别去调 `readBoxesText` 的 `padFrac`。
+ *
+ * 识别器缺失/没编时返回 `why:"no_ocr"` —— 调用方据此**逐字退回旧行为**（问模型）。
+ *
+ * @param {object} img 解码后的整帧
+ * @returns {{name:string|null, box:number[]|null, votes:[string,number][], agree:number,
+ *            conf:number, why:string|null, reads?:string[], error?:string}}
+ */
+export function readZoneName(img, { scales = OCR_SCALES, minVotes = ZONE_NAME_MIN_VOTES, bin } = {}) {
+  const p = zoneProbe(img);
+  if (!p) return { name: null, box: null, votes: [], agree: 0, conf: 0, why: "no_name_row" };
+  // 识别器没编就**别去 spawn**（省一次必然失败的进程 + 一堆临时文件），直接交给模型。
+  if (!ocrAvailable(bin)) return { name: null, box: p.box, votes: [], agree: 0, conf: 0, why: "no_ocr" };
+  let reads;
+  try {
+    reads = (readBoxesText(img, [{ id: "zn", box: p.box }], pixels, { scales, bin }).get("zn")) || [];
+  } catch (e) {
+    return { name: null, box: p.box, votes: [], agree: 0, conf: 0, why: "ocr_error", error: String((e && e.message) || e) };
+  }
+  const v = voteZoneName(reads, { minVotes });
+  return {
+    ...v,
+    box: p.box,
+    // 每个倍率读了什么，原样带上 —— "识别器为什么没读出来"只能靠这个事后查
+    reads: reads.map((r) => `${r.text == null ? "∅" : r.text}@${(Number(r.conf) || 0).toFixed(2)}`),
+  };
+}
+
+/**
  * 区域追踪器。
  *
  * 它只做两件像素擅长的事：
@@ -260,10 +367,16 @@ export function zoneTracker({ sameMin = 0.92, maxUnknown = 24 } = {}) {
 }
 
 /**
- * ★ 让模型读一眼区域名 —— **命名的唯一来源**。
+ * 让模型读一眼区域名 —— **兜底**（2026-09-26 起不再是唯一来源，见文件头分工②③）。
  *
- * 只在"像素说这帧变了"或"周期复核到期"时调，低频。失败/读不出只是这帧没名字，
+ * 只在 `readZoneName`（专用识别器）读不出时才调。失败/读不出只是这帧没名字，
  * 绝不影响主流程（调用方拿 null 走匿名兜底）。
+ *
+ * ⚠️ 本函数**故意原样保留**，一个字都没改：它是"退化等价"的那一半 ——
+ *   识别器没编/被删时，这条链的行为必须与本改动前**逐字相同**。
+ *   它答 null 的 82% 里有多少是"裁剪没给好"、有多少是"3B 模型读不了 13px 中文字",
+ *   至今没有证据；在拿到证据之前改它只会把兜底也弄坏。
+ *   （反过来说：`readZoneName` 不走这个裁剪，它有实测支撑，见那边的注释。）
  *
  * ⚠️ 裁给模型的不是"名字行本身"那么窄的一条：左右各放宽 35%、上方多带 12px，
  *   让模型能看见"这一条紧贴在小地图底边下面"这个上下文（提示词就是这么说的）。
