@@ -27,6 +27,10 @@ const pixels = await import(`${SKILLS_ROOT}/ego-browser-core/scripts/pixels.mjs`
 // 等级数字靠**专用识别器**读（见下方 `readLevel` 的长注释）—— 与卡名认字共用同一套
 // "多尺度裁剪 → 一次进程识别"的原语。识别器没编时整条链路 fail-soft，不报错、只退化。
 const ocrMod = await import(`${SCRIPTS_DIR}/ocr.mjs`);
+// 稀有度底色改成**RGB 向量上的最近邻查询**（2026-09-27 用户定调："不再考虑具体的名字，
+// 而是通过转为 RGB 的向量在向量空间中找相似"）。同目录、只依赖 node 内置、无循环 → 静态导入。
+// ⚠️ 别在这里再抄一份"参考色"：种子锚点就在下面 SEED_ANCHORS，判定逻辑全在 colorvec.mjs。
+const cv = await import(`${SCRIPTS_DIR}/colorvec.mjs`);
 
 const BASE_W = 1910, BASE_H = 842;
 
@@ -563,17 +567,34 @@ const rowCount = (g, r, opts) => (opts?.rows?.[r]?.count ?? g.count ?? 5);
  * （例：黄绿 `#d0d060`/`#e0d060`/暗黄绿 `#a0a050` = 罕见；蓝 `#4050c0`/`#5050c0` = 稀有；
  * 紫 `#6020b0`/`#7020c0`/`#502090` = 史诗；浅绿 `#80d060` = 普通）。
  */
-const REF_TOL = 28;
-const RARITY_TABLE = [
-  { name: "普通", refs: [[128, 208, 96], [128, 208, 112], [128, 224, 96]] },   // 浅绿（Common）
-  { name: "罕见", refs: [[208, 208, 96], [224, 208, 96], [160, 160, 80], [208, 208, 112]] }, // 黄/黄绿（Unusual）
-  { name: "稀有", refs: [[64, 80, 192], [80, 80, 192], [64, 64, 208], [48, 64, 144], [64, 64, 160]] }, // 蓝（Rare，含深蓝变体 #304090/#4040a0）
-  { name: "史诗", refs: [[96, 32, 176], [112, 32, 192], [80, 32, 144], [96, 32, 192], [64, 32, 112], [96, 32, 160]] }, // 紫（Epic）
-  { name: "传说", refs: [[224, 32, 32]] },                                       // 红（Legendary）
-  { name: "神话", refs: [[32, 192, 192]] },                                      // 青（Mythic）
-  { name: "究极", refs: [[224, 96, 160]] },                                      // 粉（Ultra）
-  { name: "超极", refs: [[64, 224, 64], [40, 200, 64]] },                       // 荧光绿（Super）
+//
+// ── 🔴 2026-09-27 改版：**判定不再经过名字** ──
+//   上面那条"补全 8 档参考色"的修法止血了，但它的形状还是**枚举 + 盒子**：
+//   先有"这一档叫什么"，再看颜色落不落进这一档挂的 ±28 方块里。三个毛病治不掉：
+//     ① 判定依赖名字 —— 8 档里只有 4 档有实测样本，没样本的档永远认不出来；
+//     ② 盒子不是度量 —— L∞ 把"色相偏"和"明度偏"同等对待，而且一个颜色能同时落进两个盒子，
+//        胜负由数组顺序决定；
+//     ③ 认不出就退回 learned 字典去**猜**，而那条字典正是污染源。
+//   现在改成：**颜色就是一个 RGB 向量，问它离哪个锚点最近、近多少**（见 `colorvec.mjs`
+//   文件头那三条实测标定）。下面这些数据**一个字节都没改**，只是不再当"枚举"用了 ——
+//   它们是**种子锚点**：向量空间里挂了标签的参考点。名字是标签，不是判定的输入。
+//
+// ⚠️ `rank` 是锚点上的一个**数字属性**（换装要"更高稀有度"时用），它不是判定输入，
+//    也不参与"这个颜色属于哪一档" —— 判定只看距离和边距。
+const SEED_ANCHORS = [
+  { label: "普通", rank: 0, refs: [[128, 208, 96], [128, 208, 112], [128, 224, 96]] },   // 浅绿（Common）
+  { label: "罕见", rank: 1, refs: [[208, 208, 96], [224, 208, 96], [160, 160, 80], [208, 208, 112]] }, // 黄/黄绿（Unusual）
+  { label: "稀有", rank: 2, refs: [[64, 80, 192], [80, 80, 192], [64, 64, 208], [48, 64, 144], [64, 64, 160]] }, // 蓝（Rare，含深蓝变体 #304090/#4040a0）
+  { label: "史诗", rank: 3, refs: [[96, 32, 176], [112, 32, 192], [80, 32, 144], [96, 32, 192], [64, 32, 112], [96, 32, 160]] }, // 紫（Epic）
+  { label: "传说", rank: 4, refs: [[224, 32, 32]] },                                       // 红（Legendary）
+  { label: "神话", rank: 5, refs: [[32, 192, 192]] },                                      // 青（Mythic）
+  { label: "究极", rank: 6, refs: [[224, 96, 160]] },                                      // 粉（Ultra）
+  { label: "超极", rank: 7, refs: [[64, 224, 64], [40, 200, 64]] },                       // 荧光绿（Super）
 ];
+
+/** 种子锚点摊平（每个参考色 = 向量空间里的一个挂标签的点）。 */
+export const RARITY_ANCHORS = SEED_ANCHORS.flatMap(({ label, rank, refs }) =>
+  refs.map((vec) => ({ vec, label, rank, src: "seed" })));
 
 /** 模型回传的「底色 → 稀有度」映射落盘后接着用，越跑越准。 */
 export async function loadColors(path, fs) {
@@ -599,15 +620,10 @@ export const hexOf = (c) => (c ? `#${c.map((v) => v.toString(16).padStart(2, "0"
 export const isRarityName = (v) =>
   typeof v === "string" && v.length > 0 && v !== "?" && v !== "null" && !v.startsWith("#");
 
-/** 权威配色表**本身**认不认得这个颜色（不含 learned）。 */
+/** 权威锚点**本身**认不认得这个颜色（不含运行时长出来的锚点）。 */
 function inRarityTable(bg) {
   if (!bg) return false;
-  for (const { refs } of RARITY_TABLE) {
-    for (const ref of refs) {
-      if (Math.abs(bg[0] - ref[0]) <= REF_TOL && Math.abs(bg[1] - ref[1]) <= REF_TOL && Math.abs(bg[2] - ref[2]) <= REF_TOL) return true;
-    }
-  }
-  return false;
+  return cv.isKnownColor(cv.vecOf(bg), RARITY_ANCHORS);
 }
 
 const satOf = (c) => (c ? Math.max(c[0], c[1], c[2]) - Math.min(c[0], c[1], c[2]) : 0);
@@ -635,18 +651,68 @@ export function isJunkBg(c) {
   return !inRarityTable(c);
 }
 
+/**
+ * 这个底色是**哪一档** —— 现在是向量空间里的**最近邻查询**（2026-09-27 改版）。
+ *
+ * @param {number[]} bg
+ * @param {object} [learned] ⚠️ **已废弃，传了也不看**（保留参数是为了调用点不用改）。
+ *   它原来是"认不出就查 hex→稀有度 字典去猜"，而那条字典正是污染源（实测把黄/蓝/紫
+ *   全学成"普通"，同一个 #409050 被先后学成普通/罕见/神话三档）。
+ *   替代路径是 `colorvec.anchorsFromCards`：**先看清楚是哪张卡，再拿它的颜色建锚点**，
+ *   而锚点进门要过 `admitAnchor`（向量空间不同意就拒）。
+ * @returns {string} 稀有度名，或 `"?"`（认不出 —— **绝不猜**）。
+ */
 function rarityOf(bg, learned = {}) {
-  const hex = hexOf(bg);
-  // ① 权威表优先：覆盖 learned 表里被模型学错的映射（实测曾把黄/蓝/紫全学成"普通"）。
-  //    命中即返回，learned 不再有机会覆盖。
-  for (const { name, refs } of RARITY_TABLE) {
-    for (const ref of refs) {
-      if (bg && Math.abs(bg[0] - ref[0]) <= REF_TOL && Math.abs(bg[1] - ref[1]) <= REF_TOL && Math.abs(bg[2] - ref[2]) <= REF_TOL) return name;
-    }
+  if (!bg) return "?";
+  const got = cv.identify(cv.vecOf(bg), anchorsFor());
+  return got.label || "?";
+}
+
+/**
+ * 认不出时给一个**稳定身份**（同一片颜色每次得到同一个 id），让账本照旧能分组。
+ *
+ * 顺带导出色号→向量的转换：daemon 手里的底色是**色号**（事件里存的是 `#6020b0`），
+ * 转一道才能进向量空间。转换只有这一个入口，别在各处自己 parse。
+ * 这是"不再猜名字"的另一半：没有名字，但**不是没有身份**。
+ */
+export function colorIdOf(bg) {
+  const v = cv.vecOf(bg);
+  return v ? cv.quantId(v) : null;
+}
+
+/** 色号 → RGB 向量（事件里存的是色号，转一道才能进向量空间）。 */
+export const vecOfHex = (h) => cv.vecOfHex(h);
+
+/** 当前生效的锚点集 = 种子锚点 + 运行时从卡牌长出来的锚点。 */
+const _extraAnchors = [];
+let _anchorsCache = null;
+const anchorsFor = () => (_anchorsCache ||= [...RARITY_ANCHORS, ..._extraAnchors]);
+
+/**
+ * ★ 把**卡牌观测**长成锚点（"模型通过查看具体的卡牌细节构建颜色↔稀有度关系"的落点）。
+ *
+ * 一条观测 =（底色向量 + 卡名 + 稀有度 + 图标指纹）。卡名/稀有度来自"看那张卡"
+ * （识别器读字 / 模型看卡图），颜色来自像素 —— 两边在同一格对齐，于是
+ * "什么颜色对应什么稀有度"是**从卡牌数据里长出来的**，不是人写的枚举。
+ *
+ * ⚠️ 进门要过 `admitAnchor`：向量空间说"这个颜色分明是另一档"的一律拒 ——
+ *    这就是旧 learned 表污染的形状，只是这次有闸。
+ *
+ * @returns {{added:number, rejected:Array, n:number}} `rejected` 带 `why`，落事件里看得见
+ */
+export function mergeCardAnchors(cards, opts) {
+  const r = cv.anchorsFromCards(cards, { anchors: anchorsFor(), ...(opts || {}) });
+  if (r.added) {
+    _extraAnchors.length = 0;
+    for (const a of r.anchors) if (a.src !== "seed") _extraAnchors.push(a);
+    _anchorsCache = null;                       // 让 anchorsFor 重新拼
   }
-  // ② learned 只补充权威表没覆盖到的颜色（且只信 isRarityName 校验过的名字）
-  if (hex && learned[hex] && isRarityName(learned[hex])) return learned[hex];
-  return hex || "?";
+  return { added: r.added, rejected: r.rejected, n: anchorsFor().length };
+}
+
+/** 锚点集的快照（排查用：一眼看出哪些锚点是种子、哪些是长出来的）。 */
+export function anchorSnapshot() {
+  return anchorsFor().map((a) => ({ label: a.label, rank: a.rank, src: a.src, vec: a.vec, name: a.name || null }));
 }
 
 // ---------------------------------------------------------------- 经验条
@@ -1233,6 +1299,9 @@ export function readDeck(img, opts = {}) {
         clipped: clippedX || clippedY,      // 仅信息字段：这一格被屏幕边缘裁掉了
         junk,                                // 仅信息字段：本帧挑中的是杂色（背景/图标色）
         rarity: ok ? rarityOf(bg, learned) : "?",
+        // ★ 认不出名字时也要有**身份**：同一片颜色每次得到同一个 id（`QA-12-04-16`），
+        //   账本照旧能按"同一种颜色"分组 —— 这是"不再猜名字"的另一半：没名字 ≠ 没身份。
+        colorId: ok ? colorIdOf(bg) : null,
         // 图标类别指纹对冷却暗罩免疫（乘性压暗不改色相/饱和度），所以只要读到就能算
         hash: ok ? iconSig(img, box, bg) : null,
         clean: b.clean,
