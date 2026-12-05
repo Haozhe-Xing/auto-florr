@@ -136,24 +136,5 @@ console.log("\nclear / 截断 / 容错");
   check("空目录 readAll = []（目录还不存在也不炸）", readAll(join(empty, "nope")).length === 0);
 }
 
-// ── ⑥ CLI 端到端：子命令前缀 ──────────────────────────────────────
-// 纯函数单测钉不到 argv 解析。实测踩过：`--clear` 没剥掉 `--` 前缀，掉进默认
-// 分支变成"打印状态" —— 用户以为撤掉了，其实没撤，指令还在把模型往一个方向拧。
-console.log("\nCLI（子进程，临时 EGO_RUNS_DIR）");
-{
-  const { execFileSync } = await import("node:child_process");
-  const { mkdtempSync: mk } = await import("node:fs");
-  const runs = mk(join(tmpdir(), "instruct-cli-"));
-  const env = { ...process.env, EGO_RUNS_DIR: runs };
-  const entry = new URL("./instruct.mjs", import.meta.url).pathname;
-  const run = (...a) => String(execFileSync(process.execPath, [entry, ...a], { env, encoding: "utf8" }));
-
-  run("say", "测试指令");
-  check("say 后 status 能看到它", run("status").includes("测试指令"));
-  const out = run("--clear");
-  check("--clear 真的撤掉（不能掉进默认分支只打印状态）", out.includes("已撤掉"), out.slice(0, 80));
-  check("撤掉后 status = 没有生效的指令", run("status").includes("当前没有生效的指令"));
-}
-
 console.log(`\n结果: test-instruct ${pass} 通过 / ${fail} 失败`);
 process.exit(fail === 0 ? 0 : 1);

@@ -58,7 +58,12 @@ QUIET=0
 #   entry id'，**dsh 直接起不来**（launchd 还会反复重试），所以早先手工装的那套旧标记
 #   必须是「迁移」而不是「再插一条」。用临时副本验证，不动真身 ~/.dsh。
 #   ⚠️ 这条走相对路径：只在仓库里跑得到（extras/ 不随技能分发），装到技能目录时是 SKIP。
-SUITES=(test-talents test-loadout test-afk test-monitor test-strategy test-daemon test-knowledge test-review test-prompts test-dashboard test-zone test-petalstats test-petalnames test-reflection test-sidetasks test-ocr test-layout test-colorvec test-planner "$HOME/.workbuddy/skills/petal-census/scripts/test-petal-census" ../../../extras/dsh/florr-dashboard/test-tab)
+# test-instruct = 玩家指令通道（34 套，2026-09-28 新增，dsh 对话 → 决策模型的写方向）。
+#   它钉的是几条**静默**性质，破了不报错：① 让位条款 —— 玩家指令再急也不能压过保命，
+#   少了这句"去沙漠"就可能让它半血硬穿怪堆；② TTL 是硬约束 —— 过期后 block() 必须为空，
+#   否则一条忘了撤的指令会把模型**永久**往一个方向拧（这条通道最容易出的事故）；
+#   ③ 状态机要真**落盘**（面板/CLI 才看得到回执），不是只在内存里变。
+SUITES=(test-talents test-loadout test-afk test-monitor test-strategy test-daemon test-knowledge test-review test-prompts test-dashboard test-zone test-petalstats test-petalnames test-reflection test-sidetasks test-ocr test-layout test-colorvec test-planner test-instruct "$HOME/.workbuddy/skills/petal-census/scripts/test-petal-census" ../../../extras/dsh/florr-dashboard/test-tab)
 
 pass=0; fail=0; failed_names=()
 for s in "${SUITES[@]}"; do

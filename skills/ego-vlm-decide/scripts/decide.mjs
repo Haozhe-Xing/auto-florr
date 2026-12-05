@@ -246,6 +246,12 @@ export function buildPrompt(def, opts = {}) {
   // 所以放最后不会压过安全护栏。
   if (opts.plan) L.push("", opts.plan);
 
+  // 玩家指令（2026-09-28 新增：instruct.mjs —— dsh 对话 → 决策模型的写方向）。
+  // 放在作战计划**之后**，也就是整条提示词的最末尾：这里的规律是"越靠后执行得越坚决"，
+  // 而玩家是唯一真正在看画面的人，他的即时判断该压过模型和 122B 的既定节奏。
+  // ⚠️ 但块内自带让位条款（danger 高时先活下来），所以放最后也不会压过安全护栏。
+  if (opts.instruct) L.push("", opts.instruct);
+
   return L.join("\n");
 }
 

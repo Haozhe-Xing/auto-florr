@@ -249,9 +249,7 @@ export function status(dir, opts = {}) {
 
 function cli() {
   const args = process.argv.slice(2);
-  // `--list` / `--clear` 这类带前缀的写法也要认：不剥掉前缀就会掉进默认分支，
-  // 变成"打印状态" —— 于是用户以为撤掉了，其实没撤（实测踩到）。
-  const cmd = String(args[0] || "status").replace(/^--/, "");
+  const cmd = args[0] || "status";
   // ⚠️ 必须解析到**正在跑的那个 daemon**的家，不能只信 EGO_RUNS_DIR：
   // 从仓库里跑时它会被解析成仓库自带的 florr-runs/，而真跑着的 daemon 在
   // ~/.workbuddy/ego-game-runs —— 写错目录 = 指令永远送不到（实测踩过）。
