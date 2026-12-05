@@ -2525,6 +2525,21 @@ ls -lt ~/.workbuddy/ego-game-runs/daemon-*.log | head -3
 
 都自己处理，不用人工干预。
 
+## 标注与微调数据
+
+区域分类那一层（卡组栏/经验条定位）的微调原料靠三个工具攒出来，全在 `tools/`：
+
+- `annotate-deck.mjs`：拿真帧 + 122B（`local-region` provider）重新标「帧 → 卡组栏框」。
+  真值 = `mon.deckBox(img)`（像素探测），模型框只当质量判据；IoU < 0.5 不进集。每条立即 append
+  落盘（`~/.workbuddy/ego-game-runs/deck-annotations.jsonl`），可续跑。纪律见文件头。
+- `annotate-report.mjs`：体检（数量 / IoU 分布 / 各边偏移 / 帧时间跨度）+ `--export` 导微调用文本对。
+- `split-annotations.mjs`：把 `keep:true` 的记录**按帧真实时间**（`frame_at`，没有就回退帧文件 mtime）
+  升序切分，**最早 85% 当 train、最新 15% 当 val** —— val 是「没见过的未来帧」，UI 换代才验得出泛化。
+  输出 `train.jsonl` / `val.jsonl`（每行带 `target` = 像素真值框的结构化输出，训练目标用它而非 122B 口癖）。
+
+当前状态：222 对（IoU 中位 0.74，跨 13 天），train 188 / val 34。
+⚠️ 切分**不能按标注时间 `at`**（那是现在，会得出「跨 1 天」假结论），必须按 `frame_at`（帧自己的 mtime）。
+
 ## 日志
 
 - `~/.workbuddy/ego-game-runs/<game>/daemon-<ts>.jsonl` —— 逐条决策
