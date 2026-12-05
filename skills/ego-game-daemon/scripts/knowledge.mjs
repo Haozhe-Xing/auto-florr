@@ -335,8 +335,26 @@ export function scoreGuides(guides = [], keywords = []) {
 }
 
 /** 关键词：游戏名 + 注册表里提到的敌人/功能名，用来挑"和当前游戏最相关"的攻略。 */
+/**
+ * 决策真正关心的**主题词**。
+ *
+ * 为什么需要显式列一份：下面从 def 里用 `/[\p{Script=Han}]{2,6}/` 切出来的"关键词"
+ * 质量很差 —— 它会把 def 里的**中文注释**切成碎片（实测切出过「游戏设置项在」「里的键名」
+ * 「需要能直接读」这种），于是攻略排序基本靠运气：写得再贴题的卡组攻略也可能一个词都
+ * 命中不了，永远进不了注入的前 2 份。
+ *
+ * 这些主题词是 florr 决策每次都会问的（组什么卡 / 去哪个区域 / 怎么升级），
+ * 让它们**恒定参与评分**，贴题的攻略才稳定被选中。
+ */
+export const TOPIC_KEYWORDS = [
+  "卡组", "配卡", "流派", "build", "花瓣", "装备",
+  "区域", "刷怪", "地图", "掉落",
+  "升级", "天赋", "合成", "稀有度", "生存",
+];
+
 export function keywordsFor(game, def) {
-  const bag = new Set([String(game)]);
+  // 主题词放在 def 关键词**之前**：下面有 slice(0, N) 截断，放后面会被切掉。
+  const bag = new Set([String(game), ...TOPIC_KEYWORDS]);
   const push = (s) => {
     const t = String(s || "").trim();
     if (t && t.length <= 12) bag.add(t);
@@ -345,7 +363,8 @@ export function keywordsFor(game, def) {
   for (const m of raw.matchAll(/[\p{Script=Han}]{2,6}/gu)) push(m[0]);
   // 只留真正有辨识度的：太长（句子）或太泛（如 "游戏"）的丢掉
   const stop = new Set(["游戏", "画面", "角色", "中心", "屏幕", "实测", "按钮", "坐标", "自动", "当前", "不要", "可以"]);
-  return [...bag].filter((k) => !stop.has(k)).slice(0, 40);
+  // 上限从 40 提到 60：主题词占了 15 个名额，不放宽就会把 def 里的实体名挤没。
+  return [...bag].filter((k) => !stop.has(k)).slice(0, 60);
 }
 
 // ---------------------------------------------------------------- 避坑记忆（避免重复试错）

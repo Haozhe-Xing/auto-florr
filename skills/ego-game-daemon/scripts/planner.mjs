@@ -1,11 +1,12 @@
 // ego-game-daemon / planner.mjs —— 「决策模型」给「操控模型」的作战计划。
 //
 // 分层（2026-09-27 玩家定调：**决策这种频率不高的都用 122B**）：
-//   决策层（本模块，低频 ~3 分钟一次，122B）  → 定"接下来几分钟去哪、优先打谁、优先捡谁"
+//   决策层（本模块，低频 ~3 分钟一次，122B）  → 定"接下来几分钟去哪、优先打谁、优先捡谁、
+//                                                以及卡组往哪个方向构筑"
 //   操控层（ego-vlm-decide，每步一次，3B）    → 拿着计划逐步执行（aim/hold）
 //
 // 为什么必须分层：操控那个 3B 是**单帧视野** —— 它每步只看一张图，自然会
-// "哪儿有怪打哪儿、没怪就乱走"，坚持不了一个方向。而"去哪里刷"这件事本来就不该
+// "哪儿有怪打哪儿、没怪就乱走"，坚持不了一个方向。而"去哪里刷、卡组怎么组"这件事本来就不该
 // 每步重新决定（决定一次管几分钟才叫策略）。把它抽出来交给强模型低频做，
 // 再把结论**每步都注入**操控提示词（玩家选的节奏：每步都注入，不是变化时才注入 ——
 // 3B 会在几步之内把没再提的目标忘掉）。
@@ -17,21 +18,39 @@
 export const DEFAULT_PLAN_EVERY_MS = 180000;
 
 /**
+ * 已知的强势思路（写进提示词给决策模型当参考系）。
+ *
+ * 为什么要写死在这里而不是全靠攻略注入：攻略是按关键词检索进知识块的，**不保证每轮都命中**；
+ * 而"卡组往哪走"是每次规划都要问的问题，参考系必须稳定出现。
+ * 这里只放**跨版本稳定的骨架**（流派定位 + 单卡价值），具体数值型 meta 仍走 guides/。
+ */
+export const BUILD_HINTS = [
+  "求稳优先 → 风筝流（移速 + 远程拉扯）或叶轮（Leaf / Yucca，攻防兼备带回血）",
+  "追 DPS → 死亡旋风（Light + Faster 紧密环绕，DPS 最高但极吃走位）/ Coral + Faster + Bur",
+  "单卡价值：Stinger = 最强攻击，Rose = 必备治疗，Faster = 提升其它花瓣转速（可叠加）",
+  "有一张高稀有度好卡就围绕它组（一张强卡 + 配套，优于一堆平庸卡）",
+  "先定「要攒哪张卡」，再决定去哪个区域 —— 不要就近乱逛",
+];
+
+/**
  * 拼给决策模型（122B）的规划提示词。
  *
  * ⚠️ 写法上的两条硬规则（都是从区域分类那层踩过的坑带过来的）：
  *   ① 坐标一律 0..1 的小数，**明说不要像素** —— 122B 也会混着报像素（[669,709]）。
  *   ② 只输出一行紧凑 JSON —— 大模型的输出也会被 max_tokens 截断，多一个字都是风险。
  *
+ * 🔴 因为 ②，`build` 段是**可选**的：宁可模型少答一段，也不要因为多要一个字段把
+ *    整个 target.aim 挤没了（aim 没了 = 整份计划作废）。normalizePlan 容忍 build 缺失。
+ *
  * @param ctx { level, modeLabel, modeReason, topCause, lastPlanText,
- *              talentPoints, bagMsSince }
+ *              talentPoints, bagMsSince, loadout }
  */
 export function buildPlannerPrompt(ctx = {}) {
   const L = [];
   L.push("这是一张游戏截图。请为**接下来几分钟**制定一份作战计划：决定持续移动的目标地点、");
   L.push("画面里最值得优先攻击的目标、最值得优先去捡的掉落物，");
-  L.push("以及**要不要在有空档时去点天赋、要不要去查看背包**（这两件都要站着不动开面板，");
-  L.push("由你判断值不值得，安全时机由操控层把关）。");
+  L.push("以及**卡组接下来往哪个方向构筑**、**要不要在有空档时去点天赋、要不要去查看背包**");
+  L.push("（后两件都要站着不动开面板，由你判断值不值得，安全时机由操控层把关）。");
   L.push("你只负责定目标，不负责每一步怎么动 —— 操控层会拿着这份计划逐步执行。");
   L.push("");
   L.push("当前状况：");
@@ -40,6 +59,7 @@ export function buildPlannerPrompt(ctx = {}) {
     L.push(`- 当前打法：${ctx.modeLabel}${ctx.modeReason ? `（${ctx.modeReason}）` : ""}`);
   }
   if (ctx.topCause) L.push(`- 你最近最常见的死因：${ctx.topCause}（规划时避开它的地盘）`);
+  if (ctx.loadout) L.push(`- 当前配卡：${ctx.loadout}`);
   if (ctx.talentPoints != null) L.push(`- 天赋点：上次看是 ${ctx.talentPoints} 点${ctx.talentPoints > 0 ? "（还没花完）" : "（已花完）"}`);
   if (Number.isFinite(ctx.bagMsSince)) {
     L.push(`- 距上次查看背包：${Math.round(ctx.bagMsSince / 60000)} 分钟`);
@@ -51,16 +71,25 @@ export function buildPlannerPrompt(ctx = {}) {
   L.push("");
   L.push('只输出一行紧凑 JSON，不要其它文字、不要代码块、不要换行：');
   L.push('{"target":{"aim":[0.5,0.5],"desc":"一句话说明为什么去那里"},"attack":{"name":"目标名","at":[0.7,0.4]},"collect":{"name":"掉落物名","at":[0.6,0.7]},'
+    + '"build":{"archetype":"流派定位","want":"最想补到的卡","swap":"该换掉哪张或null","why":"一句话"},'
     + '"talent":{"want":true,"why":"为什么"},"bag":{"want":false,"why":"为什么"}}');
   L.push("");
   L.push("规则：");
   L.push("- target.aim = **目标地点**：接下来几分钟持续移动的方向（0..1 相对坐标，画面上的一个点）。");
-  L.push("  要选去了有收益的地方：敌人密集、掉落多、或当前打法需要的方向；不要原地、不要含糊的方向词 ——");
-  L.push("  给一个**具体的点**，操控层会把鼠标持续放在那个方向。");
+  L.push("- target.desc = **为什么去那里**：不要只写「那边有怪」。要说出这个方向的**区域/掉落/等级适配**理由 ——");
+  L.push("  例如「去工厂方向攒机械导弹」「当前 8 级，花园怪的经验已经喂不动了，往沙漠方向推」。");
+  L.push("  选区原则是**先定要攒哪张卡，再决定去哪个区域**，别就近乱逛。");
   L.push("- attack = 画面里最值得**优先攻击**的目标（你的等级打得动的），写名字 + 它现在的位置。");
   L.push("  画面里没有合适的目标就整个填 null，不要编。");
   L.push("- collect = 最值得**优先收集**的掉落物（地上的小方块花瓣/卡牌，稀有度颜色越暖越优先），");
   L.push("  写名字或稀有度 + 位置。没有就 null。");
+  L.push("- build = **卡组构筑思路**（可选，答不出来就整个省略，不要为了凑字段牺牲其它字段）：");
+  L.push("    （画面底部的卡组槽就是你现在的配卡 —— 直接看图判断，不要编没看到的卡。）");
+  L.push("    archetype = 你想走的流派定位（例如「风筝流求稳」「死亡旋风追 DPS」）；");
+  L.push("    want = 接下来最想补到的一张卡；swap = 该换掉哪张（没得换就 null）；why = 一句话理由。");
+  L.push("    参考（看手上有什么卡，不必照抄）：");
+  for (const h of BUILD_HINTS) L.push(`      · ${h}`);
+  L.push("    ⚠️ 低等级 / 刚复活时优先回血与移速，别追 DPS。");
   L.push("- talent.want = **要不要去点天赋**：天赋点还没花完 / 刚升过级 → true（越早花掉收益越大）；");
   L.push("  明确 0 点且没升级 → false（开面板站着不动是纯风险，没收益就别开）。");
   L.push("- bag.want = **要不要去查看背包**（换装 / 读花瓣数值）：很久没查 / 刚打到明显更好的卡 → true；");
@@ -94,7 +123,7 @@ const clip = (s, n) => String(s || "").slice(0, n);
  *
  * 容忍两种形状（真模型探针实测过的跑偏）：
  *   ① {"target":{…},"attack":{…},"collect":{…}}   ← 提示词要求的
- *   ② {"aim":…,"attack":…,"collect":…}            ← target 那层被省掉
+ *   ② {"aim":…,"attack":…,"collect":{…}}          ← target 那层被省掉
  */
 export function normalizePlan(j) {
   if (!j || typeof j !== "object") return null;
@@ -118,10 +147,23 @@ export function normalizePlan(j) {
     if (typeof x.want !== "boolean") return null;
     return { want: x.want, why: clip(x.why, 60) || null };
   };
+  // build（2026-09-28）：卡组构筑思路。**整体可选** —— 模型答不出来或没答，
+  // 就是 null，不影响这份计划的其它部分（提示词里也说了可以整个省略）。
+  // 只要 archetype / want / why 里有一个非空就收，三个都空才算没答。
+  let build = null;
+  const b = o.build;
+  if (b && typeof b === "object") {
+    const archetype = clip(b.archetype || b.style || b.name || "", 40) || null;
+    const want = clip(b.want || b.petal || "", 30) || null;
+    const swap = b.swap == null ? null : (clip(b.swap, 30) || null);
+    const why = clip(b.why || "", 80) || null;
+    if (archetype || want || why) build = { archetype, want, swap, why };
+  }
   return {
-    target: { aim, desc: clip(o.target?.desc, 80) || null },
+    target: { aim, desc: clip(o.target?.desc, 120) || null },
     attack: sub(o.attack),
     collect: sub(o.collect),
+    build,
     talent: decision(o.talent),
     bag: decision(o.bag),
   };
@@ -150,6 +192,17 @@ export function planBlock(plan, now = Date.now(), opts = {}) {
   if (plan.collect) {
     const [x, y] = plan.collect.at || plan.target.aim;
     L.push(`- 优先收集：${plan.collect.name || "地上的掉落物"}（位置约 [${x.toFixed(2)}, ${y.toFixed(2)}]）—— 安全前提下先去捡。`);
+  }
+  // build（2026-09-28）：卡组构筑思路。让操控模型知道"这一阶段该优先捡什么、能换掉什么"，
+  // 免得 3B 见什么捡什么、把卡组堆成一盘散沙。
+  if (plan.build) {
+    const b = plan.build;
+    const bits = [];
+    if (b.archetype) bits.push(`走「${b.archetype}」`);
+    if (b.want) bits.push(`优先补 ${b.want}`);
+    if (b.swap) bits.push(`可以换掉 ${b.swap}`);
+    if (b.why) bits.push(b.why);
+    if (bits.length) L.push(`- 卡组思路：${bits.join("；")}。`);
   }
   // talent / bag（2026-09-27）：这两个是**给 bot 侧动作的授权**（要不要去开天赋/背包面板），
   // 但也让操控模型知道 —— 接下来几帧画面上可能叠着面板，那是计划安排的，不是异常。
