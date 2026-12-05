@@ -124,6 +124,8 @@ def main():
     ap.add_argument("--sync-tree", action="store_true",
                     help="不重放提交历史，直接把「本地 HEAD 的树」补到远端（只增改，绝不删远端多出来的文件）")
     ap.add_argument("--message", default=None, help="配合 --sync-tree 使用的提交信息")
+    ap.add_argument("--force", action="store_true",
+                    help="忽略「远端已包含本地内容」的守卫（会重放提交，远端会出现重复提交）")
     args = ap.parse_args()
 
     repo, branch = args.repo, args.branch
@@ -152,9 +154,72 @@ def main():
 
     # 🔴 守卫：本地 origin/<branch> 这个 tracking ref 可能是**过期的**（远端曾被 API 直接推过，
     #    本地没 fetch 到），于是 rev-list 会列出「其实内容已经在远端」的提交。真照着重放就会
-    #    在远端造出一堆重复提交。所以先比树：树一致就说明改动已经全在远端了，直接收工。
-    if local_tree() == api.call("GET", f"/repos/{repo}/git/commits/{base}")["tree"]["sha"]:
-        print("[=] 远端的内容已经和本地 HEAD 完全一致，无需重放。")
+    #    在远端造出一串重复提交。
+    #
+    #    判据不能是"两棵树完全相等" —— **远端树完全可能是本地树的超集**：远端有一批本地
+    #    从未跟踪的文件（专家包 agents/ avatars/ config/ docs/dsh-deploy/ .codebuddy-plugin/，
+    #    实测 142 个）。2026-09-26 就栽在这儿：第二次推时按"树相等"判断不通过，于是把已经
+    #    推过的 5 个提交原样又回放了一遍。改成逐条比对：本地每个条目都已在远端 → 收工。
+    lmap = {}
+    for line in git("ls-tree", "-r", "HEAD").splitlines():
+        meta, _, path = line.partition("\t")
+        mode, _typ, sha = meta.split()
+        lmap[path] = (mode, sha)
+
+    base_tree = api.call("GET", f"/repos/{repo}/git/commits/{base}")["tree"]["sha"]
+    rmap = {e["path"]: e for e in
+            api.call("GET", f"/repos/{repo}/git/trees/{base_tree}?recursive=1")["tree"]}
+    missing = [p for p, (mode, sha) in lmap.items()
+               if rmap.get(p) is None or rmap[p]["mode"] != mode or rmap[p]["sha"] != sha]
+    extra = len([p for p in rmap if p not in lmap])
+
+    if not missing:
+        print(f"[=] 远端已包含本地全部 {len(lmap)} 个条目"
+              f"（另有 {extra} 个只存在于远端的文件），无需重放。要强推加 --force。")
+        if not args.force:
+            return
+    elif len(missing) == len(lmap):
+        print(f"[=] 远端一个本地条目都没有（{extra} 个文件都是远端独有的），按全新推送处理。")
+    else:
+        print(f"[i] 远端缺 {len(missing)} / 本地 {len(lmap)} 个条目。")
+
+    # 🔴 再往前退一步：**逐个提交**判断它的内容在远端是否已经存在。
+    #    本地 origin/<branch> 一旦过期（远端被 API 直接推过、本地没 fetch），rev-list
+    #    列出的提交里就混着一批"其实早就在远端"的 —— 上面那个"整个树"的判断挡不住它们
+    #    （它们确实还缺几个文件），于是第二次推送会把旧提交原样再回放一遍。2026-09-26
+    #    已经这么干过一次，远端 main 里多出 5 个一模一样的提交。
+    #    规则：**只重放第一个内容还不完整那个提交及其后的全部** —— 它之前的都已经在远端了。
+    def covered(sha):
+        try:
+            diff = git("diff", "--no-renames", "--name-status", f"{sha}^", sha)
+        except subprocess.CalledProcessError:   # 根提交没有 ^，按"没查到"处理
+            return False
+        for line in diff.splitlines():
+            if not line.strip():
+                continue
+            status, _, path = line.partition("\t")
+            status = status.strip()
+            meta = git("ls-tree", sha, "--", path).split() or []
+            mode, dst_sha = (meta[0], meta[2]) if len(meta) >= 3 else (None, None)
+            have = rmap.get(path)
+            if status.startswith("D"):
+                ok = have is None
+            else:
+                ok = have is not None and have[0] == mode and have[1] == dst_sha
+            if not ok:
+                return False
+        return True
+
+    skip = 0
+    for i, c in enumerate(commits):
+        if not covered(c):
+            break
+        skip = i + 1
+        print(f"[=] 跳过（内容远端已有）：{git('log', '-1', '--format=%h %s', c).strip()}")
+    if skip:
+        commits = commits[skip:]
+    if not commits:
+        print("[=] 剩下的提交远端全有了，无需重放。")
         return
 
     for c in commits:
