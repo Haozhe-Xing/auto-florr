@@ -103,6 +103,11 @@ REGION_CLASSIFY="on"
 REGION_VOTES=""
 REGION_RETRY=""
 REGION_MAX=""
+# 🔴 2026-09-26（玩家定调「降低使用频率、提高模型大小」）：这一层单独用强模型 + 低频。
+#    默认值必须与 skills/ego-game-daemon/scripts/daemon.sh 一致（publish-dsh.sh 会核对开关）。
+#    实测：3b 给 deck 的框 0/4 命中且方差极大；122B 4/4 覆盖真值、14~18s。
+REGION_PROVIDER="local-region"
+REGION_TIMEOUT=""
 FORCE=false
 GUIDES=""
 
@@ -137,6 +142,8 @@ while [ $# -gt 0 ]; do
     --region-votes) REGION_VOTES="$2"; shift 2 ;;
     --region-retry) REGION_RETRY="$2"; shift 2 ;;
     --region-max) REGION_MAX="$2"; shift 2 ;;
+    --region-provider) REGION_PROVIDER="$2"; shift 2 ;;
+    --region-timeout) REGION_TIMEOUT="$2"; shift 2 ;;
     --guides) GUIDES=on; shift ;;
     -h|--help)
       echo "usage: daemon.sh <game> [--minutes M] [--steps N] [--model M] [--provider P] [--api URL]"
@@ -250,11 +257,15 @@ console.log(JSON.stringify(await runDaemon({
   sideTotalMs: ${SIDE_TOTAL_MS:-0},
   // ---- 区域分类（模型先把 UI 分块，像素只在块内做细活）----
   // ⚠️ 新增 cfg 项必须在这里透传，否则永远是 undefined。0 表示"用 daemon.mjs 的默认"
-  //    （daemon.mjs 里那几处是 `> 0 ? … : 默认`，别改成 `??`，否则 0 会变成"每帧都问"）。
+  //    （daemon.mjs 里那几处是「> 0 ? … : 默认」，别改成「??」，否则 0 会变成"每帧都问"）。
+  //    🔴 本文件是**未加引号的 heredoc**：正文里的反引号会被 shell 当命令替换执行 → 注释
+  //       被吃掉 + stderr 吐 "?: command not found"。这里的注释一律用「」不用反引号。
   regionClassify: $(q "${REGION_CLASSIFY:-on}"),
   regionVotes: ${REGION_VOTES:-0},
   regionRetryMs: ${REGION_RETRY:-0},
   regionMaxAttempts: ${REGION_MAX:-0},
+  regionProvider: $(q "${REGION_PROVIDER:-local-region}"),
+  regionTimeout: ${REGION_TIMEOUT:-0},
   stopFile: $(q "$RUNS/STOP"),
   logFile: $(q "$LOG"),
 }), null, 2));

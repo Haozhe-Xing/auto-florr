@@ -18,7 +18,7 @@
 //
 // 用法： node test-layout.mjs
 const S = (process.env.HOME || "") + "/.workbuddy/skills";
-const { readFileSync, existsSync } = await import("node:fs");
+const { readFileSync, existsSync, readdirSync, statSync } = await import("node:fs");
 const layout = await import(`${S}/ego-ui-locate/scripts/layout.mjs`);
 const mon = await import(`${S}/ego-game-daemon/scripts/monitor.mjs`);
 
@@ -647,12 +647,111 @@ console.log("== 接线：daemon 里这几根线一根都不能断（断了就是
   // 开关要一路透到 cfg —— daemon.sh 自己写着"新增 cfg 项必须在这里透传，否则永远是 undefined"
   const sh = readFileSync(`${S}/ego-game-daemon/scripts/daemon.sh`, "utf8");
   const ap = readFileSync(`${S}/ego-game-daemon/scripts/autopilot.sh`, "utf8");
+
+  // 🔴 顺带钉住一个真实踩过的坑：daemon.sh 生成 cfg 用的是**未加引号的 heredoc**
+  //    （cat > "$TMP" <<EOF），正文里的**反引号会被 shell 当命令替换执行** ——
+  //    注释被吃掉，还往 stderr 吐 "?: command not found"（实测 `> 0 ? … : 默认` 被吃掉后
+  //    那句话变成"里那三处是 ，别改成 ，"）。所以 heredoc 正文**一个反引号都不许有**。
+  {
+    const m = sh.match(/<<EOF\n([\s\S]*?)\nEOF\n/);
+    const body = m ? m[1] : "";
+    ok(body.length > 0, "能切出 daemon.sh 的 cfg heredoc 正文（切不出说明生成方式变了）");
+    const bad = body.split("\n").filter((l) => l.includes("`"));
+    ok(bad.length === 0, "cfg heredoc 正文里没有反引号（会被 shell 当命令替换吃掉）",
+      bad.map((l) => l.trim().slice(0, 60)).join(" | "));
+  }
   ok(/--region-classify\)/.test(sh), "daemon.sh 认得 --region-classify");
   for (const k of ["regionClassify", "regionVotes", "regionRetryMs", "regionMaxAttempts"])
     ok(new RegExp(`${k}:`).test(sh), `daemon.sh 把 ${k} 透传进 cfg（漏了就永远是 undefined）`);
   ok(/^REGION_CLASSIFY="on"/m.test(ap),
     "autopilot.sh 顶部给了默认值（无人值守挂机真正生效的是这一份）");
   ok(/--region-classify "\$\{REGION_CLASSIFY/.test(ap), "autopilot.sh 把开关传给 daemon.sh");
+
+  // ---------------------------------------------------------------- 低频 + 大模型（2026-09-26 定调）
+  // 用户定调原文：「降低区域分类层的使用频率，提高模型大小」。
+  // 为什么这两件事要**一起**钉：单看任何一半都能过，合起来才是意图 ——
+  //   只把模型换大、频率不动 → 每 90s 问一次 122B，一次 14~18s，等于把一条慢路接进主循环；
+  //   只把频率降下来、模型不动 → 3b 的答案方差极大（deck 0/4），问 2 次更攒不够票。
+  console.log("== 低频 + 大模型：这一层单独用强模型，且默认 2 次 / 10 分钟 ==");
+  has(/const regionProviderName/, "解析 regionProvider（这一层可以有独立的模型）");
+  has(/vlm\.resolveProvider\(regionProviderName\)/, "按名字从 providers.json 解析（不在这里写死 URL/model）");
+  has(/resolve_failed:/, "解析失败要说出来（不许静默降级成「用错模型还看不出来」）");
+  has(/event: "ui_layout_provider"/, "解析失败发 ui_layout_provider 事件");
+  has(/none\|off\|-/, "`none`/`off`/`-` = 显式「走主 provider」（shell 的 `:-` 会把空串吃掉，只能靠哨兵值）");
+  has(/model: regionProvider\.model, providerNote: regionProviderNote/, "ui_layout 事件记下**这次是哪个模型答的**（否则改配置等于盲改）");
+  has(/proposeLayout\(vlm, regionProvider,/, "实际用 regionProvider 发问");
+  has(/router: !regionProviderName/, "指定了 provider 就关掉 router（否则会被随机路由到弱模型）");
+  // 🔴 默认值就是意图本身：有人改回 8 / 90000 等于把玩家的定调改回去了
+  ok(/: 600000/.test(src), "regionRetryMs 默认 **600000**（10 分钟一次）—— 不是 90000");
+  ok(/Number\(cfg\.regionMaxAttempts\) > 0 \? Number\(cfg\.regionMaxAttempts\) : 2\b/.test(src),
+    "regionMaxAttempts 默认 **2** —— 不是 8");
+  has(/const regionTimeoutMs = Number\(cfg\.regionTimeout\) > 0/, "regionTimeout 也是 `> 0 ? … : 默认`（大模型慢要能单独放大）");
+  has(/regionTimeoutMs > 0 \? \{ timeoutMs: regionTimeoutMs \}/, "regionTimeout 只在实际给了值时才塞进 callOpts");
+
+  // 开关要一路透到 cfg（daemon.sh 那一份）
+  ok(/--region-provider\)/.test(sh), "daemon.sh 认得 --region-provider");
+  ok(/--region-timeout\)/.test(sh), "daemon.sh 认得 --region-timeout");
+  for (const k of ["regionProvider", "regionTimeout"])
+    ok(new RegExp(`${k}:`).test(sh), `daemon.sh 把 ${k} 透传进 cfg（漏了就永远是 undefined）`);
+  ok(/^REGION_PROVIDER="local-region"/m.test(sh), "daemon.sh 顶部默认指向 local-region（= 122B）");
+  ok(/^REGION_PROVIDER="local-region"/m.test(ap), "autopilot.sh 顶部默认也指向 local-region");
+  ok(/--region-provider "\$\{REGION_PROVIDER/.test(ap), "autopilot.sh 把 --region-provider 传给 daemon.sh");
+  // ⚠️ 这两处默认值必须一致：无人值守跑的是 autopilot.sh 那份，单轮调试跑的是 daemon.sh 那份。
+  //   不一致 = 「在 WorkBuddy 里验证通过、在线上跑的是另一套」。
+  const provOf = (t) => (t.match(/^REGION_PROVIDER="([^"]*)"/m) || [])[1];
+  ok(provOf(sh) === provOf(ap), `两处 REGION_PROVIDER 默认值一致（都是 ${provOf(sh)}）`);
+
+  // providers.json：local-region 指向 122B，而每步决策用的 local-tailscale 仍是 3b
+  const pj = JSON.parse(readFileSync(`${S}/ego-vlm-decide/providers.json`, "utf8"));
+  const provs = pj.providers || pj;
+  ok(provs["local-region"]?.model === "qwen3.5-122b",
+    `providers.json 的 local-region.model == qwen3.5-122b（实际 ${provs["local-region"]?.model}）`);
+  ok(provs["local-tailscale"]?.model === "qwen2.5vl:3b",
+    "每步决策那条仍然停在 qwen2.5vl:3b（122B 只走区域分类这条慢路）");
+}
+
+// ── overlay 副本：与 skills 的开关漂移（手工副本的唯一保障）─────────────────────
+// 这两份是**手工维护**的（overlay/scripts/ 不是生成的），漂移的后果完全静默：
+// dsh 通道（= 线上真正在跑的那份）调不到新开关，而 WorkBuddy 通道一切正常 ——
+// 变成"在 WorkBuddy 里验证通过、在线上关不掉"。2026-09-26 加 --region-classify 时就踩到了。
+// publish-dsh.sh 发布时会硬失败，但那要等到发布；这里在离线闸门就先红一次。
+console.log("== overlay 副本：手工副本的开关漂移（离线先红，别等发布） ==");
+{
+  const findRepo = () => {
+    if (process.env.FLORR_REPO) return process.env.FLORR_REPO;
+    // 本机上仓库就在 ~/WorkBuddy/<会话目录>/（不是 ~/.workbuddy/skills），翻一层目录找标志文件
+    const base = `${process.env.HOME || ""}/WorkBuddy`;
+    if (!existsSync(base)) return null;
+    const marker = "extras/dsh/florr-autoplay/overlay/scripts/daemon.sh";
+    let best = null;
+    for (const d of readdirSync(base)) {
+      const p = `${base}/${d}`;
+      if (!existsSync(`${p}/${marker}`)) continue;
+      // 多个候选就取 mtime 最新的那个（会话目录会越开越多）
+      const t = statSync(`${p}/${marker}`).mtimeMs;
+      if (!best || t > best.t) best = { p, t };
+    }
+    return best?.p || null;
+  };
+  const REPO = findRepo();
+  const pairs = [
+    ["ego-game-daemon/scripts/daemon.sh", "extras/dsh/florr-autoplay/overlay/scripts/daemon.sh"],
+    ["ego-game-daemon/scripts/autopilot.sh", "extras/dsh/florr-autoplay/overlay/scripts/autopilot.sh"],
+  ];
+  if (!REPO) console.log("  - 跳过（没找到仓库；可用 FLORR_REPO=<仓库根> 指定）");
+  else {
+    console.log(`  · 仓库：${REPO}`);
+    for (const [a, b] of pairs) {
+      const fa = new Set(readFileSync(`${S}/${a}`, "utf8").match(/--[a-z][a-z0-9-]+/g) || []);
+      const fb = new Set(readFileSync(`${REPO}/${b}`, "utf8").match(/--[a-z][a-z0-9-]+/g) || []);
+      const miss = [...fa].filter((x) => !fb.has(x));
+      ok(miss.length === 0, `${b.split("/").pop()}（overlay）开关与 skills 一致`,
+        `缺少 ${JSON.stringify(miss)} —— dsh 通道上调不到`);
+    }
+    const ovlAp = readFileSync(`${REPO}/${pairs[1][1]}`, "utf8");
+    ok(/^REGION_PROVIDER="local-region"/m.test(ovlAp),
+      "overlay 的 autopilot.sh 也默认 local-region（线上真正跑的就是这一份）");
+  }
 }
 
 console.log(`\n${fail === 0 ? "全部通过" : "有失败"}：${pass} 通过 / ${fail} 失败`);

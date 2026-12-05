@@ -218,6 +218,37 @@ $N ~/.workbuddy/skills/ego-game-daemon/scripts/test-dashboard.mjs #  12（告警
 > 支持用那块当搜索带 `opts.roi`，开关 `--region-classify on|off`，默认 on）。
 > **-live 类故意不在里面**（要真模型、会抖）。
 
+#### 区域分类这一层的默认配置：**低频 + 大模型**（2026-09-26 玩家定调）
+
+> 原话：**"降低区域分类层的使用频率，提高模型大小"**。这不是"省点钱"，是一次**取舍**：
+> 这一门调用是全流程里**唯一允许慢**的（它只决定"去哪儿找"，不影响出手时机），
+> 所以用弱模型问 8 次，不如用强模型问 2 次。
+
+| 开关 | 默认 | 说明 |
+|---|---|---|
+| `--region-classify` | `on` | 关掉整层（退回写死的常量带） |
+| `--region-provider` | `local-region` | providers.json 条目名 = **qwen3.5-122b**。传 `none`/`off`/`-` 走主 provider |
+| `--region-retry` | `600000` | 重试间隔 = **10 分钟**（旧值 90s） |
+| `--region-max` | `2` | 一轮最多问 **2 次**（旧值 8） |
+| `--region-timeout` | 默认 | 大模型单次可能 100s+，必要时单独放大（否则会被 45s 默认值掐死 → 表现成"模型不可用"） |
+
+实测依据（`tools/probe-region-layout.mjs`，4 张**已验证局内帧**）：
+
+| 模型 | 卡组栏 | 左上经验条 | 延迟 |
+|---|---|---|---|
+| `qwen2.5vl:3b` | **0/4**（嵌套数组 / 负坐标 / 宽高比离谱） | 1/4 | 7–10s |
+| `qwen3.5-122b` | **4/4 覆盖真值 0.98** | 4/4 | 14–18s |
+
+两条容易搞反的：
+- 🔴 **`--region-provider` 指定了条目就必须关掉 router**（`callOpts.router = false`）。不关就会被
+  随机路由回 3b，症状是"答案质量忽好忽坏"，而日志里只有 `model` 字段能自证。
+- 🔴 **三个默认值分散在三处，必须一致**：`daemon.mjs`（`> 0 ? … : 默认`）、`daemon.sh` 顶部
+  （单轮调试生效）、`autopilot.sh` 顶部（无人值守真正生效的那份）。`test-layout` 已把
+  "两处 `REGION_PROVIDER` 默认值一致"和"overlay 手工副本不漂移"钉成断言。
+- 观察口径：`ui_layout` 事件现在带 `model` / `providerNote`（这次是哪个模型答的）、
+  `observed`（每格投进去的框 + 票数 + 过没过闸）、`raw`（模型原话截断）。
+  解析 provider 失败会发独立的 `ui_layout_provider` 事件。
+
 🔴 **`readRegion` 判"模型框这一帧成不成"必须带上 `probed !== false`**（2026-09-26 真帧实测）：
 `readDeck` 在 roi 里探不到卡组时会**静默回落静态常数**，照样 `ok=true` / 读出 14 格 ——
 于是一个"框住半屏、压根没框到卡组"的粗框会被记成**假成功**，闭环从此再也纠不动它
@@ -1304,8 +1335,8 @@ console.log(await p.evaluate(() => ({ lang: navigator.language, florrio_lang: lo
 
 ```bash
 cd ~/.workbuddy/skills/ego-game-daemon/scripts && for f in test-*.mjs; do node "$f" | tail -1; done
-# 当前：15 个离线段（含 test-prompts 提示词层、test-dashboard 告警规则、test-petalstats 花瓣数值、
-#       test-petalnames 认名投票表、test-reflection 反思）/ 全绿
+# 当前：18 个离线段（含 test-prompts 提示词层、test-dashboard 告警规则、test-petalstats 花瓣数值、
+#       test-petalnames 认名投票表、test-reflection 反思、test-ocr 识别层、test-layout 区域分类层）/ 全绿
 # 离线闸门：bash regress-gate.sh  （SUITES 里已含上面全部套件，改完必跑）
 ```
 

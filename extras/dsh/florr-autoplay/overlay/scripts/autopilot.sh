@@ -52,6 +52,12 @@ HUD="on"
 # 常量）→ 旧默认，所以模型一次都没答对时行为与关闭这一层完全相同。
 # 要临时关：这里改 off，或看门狗 extraArgs 里加 "--region-classify", "off"。
 REGION_CLASSIFY="on"
+# 🔴 2026-09-26（玩家定调「降低使用频率、提高模型大小」）：区域分类单独用强模型 + 低频。
+# 默认值必须与 skills/ego-game-daemon/scripts/autopilot.sh 一致（publish-dsh.sh 会核对开关）。
+REGION_PROVIDER="local-region"   # providers.json 条目名（= qwen3.5-122b）；传 none 走主 provider
+REGION_RETRY=""                  # 空 = 用 daemon.mjs 默认 600000（10 分钟）
+REGION_MAX=""                    # 空 = 用 daemon.mjs 默认 2
+REGION_TIMEOUT=""
 INTERVAL=""
 MODEL=""
 HANG=240           # 日志多久没新内容就判定卡死（秒）
@@ -83,6 +89,10 @@ while [ $# -gt 0 ]; do
     --talents) TALENTS="$2"; shift 2 ;;
     --petal-stats) PETAL_STATS="$2"; shift 2 ;;
     --region-classify) REGION_CLASSIFY="$2"; shift 2 ;;
+    --region-provider) REGION_PROVIDER="$2"; shift 2 ;;
+    --region-retry) REGION_RETRY="$2"; shift 2 ;;
+    --region-max) REGION_MAX="$2"; shift 2 ;;
+    --region-timeout) REGION_TIMEOUT="$2"; shift 2 ;;
     --reflect) REFLECT="$2"; shift 2 ;;
     --afk) AFK="$2"; shift 2 ;;
     --hud) HUD="$2"; shift 2 ;;
@@ -110,6 +120,11 @@ echo $$ > "$RUNS/autopilot.pid" 2>/dev/null
 set -- "$GAME" --minutes "$ROUND" --loadout "$LOADOUT" --talents "$TALENTS" \
        --petal-stats "${PETAL_STATS:-on}" --reflect "${REFLECT:-on}" \
        --region-classify "${REGION_CLASSIFY:-on}" --afk "$AFK" --hud "$HUD"
+# 区域分类的模型与节流（2026-09-26）：默认强模型 + 低频。⚠️ 默认值在**本文件顶部**，不在这里。
+set -- "$@" --region-provider "${REGION_PROVIDER:-local-region}"
+[ -n "$REGION_RETRY" ] && set -- "$@" --region-retry "$REGION_RETRY"
+[ -n "$REGION_MAX" ] && set -- "$@" --region-max "$REGION_MAX"
+[ -n "$REGION_TIMEOUT" ] && set -- "$@" --region-timeout "$REGION_TIMEOUT"
 [ -n "$INTERVAL" ] && set -- "$@" --interval "$INTERVAL"
 [ -n "$MODEL" ] && set -- "$@" --model "$MODEL"
 # 上一轮刚写完日志，daemon.sh 的"防重复启动"会拦（它看日志 90 秒内有没有在写），
