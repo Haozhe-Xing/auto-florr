@@ -191,7 +191,12 @@ def main():
     #    已经这么干过一次，远端 main 里多出 5 个一模一样的提交。
     #    规则：**只重放第一个内容还不完整那个提交及其后的全部** —— 它之前的都已经在远端了。
     def covered(sha):
+        # 这个提交改动过的文件，在 HEAD 里还动过的话，远端"更晚的值"是**正常**的
+        # （例：eee27a2 把 .gitignore 定成 150B，257af6d 又改成 701B，远端 tip 上是 701B 是对的）。
+        # 只比对**后面不会再被覆盖**的那些路径，否则就会误判成"还没推" → 重复回放。
         try:
+            later = {l.split()[-1] for l in
+                     git("diff", "--no-renames", "--name-only", sha, "HEAD").splitlines() if l.strip()}
             diff = git("diff", "--no-renames", "--name-status", f"{sha}^", sha)
         except subprocess.CalledProcessError:   # 根提交没有 ^，按"没查到"处理
             return False
@@ -200,6 +205,8 @@ def main():
                 continue
             status, _, path = line.partition("\t")
             status = status.strip()
+            if path in later:            # 后面还会被覆盖，远端是更晚的值 —— 不算缺
+                continue
             meta = git("ls-tree", sha, "--", path).split() or []
             mode, dst_sha = (meta[0], meta[2]) if len(meta) >= 3 else (None, None)
             have = rmap.get(path)
@@ -239,16 +246,14 @@ def main():
                 # sha=None 表示在 base_tree 上删掉这条
                 entries.append({"path": path, "mode": "100644", "type": "blob", "sha": None})
                 continue
-            meta = git("ls-tree", c, "--", path).split()          # 100644 / 100755 / 120000
-            mode, blob_sha = meta[0], meta[2]
-            # 🔴 不要写 `git cat-file blob <rev>:<path>` —— 本机的 git shim 会把 <rev> 忽略掉
-            #    （一律返回 HEAD / 工作区那份）。回放旧提交时就会把 HEAD 的内容当成旧提交的内容
-            #    传上去（2026-09-26 实测：eee27a2 的 .gitignore 是 150B，远端却躺着 HEAD 的 701B）。
-            #    先用 rev-parse 拿到确定的 blob sha，再按 sha 取内容。
-            blob = git("cat-file", "blob", blob_sha, binary=True)
-            if hashlib.sha1(blob).hexdigest() != blob_sha:
-                raise SystemExit(f"取回的字节对不上 blob {blob_sha[:8]}（{path}）—— "
-                                 "本机 git 取字节的路径不可信，宁可不推也不要静默传错")
+            mode = git("ls-tree", c, "--", path).split()[0]      # 100644 / 100755 / 120000
+            blob = git("cat-file", "blob", f"{c}:{path}", binary=True)
+            # 自检：git 的 blob sha 是 sha1(b"blob <len>\0" + 内容)，不是直接对内容取 sha1。
+            # 对不上说明取字节这一段坏了，宁可不推也不要静默产出坏历史。
+            digest = hashlib.sha1(b"blob %d\0" % len(blob) + blob).hexdigest()
+            if digest != git("rev-parse", f"{c}:{path}").strip():
+                raise SystemExit(f"取回的字节对不上 blob（{path}）—— git 取字节这一段不可信，"
+                                 "宁可不推也不要静默传错")
             if mode == "120000":                                  # 符号链接：内容就是目标路径
                 mode = "100644"
             created = api.call("POST", f"/repos/{repo}/git/blobs", {
