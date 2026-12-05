@@ -378,6 +378,8 @@ export async function runDaemon(cfg) {
   // 后者必须退避，否则会每 30 秒撞一次、把整轮步数烧光（真机踩过：56 次 / 一轮）。
   let talentFailStreak = 0;
   let lastTalentZeroAt = 0;   // 上一次**确认**背包里 0 天赋点的时刻
+  let lastTalentPoints = null; // 上一次从面板里读到的天赋点数（喂给规划层当背景，null=还不知道）
+  let lastBagAt = 0;          // 上一次真正"看过背包"的时刻（换装/读数值成功才记）
 
   // ---- 知识体系：自己的实战经验 + 外部攻略 ----
   // 提示词不再只有 games.json 里那条**手写的静态 policy**：每跑一条命就写一条经验，
@@ -1797,6 +1799,10 @@ export async function runDaemon(cfg) {
               modeLabel: lastStrategyRes?.label,
               modeReason: lastStrategyRes?.reason,
               topCause: knowledgeSummary?.topCause,
+              // 点天赋 / 查背包这两件事 2026-09-27 起也交给决策模型 —— 把它需要的账给它：
+              // 天赋点还剩多少（上次面板读数）、背包多久没看了。null = 不知道，别让它瞎猜。
+              talentPoints: lastTalentPoints,
+              bagMsSince: lastBagAt > 0 ? Date.now() - lastBagAt : null,
               lastPlanText: planState.planText || "",
             }), { router: false, timeoutMs: planTimeout });
             const plan = planner.normalizePlan(JSON.parse(vlm.extractJson(String(raw || ""))));
@@ -2638,7 +2644,19 @@ export async function runDaemon(cfg) {
     // talentSafe：在 panelSafe 之上再要求"这条命已经活过一阵"。
     const talentSafe = panelSafe && lifeAliveMs >= (cfg.panelAfterRespawnMs ?? 30000);
     const talentDue = cfg.talents !== false && Date.now() - lastTalentAt >= talentEveryMs;
-    if (talentDue && !talentSafe) {
+    // ── 是否点天赋 = **决策模型**说了算（2026-09-27）──────────────────────────
+    // 计划里 talent.want === false → 本阶段整个跳过（最多持续到下一次重规划，≤3 分钟）。
+    // 模型没表态（字段缺失 / planner 关着 / 还没有计划）→ 沿用下面的旧节奏，行为不变。
+    // ⚠️ 这只是"要不要做"的决定权交给模型；"能不能安全地做"（panelSafe / 刚复活 30 秒）
+    //    仍然是代码的 —— 模型的 want=true 不会绕过安全闸。
+    const planTalent = planState.plan?.talent || null;
+    if (talentDue && planTalent?.want === false) {
+      lastTalentAt = Date.now() - talentEveryMs + talentRetryMs;
+      await emit({
+        event: "talents_deferred", i, source: "planner", mode: activeMode,
+        reason: "决策模型本阶段不去点天赋" + (planTalent.why ? `：${planTalent.why}` : ""),
+      });
+    } else if (talentDue && !talentSafe) {
       lastTalentAt = Date.now() - talentEveryMs + talentRetryMs;
       // 把**具体是哪一条**不满足写出来。踩过：原来统一写"当前不安全"，
       // 而实际是"刚复活不满 30 秒"（danger=0），日志读起来自相矛盾、白排一遍障。
@@ -2668,6 +2686,7 @@ export async function runDaemon(cfg) {
           goal: `当前打法模式：${strategy.MODE_LABEL[activeMode] || activeMode || "正常刷怪"}；`
             + "优先补能提升当前生存与输出的**核心**天赋，低等级阶段先打基础（攻/防/回复），别点冷门、边缘节点",
         });
+        if (r.points != null) lastTalentPoints = r.points;   // 规划层要的账：天赋点还剩多少
         // 面板真打开了 → 按结果重新排期（而不是一律推满一整轮）。
         // 排期公式：`lastTalentAt = now - talentEveryMs + X` ⇒ 恰好 X 毫秒后再次到期。
         // 决策逻辑抽到了 planTalentRetry（纯函数，有单测）。
@@ -2721,7 +2740,17 @@ export async function runDaemon(cfg) {
     if (cfg.loadout === true && Date.now() - lastLoadoutAt >= loadoutEveryMs) {
       const lifeMsNow = Date.now() - lifeStartAt;
       const freshMs = cfg.loadoutFreshMs ?? 90000;
-      if (lifeMsNow > freshMs) {
+      // 是否查看背包 = 决策模型说了算（2026-09-27，与点天赋同一套语义）：
+      // bag.want === false → 本阶段跳过；没表态 → 沿用旧节奏；want=true 也不绕安全闸
+      //（"刚复活 90 秒内才开面板"这条时机规则仍然是代码的）。
+      const planBag = planState.plan?.bag || null;
+      if (planBag?.want === false) {
+        lastLoadoutAt = Date.now() - loadoutEveryMs + loadoutRetryMs;
+        await emit({
+          event: "loadout_deferred", i, source: "planner",
+          reason: "决策模型本阶段不查看背包" + (planBag.why ? `：${planBag.why}` : ""),
+        });
+      } else if (lifeMsNow > freshMs) {
         if (!loadoutWaiting) {
           loadoutWaiting = true;
           await emit({ event: "loadout_wait", i, lifeMs: lifeMsNow, reason: "不是刚复活，等新的一条命再换装（换装要站着不动开面板）" });
@@ -2748,7 +2777,7 @@ export async function runDaemon(cfg) {
             // 还是黄色石头」的直接修复：那格被永久跳过，就是因为换装侧认不出名字）。
             petalNames: gameStats.petals?.slots || null,
           });
-          if (r.scanned) lastLoadoutAt = Date.now();
+          if (r.scanned) { lastLoadoutAt = Date.now(); lastBagAt = Date.now(); }   // 规划层的账：背包刚看过
           if (r.attempted) {
             loadoutTotal += r.applied;
             await emit({ event: "loadout", i, ...r });
@@ -2767,7 +2796,15 @@ export async function runDaemon(cfg) {
     if (cfg.petalStats === true && Date.now() - lastPetalStatsAt >= petalStatsEveryMs) {
       const lifeMsNow = Date.now() - lifeStartAt;
       const freshMs = cfg.petalStatsFreshMs ?? cfg.loadoutFreshMs ?? 90000;
-      if (lifeMsNow > freshMs || !panelSafe) {
+      const planBag = planState.plan?.bag || null;
+      if (planBag?.want === false) {
+        // 同上：是否查看背包由决策模型表态（读数值也要开背包，所以同受 bag.want 管）
+        lastPetalStatsAt = Date.now() - petalStatsEveryMs + petalStatsRetryMs;
+        await emit({
+          event: "petal_stats_deferred", i, source: "planner",
+          reason: "决策模型本阶段不查看背包" + (planBag.why ? `：${planBag.why}` : ""),
+        });
+      } else if (lifeMsNow > freshMs || !panelSafe) {
         lastPetalStatsAt = Date.now() - petalStatsEveryMs + petalStatsRetryMs;
         await emit({
           event: "petal_stats_deferred", i, reason:
@@ -2788,6 +2825,7 @@ export async function runDaemon(cfg) {
           if (r.attempted) {
             layout.reportOutcome(PETAL_REGION, r.scanned > 0);
             petalStatsTotal += r.scanned;
+            if (r.scanned > 0) lastBagAt = Date.now();   // 刚翻过背包
             await emit({ event: "petal_stats", i, ...r });
             await flushStats(false);
           }

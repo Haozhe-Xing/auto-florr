@@ -23,12 +23,15 @@ export const DEFAULT_PLAN_EVERY_MS = 180000;
  *   ① 坐标一律 0..1 的小数，**明说不要像素** —— 122B 也会混着报像素（[669,709]）。
  *   ② 只输出一行紧凑 JSON —— 大模型的输出也会被 max_tokens 截断，多一个字都是风险。
  *
- * @param ctx { level, modeLabel, modeReason, topCause, lastPlanText }
+ * @param ctx { level, modeLabel, modeReason, topCause, lastPlanText,
+ *              talentPoints, bagMsSince }
  */
 export function buildPlannerPrompt(ctx = {}) {
   const L = [];
   L.push("这是一张游戏截图。请为**接下来几分钟**制定一份作战计划：决定持续移动的目标地点、");
-  L.push("画面里最值得优先攻击的目标、最值得优先去捡的掉落物。");
+  L.push("画面里最值得优先攻击的目标、最值得优先去捡的掉落物，");
+  L.push("以及**要不要在有空档时去点天赋、要不要去查看背包**（这两件都要站着不动开面板，");
+  L.push("由你判断值不值得，安全时机由操控层把关）。");
   L.push("你只负责定目标，不负责每一步怎么动 —— 操控层会拿着这份计划逐步执行。");
   L.push("");
   L.push("当前状况：");
@@ -37,13 +40,18 @@ export function buildPlannerPrompt(ctx = {}) {
     L.push(`- 当前打法：${ctx.modeLabel}${ctx.modeReason ? `（${ctx.modeReason}）` : ""}`);
   }
   if (ctx.topCause) L.push(`- 你最近最常见的死因：${ctx.topCause}（规划时避开它的地盘）`);
+  if (ctx.talentPoints != null) L.push(`- 天赋点：上次看是 ${ctx.talentPoints} 点${ctx.talentPoints > 0 ? "（还没花完）" : "（已花完）"}`);
+  if (Number.isFinite(ctx.bagMsSince)) {
+    L.push(`- 距上次查看背包：${Math.round(ctx.bagMsSince / 60000)} 分钟`);
+  }
   if (ctx.lastPlanText) {
     L.push(`- 上一份计划：${ctx.lastPlanText}`);
     L.push("  （可以延续，也可以推翻 —— 推翻就说明为什么；没变的必要就照抄。）");
   }
   L.push("");
   L.push('只输出一行紧凑 JSON，不要其它文字、不要代码块、不要换行：');
-  L.push('{"target":{"aim":[0.5,0.5],"desc":"一句话说明为什么去那里"},"attack":{"name":"目标名","at":[0.7,0.4]},"collect":{"name":"掉落物名","at":[0.6,0.7]}}');
+  L.push('{"target":{"aim":[0.5,0.5],"desc":"一句话说明为什么去那里"},"attack":{"name":"目标名","at":[0.7,0.4]},"collect":{"name":"掉落物名","at":[0.6,0.7]},'
+    + '"talent":{"want":true,"why":"为什么"},"bag":{"want":false,"why":"为什么"}}');
   L.push("");
   L.push("规则：");
   L.push("- target.aim = **目标地点**：接下来几分钟持续移动的方向（0..1 相对坐标，画面上的一个点）。");
@@ -53,6 +61,12 @@ export function buildPlannerPrompt(ctx = {}) {
   L.push("  画面里没有合适的目标就整个填 null，不要编。");
   L.push("- collect = 最值得**优先收集**的掉落物（地上的小方块花瓣/卡牌，稀有度颜色越暖越优先），");
   L.push("  写名字或稀有度 + 位置。没有就 null。");
+  L.push("- talent.want = **要不要去点天赋**：天赋点还没花完 / 刚升过级 → true（越早花掉收益越大）；");
+  L.push("  明确 0 点且没升级 → false（开面板站着不动是纯风险，没收益就别开）。");
+  L.push("- bag.want = **要不要去查看背包**（换装 / 读花瓣数值）：很久没查 / 刚打到明显更好的卡 → true；");
+  L.push("  刚查过没几分钟、或当前打法在逃命 → false。");
+  L.push("  ⚠️ want=true 只表示「批准去做」：真正动手的时机由操控层挑安全空档（要站着不动开面板），");
+  L.push("  所以别因为「现在正在打架」就答 false —— 打架过去之后这个阶段还长着。");
   L.push("- 数字一律 0..1 的小数，**不要报像素**。");
   L.push("- 打法是「保守求生」或「刚复活重建」时：目标地点应是**远离威胁的空旷方向**，attack 倾向 null。");
   L.push("- 计划要能执行几分钟，不要写「这一秒该干嘛」。");
@@ -96,10 +110,20 @@ export function normalizePlan(j) {
     if (!at && !name) return null;
     return { name: name || null, at };
   };
+  // talent / bag（2026-09-27）：是否点天赋 / 是否查看背包。**want 必须是布尔**
+  // （模型答 "yes"/1 都不算表态 → null = 不表态，daemon 沿用旧节奏）。
+  // 为什么不猜：这两个字段会拦住真实的动作（开面板），猜错一次的代价不是白跑一趟。
+  const decision = (x) => {
+    if (!x || typeof x !== "object") return null;
+    if (typeof x.want !== "boolean") return null;
+    return { want: x.want, why: clip(x.why, 60) || null };
+  };
   return {
     target: { aim, desc: clip(o.target?.desc, 80) || null },
     attack: sub(o.attack),
     collect: sub(o.collect),
+    talent: decision(o.talent),
+    bag: decision(o.bag),
   };
 }
 
@@ -126,6 +150,14 @@ export function planBlock(plan, now = Date.now(), opts = {}) {
   if (plan.collect) {
     const [x, y] = plan.collect.at || plan.target.aim;
     L.push(`- 优先收集：${plan.collect.name || "地上的掉落物"}（位置约 [${x.toFixed(2)}, ${y.toFixed(2)}]）—— 安全前提下先去捡。`);
+  }
+  // talent / bag（2026-09-27）：这两个是**给 bot 侧动作的授权**（要不要去开天赋/背包面板），
+  // 但也让操控模型知道 —— 接下来几帧画面上可能叠着面板，那是计划安排的，不是异常。
+  if (plan.talent) {
+    L.push(`- 点天赋：本阶段${plan.talent.want ? "**要去**" : "**不要去**"}点天赋${plan.talent.why ? ` —— ${plan.talent.why}` : ""}。`);
+  }
+  if (plan.bag) {
+    L.push(`- 查看背包：本阶段${plan.bag.want ? "**要去**" : "**不要去**"}查看背包${plan.bag.why ? ` —— ${plan.bag.why}` : ""}。`);
   }
   L.push("- 本计划比上面的打法指令更具体，冲突时按计划来；**但 danger>=0.7 的保命预判仍然最高优先** —— 计划是几分钟前的旧信息，保命是这一帧的新信息。");
   return L.join("\n");
