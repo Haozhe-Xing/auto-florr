@@ -18,8 +18,8 @@
 set -uo pipefail
 
 SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-RUNS="${EGO_RUNS_DIR:-${HOME}/.workbuddy/ego-game-runs}"
-NODE="${NODE:-$(command -v node)}"
+RUNS="${HOME}/.workbuddy/ego-game-runs"
+NODE="${NODE:-$HOME/.workbuddy/binaries/node/versions/22.22.2-3/bin/node}"
 
 GAME=""
 TOTAL=480          # 总时长（分钟）
@@ -36,25 +36,6 @@ PETAL_STATS="on"
 REFLECT="on"
 AFK="on"
 HUD="on"
-# 等级数字用**专用识别器**读屏幕上的那个数字当真值（2026-09-26）：模型回报的 stats.level
-# 有系统性误读（像素风的 8 被答成 3，实测占 43%），会被"只能 +1"的跳级护栏当成噪声杀掉。
-# off = 退回旧行为（等级只信模型），仅用于对照与排障。
-LEVEL_OCR="on"
-# 区域分类（2026-09-26 新增）：让模型先把画面切成几个**大块**（底部卡组栏、左上 HUD），
-# 像素识别只在块内做。默认 on —— 原来那些搜索带是写死的常量，UI 一改版就**静默**读错位置
-# （探不到就回落常量、读不到就报 no_bar，两边都不报错）。采信顺序是
-# 模型稳票 → 注册表 fallback（= 原来那段常量）→ 旧默认，所以模型一次都没答对时行为与
-# 关闭这一层完全相同。要临时关：这里改 off，或看门狗 extraArgs 里加 "--region-classify", "off"。
-#
-# 🔴 2026-09-26 追加（玩家定调「降低使用频率、提高模型大小」）：这一层**单独用一个强模型**，
-# 且默认**低频**（10 分钟一次、每次最多问 2 次）—— 理由见 daemon.sh 顶部那段实测数据
-# （3b 给 deck 的框 0/4 命中且方差极大；122B 4/4 覆盖真值，14~18s）。
-# ⚠️ 下面这两个变量的默认值**必须和 daemon.sh 一致**，否则无人值守跑的是另一套配置。
-REGION_CLASSIFY="on"
-REGION_PROVIDER="local-region"   # providers.json 条目名（= qwen3.5-122b）；传 none 走主 provider
-REGION_RETRY=""                  # 空 = 用 daemon.mjs 默认 600000（10 分钟）
-REGION_MAX=""                    # 空 = 用 daemon.mjs 默认 2
-REGION_TIMEOUT=""                # 空 = 用默认超时；大模型慢就填 MS
 # ⚠️ 花瓣栏阈值（判"这一帧在不在局内"）：**已删掉这里的 export，走代码默认 0.011**。
 #    这里曾经 export 0.03（2026-09-23，因为当时代码默认 0.04 比局内区间还高）。2026-09-24
 #    再查时卡组栏又往下挪了一截，问题变本加厉：**局内每一帧都被判成"不在局内"**，
@@ -97,15 +78,9 @@ while [ $# -gt 0 ]; do
     --loadout) LOADOUT="$2"; shift 2 ;;
     --talents) TALENTS="$2"; shift 2 ;;
     --petal-stats) PETAL_STATS="$2"; shift 2 ;;
-    --region-classify) REGION_CLASSIFY="$2"; shift 2 ;;
-    --region-provider) REGION_PROVIDER="$2"; shift 2 ;;
-    --region-retry) REGION_RETRY="$2"; shift 2 ;;
-    --region-max) REGION_MAX="$2"; shift 2 ;;
-    --region-timeout) REGION_TIMEOUT="$2"; shift 2 ;;
     --reflect) REFLECT="$2"; shift 2 ;;
     --afk) AFK="$2"; shift 2 ;;
     --hud) HUD="$2"; shift 2 ;;
-    --level-ocr) LEVEL_OCR="$2"; shift 2 ;;
     --interval) INTERVAL="$2"; shift 2 ;;
     --model) MODEL="$2"; shift 2 ;;
     --hang) HANG="$2"; shift 2 ;;
@@ -136,15 +111,7 @@ echo $$ > "$RUNS/autopilot.pid" 2>/dev/null
 #    所以真正生效的就是这个默认值。要临时关掉：显式传 `--petal-stats off`。
 #    开着会每 10 分钟开一次背包、逐朵点开详情面板读数值（VLM 调用增加、换装变慢），
 #    换来的是**同稀有度内能按真实强度排**，而不是只看稀有度。
-set -- "$GAME" --minutes "$ROUND" --loadout "$LOADOUT" --talents "$TALENTS" --petal-stats "${PETAL_STATS:-on}" --reflect "${REFLECT:-on}" --region-classify "${REGION_CLASSIFY:-on}" --afk "$AFK" --hud "$HUD"
-# 区域分类的模型与节流（2026-09-26）：默认强模型 + 低频。⚠️ 这三个的默认值在**本文件顶部**，
-# 不在这里 —— 受限 shell 的 `:-` 只在变量真的 unset 时才生效，而顶部已经赋过值了。
-set -- "$@" --region-provider "${REGION_PROVIDER:-local-region}"
-[ -n "$REGION_RETRY" ] && set -- "$@" --region-retry "$REGION_RETRY"
-[ -n "$REGION_MAX" ] && set -- "$@" --region-max "$REGION_MAX"
-[ -n "$REGION_TIMEOUT" ] && set -- "$@" --region-timeout "$REGION_TIMEOUT"
-# 等级读数（2026-09-26）：默认走识别器当真值；只有显式 --level-ocr off 才退回"只信模型"。
-set -- "$@" --level-ocr "${LEVEL_OCR:-on}"
+set -- "$GAME" --minutes "$ROUND" --loadout "$LOADOUT" --talents "$TALENTS" --petal-stats "${PETAL_STATS:-on}" --reflect "${REFLECT:-on}" --afk "$AFK" --hud "$HUD"
 [ -n "$INTERVAL" ] && set -- "$@" --interval "$INTERVAL"
 [ -n "$MODEL" ] && set -- "$@" --model "$MODEL"
 # 上一轮刚写完日志，daemon.sh 的"防重复启动"会拦（它看日志 90 秒内有没有在写），

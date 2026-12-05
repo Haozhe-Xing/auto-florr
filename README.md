@@ -13,16 +13,11 @@ dsh（DeepSeek Harness）的「nuro-sama 式电脑自主控制」能力。**本�
   目标是**项目可以在没有 WorkBuddy 的情况下运行**。凡是运行期能力，源码与实现都放在本仓库/dsh 侧，
   不要写成对 `~/.workbuddy/...` 的转发脚本。按此原则自建的插件见 `extras/dsh/florr-guides/`（抓攻略）
   与 `extras/dsh/florr-watchdog/`（进程级看门狗）。
-- **路径解析只有一个入口**：`lib/ego-paths.mjs`（Node）与 `lib/ego-paths.sh`（shell）。
-  技能目录默认就是仓库自带的 `skills/`（**不再拼 `~/.workbuddy/skills`**），运行数据默认 `florr-runs/`；
-  技能内部则一律**相对自身**定位兄弟技能，所以 `skills/` 被拷到哪里都能用。
-  想改位置就用环境变量，不用改代码：`EGO_SKILLS_DIR` / `EGO_RUNS_DIR` / `EGO_STATE_PATH`
-  / `EGO_NODE` / `EGO_PY` / `EGO_REPO`。
 - **本仓库的文档线已并入专家包** `web-game-autoplay` 的 `docs/dsh-deploy/`（保持相对链接），
   并随专家包发布到 GitHub `auto-florr`。本仓库保留为文档线的本地副本。
 
 ## 架构
-> 📐 **当前真实运行的架构**（分层、一次决策的完整链路、设计原则、路径解析与 `skills/` 的可选同步方式）
+> 📐 **当前真实运行的架构**（分层、一次决策的完整链路、设计原则、`skills/` 与 `~/.workbuddy/skills/` 的同步方式）
 > 见 **[ARCHITECTURE.md](ARCHITECTURE.md)**。下面这张表是 dsh 电脑控制方案最初的设计分层，保留作历史记录。
 
 | 层 | 组件 | 作用 |
@@ -36,25 +31,15 @@ dsh（DeepSeek Harness）的「nuro-sama 式电脑自主控制」能力。**本�
 ## 从 0 部署
 详见 **[docs/DEPLOY.md](docs/DEPLOY.md)** —— 含前置、安装 dsh、配置模型端点、部署 VLM、安装插件、授权、端到端验证、崩溃重建流程。
 
-## florr.io 无人值守挂机（florr-autoplay）
-
-本仓库同时收录 **florr.io 浏览器挂机自动驾驶** 技能 `florr-autoplay`：RSI 强化学习 + 策略状态机 + 卡组自动管理 + betterflorr 识别兜底，跑在 dsh 的 `florr-autoplay` 技能里，由 ego-browser（ego lite）驱动浏览器。
-
-> **另一个 agent 想直接把它跑起来**：见 **[SETUP.md](SETUP.md)** —— 克隆后 `bash florr-autoplay/install.sh` 即可装好，含环境配置、运行命令与硬约束清单。
-
-它与本仓库的 dsh-nuro-control 电脑控制能力**互不依赖**，可单独部署。
-
-
 ## 目录
 ```
 README.md                              本文件
 LICENSE                                MIT
-docs/                                  全部文档（根目录下散落的 .md 已归入此处）
+dsh-nuro-computer-control-plan.md      完整方案/架构/可行性/风险（含 §12 实测修正）
+dsh-interface-spec.md                  dsh 插件接口规范
+florr-loading-tls-diagnosis.md         「卡 loading」TLS 排障记录
 docs/DEPLOY.md                         从 0 部署指南（核心）
 docs/PLUGINS.md                        插件清单与说明
-docs/dsh-interface-spec.md              dsh 插件接口规范
-docs/dsh-nuro-computer-control-plan.md  完整方案/架构/可行性/风险（含 §12 实测修正）
-docs/florr-loading-tls-diagnosis.md     「卡 loading」TLS 排障记录
 config/settings.yaml.example           dsh 配置样例（token 走环境变量）
 config/ego-browser.config.yaml.example 浏览器插件配置样例（legacy：ego-browser 已弃用）
 extras/dsh/florr-guides/               dsh 插件：定期抓 florr 攻略写入知识库（自包含 · 自带定时 · 不依赖 WorkBuddy）

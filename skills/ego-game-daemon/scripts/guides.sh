@@ -11,5 +11,5 @@ set -u
 S="$(cd "$(dirname "$0")" && pwd)"
 GAME="${1:-florr.io}"; shift || true
 NODE="$(command -v node || true)"
-[ -z "$NODE" ] && NODE="$(command -v node)"
+[ -z "$NODE" ] && NODE=$HOME/.workbuddy/binaries/node/versions/22.22.2-3/bin/node
 exec "$NODE" "$S/guides.mjs" "$GAME" "$@"

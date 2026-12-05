@@ -173,44 +173,6 @@ wrapper 把 key 注入 600 权限的临时脚本，**进程结束后自动删除
 | ⑤ 同步专家包 | `rsync` → `validate_expert.py` → `register_expert.py` → `package_expert.py` | 可分发 zip |
 | ⑥ 推 GitHub | `github-api-push-dir.py` | 远端同步 |
 
-### ②' 先数热点，再决定改谁（别按印象挑，也别按"哪个像能换模型"挑）
-
-想优化判据之前，**先从事件流里数一遍谁在失败**。理由很实在：你要改的地方和
-真正在失败的地方，实测**经常不是同一个**（2026-09-26 找"还能把哪些固定像素判断交给模型"
-时，数出来的第一名是个**模型读数**问题，方向正好相反）。
-
-```bash
-cd ~/.workbuddy/ego-game-runs && python3 - <<'PY'
-import json,glob,collections,os
-files=sorted(glob.glob("daemon-*.log"),key=os.path.getmtime)[-8:]   # 最近 8 轮
-ev=collections.Counter(); bad=collections.Counter(); why=collections.Counter()
-for f in files:
-    for l in open(f,encoding="utf-8",errors="ignore"):
-        try: r=json.loads(l)
-        except: continue
-        e=r.get("event"); ev[e]+=1
-        if r.get("ok") is False: bad[e]+=1                    # ① 判据当场说"我没成功"
-        for k in ("reason","why"):
-            if r.get(k): why[(e,str(r[k])[:46])]+=1           # ② 它自己给出的失败理由
-print("总量 top25:"); [print(f"  {k:26s} {v}") for k,v in ev.most_common(25)]
-print("\nok:false top15（= 当场失败）："); [print(f"  {k:26s} {v}") for k,v in bad.most_common(15)]
-print("\nreason/why top25（= 为什么失败）："); [print(f"  {e:22s} {w:48s} {v}") for (e,w),v in why.most_common(25)]
-PY
-```
-
-读这张表的三条口径（都是踩出来的）：
-
-- **`ok:false` 只数"判据自己承认失败"的**。更危险的是**不承认**的那种（探不到就回落常量、
-  读不到就报个中性值）—— 那种要去 `why` / `raw` 里找"同一句话重复 N 遍"的痕迹。
-  🔴 实测例子：`decision.stats.level` 8 轮里答 `23` / `"23级"` **899 次（占 43%）**，
-  而真实等级是 14 —— **"同一个不可能的值反复出现"就是吸引子，比随机错更难发现**。
-- **先分清失败方是"像素"还是"模型"**。同一个症状（跳级 230 次）可能是模型读错，
-  也可能是像素框错 —— 处置方向**正好相反**：前者要补像素真值，后者才该换模型。
-  判法：看这个数值**是不是模型原话**（`decision` 事件里 `...action` 展开的字段都是模型答的）。
-- **绿测试什么也证明不了**：`zone_named` 线上 82% 失败，而离线夹具全绿 ——
-  因为 `fixtures/zone/` 恰好全是**标题页**帧，线上跑的是**局内**帧（两套布局，边长差 3 倍）。
-  数完热点后要顺手问一句：**夹具和线上是同一种画面吗**。
-
 ### ④ 回归测试（改完必跑，纯 Node，不需要浏览器）
 
 ```bash
@@ -250,62 +212,15 @@ $N ~/.workbuddy/skills/ego-game-daemon/scripts/test-dashboard.mjs #  12（告警
 > 光跑离线那套闸门是**不够**的 —— 必须再跑一次 `test-startpage-live.mjs`（见下文
 > 「改提示词后怎么做行为验证」）。2026-09-22 就是这么发现"旧提示词下模型给垃圾 startAt"的。
 >
-> `regress-gate.sh` 是**离线**那 18 套的一键入口（全绿才准重启/发版）；最近新增的两套是
-> `test-ocr`（专用文字识别层，2026-09-25）与 `test-layout`（区域分类层，2026-09-26，
-> 见 `ego-ui-locate/scripts/layout.mjs` —— 模型先把 UI 切成大块，`probeDeck` / `readXp`
-> 支持用那块当搜索带 `opts.roi`，开关 `--region-classify on|off`，默认 on）。
+> `regress-gate.sh` 是**离线**那 17 套的一键入口（全绿才准重启/发版）；最近新增的两套是
+> `test-ocr`（专用文字识别层，2026-09-25）与 `test-sidetasks`（旁路任务队列）。
 > **-live 类故意不在里面**（要真模型、会抖）。
-
-#### 区域分类这一层的默认配置：**低频 + 大模型**（2026-09-26 玩家定调）
-
-> 原话：**"降低区域分类层的使用频率，提高模型大小"**。这不是"省点钱"，是一次**取舍**：
-> 这一门调用是全流程里**唯一允许慢**的（它只决定"去哪儿找"，不影响出手时机），
-> 所以用弱模型问 8 次，不如用强模型问 2 次。
-
-| 开关 | 默认 | 说明 |
-|---|---|---|
-| `--region-classify` | `on` | 关掉整层（退回写死的常量带） |
-| `--region-provider` | `local-region` | providers.json 条目名 = **qwen3.5-122b**。传 `none`/`off`/`-` 走主 provider |
-| `--region-retry` | `600000` | 重试间隔 = **10 分钟**（旧值 90s） |
-| `--region-max` | `2` | 一轮最多问 **2 次**（旧值 8） |
-| `--region-timeout` | 默认 | 大模型单次可能 100s+，必要时单独放大（否则会被 45s 默认值掐死 → 表现成"模型不可用"） |
-
-实测依据（`tools/probe-region-layout.mjs`，4 张**已验证局内帧**）：
-
-| 模型 | 卡组栏 | 左上经验条 | 延迟 |
-|---|---|---|---|
-| `qwen2.5vl:3b` | **0/4**（嵌套数组 / 负坐标 / 宽高比离谱） | 1/4 | 7–10s |
-| `qwen3.5-122b` | **4/4 覆盖真值 0.98** | 4/4 | 14–18s |
-
-两条容易搞反的：
-- 🔴 **`--region-provider` 指定了条目就必须关掉 router**（`callOpts.router = false`）。不关就会被
-  随机路由回 3b，症状是"答案质量忽好忽坏"，而日志里只有 `model` 字段能自证。
-- 🔴 **三个默认值分散在三处，必须一致**：`daemon.mjs`（`> 0 ? … : 默认`）、`daemon.sh` 顶部
-  （单轮调试生效）、`autopilot.sh` 顶部（无人值守真正生效的那份）。`test-layout` 已把
-  "两处 `REGION_PROVIDER` 默认值一致"和"overlay 手工副本不漂移"钉成断言。
-- 观察口径：`ui_layout` 事件现在带 `model` / `providerNote`（这次是哪个模型答的）、
-  `observed`（每格投进去的框 + 票数 + 过没过闸）、`raw`（模型原话截断）。
-  解析 provider 失败会发独立的 `ui_layout_provider` 事件。
-
-🔴 **`readRegion` 判"模型框这一帧成不成"必须带上 `probed !== false`**（2026-09-26 真帧实测）：
-`readDeck` 在 roi 里探不到卡组时会**静默回落静态常数**，照样 `ok=true` / 读出 14 格 ——
-于是一个"框住半屏、压根没框到卡组"的粗框会被记成**假成功**，闭环从此再也纠不动它
-（等 UI 真改版那天它还会假装在工作）。实测那个粗框在 4 张局内帧上全是 `probed=false` 而 `valid=14`。
-`readXp` 没有这个字段，不受影响。改完想复现/量化，跑 `tools/probe-region-layout.mjs`（真帧 + 真 VLM，
-新旧判据各投一遍票），别靠等线上下一轮 —— `ui_layout` 事件只记名字，`votes:0` 在事件里查不动。
 
 ⚠️ **要真截图的测试必须用 `assets/` 里钉死的基准图，不能 `pick()` 最新一张。**
 2026-09-17 踩到：`pick()` 取的是"最新截图"，而卡住那轮把最新截图刷成了「连接中……」画面，
 于是"抖动后能校正回来"这条断言**持续报红**，看着像吸附坏了、其实是图不对。
 现在 `test-locate` 优先用 `assets/fixture-ingame.png`；没有基准图时会先判"这张图是不是对局画面"，
 不是就**跳过**（并提示去补基准图），绝不误报。
-
-**同款又犯了一次，这次是 `test-ocr`（2026-09-26）**：它的 ⑤ 节挑"最新的 3 张 png"，
-而运行中的 daemon 往同一个目录里狂写 `*-d.png` 通用调试帧（实测 5.9 万张，且常常就是最新的），
-那些帧**根本没有卡组格栅** → 命中率掉到 50~64% → 闸门持续红 **`test-ocr`，而 `ocr.mjs` 一个字没改**。
-修法：**按帧名**挑（`TALENT_FRAMES = talent-open / talent-before / talent-after`，各取最新一张），
-挑不到就跳过。⚠️ 别用 `slice(0,3)` 挑"最新"—— 一条会因为"目录里刚好多存了几张别的帧"而红的断言，
-红着红着就没人看了，还会挡住真正的回归。
 
 **硬规矩：新 bug 必须先补一条回归测试再合。** 这不是流程洁癖 ——
 定位层那两个修复（区域为空时 `found` 字段缺失、天赋颜色判据只抓到已分配节点）
@@ -1373,8 +1288,8 @@ console.log(await p.evaluate(() => ({ lang: navigator.language, florrio_lang: lo
 
 ```bash
 cd ~/.workbuddy/skills/ego-game-daemon/scripts && for f in test-*.mjs; do node "$f" | tail -1; done
-# 当前：18 个离线段（含 test-prompts 提示词层、test-dashboard 告警规则、test-petalstats 花瓣数值、
-#       test-petalnames 认名投票表、test-reflection 反思、test-ocr 识别层、test-layout 区域分类层）/ 全绿
+# 当前：15 个离线段（含 test-prompts 提示词层、test-dashboard 告警规则、test-petalstats 花瓣数值、
+#       test-petalnames 认名投票表、test-reflection 反思）/ 全绿
 # 离线闸门：bash regress-gate.sh  （SUITES 里已含上面全部套件，改完必跑）
 ```
 
@@ -1507,59 +1422,6 @@ node ~/.workbuddy/skills/ego-game-daemon/scripts/test-strategy.mjs   # 45 项，
 真机验证（5 分钟一轮）：第 0 步就发出
 `{"event":"strategy_change","from":null,"to":"rebuild","label":"刚复活重建","reason":"刚复活 0 秒，还很脆"}`，
 收尾 summary 里 `strategyModes: ["rebuild","farm"]`。
-
-## 作战计划层：决策模型（122B）低频定目标，操控模型每步注入（2026-09-27）
-
-玩家定调：**「决策这种频率不高的都用 122B」**。操控那个 3B 是单帧视野 —— 它自然会
-"哪有怪打哪、没怪乱走"，坚持不了方向；而"接下来几分钟去哪"本来就不该每步重新决定。
-所以 `planner.mjs` 加了一层：**122B 每 ~3 分钟定一次「目标地点 / 优先攻击 / 优先收集」，
-然后每一步都注入操控提示词**（节奏是玩家选的：每步都注入 —— 3B 会在几步之内把
-没再提的目标忘掉）。
-
-```bash
-node ~/.workbuddy/skills/ego-game-daemon/scripts/test-planner.mjs   # 49 项，纯 Node
-# 开关（daemon.sh / dsh overlay 同步）：--planner on|off  --plan-every MS  --plan-timeout MS
-```
-
-四条设计纪律（改的时候别丢）：
-
-1. **坏形状的计划一律拒收，绝不"猜回来"**。坐标出界（1.5、-0.2）→ 整条拒收，
-   `[669,709]` 这种像素 → 整条拒收 —— 区域层踩过"代码帮忙猜回来"的路子：
-   猜对了没奖励、猜错了没惩罚，模型于是继续乱报。拒收会发 `plan_error`，操控层拿旧计划。
-2. **失败要退避，别拿 122B 当心跳**。规划失败时把 `lastAttemptAt` 顶到现在，
-   `shouldReplan` 里有一档 `min(everyMs, 60s)` 的冷静期 —— 否则第一次失败会在
-   **每一步**都重试（15~20s × 每步），122B 变成常驻阻塞（`regionMaxAttempts` 同款教训）。
-3. **保命让位条款必须写在计划块里**。计划是几分钟前的旧信息，`danger>=0.7` 是这一帧的
-   新信息 —— 新信息赢。计划块渲染在策略指令**之后**（越靠后执行越坚决），但让位条款
-   保证它压不过安全护栏。
-4. **重规划的三种触发**：到期（默认 180s）/ 换命（旧计划是给上一具尸体定的）/
-   换打法（explore 的"换区域"本来就是计划该干的事）。三种都受 ⓪ 的冷静期约束。
-
-### 点天赋 / 查背包也归它管（2026-09-27 追加）
-
-计划里多了 `talent:{want,why}` 与 `bag:{want,why}` 两个表态 ——
-**"要不要做"归决策模型，"能不能安全地做"归代码**：
-
-- daemon 把账喂给它：天赋点余量（`lastTalentPoints`，上次面板读数）+ 距上次看背包多久
-  （`lastBagAt`，换装或读数值**成功翻过**背包才记）。
-- `talent.want === false` → 本阶段天赋块整个跳过（`talents_deferred` 带 `source:"planner"`）；
-  `bag.want === false` → 换装与花瓣读数两个块都跳过。**没表态（null）= 沿用旧节奏**，
-  planner 关着或还没有计划时行为与从前逐字相同。
-- ⚠️ `want=true` **只批准、不越权**：天赋的"活过 30 秒"、背包的"刚复活 90 秒窗口 +
-  panelSafe"这些安全闸仍是代码的 —— 模型不能让 bot 在打架时开面板。
-- ⚠️ `want` 必须是**布尔**：模型答 `"yes"` / `1` 一律不算表态（归 null）——
-  这两个字段拦的是真实动作，猜错一次的代价不是白跑一趟。
-- 注入块会写明这两条（"本阶段**要去**点天赋 —— 因为还有 3 点没花"）：
-  操控模型接下来几帧看到面板叠上来，得知道那是计划安排的，不是异常。
-
-真机验证（2026-09-27，真帧 + 真 122B，喂 talentPoints=3 / bagMsSince=17min）：
-18.2s 五字段全对 —— `talent.want=true`（"还有3点未花…应尽快分配"）、
-`bag.want=false`（"距上次仅17分钟…无需中断节奏"），理由用的正是喂给它的账。
-
-真机验证（2026-09-27，真帧 + 真 122B）：17.2s 一次答对，形状完好 ——
-`{"target":{"aim":[0.8,0.2],"desc":"前往右上角花园区域，那里有黄蜂和更多资源，远离工蚁领地"},
-"attack":{"name":"黄蜂","at":[0.82,0.22]},"collect":{"name":"叶子","at":[0.58,0.45]}}`，
-注入块三节齐全、带保命让位条款。事件 `plan` / `plan_error`。
 
 
 
@@ -1857,18 +1719,9 @@ florr.io 的槽位在"这张卡正在冷却"时会盖一层**扇形暗罩**，�
    不改动已认定的类别）；10 格**全票可读**才立基线；新向量要**连续出现 2 次**才认。
    真机回归：4 组序列 / 26 次读数，**0 次误报**。
 
-只在 `deckTracker` 报 `changed` 时才调模型认卡（`nameDeck`，带 30s 限频） —— 于是这一层的
-模型成本趋近于零。
-
-> 🔴 **2026-09-27 改版：稀有度不再"点名"，改成 RGB 向量的最近邻**（`colorvec.mjs`）。
-> 顺带**删除**了「底色 → 稀有度」那张落盘字典 `hud-colors.json`（`loadColors` /
-> `mergeColors` / `colorPairs` 三个函数一并删除）—— 它没有任何反对意见的来源，
-> 形状上是"越跑越准"，实际上是"越跑越脏"（模型把黄/蓝/紫全学成"普通"、
-> 同一个 `#409050` 被先后学成三档，都是它干的）。
-> 替代物是**锚点**：从认出身份的卡牌身上长出来，进门过三道闸（必须认出是哪张卡 /
-> 见过 ≥2 次 / 向量空间不反对），跨 run 落盘到 `hud-color-anchors.json`。
-> 三条实测标定（量法在 `colorvec.mjs` 文件头）：用原始 RGB 不做亮度归一化 /
-> 用最近邻不做单连接聚类 / 判据是边距不是绝对距离。
+只在 `deckTracker` 报 `changed` 时才调模型认卡（`nameDeck`，带 30s 限频），
+认完把「底色 → 稀有度」落盘到 `~/.workbuddy/ego-game-runs/hud-colors.json`，
+下次直接查表 —— 于是这一层的模型成本趋近于零。
 
 #### 🔴 第 4 层：**杂色过滤**（2026-09-25 加，"取占比最大的那个"不一定是底色）
 
@@ -1882,15 +1735,14 @@ florr.io 的槽位在"这张卡正在冷却"时会盖一层**扇形暗罩**，�
 
 后果不是"少读一格"而是**稀有度判错**：谁也不认得它 → 落到被模型污染的 learned 表 →
 同一个 `#409050` 被先后学成 **普通 / 罕见 / 神话** 三档（40 帧 560 格实测）。
-（那条 learned 表已于 2026-09-27 删除，见上。）
 
-判据：**离最近锚点够不够近**（`isJunkBg` → `colorvec.isKnownColor`，`MAX_DIST=32`）。
+判据：**只用 `RARITY_TABLE` 认不认得**（`isJunkBg`）。
 - ⚠️ **别改成"饱和度高 = 底色"** —— 上面第三类金黄图标 sat=176 专门打脸这条。
   稀有度是 florr 固定配色的**枚举量**，不是连续量，靠"看起来很像"补不出来。
 - ⚠️ **别加 sat 下限去"保护"暗色** —— 深紫 `(64,32,112)` 这类合法暗变体 sat 只有 80，
-  它靠的是"离锚点够近"这条，不是靠 sat。
-- ⚠️ **认不出就如实报 unknown**（给一个稳定的量化 id `QA-12-04-16`），**绝不猜名字**。
-  2026-09-27 起连"猜"的字典都不存在了（删了），也没有任何兜底路径能给它翻案。
+  它靠的是"在权威表里"这条，不是靠 sat。
+- ⚠️ **learned 表不参与这个判断**：它自己就是污染源。现在 `slotBg` 只挑表内色，
+  `rarityOf` 拿到的必然是表内色 → learned 兜底自然不触发（**这是有意的**，不是坏了）。
 - 实测支撑：真底色 **476 个全部**命中权威表；冒牌货 **105 个全部**不在表 → 单条件即可 100% 分开。
 
 配套做法：`slotBg` 遇到杂色**往下找下一个候选**（`cand.find(e => !isJunkBg(e.rgb))`），
@@ -1933,22 +1785,15 @@ florr.io 的槽位在"这张卡正在冷却"时会盖一层**扇形暗罩**，�
 > 回归断言写在 `test-monitor.mjs` 里，关键是**先断言"确实复现了带未知位的基线"**
 > （`firstVec.includes("-")`），再要求只报 1 次 —— 否则场景没复现，测试会假通过。
 
-### 认卡：稀有度**以像素为准**，模型的单帧判断只是"锚点候选"（2026-09-27 改写）
+### 认卡：稀有度**以像素学到的为准**，模型的单帧判断只能用来"第一次学"
 
-底色 → 稀有度这条判定是**像素侧**做的，且**不经过名字**：把底色当 RGB 空间的一个点，
-找最近的锚点、看边距够不够（`colorvec.mjs`）。锚点从**认出身份的卡牌**身上长出来、
-跨 run 落盘到 `hud-color-anchors.json`，稳定可复现；
+底色 → 稀有度这条映射是像素侧、多帧、多数票攒出来的（`hud-colors.json`），稳定可复现；
 模型每次认卡的稀有度是**单帧单次**判断，会飘 —— 真机上同一套全普通的卡，
 模型偏偏把「玫瑰」那格说成「罕见」，而底色和旁边 9 格一模一样。
 
-所以 `slotNames` 的取值顺序是：**像素认得出就用像素的**（`isRarityName(s.rarity)`），
-像素认不出（返回 `"?"`）才采信模型这一帧给的名字。
-⚠️ 但**不再是"让这次认卡把它学下来"** —— 那张落盘字典已于 2026-09-27 删除。
-模型这一帧的判断只能当**锚点候选**用：必须①认得出是哪张卡、②同色号见过 ≥2 次、
-③向量空间不反对（`admitAnchor`），三条全过才准它落进锚点集；否则事件里只会有一条
-`color_anchor_rejected` 说明它为什么没被采纳。
-⚠️ 判据要用 `isRarityName()`，不能写 `!== "?"`；`rarityOf` 认不出时返回 `"?"`，
-**绝不返回色号去冒充满义的稀有度**（旧实现返回 `#c8b0e0`，会把色号写进面板）。
+所以 `slotNames` 的取值顺序是：**像素认得这个底色就用像素的**，底色没见过（新色号）才采信模型，
+并让这次认卡把它学下来。⚠️ 判据要用 `isRarityName()`，不能写 `!== "?"` ——
+底色没见过时 `rarityOf` 返回的是**色号本身**（形如 `#c8b0e0`），直接当稀有度用会把色号写进面板。
 
 ### 认字：**专用文字识别器**（`ocr.mjs` + `~/.workbuddy/bin/ocr-text`，2026-09-25 新增）
 
@@ -2374,7 +2219,7 @@ node scripts/dump-prompt.mjs --out /tmp/p.txt     # 主决策提示词全文
 ### ② 认卡 / 配装（loadout.mjs + monitor.mjs）
 | 提示词 | 位置 | 干什么 | 关键约束 |
 |---|---|---|---|
-| `identifyPetals` | `loadout.mjs:603` `DEFAULT_IDENTIFY_PROMPT` | 认单个花瓣格：名字+稀有度 | 稀有度看**方块底色**（不是图标/文字），对照 亮绿=common / 黄=unusual / 蓝紫=rare / 紫=epic / 红=legendary / 青=mythic / 粉=ultra / 薄荷绿=super；**底色看不清就 null 别猜**。（这里用英文 rarity 词，代码侧 `s()` 映射成中文 普通/罕见/…；像素侧 `colorvec` 的**锚点最近邻**才是权威 —— 模型这一帧给的稀有度只能当锚点候选，见 §认卡） |
+| `identifyPetals` | `loadout.mjs:603` `DEFAULT_IDENTIFY_PROMPT` | 认单个花瓣格：名字+稀有度 | 稀有度看**方块底色**（不是图标/文字），对照 亮绿=common / 黄=unusual / 蓝紫=rare / 紫=epic / 红=legendary / 青=mythic / 粉=ultra / 薄荷绿=super；**底色看不清就 null 别猜**。（这里用英文 rarity 词，代码侧 `s()` 映射成中文 普通/罕见/…；像素侧 `RARITY_TABLE` 才是权威，见 §③） |
 | `reviewSlotPriority` | `loadout.mjs:338` `DEFAULT_SLOT_PRIORITY_PROMPT` | 决定哪 N 张进主槽（直接参战） | 上排 5 大格=**主槽**（会攻会回血）、下排 5 小格=**副槽/备用栏**（**不参战**）；**最强卡落副槽=白带**；治疗/防御类至少留 1 张在主槽；答不出/越界→退回纯代码排序。 |
 | `nameDeck` | `monitor.mjs:693` | 认两排共 10/12 格的名字+稀有度（**只在像素发现变了才调**） | 框已画好（品红=上排、青=下排），按框读；10/12 格都要出现；看不清填 null 别猜。 |
 | `readPetalStatsFromImage` | `petalstats.mjs:216` `DEFAULT_PETAL_STATS_PROMPT` | 读花瓣**战斗数值**（伤害/生命/本体伤害/减伤/速度）—— **点开每朵的详情面板**才读数 | 只填**真看到的数字**，没有的项写 null（不要猜/不要编）；数字带单位（25、20%）剥掉单位只留数字；裁剪框= `loadout.petalStatsBox`（相对坐标，真帧确认过再信）。结果落 `petals.json`，只用于**同稀有度内**排序破平。 |
@@ -2524,21 +2369,6 @@ ls -lt ~/.workbuddy/ego-game-runs/daemon-*.log | head -3
 - **卡死/崩溃自动再起**：交给外层的 `autopilot.sh`（日志长时间无新内容 → 杀掉重起）。
 
 都自己处理，不用人工干预。
-
-## 标注与微调数据
-
-区域分类那一层（卡组栏/经验条定位）的微调原料靠三个工具攒出来，全在 `tools/`：
-
-- `annotate-deck.mjs`：拿真帧 + 122B（`local-region` provider）重新标「帧 → 卡组栏框」。
-  真值 = `mon.deckBox(img)`（像素探测），模型框只当质量判据；IoU < 0.5 不进集。每条立即 append
-  落盘（`~/.workbuddy/ego-game-runs/deck-annotations.jsonl`），可续跑。纪律见文件头。
-- `annotate-report.mjs`：体检（数量 / IoU 分布 / 各边偏移 / 帧时间跨度）+ `--export` 导微调用文本对。
-- `split-annotations.mjs`：把 `keep:true` 的记录**按帧真实时间**（`frame_at`，没有就回退帧文件 mtime）
-  升序切分，**最早 85% 当 train、最新 15% 当 val** —— val 是「没见过的未来帧」，UI 换代才验得出泛化。
-  输出 `train.jsonl` / `val.jsonl`（每行带 `target` = 像素真值框的结构化输出，训练目标用它而非 122B 口癖）。
-
-当前状态：222 对（IoU 中位 0.74，跨 13 天），train 188 / val 34。
-⚠️ 切分**不能按标注时间 `at`**（那是现在，会得出「跨 1 天」假结论），必须按 `frame_at`（帧自己的 mtime）。
 
 ## 日志
 

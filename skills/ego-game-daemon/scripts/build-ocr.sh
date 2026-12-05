@@ -7,13 +7,13 @@
 # 退化成"只有模型认字"的旧行为，日志里 petal_names 的 ocrRead 会是 0）。
 #
 # 用法：
-#   bash build-ocr.sh              # 编到仓库根 bin/ocr-text（默认，可用 OCR_BIN 覆盖）
+#   bash build-ocr.sh              # 编到 ~/.workbuddy/bin/ocr-text（默认，PATH 友好）
 #   bash build-ocr.sh --self-test  # 编完再拿一张真帧跑一遍，确认真能读出字
 set -uo pipefail
 
 SKILL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SRC="$SKILL_DIR/bin/ocr-text.swift"
-OUT="${OCR_BIN:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)/bin/ocr-text}"
+OUT="${OCR_BIN:-$HOME/.workbuddy/bin/ocr-text}"
 
 if ! command -v swiftc >/dev/null 2>&1; then
   echo "✗ 找不到 swiftc —— 先装 Xcode 命令行工具：xcode-select --install" >&2

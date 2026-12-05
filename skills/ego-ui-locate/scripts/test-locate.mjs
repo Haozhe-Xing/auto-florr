@@ -481,7 +481,7 @@ check("ok:false 不会被写进缓存", (() => {
 
 // ---------------------------------------------------------------- 5. 实机截图（有标准答案）
 console.log("[5] 实机截图：拿真实坐标当标准答案");
-const RUNS = path.join(process.env.EGO_RUNS_DIR || path.join(process.env.HOME || "", ".workbuddy", "ego-game-runs"), "florr.io");
+const RUNS = path.join(process.env.HOME || "", ".workbuddy/ego-game-runs/florr.io");
 const pick = (kw) => {
   try {
     const f = fs.readdirSync(RUNS).filter((n) => n.includes(kw) && n.endsWith(".png"))

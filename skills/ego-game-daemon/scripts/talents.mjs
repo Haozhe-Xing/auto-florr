@@ -155,25 +155,6 @@ export function nodeFill(img, t, opts = {}) {
  *
  * @returns 合并去重后的节点块（含 cx,cy,w,h,x0,y0,x1,y1,n）。
  */
-/**
- * 把 0..1 归一化的搜索带换成**这张帧**的绝对像素。
- *
- * 为什么必须在消费处换算、不能在 daemon 里算好：同一台机器上并存两种截图分辨率
- * （DPR 1 的 955×421 与 DPR 2 的 1910×842，见下面 `panel.box` 那条注释），
- * 提前按某一档换算出来就会在另一档上整体错位 —— 而区域层给的框天生是归一化的。
- *
- * ⚠️ 结果必须取整（下面 `Math.round` 就是为这个）：归一化 × 帧尺寸换回来天生是浮点
- * （`[60.00265, 160.0019, 780.00007, 849.997]` —— 2026-09-26 的实测值），而 `findBlobs`
- * 拿这些数当下标算术用，**小数下标返回 `undefined`** → 整张掩膜取到的像素全是 undefined
- * → 一个连通块都不剩（真帧实测 18 → 0）。所以这里 round 到"这个归一化值指的是哪个像素"，
- * 退化等价才是**逐值相同**，而不是"差不多"。（像素层另有一道 `rgbAt/x|=0` 兜底，
- * 但这里取整之后，打印出来、传给别的消费方（裁剪、计数）都拿的是同一个整数框。）
- */
-export const normBoxToPx = (b, W, H) =>
-  (Array.isArray(b) && b.length >= 4
-    ? [Math.round(b[0] * W), Math.round(b[1] * H), Math.round(b[2] * W), Math.round(b[3] * H)]
-    : null);
-
 export function findNodeBlobs(img, N) {
   if (!N) return [];
   const box = N.box;
@@ -331,11 +312,7 @@ async function nodesOf(img, def, state, askRegion, opts = {}) {
   // —— 长按后被判 revoked（撤销）、装回，然后"没有未试过的可点节点"就收工了，
   // 手里那 1 点天赋**永远花不出去**。
   if ((N?.color || (Array.isArray(N?.colors) && N.colors.length)) && !opts.preferModel) {
-    // ★ 区域层给的搜索带（`ui.regions.talentNodes`）是 **0..1 归一化**，这里是它唯一的消费点，
-    //   所以在这一行换算成**这一张帧**的绝对像素（换算函数见 `normBoxToPx`）。
-    //   `boxNorm` 缺省（= 注册表没配区域层）= 老行为，用 `def.talents.node.box` 那串原值。
-    const N2 = N?.boxNorm ? { ...N, box: normBoxToPx(N.boxNorm, img.width, img.height) } : N;
-    const items = findNodeBlobs(img, N2)
+    const items = findNodeBlobs(img, N)
       // 给每个候选节点贴上**三档状态**标签（见 nodeFill 的长注释）：
       // **`state==="fresh"`（暗彩色）才是唯一该按的**；`invested`（亮彩）按了是撤销、
       // `locked`（中性灰）按了什么都不发生 —— 两档模型（"发灰就能按"）是错的。
@@ -433,12 +410,7 @@ export async function allocateTalents(page, def, core, opts = {}) {
   //   ⇒ 点错了按钮"这条判据**恒真**：每次读数抖动都会被冤枉成"按钮点错了"，`reportMiss`
   //   还会把**正确**的缓存坐标删掉（2026-09-22 线上实测：连续 5 轮读数抖动 → 连冤 5 次 +
   //   缓存被删 + 每轮白开一次面板、那几点一分没花）。
-  // ⚠️ `let` 而不是 `const`：下面"长按之后重新截图"那几处会把它换掉（`img = g.img`）。
-  //    写成 `const` 的后果不是"少一次更新"，而是**每次长按都抛 `Assignment to constant variable.`**
-  //    → 整个天赋流程在第一次按压时结束、`allocated` 恒为 0 —— 而 `grab`/`nodeFill` 那些
-  //    纯函数测试**照不到这一行**（2026-09-26 才发现：3 份线上日志的 `talents_fail` 全是这个错）。
-  //    test-talents.mjs 末尾有一条按函数切正文的静态检查专门盯这类"跨行重新赋值"。
-  let img = g.img;
+  const img = g.img;
   const askRegion = () => findOn(page, core, { ...ctx, img, b64: g.b64 }, "talentNodes", {});
   // 记下"一共看到几个可点节点"，否则日志里只有一句"没节点可点"，
   // 分不清是"树里真没有"还是"判据没抓到"——这两种情况的排查方向完全相反。

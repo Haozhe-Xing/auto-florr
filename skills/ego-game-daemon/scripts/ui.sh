@@ -29,7 +29,7 @@ ARG="${3-}"
 
 q() { printf '"%s"' "$(printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g')"; }
 
-NODE_BIN="$(command -v node)"
+NODE_BIN="$(command -v node || echo $HOME/.workbuddy/binaries/node/versions/22.22.2-3/bin/node)"
 KEY="${LOCAL_API_KEY:-}"
 # 这几个命令都要靠 VLM「认东西」：读天赋点（不然可能误撤销天赋）、认花瓣格子和卡（不然可能随机换卡）。
 # 没有 key 就不做 —— 宁可不动，也不做方向可能相反的操作。

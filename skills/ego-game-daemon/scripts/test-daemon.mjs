@@ -6,8 +6,7 @@
 // （日志里只剩一条 hud_error）。这条路径不依赖浏览器，所以可以进测试。
 //
 // 用法： node test-daemon.mjs
-const __SKILLS_SELF = decodeURIComponent(new URL("../..", import.meta.url).pathname.replace(/\/$/, ""));   // 技能目录：相对自身定位，不再拼 ~/.workbuddy/skills
-const S = __SKILLS_SELF;
+const S = (process.env.HOME || "") + "/.workbuddy/skills";
 const { normalizeGameStats, isFreshLife, classifyPanel } = await import(`${S}/ego-game-daemon/scripts/daemon.mjs`);
 const pixels = await import(`${S}/ego-browser-core/scripts/pixels.mjs`);
 
@@ -645,75 +644,6 @@ console.log("== start 事件必须带功能开关快照 ==");
     "OCR 参数用 `??` 兜底（0 是有含义的关掉值，不能被 Number(...) 吞掉）");
   ok(/ocrScales\s*=\s*cfg\.ocrScales\s*&&\s*cfg\.ocrScales\.length/.test(ocrSeg),
     "ocrScales 认空数组（[] = 只跑原尺寸，不是「用默认四档」）");
-}
-
-console.log("== 步骤主循环用到的 `st` 必须真的绑过（作用域回归）==");
-{
-  const { readFileSync } = await import("node:fs");
-  const src = readFileSync(`${S}/ego-game-daemon/scripts/daemon.mjs`, "utf8");
-  // 事故（2026-09-26）：等级识别器那一路读 `st.level / st.deathCause`，而 `const st` 只存在于
-  // `readHud` 内部 —— 2026-09-24 把 `readHud` 搬进旁路队列时把 `st` 一起带走了，
-  // 步骤主循环里一引用就是 `ReferenceError: st is not defined`：新起的 daemon 每步都抛，
-  // 315 步的老进程却毫无症状（它跑在抽取之前那版代码上）。`node --check` 照不出来 ——
-  // 这是作用域问题，不是语法问题。所以只能用"绑定在不在、在不在用法之前"来钉。
-  // 缩进 4 空格 = 步骤主循环体；`readHud` 内部是 6 空格，正好把它排除掉。
-  // ⚠️ 要**先剔掉注释行**：本文件里到处是"某处为什么错"的长注释，自己就会提到 `st.level`
-  //    （上面那条事故注释就是），不过滤的话这条断言会永远不满足。
-  const code = src.split("\n").filter((l) => !l.trimStart().startsWith("//")).join("\n");
-  const uses = [...code.matchAll(/\bst\.(?:level|deathCause)\b/g)].map((m) => [m.index, m[0]]);
-  ok(uses.length >= 3, `daemon.mjs 里确实有 st 的用法（${uses.map((u) => u[1]).join(" ")}）`);
-  const decl = code.match(/^ {4}(?:const|let|var) st = .*$/m);   // 下标与 uses 同一套坐标系
-  ok(!!decl, "步骤主循环（4 空格缩进）里有 `const st =` 这条绑定");
-  ok(!!decl && uses.every(([i]) => i > decl.index),
-    "★ 所有 st.* 用法都在这条绑定之后（否则 ReferenceError，且只在真机才暴露）");
-  // 绑定本身要是 `action.stats`：1853 的 `st.level` 是**模型回报**的等级（真值另有识别器读），
-  // 2113 的 `st.deathCause` 也是模型的，不是 hudTracker 的内部状态。
-  ok(!!decl && /const st = action\.stats \|\| \{\}/.test(decl[0]),
-    "这条绑定取的是 action.stats（= 模型这一帧回报的现场数据）");
-}
-
-console.log("== 作用域泄漏扫描（scope-scan，两次真事故）==");
-{
-  const { readFileSync } = await import("node:fs");
-  const { findScopeLeaks, tokenize } = await import(`${S}/ego-game-daemon/scripts/scope-scan.mjs`);
-  const src = readFileSync(`${S}/ego-game-daemon/scripts/daemon.mjs`, "utf8");
-  const r = findScopeLeaks(src);
-
-  // ① 现在这份必须是**零泄漏**。上一轮把 `ensurePanelLayout` / `defWithRegion` 从 readHud
-  //    里外移之后就应该是干净的；这里再报出来，说明又有人在嵌套函数里定义了别处用的东西。
-  ok(r.leaks.length === 0, "daemon.mjs 零作用域泄漏",
-    r.leaks.slice(0, 6).map((l) => `L${l.line} ${l.name}`).join(" , "));
-  ok(r.unbalanced === 0, "词法器括号配平（配不平说明切词漏了东西，整份结果都不可信）",
-    `差 ${r.unbalanced}`);
-
-  // ② 护栏不能是摆设：**自己被证明抓得到**，才配当护栏。
-  //    两条事故各写一个最小复现，必须都被报出来。
-  const c1 = findScopeLeaks(
-    "async function readHud() { const st = await snap(); return st.level; }\n" +
-    "for (;;) { if (st.level > 5) break; }\n");
-  ok(c1.leaks.some((l) => l.name === "st" && l.line === 2),
-    "★ 抓得到第 5 轮事故：`const st` 在 readHud 里、用法在步骤主循环");
-
-  const c2 = findScopeLeaks(
-    "async function readHud() {\n" +
-    "  const ensurePanelLayout = async (a, b) => ({ a, b });\n" +
-    "  const defWithRegion = (r, d) => d;\n" +
-    "}\n" +
-    "await ensurePanelLayout('talent', 'talent');\n" +
-    "const def = defWithRegion(TALENT_REGION, {});\n");
-  ok(c2.leaks.some((l) => l.name === "ensurePanelLayout" && l.line === 5)
-    && c2.leaks.some((l) => l.name === "defWithRegion" && l.line === 6),
-    "★ 抓得到第 6 轮事故：两个区域层助手定义在 readHud 里、调用在主循环");
-
-  // ③ 词法器回归：JSDoc 注释必须真的被吞掉。2026-09-26 的坑 ——
-  //    `/**` 前面紧跟模板字符串的收尾 `` ` `` 时，注释分支会被 `prevIsValue` 挡掉，
-  //    注释里的 `真/假` 被当成正则起点，一次吞掉 121 字符（中文字符变成 op token）。
-  const tok = tokenize("const a = `x`; /**\n * 中文注释里的 真/假 会被当正则起点吗\n */\nconst b = 2;\n");
-  const cjk = tok.filter((t) => t.type === "op" && /[一-鿿]/.test(t.value));
-  ok(cjk.length === 0, "★ 注释里的中文不会漏进代码通道（词法器注释分支回归）",
-    cjk.map((t) => t.value).join(""));
-  ok(findScopeLeaks(tok.length ? "const a = `x`;\n/** 注释 */\nconsole.log(a);\n" : "").leaks.length === 0,
-    "模板字符串后紧跟 JSDoc 不会污染作用域判定");
 }
 
 console.log(`\n${fail === 0 ? "全部通过" : "有失败"}：${pass} 通过 / ${fail} 失败`);

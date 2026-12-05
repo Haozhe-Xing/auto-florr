@@ -17,14 +17,13 @@ progress.sh 回答一屏的"现在跑到哪了"，但它是**一次性的**：�
 只监听回环地址，不对外；用标准库，无依赖。
 """
 import argparse
-import glob
 import json
 import os
 import sys
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-RUNS = os.path.expanduser(os.environ.get("EGO_RUNS_DIR") or "~/.workbuddy/ego-game-runs")
+RUNS = os.path.expanduser("~/.workbuddy/ego-game-runs")
 
 # 事件 → 面板上的中文标签。没列到的走 event 原名。
 LABELS = {
@@ -71,9 +70,6 @@ LABELS = {
     "lesson": "新经验",
     "lesson_none": "没反思出经验",
     "lesson_fail": "反思失败",
-    # 玩家指令（dsh 对话 → 决策模型）：instruct.mjs
-    "instruct": "玩家指令",
-    "instruct_error": "玩家指令异常",
 }
 # 这些算"不好的事"，面板上标红
 BAD = {"death", "restart", "vlm_fail", "step_error", "talents_fail",
@@ -156,9 +152,6 @@ def detail_of(e):
     if ev == "lesson":
         # 反思循环：模型自己写下的经验，直接显示原文（这是"积累经验"最该被看见的东西）
         return f"〔{e.get('tag') or 'other'}〕{e.get('text') or ''}"[:120]
-    if ev == "instruct":
-        mark = "开始生效" if e.get("state") == "active" else "已失效"
-        return f"{mark}：{e.get('text') or ''}"[:120]
     return ""
 
 
@@ -315,55 +308,6 @@ def health_check(ev, decisions, rnd):
     return alerts
 
 
-def safe_name(s):
-    """与 core.safeName / instruct.safeName 同规则（目录名必须一致，否则找不到）。"""
-    return "".join(c if (c.isalnum() and c.isascii()) or c in "._-" else "_" for c in str(s))[:60]
-
-
-def read_instruct(game, runs_dir=None):
-    """当前玩家指令（instruct.mjs 落的那堆 json）—— 面板**只读**，不写。
-
-    runs_dir 用**正在跑的 daemon 那个家**（日志所在目录），不要只信全局 RUNS：
-    从仓库里起面板时 RUNS 会被解析成仓库自带的 florr-runs/，而 daemon 在
-    ~/.workbuddy/ego-game-runs —— 读错目录就永远显示"没有指令"（实测踩过）。
-
-    判据必须和 instruct.mjs 的 classify/pick 一致：生效中的优先（取最新），
-    否则取最早排队的；过期/撤销的一律不显示（显示了会让人以为还在生效）。
-    """
-    d = os.path.join(runs_dir or RUNS, safe_name(game), "instruct")
-    now = time.time() * 1000
-    recs = []
-    for p in glob.glob(os.path.join(d, "*.json")):
-        try:
-            with open(p) as f:
-                r = json.load(f)
-            if isinstance(r, dict):
-                recs.append(r)
-        except Exception:
-            continue          # 一条坏文件不能搞挂面板
-    if not recs:
-        return {"state": "none"}
-
-    def alive(r):
-        if r.get("state") in ("expired", "cancelled"):
-            return None
-        ttl = r.get("ttlMs") or 180000
-        if r.get("deliveredAt"):
-            return "active" if now - r["deliveredAt"] < ttl else None
-        return "pending" if now - (r.get("at") or 0) < ttl * 2 else None
-
-    actives = [(r, alive(r)) for r in recs if alive(r) == "active"]
-    if actives:
-        r = max(actives, key=lambda x: x[0].get("deliveredAt") or 0)[0]
-        return {"state": "active", "text": r.get("text") or "",
-                "leftMs": max(0, (r.get("ttlMs") or 180000) - (now - r["deliveredAt"]))}
-    pendings = [r for r in recs if alive(r) == "pending"]
-    if pendings:
-        r = min(pendings, key=lambda x: x.get("at") or 0)
-        return {"state": "pending", "text": r.get("text") or "", "leftMs": None}
-    return {"state": "none"}
-
-
 def snapshot(game):
     """读一次磁盘，算出面板要显示的全部内容。"""
     now = time.time()
@@ -439,20 +383,6 @@ def snapshot(game):
 
     if decisions:
         state["lastNote"] = " ".join((decisions[-1].get("note") or "").split())[:200]
-
-    # 当前打法：策略机为什么这么打（不是"在打"，是"为什么换/为什么保持"）。
-    scs = [e for e in ev if e.get("event") == "strategy_change"]
-    if scs:
-        last = scs[-1]
-        state["strategy"] = {
-            "mode": last.get("to"),
-            "label": last.get("label"),
-            "reason": " ".join((last.get("reason") or "").split())[:160],
-            "stalled": bool(last.get("stalled")),
-        }
-    # 玩家指令（dsh 对话 → 决策模型）：面板只读，回执来自 instruct.mjs 写回的状态。
-    # 用日志所在目录当 runs —— 那就是**正在跑的那个 daemon**的家。
-    state["instruct"] = read_instruct(game, os.path.dirname(log) if log else None)
 
     # 等级曲线：给面板画 sparkline 用
     state["levels"] = levels[-120:]
@@ -674,10 +604,6 @@ HTML = r"""<!DOCTYPE html>
         <h2>最近在干什么</h2>
         <div class="note" id="note"></div>
       </div>
-      <div class="card" style="margin-bottom:14px">
-        <h2>决策在想什么</h2>
-        <div id="think"></div>
-      </div>
       <div class="card">
         <h2>区域地图 <span class="deckmeta" id="zoneMeta"></span></h2>
         <div id="zones"></div>
@@ -760,41 +686,6 @@ function sparkline(levels) {
     `<text x="${w - pad}" y="${h - 2}" text-anchor="end" font-size="9" fill="currentColor" opacity=".55">${lo}</text>`;
 }
 
-// 「决策在想什么」：当前打法 + 为什么、模型上一句话、玩家指令的回执。
-// 面板是只读的 —— 这里只**呈现**决策链路，下指令走 florr-say（instruct.mjs）。
-function thinkCard(strategy, ins) {
-  const el = $("think");
-  if (!el) return;
-  const esc = (v) => String(v == null ? "" : v).replace(/</g, "&lt;");
-  const rows = [];
-
-  if (strategy) {
-    rows.push(['打法',
-      esc(strategy.label || strategy.mode || "?") +
-      (strategy.reason ? `　<span style="color:var(--dim)">因为：${esc(strategy.reason)}</span>` : "") +
-      (strategy.stalled ? '　<span style="color:var(--warn)">（判定为停滞）</span>' : "")]);
-  }
-
-  const insState = (ins && ins.state) || "none";
-  if (insState === "active") {
-    const left = ins.leftMs == null ? "" : `　<span style="color:var(--dim)">还剩 ${Math.round(ins.leftMs / 1000)} 秒失效</span>`;
-    rows.push(['玩家指令', '<span style="color:var(--ok)">✅ 已生效</span>' + left +
-      `<div style="margin-top:3px">${esc(ins.text)}</div>`]);
-  } else if (insState === "pending") {
-    rows.push(['玩家指令', '<span style="color:var(--warn)">⏳ 等 daemon 下一步取走</span>' +
-      `<div style="margin-top:3px">${esc(ins.text)}</div>`]);
-  } else {
-    rows.push(['玩家指令',
-      '<span style="color:var(--dim)">没有。想插手就在 dsh 终端里 </span>' +
-      '<code>florr-say "要它做什么"</code>']);
-  }
-
-  el.innerHTML = rows.map(([k, v]) =>
-    `<div style="display:flex;gap:8px;padding:3px 0;border-bottom:1px solid var(--line)">` +
-    `<div style="flex:none;width:66px;color:var(--dim);font-size:11px">${k}</div>` +
-    `<div style="min-width:0;font-size:12.5px">${v}</div></div>`).join("");
-}
-
 function deckCard(deck, stale) {
   const el = $("deck"), meta = $("deckMeta");
   if (!deck || !deck.length) {
@@ -871,8 +762,6 @@ function render(s) {
     $("note").textContent = s.cmd ? "还没跑过。起一轮：" + s.cmd : "刚启动，还没有数据。";
   }
 
-  // 模型上一句话已经在「最近在干什么」里了，这里不重复渲染
-  thinkCard(s.strategy, s.instruct);
   deckCard(s.deck, s.deckStale);
   zoneCard(s.zones, s.zoneCurrent, s.zoneCalls);
 

@@ -12,7 +12,7 @@ SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # 优先用能跑通的 node；本机托管版本一定存在
 NODE=""
-for c in node /opt/homebrew/bin/node; do
+for c in node "$HOME/.workbuddy/binaries/node/versions/22.22.2-3/bin/node" /opt/homebrew/bin/node; do
   if command -v "$c" >/dev/null 2>&1; then NODE="$c"; break; fi
 done
 [ -z "$NODE" ] && { echo "找不到 node" >&2; exit 1; }

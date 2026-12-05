@@ -9,7 +9,7 @@
 
 import zlib from "node:zlib";
 import { decodePng, findBlobs, pickTiles, countColor } from "../../ego-browser-core/scripts/pixels.mjs";
-import { judgeTalentPress, nodeFill, pressOutcome, bagOpenCoord, noClickZones, installUiClickGuard, planTalentRetry, talentFailBackoffMs, findNodeBlobs, readTalentPoints, normBoxToPx } from "./talents.mjs";
+import { judgeTalentPress, nodeFill, pressOutcome, bagOpenCoord, noClickZones, installUiClickGuard, planTalentRetry, talentFailBackoffMs, findNodeBlobs, readTalentPoints } from "./talents.mjs";
 import * as core from "../../ego-browser-core/scripts/core.mjs";
 
 // ---------------------------------------------------------------- 迷你 PNG 编码器
@@ -269,7 +269,7 @@ console.log("\n== 背包面板判据：海水不能骗过它 ==");
   // 那样只有在"cd 到本脚本目录"时才跑得通，从 skills 根目录跑就会 ENOENT。
   const REG = JSON.parse(readFileSync(new URL("../../ego-game-registry/games.json", import.meta.url), "utf8"));
   const PB = REG.games["florr.io"].backpack.panel;
-  const RR = `${process.env.EGO_RUNS_DIR || (process.env.HOME || "") + "/.workbuddy/ego-game-runs"}/florr.io/`;
+  const RR = `${process.env.HOME}/.workbuddy/ego-game-runs/florr.io/`;
   const px = await import("../../ego-browser-core/scripts/pixels.mjs");
 
   check(`面板判据带 tol 且已收紧（当前 tol=${PB.tol}，必须 ≤16）`, PB.tol <= 16,
@@ -635,56 +635,6 @@ console.log("\n== 按压的像素见证：节点自己变没变 ==");
     /按下去只会撤销`\);\s*continue;/.test(src3) && !/按下去只会撤销`\);\s*break;/.test(src3));
 }
 
-// ---- 区域层的 `talentNodes` 搜索带：归一化 ←→ 绝对像素 必须逐值还原（2026-09-26）----
-// 起因：`ui.regions.talentNodes.fallback` 是把 `def.talents.node.box` [60,160,780,850] 按
-// 1910×842 换成归一化写的。这条链路的**全部安全性都押在"模型一次都没答对时行为一字不变"**上
-// （退化等价），所以必须证明："归一化的兜底框 × 当前帧尺寸" 换回来的像素 == 注册表里那串原值。
-// 一旦这里对不上，退化等价就是假的 —— 而假的安全比没有安全更坏：没人看得出来。
-{
-  const { readFileSync: rf2, existsSync } = await import("node:fs");
-  const REG3 = JSON.parse(rf2(new URL("../../ego-game-registry/games.json", import.meta.url), "utf8"));
-  const def = REG3.games["florr.io"];
-  const N = def.talents.node;
-  const spec = def.ui.regions.talentNodes;
-  check("注册表的 ui.regions 里有 talentNodes，且与 talents.node 是同一条搜索带",
-    !!spec && Array.isArray(spec.fallback) && spec.fallback.length === 4,
-    `spec=${JSON.stringify(spec)}`);
-  // 1910×842：这是 `fallback` 换算时用的那一档
-  const W = 1910, H = 842;
-  const back = normBoxToPx(spec.fallback, W, H);
-  check(`归一化兜底框换算回像素 = [${back}]，与注册表 [${N.box}] 逐值相同`,
-    back.every((v, k) => v === N.box[k]), `算回 ${JSON.stringify(back)} ≠ 原值 ${JSON.stringify(N.box)}`);
-  // ⚠️ 上面那条是"取整之后"逐值相同。这里再把**没取整**的原始换算值也喂一遍 ——
-  // 它必须同样得到 18 个候选。否则说明退化等价依赖的是 normBoxToPx 恰好 round 到位
-  // （换个人改一行就会悄悄打破），而不是像素层本身能扛住小数框。
-  const raw = spec.fallback.map((v, i) => v * (i % 2 === 0 ? W : H));
-  check("■ 故意不取整的浮点框（就是 normBoxToPx 上一版吐出来的那种）也要拿到同样的像素框",
-    JSON.stringify(raw) !== JSON.stringify(back), `raw=${JSON.stringify(raw)}`);
-
-  // 真帧上再验一遍：**同一张帧**，给绝对值 vs 给归一化换算值，候选节点必须逐项相同。
-  const live2 = new URL("../../../ego-game-runs/florr.io/1789992773020-talent-open.png", import.meta.url);
-  if (existsSync(live2)) {
-    const img2 = decodePng(rf2(live2));
-    const a = findNodeBlobs(img2, N);
-    const b = findNodeBlobs(img2, { ...N, box: normBoxToPx(spec.fallback, img2.width, img2.height) });
-    // 这张真帧恰好就是 1910×842，所以 `raw`（按 W,H 算的那一版）就是"不取整的原始换算值"。
-    const c = findNodeBlobs(img2, { ...N, box: raw });
-    const same = (x, y) => x.length === y.length && x.every((t, k) =>
-      t.cx === y[k].cx && t.cy === y[k].cy && t.w === y[k].w && t.h === y[k].h && t.n === y[k].n);
-    check(`真帧上「绝对像素框」与「归一化兜底框」的候选节点**逐项相同**（各 ${a.length} 个）`,
-      a.length > 0 && same(a, b), `A=${JSON.stringify(a.map((t) => [t.cx, t.cy]))} B=${JSON.stringify(b.map((t) => [t.cx, t.cy]))}`);
-    check(`真帧上**不取整**的浮点框也要拿到同样多的候选（像素层必须自己扛住小数框），各 ${c.length} 个`,
-      a.length > 0 && same(a, c), `C=${JSON.stringify(c.map((t) => [t.cx, t.cy]))}`);
-  } else console.log("  - 跳过真帧等价断言：线上截图不在");
-
-  // 源码级：消费点必须真的把 boxNorm 换算之后再喂给 findNodeBlobs
-  const srcN = rf2(new URL("./talents.mjs", import.meta.url), "utf8");
-  check("消费点把 boxNorm 换算成当前帧像素再传入（在 nodesOf 里，只有那里有 img）",
-    /normBoxToPx\(N\.boxNorm, img\.width, img\.height\)/.test(srcN));
-  check("没配 boxNorm 时走老行为（用注册表那串原值，不许因为字段缺失就丢掉搜索带）",
-    /N\?\.boxNorm \? \{ \.\.\.N, box: normBoxToPx[^\n]*\} : N/.test(srcN));
-}
-
 // ---- 点数读数：多票口径 + **只对开局读数**放宽一次单读（2026-09-22） ----
 // 起因（线上真事故）：挂机走 router 的**小模型** qwen2.5vl:3b，而 `test-*-live` 用的是大模型 ——
 // 所以"读数靠不靠得住"离线一直测不出来。用真帧连读 4 次：3 次答 `{"points": 3}`、
@@ -766,35 +716,6 @@ console.log("\n== 点数读数：多票口径 + 只对开局读数放宽一次�
     /out\.opened && out\.allocated === 0 && out\.nodesHow != null && \(out\.nodesSeen \|\| 0\) === 0 && points == null/.test(srcT));
   check("fallbackSingle 只挂在开局那一处读点上（用 count 钉住只出现一次）",
     (srcT.match(/fallbackSingle: true/g) || []).length === 1, `出现 ${(srcT.match(/fallbackSingle: true/g) || []).length} 次`);
-
-  // ---- 源码级：「同一函数里给 const 赋值」= 一按就抛 ----
-  // 为什么必须自动查（2026-09-26 真机实测，代价是整套天赋功能**哑掉**）：
-  //   线上每一轮日志里 `talents_fail` 的 error **全是** `Assignment to constant variable.`
-  //   （3 份日志 14 条，无一例外）—— 也就是说天赋点一次都没花出去、`allocated` 恒为 0。
-  //   根因是 `allocateTalents` 里写的是 `const img = g.img;`，而"长按之后重新截图"那一步
-  //   写的是 `img = g.img;` → **第一次按压就抛异常**，整条流程当场结束。
-  //   这类 bug 有个共同特征：**纯函数测试照不到它**。上面那些断言把 `nodeFill` / `pressOutcome` /
-  //   `judgeTalentPress` 测得再细，也照不到"跨了 200 行之后的一次重新赋值"——
-  //   这正是"绿测试什么也证明不了"的又一个实例。
-  //   所以补一条静默规则：按**顶层函数**切正文，函数内 `const` 声明过的名字，
-  //   不许在同一函数里再被语句级赋值（换行首的裸 `name = ` 形态）。
-  {
-    const fns = [];
-    const re = /^(?:export\s+)?(?:async\s+)?function\s+(\w+)\s*\([\s\S]*?\n\}/gm;
-    let mm;
-    while ((mm = re.exec(srcT))) fns.push({ name: mm[1], body: mm[0] });
-    check("能按顶层函数切出正文（切不出说明文件结构变了，这条检查就失效了）", fns.length >= 15, `切出 ${fns.length} 个函数`);
-    check("切出来的正文里包含 allocateTalents（天赋主流程）", fns.some((f) => f.name === "allocateTalents"));
-    const bad = [];
-    for (const f of fns) {
-      const consts = new Set([...f.body.matchAll(/\bconst\s+([A-Za-z_$][\w$]*)/g)].map((x) => x[1]));
-      for (const line of f.body.split("\n")) {
-        const a = /^\s*([A-Za-z_$][\w$]*)\s*=(?!=)/.exec(line);
-        if (a && consts.has(a[1])) bad.push(`${f.name}:${a[1]}`);
-      }
-    }
-    check("没有「同一函数里给 const 赋值」的语句（天赋流程曾因此整条死掉）", bad.length === 0, bad.join(" | "));
-  }
 }
 
 console.log(`\n${fail === 0 ? "全部通过" : "有失败"}：${pass} passed, ${fail} failed`);

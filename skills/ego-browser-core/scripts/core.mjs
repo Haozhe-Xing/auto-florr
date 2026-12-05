@@ -17,10 +17,8 @@ export const SKILLS_ROOT = SKILL_DIR.slice(0, SKILL_DIR.lastIndexOf("/"));
 
 // 🔴 不要在这里写死某个用户名：仓库是公开的，换一台机器就全错。
 const HOME = process.env.HOME || os.homedir();
-const EGO_RUNS_DIR_SELF = process.env.EGO_RUNS_DIR || (process.env.HOME || "") + "/.workbuddy/ego-game-runs";
-export const RUNS_DIR = `${EGO_RUNS_DIR_SELF}`;
-// state 路径同样可覆盖：EGO_STATE_PATH 指向别处即可完全脱离 ~/.workbuddy。
-export const STATE_PATH = process.env.EGO_STATE_PATH || `${HOME}/.workbuddy/ego-game-state.json`;
+export const RUNS_DIR = `${HOME}/.workbuddy/ego-game-runs`;
+export const STATE_PATH = `${HOME}/.workbuddy/ego-game-state.json`;
 
 /** 取兄弟技能的绝对路径 —— 插件之间靠这个互相引用，不写死路径。 */
 export function sibling(...parts) {

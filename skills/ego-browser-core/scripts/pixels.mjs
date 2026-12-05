@@ -66,22 +66,9 @@ export function decodePng(buf) {
   return { width, height, bpp, colorType, data: out, palette };
 }
 
-/**
- * 取某个像素的 RGB。
- *
- * 🔴 坐标**必须**先 `Math.floor`（下面第一行就是最后一道闸），因为类型化数组的**小数下标
- * 不报错，只会静默返回 `undefined`**。2026-09-26 就栽在这上面：区域层把 0..1 归一化框
- * × 帧尺寸算出来是 `[60.003, 160.0008, 780.00007, 849.997]`，喂进来之后**每一个像素**
- * 都取成 `undefined`，`Math.abs(undefined - 78) <= 45` 恒为 false（NaN 比较恒假）→
- * `findBlobs` 一个连通块都不剩（真帧实测 18 → 0）。更坏的是 `countColor` 那一路：
- * 它**一声不响**地数出 0 个匹配像素 = "面板没开" = 跳过点击 —— 形状和 2026-09-18
- * 那次「海水被当成背包面板」完全一样：**不报错的错误判断**。
- * 取整之后，小数框最多差 1px，行为与整数框一致。
- */
 export function rgbAt(img, x, y) {
   const { width, height, bpp, data, colorType, palette } = img;
-  x = Math.floor(x); y = Math.floor(y);
-  if (!(x >= 0) || !(y >= 0) || x >= width || y >= height) return null;
+  if (x < 0 || y < 0 || x >= width || y >= height) return null;
   const o = (y * width + x) * bpp;
   if (colorType === 3) {
     const i = data[o] * 3;
@@ -125,26 +112,13 @@ export function dominantColor(img, box, step = 4) {
 }
 
 /**
- * 把框的四条边收敛成**整数像素**。`def` 缺省为整幅。
- *
- * 为什么必须在入口收敛：下面那些掩膜/连通域函数拿 box 当**下标算术**用
- * （`i % W`、`mask[i - W]`、`new Uint8Array(W * H)`）。W 一旦带小数，整张掩膜的
- * 相邻关系就与图像错位 —— 块会被切碎，甚至一个都不剩（见 `rgbAt` 那条注释）。
- * 于是「框偏了 0.003 像素」会变成「什么都没找到」，而不是「差一点点」。
- */
-const normBox = (box, width, height) => {
-  const [a, b, c, d] = box || [0, 0, width, height];
-  return [Math.round(a), Math.round(b), Math.round(c), Math.round(d)];
-};
-
-/**
  * 找与 color 接近的像素连通块（4 邻域）。
  * 返回 [{ n, cx, cy, w, h, x0,y0,x1,y1 }]，坐标是整图像素。
  * minSize 用来滤掉噪点；w/h 过滤用来排除大色块。
  */
 export function findBlobs(img, color, tol, box, minSize = 300) {
   const { width, height } = img;
-  const [bx0, by0, bx1, by1] = normBox(box, width, height);
+  const [bx0, by0, bx1, by1] = box || [0, 0, width, height];
   const X1 = Math.min(bx1, width), Y1 = Math.min(by1, height);
   const W = X1 - bx0, H = Y1 - by0;
   if (W <= 0 || H <= 0) return [];
@@ -300,7 +274,7 @@ export function cropToBase64(img, box, scale = 4) {
 /** 按谓词取二值掩码。pred([r,g,b], x, y) -> 真值。返回 { mask, w, h, x0, y0 }，mask 是 Uint8Array。 */
 export function toMask(img, pred, box) {
   const { width, height } = img;
-  const [bx0, by0, bx1, by1] = normBox(box, width, height);
+  const [bx0, by0, bx1, by1] = box || [0, 0, width, height];
   const X0 = Math.max(0, bx0), Y0 = Math.max(0, by0);
   const X1 = Math.min(bx1, width), Y1 = Math.min(by1, height);
   const w = Math.max(0, X1 - X0), h = Math.max(0, Y1 - Y0);

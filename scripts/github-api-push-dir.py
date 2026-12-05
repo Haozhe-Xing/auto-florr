@@ -14,7 +14,7 @@ import subprocess
 import sys
 
 ROOT = os.path.expanduser("~/.workbuddy/plugins/marketplaces/my-experts/plugins/web-game-autoplay")
-PUSH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "scripts", "github-api-push.py")
+PUSH = os.path.expanduser("~/WorkBuddy/2026-09-13-15-36-12/scripts/github-api-push.py")
 REPO = "alexjingwen/auto-florr"
 BRANCH = "main"
 

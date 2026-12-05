@@ -8,9 +8,9 @@
 """
 import os, re, json, time, base64, hashlib, sys, urllib.request
 
-REPO = os.environ.get("EGO_REPO") or os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+REPO = "alexjingwen/auto-florr"
 BRANCH = "main"
-SKILLS_SRC = os.environ.get("EGO_MIRROR_SRC", os.path.join(REPO, "skills"))
+SKILLS_SRC = os.path.expanduser("~/.workbuddy/skills")
 DSH_SRC = os.path.expanduser("~/.dsh/skills")
 
 cred = open(os.path.expanduser("~/.git-credentials"), encoding="utf-8").read()

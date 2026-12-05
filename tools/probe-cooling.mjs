@@ -12,9 +12,8 @@
 //
 // 用法：node probe-cooling.mjs
 const HOME = process.env.HOME || "";
-const { SKILLS_DIR, RUNS_DIR } = await import("../lib/ego-paths.mjs");
-const P = await import(`${SKILLS_DIR}/ego-browser-core/scripts/pixels.mjs`);
-const { registry, resolveGame } = await import(`${SKILLS_DIR}/ego-game-registry/scripts/registry.mjs`);
+const P = await import(`${HOME}/.workbuddy/skills/ego-browser-core/scripts/pixels.mjs`);
+const { registry, resolveGame } = await import(`${HOME}/.workbuddy/skills/ego-game-registry/scripts/registry.mjs`);
 const fsp = await import("node:fs/promises");
 const glob = await import("node:fs");
 
@@ -55,11 +54,11 @@ function cellStats(img, box) {
 
 // ---- 收集失败帧：从最近日志里取 unverified[].shot 与 to（槽位索引）----
 const { readdirSync } = glob;
-const files = readdirSync(`${RUNS_DIR}`)
+const files = readdirSync(`${HOME}/.workbuddy/ego-game-runs`)
   .filter((f) => /^daemon-.*\.log$/.test(f))
   .map((f) => ({ f, mtime: 0 }));
 const fs2 = await import("node:fs/promises");
-const runsDir = RUNS_DIR;
+const runsDir = `${HOME}/.workbuddy/ego-game-runs`;
 const cases = [];
 for (const f of (await fs2.readdir(runsDir)).filter((x) => /^daemon-.*\.log$/.test(x))) {
   const txt = await fs2.readFile(`${runsDir}/${f}`, "utf8").catch(() => "");

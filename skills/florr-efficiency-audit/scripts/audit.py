@@ -6,7 +6,7 @@ import argparse
 
 _ap = argparse.ArgumentParser(description="florr.io 挂机「升级效率」体检：解析 daemon JSONL + 网关日志，产出百分比可复算的 HTML 报告")
 _ap.add_argument("--date", default=datetime.date.today().isoformat(), help="统计日期 YYYY-MM-DD，默认今天")
-_ap.add_argument("--runs-dir", default=os.path.expanduser(os.environ.get("EGO_RUNS_DIR") or "~/.workbuddy/ego-game-runs"))
+_ap.add_argument("--runs-dir", default=os.path.expanduser("~/.workbuddy/ego-game-runs"))
 _ap.add_argument("--gateway-log", default="/private/tmp/token-gateway.log")
 _ap.add_argument("--out", default="", help="HTML 输出路径；默认 <cwd>/reports/florr-leveling-efficiency-<date>.html")
 _ap.add_argument("--json", action="store_true", help="末尾额外打印一行 JSON 汇总（便于接仪表盘）")

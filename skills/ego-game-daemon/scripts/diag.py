@@ -15,7 +15,7 @@ import json
 import os
 import sys
 
-RUNS = os.path.expanduser(os.environ.get("EGO_RUNS_DIR") or "~/.workbuddy/ego-game-runs")
+RUNS = os.path.expanduser("~/.workbuddy/ego-game-runs")
 
 
 def load_events(path):

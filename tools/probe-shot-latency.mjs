@@ -10,10 +10,13 @@
 //
 // 用法：node probe-shot-latency.mjs [--game florr.io] [--n 6]
 
-// 技能目录由 lib/ego-paths.mjs 统一解析：默认取仓库自带的 skills/，
-// 不再拼 ~/.workbuddy/skills —— 那样在没有 WorkBuddy 的机器上必然 import 失败。
-const { SKILLS_DIR } = await import("../lib/ego-paths.mjs");
-const SKILLS = SKILLS_DIR;
+const SELF = decodeURIComponent(import.meta.url.replace(/^file:\/\//, ""));
+const TOOLS_DIR = SELF.slice(0, SELF.lastIndexOf("/"));
+const WORKSPACE = TOOLS_DIR.slice(0, TOOLS_DIR.lastIndexOf("/"));
+const SKILLS_ROOT = `${WORKSPACE}/../.workbuddy/skills`;
+// 上面的相对推导不可靠（tools 在 WorkBuddy 工作区里，skills 在 ~/.workbuddy），直接写绝对路径：
+const HOME = process.env.HOME || "";
+const SKILLS = `${HOME}/.workbuddy/skills`;
 
 const core = await import(`${SKILLS}/ego-browser-core/scripts/core.mjs`);
 const { registry, resolveGame } = await import(`${SKILLS}/ego-game-registry/scripts/registry.mjs`);

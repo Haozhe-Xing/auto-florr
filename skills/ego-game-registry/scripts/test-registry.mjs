@@ -11,8 +11,7 @@
 import { readFile } from "node:fs/promises";
 import { existsSync as fsa, readFileSync } from "node:fs";
 
-const __SKILLS_SELF = decodeURIComponent(new URL("../..", import.meta.url).pathname.replace(/\/$/, ""));   // 技能目录：相对自身定位，不再拼 ~/.workbuddy/skills
-const S = __SKILLS_SELF;
+const S = (process.env.HOME || "") + "/.workbuddy/skills";
 const REG = `${S}/ego-game-registry`;
 const { STEP_TYPES } = await import(`${S}/ego-browser-core/scripts/core.mjs`);
 const core = await import(`${S}/ego-browser-core/scripts/core.mjs`);
@@ -351,7 +350,7 @@ console.log("\n== florr.io：起名页（本轮新增的入口分支）==");
     "login.attempts >= 1（昵称永久唯一，撞名要能自动换后缀重来）");
 
   // 兜底坐标 vs core 的现场识别：同一个页面必须给出同一个位置，否则两者之中有一个是错的
-  const naming = `${process.env.EGO_RUNS_DIR || (process.env.HOME || "") + "/.workbuddy/ego-game-runs"}/florr.io/1789735334107-name-0-before.png`;
+  const naming = `${process.env.HOME}/.workbuddy/ego-game-runs/florr.io/1789735334107-name-0-before.png`;
   if (fsa(naming)) {
     const rr = core.findNameField(pixels.decodePng(readFileSync(naming)));
     ok(rr.ok, "真帧：现场识别认得出起名页", rr.why || "");

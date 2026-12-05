@@ -14,8 +14,7 @@
 // 用法（必须先停挂机，否则两个进程抢鼠标）：stop-daemon.sh
 //   ego-browser nodejs < live-drag-matrix.mjs
 const HOME = process.env.HOME || "";
-const { SKILLS_DIR } = await import("../lib/ego-paths.mjs");
-const S = SKILLS_DIR;
+const S = `${HOME}/.workbuddy/skills`;
 const fsp = await import("node:fs/promises");
 const core = await import(`${S}/ego-browser-core/scripts/core.mjs`);
 const P = await import(`${S}/ego-browser-core/scripts/pixels.mjs`);

@@ -26,7 +26,6 @@ const SCRIPTS_DIR = SELF.slice(0, SELF.lastIndexOf("/"));
 const SKILL_DIR = SCRIPTS_DIR.slice(0, SCRIPTS_DIR.lastIndexOf("/"));
 const SKILLS_ROOT = SKILL_DIR.slice(0, SKILL_DIR.lastIndexOf("/"));
 const HOME = process.env.HOME || "";
-const EGO_RUNS_DIR_SELF = process.env.EGO_RUNS_DIR || (process.env.HOME || "") + "/.workbuddy/ego-game-runs";
 
 const fs = await import("node:fs/promises");
 const os = await import("node:os");
@@ -45,7 +44,7 @@ const check = (cond, label, detail = "") => {
 // ---- 截图：优先命令行给，否则取最近一张历史背包截图 ----
 async function pickShot() {
   if (process.argv[2]) return process.argv[2];
-  const dir = `${EGO_RUNS_DIR_SELF}/florr.io`;
+  const dir = `${HOME}/.workbuddy/ego-game-runs/florr.io`;
   const all = (await fs.readdir(dir).catch(() => [])).filter((f) => /ui-loadout.*\.png$/.test(f));
   if (!all.length) throw new Error(`没找到背包截图，请手动指定：node test-loadout-live.mjs <图.png>`);
   all.sort();

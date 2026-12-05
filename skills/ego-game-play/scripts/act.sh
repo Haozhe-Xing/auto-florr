@@ -39,7 +39,7 @@ SPEC="${2-}"
 
 q() { printf '"%s"' "$(printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g')"; }
 
-NODE_BIN="$(command -v node)"
+NODE_BIN="$(command -v node || echo $HOME/.workbuddy/binaries/node/versions/22.22.2-3/bin/node)"
 KEY="${LOCAL_API_KEY:-}"
 "$NODE_BIN" -e 'JSON.parse(process.argv[1])' "$SPEC" 2>/dev/null || {
   echo "spec 不是合法 JSON: $SPEC" >&2; exit 2; }

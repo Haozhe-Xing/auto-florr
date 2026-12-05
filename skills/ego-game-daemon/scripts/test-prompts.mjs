@@ -14,8 +14,7 @@
 //   ③ 主提示词从没提过"挂机检测"浮层，且 screen 枚举里没有 panel。
 //
 // 跑法：node test-prompts.mjs   （纯 Node，无浏览器、无模型）
-const __SKILLS_SELF = decodeURIComponent(new URL("../..", import.meta.url).pathname.replace(/\/$/, ""));   // 技能目录：相对自身定位，不再拼 ~/.workbuddy/skills
-const S = __SKILLS_SELF;
+const S = (process.env.HOME || "") + "/.workbuddy/skills";
 
 const { readFileSync } = await import("node:fs");
 const games = readFileSync(`${S}/ego-game-registry/games.json`, "utf8");

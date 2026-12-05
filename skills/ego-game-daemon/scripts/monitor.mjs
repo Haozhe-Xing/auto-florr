@@ -24,13 +24,6 @@ const SCRIPTS_DIR = SELF.slice(0, SELF.lastIndexOf("/"));
 const SKILL_DIR = SCRIPTS_DIR.slice(0, SCRIPTS_DIR.lastIndexOf("/"));
 const SKILLS_ROOT = SKILL_DIR.slice(0, SKILL_DIR.lastIndexOf("/"));
 const pixels = await import(`${SKILLS_ROOT}/ego-browser-core/scripts/pixels.mjs`);
-// 等级数字靠**专用识别器**读（见下方 `readLevel` 的长注释）—— 与卡名认字共用同一套
-// "多尺度裁剪 → 一次进程识别"的原语。识别器没编时整条链路 fail-soft，不报错、只退化。
-const ocrMod = await import(`${SCRIPTS_DIR}/ocr.mjs`);
-// 稀有度底色改成**RGB 向量上的最近邻查询**（2026-09-27 用户定调："不再考虑具体的名字，
-// 而是通过转为 RGB 的向量在向量空间中找相似"）。同目录、只依赖 node 内置、无循环 → 静态导入。
-// ⚠️ 别在这里再抄一份"参考色"：种子锚点就在下面 SEED_ANCHORS，判定逻辑全在 colorvec.mjs。
-const cv = await import(`${SCRIPTS_DIR}/colorvec.mjs`);
 
 const BASE_W = 1910, BASE_H = 842;
 
@@ -139,21 +132,9 @@ const isGround = (p) =>
  */
 export function probeDeck(img, opts = {}) {
   const W = img.width, H = img.height;
-  // 搜索带：**优先用 `opts.roi`**（区域分类给的粗框，见 ego-ui-locate/scripts/layout.mjs），
-  // 没给就用实测出来的那段常量。这正是"UI 一挪就不再静默失手"的那一步 ——
-  // 常量写死的是"卡组栏在这一带"，而卡组栏搬了家之后常量不会报错、只会一直找不到。
-  const roi0 = Array.isArray(opts.roi) && opts.roi.length === 4 ? opts.roi : null;
-  // ⚠️ 模型给的框再大也是"粗框"，但**太窄的框必须拒绝**：缝探测要在一条带上找
-  //    "等距缝"，带子窄到装不下两排，结果一定是 `no_rows` —— 那还不如用常量带。
-  //    判据取"至少 4% 屏高、10% 屏宽"（真卡组带实测约 24% 高、48% 宽，余量很大）。
-  const roiOk = !!roi0 &&
-    (roi0[3] - roi0[1]) * H >= Math.max(8, Math.round(0.04 * H)) &&
-    (roi0[2] - roi0[0]) * W >= Math.max(40, Math.round(0.10 * W));
-  const roi = roiOk ? roi0 : null;
-  const yTop = Math.round((opts.y0 ?? (roi ? roi[1] : 0.76)) * H);
-  const yBot = Math.round((opts.y1 ?? (roi ? roi[3] : 0.995)) * H);
-  const xL = Math.round((roi ? roi[0] : 0.30) * W), xR = Math.round((roi ? roi[2] : 0.78) * W);
-  const band = [xL / W, yTop / H, xR / W, yBot / H];      // 实际用了哪条带（排查用）
+  const yTop = Math.round((opts.y0 ?? 0.76) * H);
+  const yBot = Math.round((opts.y1 ?? 0.995) * H);
+  const xL = Math.round(0.30 * W), xR = Math.round(0.78 * W);
   const minGap = Math.max(3, Math.round(0.0028 * W));    // 缝最窄 5px（1910 宽下）
   const maxGap = Math.max(8, Math.round(0.0085 * W));    // 缝最宽 16px（1910 宽下）
   //
@@ -201,13 +182,7 @@ export function probeDeck(img, opts = {}) {
       if (on && s === null) s = x;
       else if (!on && s !== null) {
         const w = x - s;
-        // 🔴 **贴着搜索带边缘的背景段不是缝**（2026-09-26，test-layout 的"挪位 + 贴边粗框"
-        //    用例抓到）：它是**搜索带把背景裁断**出来的产物 —— 带外既有可能是背景（模型框
-        //    只比卡组大一点点，边上就留一条 5~16px 的草，正好落进"缝"的宽度区间），也有可能
-        //    是格子。把它当真缝 → 这一排的缝数比对面多 1 → "两排缝数必须一致"这条**最硬的
-        //    判据**直接不成立 → 整帧探测失败（band 正确、框合法，却什么也认不出来）。
-        //    真缝一定是被两侧的格夹住的，绝不会碰到带子的边界，所以按边界丢掉是无损的。
-        if (s > xL && x < xR && w >= minGap && w <= maxGap) out.push({ c: (s + x - 1) / 2, w });
+        if (w >= minGap && w <= maxGap) out.push({ c: (s + x - 1) / 2, w });
         s = null;
       }
     }
@@ -311,9 +286,7 @@ export function probeDeck(img, opts = {}) {
     const sh = rowShape(y);
     if (sh) cands.push({ y, ...sh });
   }
-  // ⚠️ 每一条失败路径都要带上 `band`/`roi`：事件里"这一帧到底用的哪条带"是排查这一层
-  //    有没有生效的**唯一**线索，少一条路径就会变成"看不出来"（本项目的老毛病）。
-  if (cands.length < 2) return { ok: false, why: "no_rows", rows: null, band, roi: !!roi };
+  if (cands.length < 2) return { ok: false, why: "no_rows", rows: null };
   cands.sort((a, b) => a.y - b.y);
   const clusters = [];
   for (const c of cands) {
@@ -360,7 +333,7 @@ export function probeDeck(img, opts = {}) {
     pick = { n, arr: arr.slice().sort((a, b) => (b.votes * b.len) - (a.votes * a.len)).slice(0, 2) };
     break;
   }
-  if (!pick) return { ok: false, why: "no_two_aligned_rows", rows: null, clusters: mergedClusters.length, band, roi: !!roi };
+  if (!pick) return { ok: false, why: "no_two_aligned_rows", rows: null, clusters: mergedClusters.length };
   // 排的 y 与格高：**用"该簇里缝数 == 众数"的那些行的首尾中点**（这些行确实是格）。
   // ⚠️ 但这个中点有系统偏差（真机实测：上排探到 730 而真值 723.5，偏 **6.5px**）。
   //    原因：簇的上边界会被"**格子上方那条「伤害：xx」半透明横幅**"向上拉长几行
@@ -377,13 +350,11 @@ export function probeDeck(img, opts = {}) {
     const g = DECK_ROWS[k] || DECK_ROWS[DECK_ROWS.length - 1];
     let y = (y0 + y1) / 2;
     // 与兜底常数的 y 互相校验：偏差 > 0.4 个格高 → 采信兜底常数（探测被横幅拉偏了）
-    // 🔴 **roi 生效时不许做这一条**（2026-09-26，test-layout 抓到的真 bug）：互校的容差是
-    //    0.4 个格高（69×0.4 ≈ 28px），它本来只用来压掉"伤害：xx"横幅造成的 ≤6.5px 系统偏差。
-    //    但卡组真的搬了家（UI 改版 / 窗口比例变了）时偏移必然远超 28px → 这条会把**探测到的
-    //    正确 y** 硬拉回旧常量，于是"换了搜索带"也照样在旧位置采样 —— 整层形同虚设且**完全静默**
-    //    （日志里 band 是新带、读数却还是老格子）。模型框已经明说了卡组在哪一带，就该以框内
-    //    探测到的位置为准，常量只留作 pitch/size 的参考。
-    if (!roi && g && Math.abs(y - g.y * H) > g.size * W * 0.4) y = g.y * H;
+    if (g) {
+      const gy = g.y * H;
+      const slotH = g.size * W;
+      if (Math.abs(y - gy) > slotH * 0.4) y = gy;
+    }
     return { y0, y1, yc: y, n: a.n, cluster: a.cluster, rowsUsed };
   }).sort((a, b) => a.yc - b.yc);
   // ③ 缝中心 = 该排**所有行**里"经过栅格对齐的缝"的**中位数**（单行会被花瓣压住某条缝 → 少一条；
@@ -417,7 +388,7 @@ export function probeDeck(img, opts = {}) {
       centersRaw: centers, countRaw: centers.length,
     };
   });
-  if (rows.some((r) => !r)) return { ok: false, why: "degenerate", rows: null, band, roi: !!roi };
+  if (rows.some((r) => !r)) return { ok: false, why: "degenerate", rows: null };
   // ⑤ 用"真实底色"验证两端的外推格：**假的外推中心下面没有格的底色**。
   //    真机对照（同一帧、上排）：
   //      外推左候选 715 → 真是「石头」格（黄框 + 灰底）→ 必须保留
@@ -485,25 +456,19 @@ export function probeDeck(img, opts = {}) {
     const staticX0 = g ? g.x0 * W : centers[0];
     const usePitch = staticPitch;                       // pitch 永远用兜底常数（最准）
     // x0：以探测到的首格中心为基准，但必须与兜底常数对齐（差 < 0.6 格才采信探测）
-    // 🔴 **roi 生效时不许硬拉回常量**（同一个 bug 的横向版本）：卡组横着搬了家（> 半个格）时，
-    //    这条会把整排拽回旧位置 → 7 个格子全部错位（而 readDeck 只会报 valid 变低，不会报错）。
     let x0 = centers[0];
-    if (!roi && Math.abs(x0 - staticX0) > usePitch * 0.6) x0 = staticX0;
+    if (Math.abs(x0 - staticX0) > usePitch * 0.6) x0 = staticX0;
     // ⚠️ 更稳的做法：把探测到的 centers 整体"归位"到兜底栅格上 ——
     //   取"离每个探测中心最近的兜底栅格点"，用它们的**平均偏移**当统一修正量 δ，
     //   然后 x0 ← 探测首格中心 + δ。这样既保留了探测的"格数/存在性"信息，
     //   又借用了兜底常数的**精确栅格**。
-    // 🔴 但 δ 只能修**小**的相位残差（真机实测 1~2px），**不许拿它把整排拖回去**：
-    //   卡组搬了 0.4 个格时，所有点都落在容差内 → δ ≈ 整个位移量 → 等于把卡组又拉回旧位置。
-    //   所以只在 |δ| ≤ 0.15 个格时才采信（正常情形下 δ 远小于这个数，搬家时会被挡住）。
     let delta = 0, dn = 0;
     for (let i = 0; i < centers.length; i++) {
       const grid = staticX0 + i * usePitch;
       const off = grid - centers[i];
       if (Math.abs(off) <= usePitch * 0.45) { delta += off; dn++; }
     }
-    if (dn >= Math.max(2, Math.ceil(centers.length * 0.5)) && Math.abs(delta / dn) <= usePitch * 0.15)
-      x0 = centers[0] + delta / dn;
+    if (dn >= Math.max(2, Math.ceil(centers.length * 0.5))) x0 = centers[0] + delta / dn;
     return {
       y: r.y, x0: x0 / W, pitch: usePitch / W,
       size: Math.max(0.01, (usePitch - Math.max(6, 0.005 * W)) / W),
@@ -528,9 +493,8 @@ export function probeDeck(img, opts = {}) {
   for (const r of rows2) { r.count = nmin; }
   // 收敛性校验：两排的 pitch 比例应当接近"格宽比例"（上排大格 / 下排小格 ≈ 1.4）
   const pr = rows2[0].pitch / rows2[1].pitch;
-  if (!(pr > 1.1 && pr < 1.9)) return { ok: false, why: "pitch_ratio_" + pr.toFixed(2), rows: null, band };
-  return { ok: true, rows: rows2, why: "ok", band, roi: !!roi,
-           tops: rows2.map((r) => [r.x0, r.pitch, r.size, r.count]) };
+  if (!(pr > 1.1 && pr < 1.9)) return { ok: false, why: "pitch_ratio_" + pr.toFixed(2), rows: null };
+  return { ok: true, rows: rows2, why: "ok", tops: rows2.map((r) => [r.x0, r.pitch, r.size, r.count]) };
 }
 
 /**
@@ -541,10 +505,8 @@ export function deckGeometry(img, opts = {}) {
   if (opts.rows) return { rows: opts.rows, probed: false, why: "opts" };
   if (opts.staticOnly) return { rows: DECK_ROWS, probed: false, why: "static" };
   const p = probeDeck(img, opts);
-  // band/roi 一路带出去：**"这一帧用的是模型给的框还是常量带"** 必须能在事件里看到，
-  // 否则「区域分类到底生效没有」就只能靠猜（这个项目已经栽过很多次"看不出来"的亏）。
-  if (p.ok) return { rows: p.rows, probed: true, why: "probe", band: p.band, roi: p.roi };
-  return { rows: DECK_ROWS, probed: false, why: p.why, band: p.band, roi: p.roi };
+  if (p.ok) return { rows: p.rows, probed: true, why: "probe" };
+  return { rows: DECK_ROWS, probed: false, why: p.why };
 }
 /** 每排的槽位数（可被 opts.rows 覆盖，供"槽位又解锁了"时快速改数而不用动几何）。 */
 const rowCount = (g, r, opts) => (opts?.rows?.[r]?.count ?? g.count ?? 5);
@@ -567,43 +529,32 @@ const rowCount = (g, r, opts) => (opts?.rows?.[r]?.count ?? g.count ?? 5);
  * （例：黄绿 `#d0d060`/`#e0d060`/暗黄绿 `#a0a050` = 罕见；蓝 `#4050c0`/`#5050c0` = 稀有；
  * 紫 `#6020b0`/`#7020c0`/`#502090` = 史诗；浅绿 `#80d060` = 普通）。
  */
-//
-// ── 🔴 2026-09-27 改版：**判定不再经过名字** ──
-//   上面那条"补全 8 档参考色"的修法止血了，但它的形状还是**枚举 + 盒子**：
-//   先有"这一档叫什么"，再看颜色落不落进这一档挂的 ±28 方块里。三个毛病治不掉：
-//     ① 判定依赖名字 —— 8 档里只有 4 档有实测样本，没样本的档永远认不出来；
-//     ② 盒子不是度量 —— L∞ 把"色相偏"和"明度偏"同等对待，而且一个颜色能同时落进两个盒子，
-//        胜负由数组顺序决定；
-//     ③ 认不出就退回 learned 字典去**猜**，而那条字典正是污染源。
-//   现在改成：**颜色就是一个 RGB 向量，问它离哪个锚点最近、近多少**（见 `colorvec.mjs`
-//   文件头那三条实测标定）。下面这些数据**一个字节都没改**，只是不再当"枚举"用了 ——
-//   它们是**种子锚点**：向量空间里挂了标签的参考点。名字是标签，不是判定的输入。
-//
-// ⚠️ `rank` 是锚点上的一个**数字属性**（换装要"更高稀有度"时用），它不是判定输入，
-//    也不参与"这个颜色属于哪一档" —— 判定只看距离和边距。
-const SEED_ANCHORS = [
-  { label: "普通", rank: 0, refs: [[128, 208, 96], [128, 208, 112], [128, 224, 96]] },   // 浅绿（Common）
-  { label: "罕见", rank: 1, refs: [[208, 208, 96], [224, 208, 96], [160, 160, 80], [208, 208, 112]] }, // 黄/黄绿（Unusual）
-  { label: "稀有", rank: 2, refs: [[64, 80, 192], [80, 80, 192], [64, 64, 208], [48, 64, 144], [64, 64, 160]] }, // 蓝（Rare，含深蓝变体 #304090/#4040a0）
-  { label: "史诗", rank: 3, refs: [[96, 32, 176], [112, 32, 192], [80, 32, 144], [96, 32, 192], [64, 32, 112], [96, 32, 160]] }, // 紫（Epic）
-  { label: "传说", rank: 4, refs: [[224, 32, 32]] },                                       // 红（Legendary）
-  { label: "神话", rank: 5, refs: [[32, 192, 192]] },                                      // 青（Mythic）
-  { label: "究极", rank: 6, refs: [[224, 96, 160]] },                                      // 粉（Ultra）
-  { label: "超极", rank: 7, refs: [[64, 224, 64], [40, 200, 64]] },                       // 荧光绿（Super）
+const REF_TOL = 28;
+const RARITY_TABLE = [
+  { name: "普通", refs: [[128, 208, 96], [128, 208, 112], [128, 224, 96]] },   // 浅绿（Common）
+  { name: "罕见", refs: [[208, 208, 96], [224, 208, 96], [160, 160, 80], [208, 208, 112]] }, // 黄/黄绿（Unusual）
+  { name: "稀有", refs: [[64, 80, 192], [80, 80, 192], [64, 64, 208], [48, 64, 144], [64, 64, 160]] }, // 蓝（Rare，含深蓝变体 #304090/#4040a0）
+  { name: "史诗", refs: [[96, 32, 176], [112, 32, 192], [80, 32, 144], [96, 32, 192], [64, 32, 112], [96, 32, 160]] }, // 紫（Epic）
+  { name: "传说", refs: [[224, 32, 32]] },                                       // 红（Legendary）
+  { name: "神话", refs: [[32, 192, 192]] },                                      // 青（Mythic）
+  { name: "究极", refs: [[224, 96, 160]] },                                      // 粉（Ultra）
+  { name: "超极", refs: [[64, 224, 64], [40, 200, 64]] },                       // 荧光绿（Super）
 ];
 
-/** 种子锚点摊平（每个参考色 = 向量空间里的一个挂标签的点）。 */
-export const RARITY_ANCHORS = SEED_ANCHORS.flatMap(({ label, rank, refs }) =>
-  refs.map((vec) => ({ vec, label, rank, src: "seed" })));
+/** 模型回传的「底色 → 稀有度」映射落盘后接着用，越跑越准。 */
+export async function loadColors(path, fs) {
+  try { return JSON.parse(await fs.readFile(path, "utf8")) || {}; } catch { return {}; }
+}
 
-// ── 🔴 `loadColors` / `mergeColors` / `colorPairs` 已于 2026-09-27 **删除** ──
-//   它们维护的是一张「色号 → 稀有度名」的字典（盘上 `hud-colors.json`），
-//   而这张字典正是稀有度判错的**污染源**：
-//     · 模型把黄/蓝/紫**全部学成"普通"**（实测 16 条学习记录里只有绿色对）；
-//     · 同一个 #409050（草地背景）被先后学成 普通/罕见/神话 **三档** —— 因为它每次都只"见过一次"。
-//   替代它的是 `colorvec` 的**锚点**：从认出身份的卡牌身上长出来，进门要过三道闸
-//   （必须认出是哪张卡 / 见过 ≥2 次 / 向量空间不反对），并且跨 run 落盘。
-//   ⚠️ 别把它们加回来：形状上是"越跑越准"，实际上是"越跑越脏"，因为它没有任何反对意见的来源。
+export function mergeColors(learned, pairs) {
+  let n = 0;
+  for (const { hex, rarity } of pairs || []) {
+    // 模型没认出来（null/"?"）或者只回了个色号的，都不要往学习表里塞
+    if (!hex || !isRarityName(rarity)) continue;
+    if (learned[hex] !== rarity) { learned[hex] = rarity; n++; }
+  }
+  return n;
+}
 
 export const hexOf = (c) => (c ? `#${c.map((v) => v.toString(16).padStart(2, "0")).join("")}` : null);
 
@@ -614,10 +565,15 @@ export const hexOf = (c) => (c ? `#${c.map((v) => v.toString(16).padStart(2, "0"
 export const isRarityName = (v) =>
   typeof v === "string" && v.length > 0 && v !== "?" && v !== "null" && !v.startsWith("#");
 
-/** 权威锚点**本身**认不认得这个颜色（不含运行时长出来的锚点）。 */
+/** 权威配色表**本身**认不认得这个颜色（不含 learned）。 */
 function inRarityTable(bg) {
   if (!bg) return false;
-  return cv.isKnownColor(cv.vecOf(bg), RARITY_ANCHORS);
+  for (const { refs } of RARITY_TABLE) {
+    for (const ref of refs) {
+      if (Math.abs(bg[0] - ref[0]) <= REF_TOL && Math.abs(bg[1] - ref[1]) <= REF_TOL && Math.abs(bg[2] - ref[2]) <= REF_TOL) return true;
+    }
+  }
+  return false;
 }
 
 const satOf = (c) => (c ? Math.max(c[0], c[1], c[2]) - Math.min(c[0], c[1], c[2]) : 0);
@@ -645,119 +601,18 @@ export function isJunkBg(c) {
   return !inRarityTable(c);
 }
 
-/**
- * 这个底色是**哪一档** —— 现在是向量空间里的**最近邻查询**（2026-09-27 改版）。
- *
- * @param {number[]} bg
- * @returns {string} 稀有度名，或 `"?"`（认不出 —— **绝不猜**）。
- *   ⚠️ 认不出时**不查任何字典**：旧的「色号 → 稀有度名」字典已删除（它是污染源，见上方）。
- *   现在"认不出"的唯一补救是让锚点集长大 —— `mergeCardAnchors`（先看清楚是哪张卡，
- *   再拿它的颜色建锚点），进门过三道闸。
- */
-function rarityOf(bg) {
-  if (!bg) return "?";
-  const got = cv.identify(cv.vecOf(bg), anchorsFor());
-  return got.label || "?";
-}
-
-/**
- * 认不出时给一个**稳定身份**（同一片颜色每次得到同一个 id），让账本照旧能分组。
- *
- * 顺带导出色号→向量的转换：daemon 手里的底色是**色号**（事件里存的是 `#6020b0`），
- * 转一道才能进向量空间。转换只有这一个入口，别在各处自己 parse。
- * 这是"不再猜名字"的另一半：没有名字，但**不是没有身份**。
- */
-export function colorIdOf(bg) {
-  const v = cv.vecOf(bg);
-  return v ? cv.quantId(v) : null;
-}
-
-/** 色号 → RGB 向量（事件里存的是色号，转一道才能进向量空间）。 */
-export const vecOfHex = (h) => cv.vecOfHex(h);
-
-/** 当前生效的锚点集 = 种子锚点 + 运行时从卡牌长出来的锚点。 */
-const _extraAnchors = [];
-let _anchorsCache = null;
-const anchorsFor = () => (_anchorsCache ||= [...RARITY_ANCHORS, ..._extraAnchors]);
-
-/**
- * ★ 把**卡牌观测**长成锚点（"模型通过查看具体的卡牌细节构建颜色↔稀有度关系"的落点）。
- *
- * 一条观测 =（底色向量 + 卡名 + 稀有度 + 图标指纹）。卡名/稀有度来自"看那张卡"
- * （识别器读字 / 模型看卡图），颜色来自像素 —— 两边在同一格对齐，于是
- * "什么颜色对应什么稀有度"是**从卡牌数据里长出来的**，不是人写的枚举。
- *
- * ⚠️ 进门要过 `admitAnchor`：向量空间说"这个颜色分明是另一档"的一律拒 ——
- *    这就是旧 learned 表污染的形状，只是这次有闸。
- *
- * @returns {{added:number, rejected:Array, n:number}} `rejected` 带 `why`，落事件里看得见
- */
-export function mergeCardAnchors(cards, opts) {
-  const r = cv.anchorsFromCards(cards, { anchors: anchorsFor(), ...(opts || {}) });
-  if (r.added) {
-    _extraAnchors.length = 0;
-    for (const a of r.anchors) if (a.src !== "seed") _extraAnchors.push(a);
-    _anchorsCache = null;                       // 让 anchorsFor 重新拼
+function rarityOf(bg, learned = {}) {
+  const hex = hexOf(bg);
+  // ① 权威表优先：覆盖 learned 表里被模型学错的映射（实测曾把黄/蓝/紫全学成"普通"）。
+  //    命中即返回，learned 不再有机会覆盖。
+  for (const { name, refs } of RARITY_TABLE) {
+    for (const ref of refs) {
+      if (bg && Math.abs(bg[0] - ref[0]) <= REF_TOL && Math.abs(bg[1] - ref[1]) <= REF_TOL && Math.abs(bg[2] - ref[2]) <= REF_TOL) return name;
+    }
   }
-  return { added: r.added, rejected: r.rejected, n: anchorsFor().length };
-}
-
-/** 锚点集的快照（排查用：一眼看出哪些锚点是种子、哪些是长出来的）。 */
-export function anchorSnapshot() {
-  return anchorsFor().map((a) => ({ label: a.label, rank: a.rank, src: a.src, vec: a.vec, name: a.name || null }));
-}
-
-/** 只导出**从卡牌长出来**的那部分（种子锚点在代码里，不用落盘）。 */
-export function cardAnchors() {
-  return _extraAnchors.map((a) => ({ vec: a.vec, label: a.label, rank: a.rank, src: a.src, name: a.name || null, icon: a.icon || null, seen: a.seen || 1 }));
-}
-
-/** 锚点集上限：只卡"长出来的"那部分，种子锚点不算。防止跑几个月把文件撑爆、也防止查询变慢。 */
-export const MAX_CARD_ANCHORS = 400;
-
-/**
- * 把落盘的锚点装回内存。
- *
- * 🔴 **装回去的时候要重新过一遍准入闸** —— 盘上的文件是上一轮写的，但
- *   ① 它可能被人手改过；② 更现实的是：**以前写进去的时候向量空间里还没有后来那些锚点**，
- *   于是"当时不冲突"的一条，现在可能跟别的锚点打架了。重过一遍闸，冲突的直接丢掉。
- *   ⚠️ 这里 `requireCard:false`：卡名那一关它早就过了（没有卡身份的压根写不进来），
- *      但**向量那一关必须重跑**，那才是要紧的。
- *
- * @returns {{n:number, dropped:Array}} `dropped` 带 `why`，落事件里看得见
- */
-export function loadCardAnchors(rows) {
-  // 盘上的字段名是**存下来**的形状（`vec` / `label`），`anchorsFromCards` 吃的是
-  // **观测**的形状（`bg` / `rarity`）—— 在这里转一道，别让两套字段名各自漂移。
-  const asCards = (rows || []).map((r) => ({
-    bg: r.vec, rarity: r.label, name: r.name, icon: r.icon, count: r.seen, rank: r.rank, src: r.src || "card",
-  }));
-  const r = cv.anchorsFromCards(asCards, {
-    anchors: RARITY_ANCHORS, requireCard: false, minSeen: 1,
-  });
-  let list = r.anchors.filter((a) => a.src !== "seed");
-  // 超上限就丢**最早**的（数组的头） —— 新看到的配色比很久以前的老变体更有用。
-  let overflow = 0;
-  if (list.length > MAX_CARD_ANCHORS) { overflow = list.length - MAX_CARD_ANCHORS; list = list.slice(overflow); }
-  _extraAnchors.length = 0;
-  for (const a of list) _extraAnchors.push(a);
-  _anchorsCache = null;
-  return { n: anchorsFor().length, card: _extraAnchors.length, dropped: r.rejected, overflow };
-}
-
-/** 读盘（`fs` 由调用方注入，跟 `loadColors` 一个写法）。 */
-export async function loadAnchors(path, fs) {
-  try {
-    const rows = JSON.parse(await fs.readFile(path, "utf8"));
-    return Array.isArray(rows) ? loadCardAnchors(rows) : { n: anchorsFor().length, card: 0, dropped: [], overflow: 0, why: "not_array" };
-  } catch { return { n: anchorsFor().length, card: 0, dropped: [], overflow: 0, why: "no_file" }; }
-}
-
-/** 写盘。只写**长出来的**那部分（种子锚点在代码里，写进去只会让两份真相打架）。 */
-export async function saveAnchors(path, fs) {
-  const rows = cardAnchors();
-  try { await fs.writeFile(path, JSON.stringify(rows, null, 1)); return { ok: true, n: rows.length }; }
-  catch (e) { return { ok: false, n: rows.length, why: String(e?.code || e?.message || e) }; }
+  // ② learned 只补充权威表没覆盖到的颜色（且只信 isRarityName 校验过的名字）
+  if (hex && learned[hex] && isRarityName(learned[hex])) return learned[hex];
+  return hex || "?";
 }
 
 // ---------------------------------------------------------------- 经验条
@@ -771,19 +626,9 @@ export async function saveAnchors(path, fs) {
  *   宽 5.5%~13% W、高 1.2%~3.5% H、中心在左 1/4 内。
  * 名字条的上下描边会被"高太小"滤掉，名字条整体会被"高太大"滤掉，头像圆被"宽高比"滤掉。
  */
-export function readXp(img, opts = {}) {
+export function readXp(img) {
   const W = img.width, H = img.height;
-  // 搜索框：**优先用 `opts.roi`**（区域分类给的粗框），没给就用实测的左上那块。
-  // 经验条搬了家的话，常量框不会报错、只会一直 `no_bar` —— 这正是要接区域分类的原因。
-  const roi0 = Array.isArray(opts.roi) && opts.roi.length === 4 ? opts.roi : null;
-  // 太小的框不采信：经验条本身就要"宽 5.5%~14% W"，框比它还窄就没戏
-  const roiOk = !!roi0 &&
-    (roi0[2] - roi0[0]) * W >= Math.max(60, Math.round(0.08 * W)) &&
-    (roi0[3] - roi0[1]) * H >= Math.max(20, Math.round(0.03 * H));
-  const roi = roiOk ? roi0 : null;
-  const box = roi
-    ? [Math.round(roi[0] * W), Math.round(roi[1] * H), Math.round(roi[2] * W), Math.round(roi[3] * H)]
-    : [0, Math.round(0.09 * H), Math.round(0.26 * W), Math.round(0.26 * H)];
+  const box = [0, Math.round(0.09 * H), Math.round(0.26 * W), Math.round(0.26 * H)];
   const m = pixels.toMask(img, isDark, box);
   const comps = pixels.labelComponents(m.mask, m.w, m.h, { minSize: 80 })
     .map((c) => ({ ...c, x0: c.x0 + m.x0, y0: c.y0 + m.y0, x1: c.x1 + m.x0, y1: c.y1 + m.y0 }))
@@ -793,10 +638,8 @@ export function readXp(img, opts = {}) {
     c.w / W >= 0.055 && c.w / W <= 0.14 &&
     c.h / H >= 0.010 && c.h / H <= 0.034 &&
     c.w / c.h >= 6.5 &&
-    // "在画面左 1/4 内"这条是给**常量框**兜的（防右边别处的长条）。既然 roi 已经把
-    // 搜索范围限死在那一块了，这条就该让位 —— 否则经验条挪到别处时 roi 也救不回来。
-    (roi ? true : (c.x0 + c.x1) / 2 < 0.25 * W));
-  if (!cand.length) return { ok: false, why: "no_bar", box, roi: !!roi, comps: comps.map((c) => [c.w, c.h]) };
+    (c.x0 + c.x1) / 2 < 0.25 * W);
+  if (!cand.length) return { ok: false, why: "no_bar", comps: comps.map((c) => [c.w, c.h]) };
 
   // 第二个判据：框内应当**基本只有两种东西** —— 黄的填充 + 近黑的空槽。
   // 名字条的描边也是"横长条+近黑"，但它内部是亮绿底 + 白字，这一项能把它挡掉。
@@ -814,7 +657,7 @@ export function readXp(img, opts = {}) {
     return t ? (d + f) / t : 0;
   };
   const scored = cand.map((c) => ({ c, k: inner(c) })).filter((o) => o.k >= 0.45);
-  if (!scored.length) return { ok: false, why: "no_bar_inner", box, roi: !!roi, comps: cand.map((c) => [c.w, c.h]) };
+  if (!scored.length) return { ok: false, why: "no_bar_inner", comps: cand.map((c) => [c.w, c.h]) };
 
   // 多个候选时取最宽的（经验条最长）
   const bar = scored.sort((a, b) => b.c.w - a.c.w)[0].c;
@@ -832,319 +675,7 @@ export function readXp(img, opts = {}) {
     if (tot && f / tot >= 0.25) fillX = x;      // 该列大部分是黄的 → 算已填充
   }
   const ratio = Math.max(0, Math.min(1, (fillX - ix0) / Math.max(1, ix1 - ix0)));
-  return { ok: true, ratio, barBox: [bar.x0, bar.y0, bar.x1, bar.y1], fillX, barW: bar.w,
-           box, roi: !!roi };
-}
-
-// ---------------------------------------------------------------- 等级数字（识别器读，不是模型读）
-
-/**
- * ★ 等级数字画在**经验条正中** —— 所以不需要另找锚点，`readXp()` 给的 `barBox` 就够。
- *
- * 真帧实测（2026-09-26 @1910×842，4 张局内帧完全一致）：
- *   `readXp().barBox` = `[114,130,278,147]`（宽 164 / 高 17）
- *   `28级` 的字身      = `[177,133]-[210,147]`（宽 33 / 高 14）
- *   → **横向居中**在条上（字心 193.5 ≈ 条心 196），纵向也基本居中。
- *   那个数字压在"填充 / 空槽"的分界上（实测填充 0.42 时数字正好骑在分界），
- *   所以它是"白字 + 深描边"，两种底色上都要能认 —— 识别器不受影响。
- *
- * 半宽取 `max(38, 0.28×条宽)`：38 是给三位数级（`100级` ≈ 48px 宽）留的余量；
- * 0.28 来自实测"字宽 33 / 条宽 164 ≈ 0.20"再加两侧余量。
- */
-export function levelBox(barBox) {
-  const [x0, y0, x1, y1] = barBox;
-  const cx = Math.round((x0 + x1) / 2), cy = Math.round((y0 + y1) / 2);
-  const halfW = Math.max(38, Math.round((x1 - x0) * 0.28));
-  const halfH = Math.round((y1 - y0) / 2) + 4;
-  return [cx - halfW, cy - halfH, cx + halfW, cy + halfH];
-}
-
-/**
- * 从任意文本里抠出等级数：`"28级"` / `"28"` / `28` → `28`；抠不出 → `null`。
- *
- * 两个用途共用同一个函数（有意的）：
- *   ① 洗**识别器**的读数（图上那一行是 `28级`）；
- *   ② 洗**模型**回报的 `stats.level` —— 实测 3b 绝大多数时候回的是**字符串** `"14级"`
- *      （一份日志里 99 次字符串 / 66 次数字），而旧代码用 `typeof st.level === "number"` 卡，
- *      **字符串形态整个被静默丢掉了**。
- */
-export function parseLevelText(s) {
-  const m = String(s ?? "").match(/(\d{1,3})/);
-  return m ? Number(m[1]) : null;
-}
-
-/**
- * 这条读数有没有**右边界证据** —— 数字串后面紧跟着一个非数字。
- * `28级` ✓ / `20$` ✓ / `203` ✗ / `2132` ✗ / `①13` ✗ / `Lv 28` ✗ / `""` ✗
- *
- * 为什么需要它（2026-09-26 逐帧像素实测；上一版没有这道判据，代价是**整轮等级记账被污染**）：
- *   等级那一行是 `NN级`，而**「级」这个像素字会被识别器当成数字吃掉** —— 实测
- *   `20级`→`203`/`204`（3 帧）、`11级`→`113`/`1135`（2 帧）、`21级`→`214`（1 帧）：
- *   误读的形状是**真值 + 一个粘连的尾数字**，而且三档倍率会犯同一个错（多倍率投票挡不住）。
- *   危险在于"真值 20 被读成 204"在数值上与真正的 204 级**无法区分**，而它比真值大一个数量级，
- *   于是旧代码的"跳级就算重新对齐"会把它当真值写进基线 → 之后所有真实读数（20…28）都变成"回退"
- *   而被拒 → **等级记账整轮卡死**（升级曲线、`lastLevelUpAt` 排期、`bestLevel` 全废）。
- *
- * 唯一能区分两者的东西：**识别器有没有看见数字的右边界**（那个「级」）。
- * 看见了（读成 `级` / `$` / `：` 都算）→ 数字到哪儿结束是确定的，位数可信；
- * 只吐出一串纯数字 → 很可能把「级」也当成了数字，位数不可信。
- *
- * ⚠️ 这是**证据强弱**，不是硬性门槛：万一界面语言被切成英文（等级行变成 `Lv 28`），
- *    所有票都不带证据 —— 那时退回"按票数排"的旧次序，由记账层的护栏（`LEVEL_RESYNC_MAX`）兜住，
- *    宁可少用一次识别器，也不能凭空拒掉全部读数。
- */
-export function levelReadClosed(text) {
-  // `(?=\D)` = 后面那个字符不是数字。数字串在末尾（后面没字符）、或后面还是数字 → 没有右边界证据。
-  return /\d{1,3}(?=\D)/.test(String(text ?? ""));
-}
-
-/**
- * 「重新对齐」允许的最大跳幅。
- *
- * 真值跳级的成因只有一个：**中间有几步没读到**（面板挡住经验条 / 那几帧没凑够票）——
- * 那是以"级"为单位的个位数。而实测的**误读**跳幅是 +183 / +184 / +194（`20级` 被读成 `203`/`204`），
- * 两者差两个数量级，所以一个 5 级的上界就能干净切开，不必引入别的机制。
- * 超过上界的跳级 = "这条读数不可信"，**基线不动**（而不是跟着它跑到三位数去）。
- */
-export const LEVEL_RESYNC_MAX = 5;
-
-/**
- * 「基线自锁」出口的门槛：同一个"跳幅过大"的识别器读数**连续**被拒多少次之后，
- * 认定错的是基线而不是读数（判据见 `classifyLevelRead` 的函数头）。
- *
- * 为什么是 3：模型的误读是抖动的、识别器的真值是稳定的 —— 取 3 意味着"随便哪一帧的异常
- * 读数都不可能触发它"（要连中三次同一个值，且位数还要与基线相同）。实测那一轮的
- * `14→23` 连续出现了 33 次，而粘连误读 `15→233` 虽然也连续（5 次）但**位数变了**，被另一条挡住。
- */
-export const LEVEL_RESYNC_REPEATS = 3;
-
-/** 参与投票的放大倍率。原始字高只有 13~14px；6~10 倍都读得出，但**各倍率会犯不同的错**。 */
-export const LEVEL_SCALES = [6, 8, 10];
-
-/**
- * 🔴 **粘连归并**：把 `233` / `234` 这类「真值后面多粘了一位」的票，并到那个**更短的**前缀上去
- * （`23`）。这是 2026-09-26 线上**等级记账自锁**的出口 —— 判据见 `readLevel` 函数头那一整段，
- * 这里只写实现的前提（两条都省不掉）：
- *
- *  ① 前缀必须**有某一票恰好等于它**，而且那一票**带右边界证据**（认出了「级」→ 位数可信）。
- *     光看"所有读数的最长公共前缀"是不够的：`level11-glued-113` 那一帧读的是 `113` / `1135`
- *     —— 粘掉的是"11"，公共前缀就是 `113`，归并会当场把 113 当成等级写下去。
- *  ② 前缀**至少两位**。一位数前缀和"前导位被吃掉"在读数上长得一模一样
- *     （`level21-glued-214` 那帧 x6 读的就是 `2级`）：`2` 既可能是真值也可能是残值，
- *     没法分辨，所以**不下结论**（交给记账层 + 模型兜底）。
- *
- * 为什么这个方向是安全的：归并只会把**更长**的读法并给**更短**的前缀，结果必然 ≤ 任何原始读数。
- * 万一归并错了（真值是三位数、前缀只有两位），那个偏小的值会被记账层的"等级只增不减"拒掉，
- * 而不是被写进基线 —— **偏小会被拒，偏大才会污染**，而这一步只可能偏小。
- *
- * @param {Map<number, {num:number, votes:number, conf:number, closed:number}>} tally
- * @returns {Map} 归并后的表（没有任何一条前提成立时原样返回）
- */
-export function mergeGluedVotes(tally) {
-  const entries = [...(tally instanceof Map ? tally.values() : [])];
-  if (entries.length < 2) return tally;
-  // ① 所有读数的最长公共数字前缀
-  let prefix = String(entries[0].num);
-  for (const t of entries.slice(1)) {
-    const k = String(t.num);
-    let i = 0;
-    while (i < prefix.length && i < k.length && prefix[i] === k[i]) i += 1;
-    prefix = prefix.slice(0, i);
-  }
-  if (prefix.length < 2) return tally;   // ② 一位数前缀 = "前导位被吃掉"的形状，不下结论
-  // 由最长公共前缀的定义，每条读数必然等于它或以它开头；为省事直接全并，不必再筛一遍。
-  const attested = entries.some((t) => String(t.num) === prefix && t.closed >= 1);
-  if (!attested) return tally;           // ① 前缀本身没有任何一票认出右边界
-  const base = { num: Number(prefix), votes: 0, conf: 0, closed: 0, merged: 0 };
-  for (const t of entries) {
-    base.votes += t.votes;
-    base.conf = Math.max(base.conf, t.conf);
-    if (String(t.num) === prefix) base.closed += t.closed;
-    else base.merged += t.votes;         // 被并进来的那些"多粘了一位"的票
-  }
-  return new Map([[prefix, base]]);
-}
-
-/**
- * ★ 用专用文字识别读等级数字 —— **等级的唯一可信来源**。
- *
- * 为什么必须换掉"模型回报等级"（2026-09-26 真帧实测，代价是 230 次误杀）：
- *   florr 的等级用的是**像素风字体**，那个 `8` 在 3B 眼里就是 `3` —— 真值 `28级`
- *   被稳定答成 `23级`/`23`（8 轮日志里 899 次，占全部等级回报的 43%）。
- *   而记账里有一道"等级只能 +1"的跳级护栏（本意是挡"画面跑偏到别的网页上读 HUD"），
- *   于是它拦下的其实是**正确值**：`level_up_rejected` 230 次，`from→to` 全是 `→23`。
- *   后果：`level_up` 事件、升级时刻（`lastLevelUpAt` —— 天赋点数的排期就靠它）、
- *   `gameStats.best.level`、经验曲线里的 `level` 字段**全是错的**。
- *
- * 识别器为什么可信（同一批真帧实测）：
- *   · 6/8/10 三个倍率在 **14 张真帧**上有 **13 张**凑出 ≥2 票一致，且**一致的值全部是真值 28**；
- *   · 唯一没凑够票的那张是 `[28×1, 2×1, 23×1]` —— 注意 `x10` 那一票读的正是 `23`，
- *     即**识别器在低倍率下会犯和 3B 一样的 8→3 错**。所以"多倍率投票"是必需的，不是锦上添花；
- *   · 下面那条**单调性**还能把这帧救回来（等级只增不减 → `2`/`23` 两票直接作废）；
- *   · 成本：离线、一次进程 ~100ms、**不调模型**。
- *
- * 采信门槛（两档，故意的）：
- *   · `≥2` 票一致 → 采信；
- *   · **单票**只有在"说的就是没变"（`=== prev`）时才采信 —— 单票说"没变"判错的代价是零
- *     （本来就该是 `prev`），而单票说"变了"判错会污染升级曲线，必须凑够 2 票。
- *     与 `ocr.mjs::voteSlots` 给单票开高门槛口子是同一种思路。
- *   · 单调性：`prev` 已知时，**读出来比它小的票全部作废**（同一账号等级只增不减）。
- *     这是白捡的过滤器，专门挡 `8→3`、`28→2` 这类"变小"的误读。
- *   · ★ 上面这些之前还有一道**粘连归并**（`mergeGluedVotes`）—— 见下面那段。
- *
- * 🔴 粘连归并是**线上自锁事故**逼出来的（2026-09-26 晚，7 号 daemon 日志实证）：
- *   那一轮的读数分布（26 条 `level_ocr_weak`，共 78 票）是
- *     `23级` 21 票 / `29级` 16 票 / `233` 17 票 / `2335` 9 票 / `2338` 6 票 / `234` 6 票
- *   ——**25/26 帧至少有一档认出了「级」**。真值肉眼确认就是 `23级`（`fixtures` 里那套裁剪法）。
- *   而带「级」的那一票**每次都是 `votes:1`**（三档里只有一档读得出它），于是被 `≥2 票`
- *   判成 `weak_vote` → **退回模型**；模型在 3B 上把这行读成 13/14/15/16/25/5
- *   （20 条 `level_model_mismatch` 里 `model=14` 占 14 条）。基线就这样被模型写成 14，
- *   而真值是 23 → `14→23` 的跳幅 9 > `LEVEL_RESYNC_MAX` → 永久 `reject`（115 条）
- *   → **prev 再也不可能被纠正**，整轮 `level_up` 只记到 1 次（14→15）。
- *
- *   为什么靠"归并"而不是"给带证据的单票开口子"：后者试过，当场被夹具挡下来 ——
- *   `level21-glued-214.png` 那一帧 x6 读的是 `2级`（**把前导的「1」掉了**）：它也带右边界证据，
- *   但值残缺。所以"带证据"只能证明**位数**可信，不能证明**数值**可信。
- *   真正够格当证据的是**两个读法互相解释**：`233` 是 `23` 后面多粘了一位，
- *   而 `23级` 恰好证明"这个 `23` 是真的" —— 一边给出位数、一边给出数值，缺一不可。
- *   那个残缺的 `2级` 之所以被挡住，正是因为没有任何一票能去尾位得到 `2`。
- *
- *   归并本身的门槛见 `mergeGluedVotes` 的函数头（两条：前缀要**恰好有票读过**且带证据、前缀
- *   **至少两位**），那两条不是保守，是被这两张夹具**逼出来的**：
- *   · `level11-glued-113` 那一帧读的是 `113` / `1135` —— 最长公共前缀就是 `113`
- *     （粘掉的是"11"），只看前缀会把粘连值当成等级；
- *   · `level21-glued-214` 那一帧读的是 `2级` / `214` —— 一位数前缀就是"吃掉前导位"的形状。
- *
- * @param {object} img 解码后的整帧
- * @param {object} o
- * @param {number[]} o.barBox 经验条框（`readXp().barBox`）
- * @param {number|null} o.prev 上一个已采信的等级（用于单调过滤 + 单票"没变"例外）
- * @returns {{ok:boolean, level:number|null, box:number[]|null, votes:number[][], reads:string[],
- *            agree:number, single:boolean, closed:number, unchanged:boolean, merged:number, why:string|null}}
- *   `closed` = 采信的那个值里，**带右边界证据**（见 `levelReadClosed`）的票数；
- *   `merged` = 被并进来的"多粘了一位"的票数（`mergeGluedVotes`，排障时用它确认归并有没有真的发生）。
- */
-export function readLevel(img, { barBox, prev = null, scales = LEVEL_SCALES, bin } = {}) {
-  const miss = (why) => ({ ok: false, level: null, box: null, votes: [], reads: [], agree: 0, single: false, closed: 0, unchanged: false, merged: 0, why });
-  if (!Array.isArray(barBox) || barBox.length !== 4) return miss("no_bar_box");
-  const box = levelBox(barBox);
-  const raw = ocrMod.readBoxesText(img, [{ id: "lvl", box }], pixels, { scales, bin }).get("lvl") || [];
-  const tally = new Map();
-  for (const r of raw) {
-    const n = parseLevelText(r.text);
-    if (n == null) continue;
-    if (!tally.has(n)) tally.set(n, { num: n, votes: 0, conf: 0, closed: 0 });
-    const t = tally.get(n);
-    t.votes += 1;
-    t.conf = Math.max(t.conf, r.conf);
-    // 这一票有没有"数字到哪儿结束"的证据（「级」被当成数字吃掉的票没有）。
-    if (levelReadClosed(r.text)) t.closed += 1;
-  }
-  // ★ 先把"多粘了一位"的票并给它们共有的那个更短前缀（线上自锁的出口，判据见 `mergeGluedVotes`）。
-  //   不做这一步，线上那一轮 `x6:233 x8:23级 x10:233` 里带「级」的那一票（votes:1）永远凑不够 2 票，
-  //   真值 23 出不来 → 退回模型的 14 建立基线 → `14→23` 跳幅 9 > 5 → 永久 reject（115 条）。
-  const glued = mergeGluedVotes(tally);
-  // 排序：**先看证据，再看票数**。带右边界证据的票说明识别器认得那个「级」、数字位数可信；
-  // 只吐纯数字的票可能多带一个粘连的尾数字（`20级`→`203`）。实测中"证据"这一档能干净分开
-  // `20$`(有证据) 与 `203`/`204`(无证据)，而两者的票数往往还是后者多。
-  let ranked = [...glued.values()].sort((a, b) => (b.closed - a.closed) || (b.votes - a.votes) || (b.conf - a.conf) || (a.num - b.num));
-  if (prev != null) {
-    // 全被滤掉时保留原样：宁可报"弱票"（上层退回模型）也不要凭空造一个值出来。
-    const notLower = ranked.filter((t) => t.num >= prev);
-    if (notLower.length) ranked = notLower;
-  }
-  const top = ranked[0] || null;
-  const reads = raw.map((r) => `x${r.scale}:${r.text ?? "-"}@${r.conf.toFixed(2)}`);
-  if (!top) return { ...miss("no_digit"), box, reads };
-  const unchanged = prev != null && top.num === prev;
-  const ok = top.votes >= 2 || unchanged;
-  return {
-    ok, level: ok ? top.num : null, box, reads,
-    votes: ranked.map((t) => [t.num, t.votes]),
-    agree: top.votes, single: top.votes === 1, closed: top.closed, unchanged,
-    merged: top.merged || 0,
-    why: ok ? null : "weak_vote",
-  };
-}
-
-/**
- * ★ **读数的选择**（纯函数，离线可测）：两个来源该用哪一个。
- *
- * 常规是"识别器优先、模型兜底"（`ocr != null ? ocr : model`）。但有一个例外必须挡：
- *
- *   **还没有基线（`from == null`）+ 读数是三位数 + 没有右边界证据 + 模型也不认这个数**。
- *   这是"真值 20 被读成 204"的**唯一致命入口** —— 有基线时它会以"跳级"的形式被记账层拦下
- *   （见 `LEVEL_RESYNC_MAX`），可**一开始就没有基线**时没有任何东西能指出它在撒谎：
- *   它会被当成"本轮的起始等级"写进 `startLevel` / `bestLevel` / `prevLevel`，从此真实读数
- *   （20…28）全部变成"回退"被拒 → 整轮等级记账卡死。
- *   这里退回模型：模型虽然会犯 8→3 的错（43%），但它不会把「级」吃成数字，**量级**是可信的。
- *   （模型也是 `null` 时干脆不建基线 —— 宁可少记，不可记错。）
- *
- * @returns {{level:number|null, src:"ocr"|"model"|"none", suspect:boolean}}
- */
-export function pickLevelRead({ ocr = null, model = null, closed = 0, from = null } = {}) {
-  if (ocr != null) {
-    if (from == null && ocr >= 100 && !closed && model !== ocr) {
-      return { level: model, src: model == null ? "none" : "model", suspect: true };
-    }
-    return { level: ocr, src: "ocr", suspect: false };
-  }
-  return { level: model, src: model == null ? "none" : "model", suspect: false };
-}
-
-/**
- * ★ **记账策略**（纯函数，离线可测）：一次读数该记成什么。
- *
- * florr 的等级只会一级一级涨，所以"升级"必须是 `to === from + 1`。这条护栏 2026-09-19 就加了
- * （当时挡的是"页面跑偏到别的网页上读 HUD"，出现了 `0→8`、`1→9` 这种物理上不可能的跳级），
- * 但 2026-09-26 才补上"**区分读数来自谁**"以及"**跳幅上界**"两件事 —— 因为真值改由识别器提供后：
- *   · `src="ocr"` 的跳级 = 中间有几步没读到 → 按新值**重新对齐**（`action:"resync"`）；
- *   · `src="model"` 的跳级 = 模型噪声 → 保持原判（`action:"reject"`）；
- *   · 跳幅超过 `maxJump`（实测误读是 +183~+194，真漏读是个位数）→ **即便来自识别器也是 reject**。
- *
- * 🔴 2026-09-26 晚补第二档 resync：**基线自锁**的出口（同一天的第二起实证，`repeats` 参数）。
- *
- *   上面那条"跳幅上界"有一个**没有出口的假设**：它假设 `prev` 是对的。可 `prev` 也可能被污染
- *   （那一轮就是被模型的 14 建立的，真值 23），于是 `14→23` 的跳幅 9 > 5 → 永久 reject →
- *   **真值再也进不来，基线再也出不去**（115 条 `level_up_rejected`，`level_up` 只记到 1 次）。
- *   护栏把正确值挡在门外时，它就不再是护栏，而是故障本身。
- *
- *   出口为什么用"**同一个值连续出现 `repeats` 次**"当证据：模型的误读是**抖动**的
- *   （同一段日志里 model 给出 14/13/15/16/25/5 六种），而识别器的真值是**稳定**的。
- *   "反复说同一句话"本身就是最强的真值证据 —— 单帧的异常读数永远触发不了它。
- *
- *   ⚠️ 必须同时卡**位数不变**（`sameWidth`），否则会引入更糟的自锁：粘连误读 `15→233` 在那一轮
- *   里**连续出现了 5 次**（i=188~192），只按"连续"判会把基线锁到 233 上 —— 那等于用这个补丁
- *   亲手造一个一模一样的故障。位数变化 = 尾字被吃掉的形状 → 一律拒。
- *
- * @param {number} [o.repeats] 这个 `seen` 值**连续被拒**了几次（调用方跨帧维护）。
- * @returns {{action:"none"|"init"|"same"|"step"|"resync"|"reject", level:number|null,
- *            why:string|null, forced?:boolean}}
- *   `init` = 还没有基线，这条读数用来建立基线（不记事件）；
- *   `same` = 与基线相同（不记事件、不诊断）；`step` = +1 升级；
- *   `resync` / `reject` = 非 +1 的两条出路；`forced:true` = 走的是"连续一致"那条自锁出口。
- */
-export function classifyLevelRead({ from = null, seen = null, src = "ocr", maxJump = LEVEL_RESYNC_MAX, repeats = 0 } = {}) {
-  if (seen == null) return { action: "none", level: null, why: null };
-  if (from == null) return { action: "init", level: seen, why: null };
-  if (seen === from) return { action: "same", level: seen, why: null };
-  if (seen === from + 1) return { action: "step", level: seen, why: null };
-  const up = seen > from;
-  if (up && src === "ocr") {
-    if (seen - from <= maxJump) return { action: "resync", level: seen, why: null };
-    // ★ 基线自锁的出口：同一个"跳幅过大"的识别器读数连续出现 → 错的是基线，不是读数。
-    //   位数必须不变（`14→23` 可以，`15→233` 不行）—— 理由见函数头那段。
-    const sameWidth = `${seen}`.length === `${from}`.length;
-    if (sameWidth && repeats >= LEVEL_RESYNC_REPEATS) {
-      return { action: "resync", level: seen, why: null, forced: true };
-    }
-  }
-  return {
-    action: "reject", level: seen,
-    why: up
-      ? `跳级 ${from}→${seen}（正常只 +1${src === "ocr" && seen - from > maxJump ? `，跳幅超过 ${maxJump} —— 不是漏读，是误读` : "，说明画面里没有可信的游戏 HUD"}）`
-      : `读数回退 ${from}→${seen}（等级只增不减，这个读数不可信）`,
-  };
+  return { ok: true, ratio, barBox: [bar.x0, bar.y0, bar.x1, bar.y1], fillX, barW: bar.w };
 }
 
 // ---------------------------------------------------------------- 卡组
@@ -1306,7 +837,8 @@ function slotBg(img, box) {
  */
 export function readDeck(img, opts = {}) {
   const W = img.width, H = img.height;
-  const { rows: ROWS, probed, why: geoWhy, band: geoBand, roi: geoRoi } = deckGeometry(img, opts);
+  const learned = opts.learned || {};
+  const { rows: ROWS, probed, why: geoWhy } = deckGeometry(img, opts);
   const slots = [];
   const rows = [];
   for (let r = 0; r < ROWS.length; r++) {
@@ -1342,10 +874,7 @@ export function readDeck(img, opts = {}) {
         bg, share: junk ? 0 : b.share, dark: b.dark,
         clipped: clippedX || clippedY,      // 仅信息字段：这一格被屏幕边缘裁掉了
         junk,                                // 仅信息字段：本帧挑中的是杂色（背景/图标色）
-        rarity: ok ? rarityOf(bg) : "?",
-        // ★ 认不出名字时也要有**身份**：同一片颜色每次得到同一个 id（`QA-12-04-16`），
-        //   账本照旧能按"同一种颜色"分组 —— 这是"不再猜名字"的另一半：没名字 ≠ 没身份。
-        colorId: ok ? colorIdOf(bg) : null,
+        rarity: ok ? rarityOf(bg, learned) : "?",
         // 图标类别指纹对冷却暗罩免疫（乘性压暗不改色相/饱和度），所以只要读到就能算
         hash: ok ? iconSig(img, box, bg) : null,
         clean: b.clean,
@@ -1361,8 +890,7 @@ export function readDeck(img, opts = {}) {
   // 默认 7 是**绝对数**而不是"总数的 70%"：槽位数会随解锁涨，按比例算会把门槛一起抬上去
   // —— 而"读到 7 个"这件事本身的强度跟总数是 10 还是 14 无关。
   const valid = slots.filter((s) => s.ok).length;
-  return { ok: valid >= (opts.minValid ?? 7), valid, slots, rows, signature: sig, rarityCounts,
-           probed, geoWhy, geoBand: geoBand || null, geoRoi: !!geoRoi };
+  return { ok: valid >= (opts.minValid ?? 7), valid, slots, rows, signature: sig, rarityCounts, probed, geoWhy };
 }
 
 /** 把稳定向量序列化成一行字符串（落盘 / 事件里用的就是它）。 */
@@ -1855,18 +1383,27 @@ export async function nameDeck(vlm, provider, img, opts = {}) {
   return { ok: final.length > 0, slots: final, asked: only ? only.length : total, box, raw: String(raw).slice(0, 400) };
 }
 
+/** 把模型认出的"槽位底色 → 稀有度"配成学习对（供 mergeColors 落盘）。 */
+export function colorPairs(deck, named) {
+  const out = [];
+  for (const s of named?.slots || []) {
+    if (!s.rarity) continue;
+    const slot = deck.slots.find((d) => d.row === s.row && d.i === s.i);
+    if (slot?.bg) out.push({ hex: hexOf(slot.bg), rarity: s.rarity });
+  }
+  return out;
+}
+
 /**
  * 把模型认出的名字贴回槽位，得到一份可以直接展示/落盘的卡组清单。
  * 模型没认出的格子 name 记为 null —— **不要**用像素类别去"猜"名字。
  *
- * 稀有度反过来：**像素认得就听像素的**。
- * 理由：底色→稀有度是像素侧的**向量空间**判的（见 `colorvec`），稳定、可复现；
- * 而模型每认一次的稀有度是单帧单次判断，会飘 —— 真机上同一套全普通的卡，
- * 模型偏偏把「玫瑰」那格说成「罕见」，底色却和旁边 9 格一模一样。
- * 所以：像素认得这个底色（`rarity !== "?"`）就用像素的；底色没见过才采信模型。
- * ⚠️ 2026-09-27：原来这里还会"顺便让这次认卡把它学下来"（`colorPairs` + `mergeColors`
- *   写 hud-colors.json），那条路**已删除** —— 它没有任何反对意见的来源，
- *   形状上是"越跑越准"，实际上是"越跑越脏"。现在"认不出"靠 `mergeCardAnchors` 补。
+ * 稀有度反过来：**像素学到过就听像素的**。
+ * 理由：底色→稀有度这条映射是像素侧、多帧、多数票攒出来的（hud-colors.json），
+ * 它稳定、可复现；而模型每认一次的稀有度是单帧单次判断，会飘 —— 真机上同一套
+ * 全普通的卡，模型偏偏把「玫瑰」那格说成「罕见」，底色却和旁边 9 格一模一样。
+ * 所以：像素认得这个底色（rarity != "?"）就用像素的；底色没见过（新色号）才采信模型，
+ * 顺便让这次认卡把它学下来 —— 下一帧起就归像素管了。
  */
 export function slotNames(deck, named) {
   return deck.slots.map((s) => {

@@ -6,9 +6,7 @@
 //   ② 卡组**只在真的换了卡**时才报变化 —— 抖动、文字抗锯齿、冷却暗罩都不能触发。
 //
 // 用法： node test-monitor.mjs
-import { readFileSync } from "node:fs";
-const __SKILLS_SELF = decodeURIComponent(new URL("../..", import.meta.url).pathname.replace(/\/$/, ""));   // 技能目录：相对自身定位，不再拼 ~/.workbuddy/skills
-const S = __SKILLS_SELF;
+const S = (process.env.HOME || "") + "/.workbuddy/skills";
 const pixels = await import(S + "/ego-browser-core/scripts/pixels.mjs");
 const mon = await import(`${S}/ego-game-daemon/scripts/monitor.mjs`);
 
@@ -283,9 +281,9 @@ console.log("== 卡组：稀有度色表 8 档权威映射（2026-09-22 修正�
   // learned 表被污染（黄/蓝/紫全学成"普通"）也**不能**覆盖权威结论 —— 这是上次瘫痪的根因
   const poisoned = { "#d0d060": "普通", "#4050c0": "普通", "#6020b0": "普通" };
   for (const [name, bg] of [["罕见", [208, 208, 96]], ["稀有", [64, 80, 192]], ["史诗", [96, 32, 176]]]) {
-    const deck = mon.readDeck(scene(1910, 842, { bg }));
+    const deck = mon.readDeck(scene(1910, 842, { bg }), { learned: poisoned });
     ok(deck.slots.every((s) => s.rarity === name),
-      `污染进不来 → 仍读「${name}」（「色号→稀有度」字典已删；想污染只能走锚点，而锚点有闸）`);
+      `learned 污染(${name}→普通) 不影响权威 → 仍读「${name}」`);
   }
   // 权威表没列的颜色：**宁可读不到，也不让 learned 猜**。
   // ⚠️ 这条断在 2026-09-25 被**反过来**过：原来测的是"权威表没覆盖但 learned 有正确名
@@ -294,9 +292,10 @@ console.log("== 卡组：稀有度色表 8 档权威映射（2026-09-22 修正�
   //    这不是退化而是**有意的取舍**：learned 表自己就是污染源（实测把同一个 #409050
   //    先后学成普通/罕见/神话三档），而稀有度是 florr 固定配色的**枚举量**，靠"猜"补不出来。
   //    所以这里改成钉住新行为：不猜，如实报"读不到"。
-  const unk = mon.readDeck(scene(1910, 842, { bg: [171, 100, 60] }));
+  const unkHex = mon.hexOf([160, 96, 48]);
+  const unk = mon.readDeck(scene(1910, 842, { bg: [171, 100, 60] }), { learned: { [unkHex]: "普通" } });
   ok(unk.slots.every((s) => s.rarity === "?" && !s.ok),
-    `权威表没覆盖的颜色 → 如实报「读不到」，不让 learned 猜`);
+    `权威表没覆盖的颜色 → 如实报「读不到」，不让 learned 猜（${unkHex} 即使 learned 说「普通」）`);
 
   // ---- 杂色过滤（2026-09-25）----
   // `slotBg` 挑的是"占比最大的有颜色的簇"，但**不一定是稀有度底色**。真机踩到两类冒牌货：
@@ -304,23 +303,22 @@ console.log("== 卡组：稀有度色表 8 档权威映射（2026-09-22 修正�
   //   卡片图标色 #503020=(80,48,32) sat=48（图标比底色面积大时它占主导）
   // 它们谁也不认得 → 落到被模型污染的 learned 表 → 同一个 #409050 被学成普通/罕见/神话三档。
   for (const [label, bg] of [["草地背景", [64, 144, 80]], ["图标棕", [80, 48, 32]]]) {
-    const d = mon.readDeck(scene(1910, 842, { bg }));
+    const d = mon.readDeck(scene(1910, 842, { bg }), { learned: { [mon.hexOf(bg)]: "神话" } });
     const got = d.slots.map((s) => `${s.row}:${s.i} ok=${s.ok} bg=${s.bg} junk=${s.junk} rar=${s.rarity}`);
     const bad = got.filter((g) => !/ok=false bg=null junk=true/.test(g));
     ok(bad.length === 0,
       `杂色「${label}」不再当底色用（bg=null，且 junk 标出来供排查）`,
       bad.length ? `异常格: ${bad.slice(0, 3).join(" | ")}` : `${d.slots.length} 格全对`);
-    // 🔴 顺带钉住：杂色必须如实报「?」。以前这里钉的是"learned 表不能给它翻案"，
-  //    2026-09-27 那条字典整个删掉了 —— 现在压根没有能翻案的地方。
+    // 🔴 顺带钉住：learned 表**不能**给杂色翻案 —— 它就是污染源本身。
     const wrong = d.slots.filter((s) => s.rarity !== "?").map((s) => `${s.row}:${s.i}=${s.rarity}`);
     ok(wrong.length === 0,
-      `杂色「${label}」如实报「?」，没有任何字典能给它翻案`,
+      `杂色「${label}」即使 learned 说它是「神话」也不采信`,
       wrong.length ? `被翻案: ${wrong.slice(0, 3).join(" ")}` : "全部保持 ?");
   }
   // 🔴🔴 反向钉住"两条缺一不可"：深紫 (64,32,112) 是**合法的史诗暗变体**，sat 只有 80
   //     —— 低于 JUNK_SAT_MIN(90)，但它在权威表里，所以必须保留。
   //     这条防的是后人"顺手把杂色过滤简化成 sat >= 90 就行"，那会静默干掉一批暗色卡。
-  const darkEpic = mon.readDeck(scene(1910, 842, { bg: [64, 32, 112] }));
+  const darkEpic = mon.readDeck(scene(1910, 842, { bg: [64, 32, 112] }), { learned: {} });
   ok(darkEpic.slots.every((s) => s.ok && s.rarity === "史诗"),
     "深紫 (64,32,112) sat=80 但**在权威表里** → 仍是史诗（不被杂色过滤误杀）");
   ok(mon.isJunkBg([64, 32, 112]) === false && mon.isJunkBg([64, 144, 80]) === true,
@@ -525,29 +523,16 @@ console.log("== 稀有度归属：像素学到过就听像素的，没学过才�
   ok(mon.isRarityName("普通") && !mon.isRarityName("#80d060") && !mon.isRarityName("?") && !mon.isRarityName(null),
     "isRarityName 认名字、不认色号/\"?\"/null");
 
-  // ── 🔴 「色号 → 稀有度名」的字典已删除（2026-09-27）──
-  //   它没有任何反对意见的来源：模型把黄/蓝/紫全学成"普通"、同一个 #409050 被学成三档，
-  //   都是它干的。替代它的是 `colorvec` 的锚点（见 test-colorvec）。
-  //   ⚠️ 这条断言是**防回潮**的：删掉的东西最容易被"顺手加回来"，而加回来就是静默污染。
-  {
-    const src = readFileSync(`${S}/ego-game-daemon/scripts/monitor.mjs`, "utf8");
-    const dsrc = readFileSync(`${S}/ego-game-daemon/scripts/daemon.mjs`, "utf8");
-    const hasNot = (re, m, s = src) => ok(!re.test(s), m);
-    ok(mon.mergeColors === undefined && mon.loadColors === undefined && mon.colorPairs === undefined,
-      "★ mergeColors / loadColors / colorPairs 三个导出**已不存在**");
-    hasNot(/function mergeColors/, "monitor 里没有 mergeColors 了");
-    hasNot(/function colorPairs/, "monitor 里没有 colorPairs 了");
-    // ⚠️ 注释里**可以**再提 hud-colors.json（那是"为什么删掉"的历史，要留着），
-    //    所以这里查的是**活的使用**：路径常量 + 三个函数调用，一个都不许还在。
-    hasNot(/hudColorsPath/, "monitor 里没有 hud-colors.json 的路径常量了");
-    hasNot(/hudColorsPath/, "daemon 里没有 hud-colors.json 的路径常量了（不再读写）", dsrc);
-    hasNot(/loadColors\(|mergeColors\(|colorPairs\(/, "不再有任何一处调用那套字典函数");
-    hasNot(/learned: hudColors/, "daemon 不再把 learned 传进 readDeck", dsrc);
-    hasNot(/opts\.learned/, "readDeck 不再接受 learned 选项");
-    // 判据必须还在：**删的是字典，不是稀有度判定**
-    ok(mon.isJunkBg([64, 32, 112]) === false && mon.isJunkBg([64, 144, 80]) === true,
-      "删的是字典不是判据：杂色过滤照旧有效");
-  }
+  // 学习表不能被色号污染
+  const learned = {};
+  mon.mergeColors(learned, [
+    { hex: "#80d060", rarity: "普通" },
+    { hex: "#c8b0e0", rarity: "#c8b0e0" },
+    { hex: "#123456", rarity: "?" },
+    { hex: "#abcdef", rarity: null },
+  ]);
+  ok(Object.keys(learned).length === 1 && learned["#80d060"] === "普通",
+    `只学到一条合法映射（实际 ${JSON.stringify(learned)}）`);
 }
 
 console.log("== 卡组：开机图标晚一步收敛，不能算成换卡 ==");
