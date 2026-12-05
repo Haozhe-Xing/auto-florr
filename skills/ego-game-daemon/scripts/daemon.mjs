@@ -237,6 +237,11 @@ export async function runDaemon(cfg) {
   //    那么历史上问满 `regionMaxAttempts` 次之后，这一整层就**再也不问模型**了 —— UI 之后真的
   //    变了也救不回来，而且日志里没有任何提示（又一个静默失效）。所以每次拉起都把配额给满。
   layout.state.attempts = 0;
+  // 🔴 分组配额（`groupAttempts`）**必须一起清零**，否则它是上面这个坑的翻版、而且更狠：
+  //    `attemptsIn("panel")` 会从 `ui-layout.json` 里读回上一次运行攒下的 2 →
+  //    这一组的闸门从此永远为假 → 面板类区域**跨重启永久静默失效**。
+  //    注意上面那条断言只钉了 `state.attempts`，钉不到这里 —— 所以这行必须有它自己的断言。
+  layout.state.groupAttempts = {};
   let layoutAskedAt = 0;                 // 上一次真的问了模型是什么时候（节流用）
 
   // 区域分类可以**单独用一个更强的模型**（2026-09-26 用户定调：「降低使用频率，提高模型大小」）。
@@ -1288,17 +1293,26 @@ export async function runDaemon(cfg) {
       // 大模型单次可能 100s+，超时必须能单独放大（不然会被 45s 默认值掐死 →
       // 表现为"每次都失败"，看着像模型不可用）
       const regionTimeoutMs = Number(cfg.regionTimeout) > 0 ? Number(cfg.regionTimeout) : 0;
+      // 这一轮"局内常驻区域"问的是哪一组。`deck`/`hudXp` 都不带 group → 落在这里。
+      // ⚠️ 以后往 `ui.regions` 加**面板类**区域时必须同时给它 `"group":"panel"` 之类，
+      //    否则它会混进这一组：面板不在屏幕上时它永远拿不到票 → `needsRefresh` 永远为真、
+      //    两次就把上面那个 `regionMaxAttempts` 配额耗光 → **连局内这两组也一起停**，
+      //    而且日志里只剩一个 `attempts: 2`，看起来像"问过了没答对"。
+      //    闸门必须按组分，理由见 layout.mjs 的 `groupOf` 注释。
+      const UI_GROUP = uiLayoutMod.DEFAULT_GROUP;
       const ensureUiLayout = async () => {
         if (cfg.regionClassify === "off" || !layout.names.length) return;
         layout.setViewport([img.width, img.height]);
-        if (!layout.needsRefresh()) return;
+        if (!layout.needsRefresh(UI_GROUP)) return;
         const now = Date.now();
         if (now - layoutAskedAt < regionRetryMs) return;
-        if ((layout.state.attempts || 0) >= regionMaxAttempts) return;
+        if (layout.attemptsIn(UI_GROUP) >= regionMaxAttempts) return;
         layoutAskedAt = now;
-        layout.noteAttempt();
+        layout.noteAttempt(UI_GROUP);
+        const askSpecs = layout.specsIn(UI_GROUP);
+        const askNames = askSpecs.map((s) => s.name);
         try {
-          const r = await uiLayoutMod.proposeLayout(vlm, regionProvider, b64, layout.specList, img, {
+          const r = await uiLayoutMod.proposeLayout(vlm, regionProvider, b64, askSpecs, img, {
             context: def.ui?.regionsContext || "",
             // 换了大模型就**绕开决策链的路由**（router）直连：那个 router 是给每步决策调的，
             // 它不认识这个大模型，让它参与只会引入新的失败面。
@@ -1317,12 +1331,23 @@ export async function runDaemon(cfg) {
             // ⚠️ `ok` 要跟着**解析结果**走（`r.ok`），不能恒为 true：模型整段没输出 JSON 时
             //    事件里会是 `got: []`, `rejected: [{…unparsable}]` —— 恒 true 的话，"模型没答好"
             //    与"答了但一个都没被采信"在日志里就分不开了。`asked` 用来对账收没收到全。
-            event: "ui_layout", i, src: "model", ok: !!r.ok, asked: layout.names.length,
+            event: "ui_layout", i, src: "model", ok: !!r.ok, group: UI_GROUP, asked: askNames.length,
             // ⚠️ 记下**是哪个模型答的**：区域分类允许单独用大模型（见 regionProvider），
             //    不记这个字段就没法回答"这次烂答案是小模型还是大模型给的"，改配置等于盲改。
             model: regionProvider.model, providerNote: regionProviderNote,
             viewport: [img.width, img.height],
             got: Object.keys(r.regions), rejected: r.rejected, unknown: r.unknown,
+            // ★ 完整性信号（2026-09-26）：这次提问**问全了没有** —— 列出问了但一个答案都没落到的名字。
+            //   为什么必须是显式字段：`parseLayout`/`salvagePairs` 会把**被截断的回复**里
+            //   "已经写完整的那几项"救出来 → "模型只答了前两个"于是表现成
+            //   `got:[deck,hudXp]` + `ok:true` + 没有任何错误，**看起来完全正常**。
+            //   唯一能揭穿它的是"答上来的名字数 < 问的名字数"，而那正好就是这一列。
+            //   区域越加越多，这个信号越重要（一次问 7 个当然比一次问 2 个更容易被写满）。
+            //   → 一旦 `unanswered` 长期非空，就该把这一类区域拆成两次提问（分 `group`）。
+            //   ⚠️ 被**拒**的（`rejected`）要算"答过了"：那说明模型答了、只是框不合格，
+            //      跟"压根没写到这一项"是两码事（前者改判据，后者拆提问），别混进来。
+            unanswered: askNames.filter((n) => !(n in r.regions)
+              && !(r.rejected || []).some((x) => x && x.name === n)),
             observed,
             // 模型的原话（截断）。没它就只能在"unparsable / missing / unknown"三个词之间猜 ——
             // 而这三者的处置分别是改格式约束、改提示词、防自造名字，猜错方向等于白改一轮。

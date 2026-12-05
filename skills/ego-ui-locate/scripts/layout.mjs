@@ -194,6 +194,27 @@ export function regionSpecsFromDef(def) {
     .map(([name, v]) => ({ name, ...v }));
 }
 
+/** 不写 `group` 的区域默认属于这一组（= 老行为：所有区域一起问）。 */
+export const DEFAULT_GROUP = "ingame";
+
+/**
+ * 区域属于哪一组。**分组不是为了省 token，是为了分开"什么时候可能答对"**。
+ *
+ * 背景（2026-09-26，为"把写死的面板搜索框纳入区域层"做准备时读代码发现的坑）：
+ *   `ensureUiLayout` 的闸门是 `needsRefresh()` + `state.attempts < regionMaxAttempts`（默认 **2**），
+ *   两个都是**全局量**。而面板类区域（天赋节点 / 背包面板 / 花瓣详情）**只在面板开着的那一帧
+ *   才可能被模型答对** —— 游戏里绝大部分时间它们不在屏幕上。于是：
+ *     · `needsRefresh()` 永远为真（那个区域永远没有票）→ 每 `regionRetryMs` 就问一次；
+ *     · 两次之后 `attempts` 撞到上限 → **从此再也不问**，连局内那两组也跟着停。
+ *   表现正是这一层最怕的那种："看着接上了、实际从没生效过"，而且日志里只有 `attempts: 2`。
+ *   所以面板区域必须**有自己的组、自己的闸门、在被打开的时机问**（见 daemon 的
+ *   `ensurePanelRegion`），不能混进局内那一次提问里。
+ *
+ * 分组对**既有调用方零影响**：`needsRefresh()` 不传组时仍然遍历全部区域（逐字等于旧实现），
+ * 而现在注册的区域全都不带 `group`，也就是全在 `ingame` 这一组里。
+ */
+export const groupOf = (spec) => spec?.group || DEFAULT_GROUP;
+
 // ---------------------------------------------------------------- 提示词
 
 /**
@@ -372,6 +393,25 @@ export class LayoutTracker {
   /** 规格表（按登记顺序），给 proposeLayout 用。 */
   get specList() { return [...this.specs.values()]; }
 
+  /** 某个组里的区域名（按登记顺序）。`group` 省略 = 全部（= 旧行为）。 */
+  namesIn(group = null) {
+    if (group == null) return this.names;
+    return this.specList.filter((s) => groupOf(s) === group).map((s) => s.name);
+  }
+
+  /** 某个组的规格表（直接当 `proposeLayout` 的 `specs` 用 —— **一次只问一组**）。 */
+  specsIn(group = null) {
+    if (group == null) return this.specList;
+    return this.specList.filter((s) => groupOf(s) === group);
+  }
+
+  /** 有哪些组（按登记顺序去重）。调用方拿它遍历。 */
+  groups() {
+    const out = [];
+    for (const s of this.specList) { const g = groupOf(s); if (!out.includes(g)) out.push(g); }
+    return out;
+  }
+
   /** 注册表兜底框（= 调用方原来写死的那段常量）。 */
   fallbackOf(name) {
     const f = this.specs.get(name)?.fallback;
@@ -475,12 +515,20 @@ export class LayoutTracker {
     return { stale: false, fails: r.fails };
   }
 
-  /** 现在该不该重新问模型。 */
-  needsRefresh() {
-    if (!this.specs.size) return false;
+  /**
+   * 现在该不该重新问模型。`group` 省略 = 看**全部**区域（逐字等于旧实现，别改这段语义）。
+   *
+   * ⚠️ 传了 `group` 时只按**那一组**的区域判 —— 这是让"只在面板开着时才能答对的区域"
+   *    不把局内那两组拖死的关键（理由见 `groupOf` 的注释）。注意 TTL 那一条仍是**全局**的
+   *    （`state.lastAt` 每次提问都刷新）：同一次提两组时会互相压住对方的 TTL 分支。
+   *    这是有意的 —— 那个分支的语义是"太久没问过了就去问一次"，而刚问过就是"不欠这一次"。
+   */
+  needsRefresh(group = null) {
+    const names = this.namesIn(group);
+    if (!names.length) return false;
     const now = Date.now();
     if (!this.state.lastAt || now - this.state.lastAt > this.ttlMs) return true;
-    for (const name of this.specs.keys()) {
+    for (const name of names) {
       const r = this.state.regions[name];
       // 从没稳稳认出来过 → 需要；认出来过但现在票不足（被判 stale）→ 需要
       if (!r || (r.votes || 0) < this.need) return true;
@@ -488,7 +536,24 @@ export class LayoutTracker {
     return false;
   }
 
-  noteAttempt() { this.state.attempts = (this.state.attempts || 0) + 1; this.state.lastAt = Date.now(); this.dirty = true; }
+  /**
+   * 记一次提问。`group` 传了就同时记**这一组自己的**配额（`attemptsIn(group)`）。
+   *
+   * 为什么必须分开记：配额是"最多问几次"的成本闸，而面板类区域几乎永远问不出票 ——
+   * 混成一个计数器的话，它会把配额耗光，局内那两组再也拿不到机会（详见 `groupOf`）。
+   */
+  noteAttempt(group = null) {
+    this.state.attempts = (this.state.attempts || 0) + 1;
+    if (group != null) {
+      if (!this.state.groupAttempts) this.state.groupAttempts = {};
+      this.state.groupAttempts[group] = (this.state.groupAttempts[group] || 0) + 1;
+    }
+    this.state.lastAt = Date.now();
+    this.dirty = true;
+  }
+
+  /** 某一组已经问了几次（没记过 → 0）。 */
+  attemptsIn(group) { return (this.state.groupAttempts || {})[group] || 0; }
 
   snapshot() {
     const regions = {};
@@ -509,8 +574,12 @@ export class LayoutTracker {
     try {
       const raw = JSON.parse(await this.fs.readFile(this.path, "utf8"));
       if (raw && raw.v === 1 && raw.regions) {
+        // ⚠️ `groupAttempts` 必须一起读回来（2026-09-26 加）：配额是"最多问几次"的成本闸，
+        //    丢一次就等于重启后配额复活 —— 而面板类区域恰恰是"重启后还想再试一次"的那种，
+        //    丢了它就会变成"每次重启都白问两轮"。
         this.state = { v: 1, viewport: raw.viewport || null, regions: raw.regions || {},
-                       attempts: raw.attempts || 0, lastAt: raw.lastAt || 0 };
+                       attempts: raw.attempts || 0, lastAt: raw.lastAt || 0,
+                       groupAttempts: raw.groupAttempts || {} };
         // 落盘的视口与本次不同 → 作废（不要信任跨分辨率的框）
         if (this.viewport && raw.viewport && (raw.viewport[0] !== this.viewport[0] || raw.viewport[1] !== this.viewport[1])) {
           this.state.regions = {};

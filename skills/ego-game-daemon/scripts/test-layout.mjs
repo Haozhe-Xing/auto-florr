@@ -446,6 +446,67 @@ console.log("== 决定性性质：模型一次都没答对时，行为与「没�
     "注册表 fallback 与上面钉住的值一致（两边必须一起改）");
 }
 
+console.log("== 分组：面板类区域不许把局内那两组的闸门拖死（2026-09-26） ==");
+{
+  // 为什么有这一节：区域层要往"写死的面板搜索框"扩（天赋节点 / 背包面板 / 花瓣详情），
+  //   而那些区域**只在面板开着的那一帧才可能被模型答对** —— 游戏里绝大多数时间它们不在屏幕上。
+  //   而原来的闸门（`needsRefresh` + 提问次数配额）都是**全局量**，于是会这样坏掉：
+  //     永远拿不到票 → `needsRefresh()` 永远为真 → 每 regionRetryMs 就问一次 →
+  //     两次撞上 `regionMaxAttempts` → **从此再也不问**，连 deck/hudXp 一起停，
+  //     日志里只剩一个 `attempts: 2`，看起来像"问过了、没答对"。
+  //   → 闸门必须按组分。这一节把那个坑钉死，顺便守住"不传组时的旧语义一个字没改"。
+  const PANEL = { name: "talentPanel", group: "panel", fallback: [0.05, 0.2, 0.4, 0.95],
+                  minArea: 0.01, maxArea: 0.3 };
+  const TWO = [...SPECS, PANEL];
+
+  ok(layout.DEFAULT_GROUP === "ingame", "默认组名 = ingame（不写 group 的区域都落这里）");
+  ok(layout.groupOf(PANEL) === "panel" && layout.groupOf(SPECS[0]) === layout.DEFAULT_GROUP,
+    "groupOf：带 group 的用它、不带的落到默认组");
+
+  const t = new layout.LayoutTracker({ need: 2, iou: 0.75 }).register(TWO);
+  ok(deq(t.namesIn(null), t.names), "namesIn() 不传组 = 全部（旧语义逐字不变）");
+  ok(deq(t.namesIn("ingame"), SPECS.map((s) => s.name)) && !t.namesIn("ingame").includes("talentPanel"),
+    "namesIn('ingame') 只有局内那几组，面板区域不在里面");
+  ok(deq(t.specsIn("panel").map((s) => s.name), ["talentPanel"]),
+    "specsIn('panel') 能直接喂 proposeLayout（一次只问这一组）");
+  ok(deq(t.groups(), ["ingame", "panel"]), "groups()：按登记顺序去重");
+  ok(deq(t.specsIn(null), t.specList), "specsIn() 不传组 = 全部");
+
+  // ★ 核心：局内那两组喂饱票之后，面板区域没票**不该**再要求提问
+  for (let k = 0; k < 2; k++) {
+    t.observe("deck", [0.30, 0.76, 0.78, 0.995]);
+    t.observe("hudXp", [0.0, 0.09, 0.26, 0.26]);
+  }
+  ok(t.sourceOf("deck") === "model" && t.sourceOf("hudXp") === "model", "局内两组都已采信");
+  t.state.lastAt = Date.now();        // 假装刚问过：不然 TTL 那一条会直接判 true，测不出分组
+  ok(t.needsRefresh("ingame") === false,
+    "★ 面板区域没票，needsRefresh('ingame') 仍为 false —— 分组存在的**全部**理由");
+  ok(t.needsRefresh("panel") === true, "同一时刻 needsRefresh('panel') 为 true（那一组确实欠一次提问）");
+  ok(t.needsRefresh() === true, "needsRefresh() 不传组 = 看全部 → true（不传组的语义没被改掉）");
+
+  // 配额分账：面板那组问两次，不该动局内那组的配额
+  t.noteAttempt("panel"); t.noteAttempt("panel");
+  ok(t.attemptsIn("panel") === 2, "attemptsIn('panel') = 2");
+  ok(t.attemptsIn("ingame") === 0, "★ 面板把配额用光，局内那组仍是 0（两边不互相抢）");
+  ok(t.state.attempts === 2, "旧字段 state.attempts 仍在累加（别的调用方还读它）");
+  ok(t.attemptsIn("nonexistent") === 0, "没记过的组 → 0（不炸）");
+
+  // 落盘往返：配额丢了 = 每次重启都白问两轮
+  const P2 = "/tmp/test-layout-groups.json";
+  const mem = new Map();
+  const memFs = {
+    readFile: async (p) => { if (!mem.has(p)) throw new Error("ENOENT"); return mem.get(p); },
+    writeFile: async (p, s) => { mem.set(p, s); },
+  };
+  const a = new layout.LayoutTracker({ path: P2, fs: memFs, need: 2, viewport: [W0, H0] }).register(TWO);
+  a.noteAttempt("panel"); a.noteAttempt("panel");
+  await a.save();
+  const b = new layout.LayoutTracker({ path: P2, fs: memFs, need: 2, viewport: [W0, H0] }).register(TWO);
+  await b.load();
+  ok(b.attemptsIn("panel") === 2 && b.state.attempts === 2,
+    "配额能落盘读回来（丢了 = 每次重启都白问两轮）");
+}
+
 console.log("== 端到端：卡组挪了家 ==");
 {
   // 真帧 1px 级实测的卡组几何（**独立写一份**，探测层要能自己认出来）
@@ -622,6 +683,14 @@ console.log("== 接线：daemon 里这几根线一根都不能断（断了就是
   has(/await layout\.load\(\)/, "启动时读回落盘的框");
   has(/layout\.setViewport\(\[img\.width, img\.height\]\)/, "每帧同步视口（变了要作废）");
   has(/layout\.state\.attempts = 0/, "**每次拉起重置配额**（否则问满 N 次之后这一层永久静默失效）");
+  // ★ 2026-09-26：闸门按**组**分（面板类区域只在面板开着时才能答对，见上面"分组"那一节）
+  has(/needsRefresh\(UI_GROUP\)/, "daemon 只对 UI_GROUP 这一组判断「要不要问」");
+  has(/specsIn\(UI_GROUP\)/, "提问时只把这一组的规格交给模型（一次只问一组）");
+  has(/attemptsIn\(UI_GROUP\)/, "配额按组分账（不分账 = 面板区域耗光配额、局内那组一起停）");
+  // 上面只钉了 `state.attempts`；分组配额是**另一个**字段，必须一起清零 ——
+  // 不清的话它会从 ui-layout.json 读回上次的 2，然后跨重启永久静默失效（更狠的那一版）。
+  has(/layout\.state\.groupAttempts = \{\}/, "**每次拉起重置分组配额**（不清 = 跨重启永久静默失效）");
+  has(/unanswered:/, "ui_layout 带 unanswered —— 唯一能揭穿「被截断后只答了前几项」的信号");
   has(/event: "ui_layout"/, "发 ui_layout 事件（这是唯一能看出「模型到底答了什么」的地方）");
   has(/layout\.reportOutcome\(name, okA\)/, "闭环：把消费者的成败回报给 tracker（回报的是判过的 okA）");
   // 🔴 模型框"成功"必须意味着读数真的来自这个框，否则粗框的**假成功**会被记成好（见 ⑤ 节）
