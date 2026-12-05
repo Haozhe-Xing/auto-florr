@@ -716,6 +716,35 @@ console.log("\n== 点数读数：多票口径 + 只对开局读数放宽一次�
     /out\.opened && out\.allocated === 0 && out\.nodesHow != null && \(out\.nodesSeen \|\| 0\) === 0 && points == null/.test(srcT));
   check("fallbackSingle 只挂在开局那一处读点上（用 count 钉住只出现一次）",
     (srcT.match(/fallbackSingle: true/g) || []).length === 1, `出现 ${(srcT.match(/fallbackSingle: true/g) || []).length} 次`);
+
+  // ---- 源码级：「同一函数里给 const 赋值」= 一按就抛 ----
+  // 为什么必须自动查（2026-09-26 真机实测，代价是整套天赋功能**哑掉**）：
+  //   线上每一轮日志里 `talents_fail` 的 error **全是** `Assignment to constant variable.`
+  //   （3 份日志 14 条，无一例外）—— 也就是说天赋点一次都没花出去、`allocated` 恒为 0。
+  //   根因是 `allocateTalents` 里写的是 `const img = g.img;`，而"长按之后重新截图"那一步
+  //   写的是 `img = g.img;` → **第一次按压就抛异常**，整条流程当场结束。
+  //   这类 bug 有个共同特征：**纯函数测试照不到它**。上面那些断言把 `nodeFill` / `pressOutcome` /
+  //   `judgeTalentPress` 测得再细，也照不到"跨了 200 行之后的一次重新赋值"——
+  //   这正是"绿测试什么也证明不了"的又一个实例。
+  //   所以补一条静默规则：按**顶层函数**切正文，函数内 `const` 声明过的名字，
+  //   不许在同一函数里再被语句级赋值（换行首的裸 `name = ` 形态）。
+  {
+    const fns = [];
+    const re = /^(?:export\s+)?(?:async\s+)?function\s+(\w+)\s*\([\s\S]*?\n\}/gm;
+    let mm;
+    while ((mm = re.exec(srcT))) fns.push({ name: mm[1], body: mm[0] });
+    check("能按顶层函数切出正文（切不出说明文件结构变了，这条检查就失效了）", fns.length >= 15, `切出 ${fns.length} 个函数`);
+    check("切出来的正文里包含 allocateTalents（天赋主流程）", fns.some((f) => f.name === "allocateTalents"));
+    const bad = [];
+    for (const f of fns) {
+      const consts = new Set([...f.body.matchAll(/\bconst\s+([A-Za-z_$][\w$]*)/g)].map((x) => x[1]));
+      for (const line of f.body.split("\n")) {
+        const a = /^\s*([A-Za-z_$][\w$]*)\s*=(?!=)/.exec(line);
+        if (a && consts.has(a[1])) bad.push(`${f.name}:${a[1]}`);
+      }
+    }
+    check("没有「同一函数里给 const 赋值」的语句（天赋流程曾因此整条死掉）", bad.length === 0, bad.join(" | "));
+  }
 }
 
 console.log(`\n${fail === 0 ? "全部通过" : "有失败"}：${pass} passed, ${fail} failed`);
