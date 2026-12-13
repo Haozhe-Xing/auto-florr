@@ -2,7 +2,7 @@
 # 构建 Team-Game-Lab.app —— 纯 .app bundle，零 py2app 依赖。
 set -euo pipefail
 
-APP="$HOME/.dsh/team-game/app/Team-Game-Lab.app"
+APP="$HOME/.dsh/team-game/app/AutoPlay.app"
 SRC="$HOME/.dsh/team-game/app/console_app.py"
 PY="/Users/claw/.workbuddy/binaries/python/versions/3.13.12/bin/python3"
 
@@ -13,8 +13,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
-  <key>CFBundleName</key><string>Team-Game Lab</string>
-  <key>CFBundleDisplayName</key><string>Team-Game Lab</string>
+  <key>CFBundleName</key><string>AutoPlay</string>
+  <key>CFBundleDisplayName</key><string>AutoPlay</string>
   <key>CFBundleIdentifier</key><string>local.dsh.team-game-lab</string>
   <key>CFBundleVersion</key><string>1.0</string>
   <key>CFBundlePackageType</key><string>APPL</string>
@@ -27,6 +27,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 PLIST
 
 cp "$SRC" "$APP/Contents/Resources/console_app.py"
+cp "$(dirname "$SRC")/autoplay.py" "$APP/Contents/Resources/autoplay.py"
 
 cat > "$APP/Contents/MacOS/launcher" <<'LAUNCH'
 #!/bin/bash
