@@ -84,22 +84,7 @@ REPORTS = [
     ("论文精读", ROOT / "papers/FINDINGS-papers.md"),
 ]
 
-GAMES = [
-    {"id": "lights", "name": "灭灯", "icon": "💡", "kind": "益智", "steps": 16,
-     "desc": "5×5 点灯灭灯，目标把所有灯熄灭。考验推演与规划。"},
-    {"id": "mine", "name": "扫雷", "icon": "💣", "kind": "益智", "steps": 16,
-     "desc": "翻开所有安全格，避开地雷。经典逻辑挑战。"},
-    {"id": "target", "name": "精准点击", "icon": "🎯", "kind": "精准", "steps": 8,
-     "desc": "快速点击移动目标，考验指针定位精度。"},
-    {"id": "runner", "name": "跑酷", "icon": "🏃", "kind": "实时", "steps": 12,
-     "desc": "实时躲避障碍，考验反应速度。"},
-    {"id": "coord", "name": "坐标归位", "icon": "➕", "kind": "控制", "steps": 12,
-     "desc": "把三个点移到目标位置，带执行延迟。"},
-    {"id": "fps", "name": "3D 射击", "icon": "🔫", "kind": "射击", "steps": 8,
-     "desc": "第一人称射击，自动瞄准并开火。纯本地零开销。"},
-    {"id": "url", "name": "自定义网址", "icon": "🌐", "kind": "网页", "steps": 12,
-     "desc": "输入任意网页游戏网址，自动探测玩法并开玩。"},
-]
+GAMES = []  # 游戏库由 autoplay.py 内部维护；界面不展示任何分类
 
 
 # ---------------------------------------------------------------- 单实例守卫
@@ -186,18 +171,26 @@ def service_health():
         return None
 
 
+def static_ok():
+    """端口在线 ≠ 服务可用：必须真的取到页面。"""
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:8899/lights.html", timeout=1.2) as r:
+            return r.status == 200
+    except Exception:
+        return False
+
+
 def selfcheck_text():
-    lines = ["=== AutoPlay 环境自检 ===", f"项目根目录: {ROOT}", ""]
+    lines = ["=== AutoPlay 运行状态 ===", f"项目根目录: {ROOT}", ""]
     for name, ok in [
-        ("项目目录", ROOT.exists()), ("自动玩引擎", AUTOPLAY.exists()),
-        ("node", Path(NODE).exists()), ("ego-browser", Path(EGO).exists()),
-        ("本地游戏服务 :8899", port_open(8899)),
-        ("推理服务 :8909（FPS 不需要）", service_health() is not None),
+        ("自动玩引擎", AUTOPLAY.exists()),
+        ("node", Path(NODE).exists()),
+        ("ego-browser", Path(EGO).exists()),
+        ("浏览器通道 :3000", port_open(3000)),
+        ("本地游戏服务 :8899（按需自动启动）", static_ok()),
+        ("推理模型 :8909（按需；3D 射击不需要）", service_health() is not None),
     ]:
         lines.append(f"  {'✓' if ok else '✗'} {name}")
-    lines += ["", "游戏:", ""]
-    for g in GAMES:
-        lines.append(f"  • {g['icon']} {g['name']}（{g['kind']}，{g['steps']} 步）")
     return "\n".join(lines)
 
 
@@ -248,17 +241,19 @@ class App:
         self.q = queue.Queue()
         self.proc = None
         self.proc_lock = threading.Lock()
-        self.selected_game = GAMES[0]
-        self.game_buttons = {}
         self.current_report = None
         self.advanced_open = False
+        self.last_result = None
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
         self.build()
         self._cleanup_orphans()
-        self.select_game(GAMES[0])
-        self.refresh_status()
+        self.refresh_health()
         self.poll()
-        self.root.after(200, self._set_initial_sash)
+        self.root.after(3000, self._auto_health)
+
+    def _auto_health(self):
+        self.refresh_health()
+        self.root.after(4000, self._auto_health)
 
     # ---------- 进程守卫 ----------
     def _cleanup_orphans(self):
@@ -321,115 +316,175 @@ class App:
         top.pack(fill="x", side="top")
         ttk.Label(top, text="  ▶ AutoPlay", style="Hero.TLabel").pack(side="left", padx=(6, 6))
         ttk.Label(top, text="自动玩游戏", style="Panel.TLabel", foreground=SUB).pack(side="left")
-        self.engine_dot = tk.Label(top, text="●", fg=SUB, bg=PANEL, font=(MONO, 11))
-        self.engine_dot.pack(side="left", padx=(24, 3))
-        self.engine_lbl = ttk.Label(top, text="引擎", style="Panel.TLabel", foreground=SUB)
-        self.engine_lbl.pack(side="left")
         ttk.Button(top, text="高级 ▾", style="TButton", command=self.toggle_advanced).pack(side="right", padx=12)
 
-        # 主区
-        main = ttk.Frame(self.root, style="Panel.TFrame")
-        main.pack(fill="both", expand=True)
+        body = ttk.Frame(self.root, style="Panel.TFrame")
+        body.pack(fill="both", expand=True, padx=16, pady=(4, 14))
 
-        # 左：游戏库
-        left = ttk.Frame(main, style="Panel.TFrame", width=250)
-        left.pack(side="left", fill="y", padx=(12, 6), pady=12)
-        ttk.Label(left, text="游戏库", style="Panel.TLabel", foreground=SUB, font=(FONT, 11)).pack(anchor="w", pady=(0, 8))
-        for g in GAMES:
-            b = ttk.Button(left, text=f" {g['icon']}  {g['name']}", style="Game.TButton",
-                           command=lambda gg=g: self.select_game(gg))
-            b.pack(fill="x", pady=2)
-            self.game_buttons[g["id"]] = b
-        ttk.Label(left, text="\n选一款游戏，点右侧开始自动玩。", style="Panel.TLabel",
-                  foreground=SUB, font=(FONT, 10), wraplength=220, justify="left").pack(anchor="w", pady=(16, 0))
+        # ---- 运行状态大卡 ----
+        card = ttk.Frame(body, style="Card.TFrame")
+        card.pack(fill="x")
+        inner = ttk.Frame(card, style="Card.TFrame")
+        inner.pack(fill="x", padx=20, pady=18)
+        self.health_dot = tk.Label(inner, text="●", fg=SUB, bg=PANEL2, font=(FONT, 30))
+        self.health_dot.pack(side="left", padx=(0, 16))
+        txt = ttk.Frame(inner, style="Card.TFrame")
+        txt.pack(side="left", fill="x", expand=True)
+        self.health_title = ttk.Label(txt, text="正在检测…", style="Card.TLabel", font=(FONT, 22, "bold"))
+        self.health_title.pack(anchor="w")
+        self.health_sub = ttk.Label(txt, text="", style="CardSub.TLabel", font=(FONT, 12))
+        self.health_sub.pack(anchor="w", pady=(4, 0))
+        btns = ttk.Frame(inner, style="Card.TFrame")
+        btns.pack(side="right")
+        ttk.Button(btns, text="立即检测", style="TButton", command=self.refresh_health).grid(row=0, column=0, sticky="ew")
+        self.fix_btn = ttk.Button(btns, text="启动模型", style="Accent.TButton", command=self.start_service_bg)
+        self.fix_btn.grid(row=1, column=0, sticky="ew", pady=(6, 0))
 
-        # 右：详情 + 日志
-        right = ttk.Frame(main, style="Panel.TFrame")
-        right.pack(side="left", fill="both", expand=True, padx=(6, 12), pady=12)
+        # ---- 子状态 ----
+        grid = ttk.Frame(body, style="Panel.TFrame")
+        grid.pack(fill="x", pady=(12, 0))
+        for i in range(4):
+            grid.columnconfigure(i, weight=1, uniform="h")
+        self.checks = []
+        for i, (key, title) in enumerate([("infer", "推理模型"), ("browser", "浏览器通道"),
+                                          ("engine", "自动玩引擎"), ("static", "游戏服务")]):
+            c = ttk.Frame(grid, style="Card.TFrame")
+            c.grid(row=0, column=i, sticky="nsew", padx=(0 if i == 0 else 8, 0))
+            head = ttk.Frame(c, style="Card.TFrame")
+            head.pack(fill="x", padx=12, pady=(10, 2))
+            dot = tk.Label(head, text="●", fg=SUB, bg=PANEL2, font=(MONO, 11))
+            dot.pack(side="left")
+            ttk.Label(head, text=title, style="Card.TLabel", font=(FONT, 12, "bold")).pack(side="left", padx=(6, 0))
+            val = ttk.Label(c, text="检测中…", style="CardSub.TLabel", wraplength=210, justify="left")
+            val.pack(anchor="w", padx=12, pady=(0, 10))
+            self.checks.append((key, dot, val))
 
-        hero = ttk.Frame(right, style="Panel.TFrame")
-        hero.pack(fill="x", pady=(0, 12))
-        self.game_icon = ttk.Label(hero, text="💡", style="Big.TLabel")
-        self.game_icon.pack(side="left", padx=(8, 16))
-        info = ttk.Frame(hero, style="Panel.TFrame")
-        info.pack(side="left", fill="x", expand=True)
-        self.game_name = ttk.Label(info, text="灭灯", style="Hero.TLabel")
-        self.game_name.pack(anchor="w", pady=(6, 2))
-        self.game_desc = ttk.Label(info, text="", style="Panel.TLabel", foreground=SUB, wraplength=760, justify="left")
-        self.game_desc.pack(anchor="w")
-
-        # 控制卡片
-        ctrl = ttk.Frame(right, style="Card.TFrame")
-        ctrl.pack(fill="x", pady=(0, 12))
-        row = ttk.Frame(ctrl, style="Card.TFrame")
-        row.pack(fill="x", padx=16, pady=(12, 6))
-        ttk.Label(row, text="步数", style="Card.TLabel").pack(side="left", padx=(0, 6))
-        self.steps_var = tk.StringVar(value="16")
-        self.steps_entry = ttk.Entry(row, textvariable=self.steps_var, width=6)
-        self.steps_entry.pack(side="left", padx=(0, 18))
-        ttk.Label(row, text="模式", style="Card.TLabel").pack(side="left", padx=(0, 6))
-        self.mode_var = tk.StringVar(value="team")
-        ttk.Combobox(row, textvariable=self.mode_var, values=["team", "solo", "random"], state="readonly", width=8).pack(side="left", padx=(0, 18))
-        ttk.Label(row, text="网址（自定义游戏）", style="Card.TLabel").pack(side="left", padx=(0, 6))
-        self.url_var = tk.StringVar(value="")
-        self.url_entry = ttk.Entry(row, textvariable=self.url_var, width=32)
-        self.url_entry.pack(side="left")
-
-        brow = ttk.Frame(ctrl, style="Card.TFrame")
-        brow.pack(fill="x", padx=16, pady=(6, 14))
-        self.play_btn = ttk.Button(brow, text="▶  开始自动玩", style="Accent.TButton", command=self.start_play)
+        # ---- 行动区 ----
+        act = ttk.Frame(body, style="Panel.TFrame")
+        act.pack(fill="x", pady=(16, 10))
+        self.play_btn = ttk.Button(act, text="▶  开始自动玩", style="Accent.TButton", command=self.start_play)
         self.play_btn.pack(side="left")
-        self.stop_btn = ttk.Button(brow, text="■ 停止", style="Stop.TButton", command=self.stop_command, state="disabled")
-        self.stop_btn.pack(side="left", padx=8)
-        self.run_status = ttk.Label(brow, text="就绪", style="Card.TLabel", foreground=SUB)
+        self.stop_btn = ttk.Button(act, text="■ 停止", style="Stop.TButton", command=self.stop_command, state="disabled")
+        self.stop_btn.pack(side="left", padx=10)
+        self.run_status = ttk.Label(act, text="待机", style="Panel.TLabel", foreground=SUB)
         self.run_status.pack(side="left", padx=12)
-        ttk.Button(brow, text="清空日志", style="TButton", command=lambda: self.term.delete("1.0", "end")).pack(side="right")
+        ttk.Button(act, text="清空日志", style="TButton",
+                   command=lambda: self.term.delete("1.0", "end")).pack(side="right")
 
-        # 日志
-        ttk.Label(right, text="运行日志", style="Panel.TLabel", foreground=TEAL, font=(FONT, 11)).pack(anchor="w", pady=(4, 4))
-        self.term = tk.Text(right, wrap="word", bg="#11111b", fg=TEXT, font=(MONO, 12),
+        # ---- 日志 ----
+        ttk.Label(body, text="运行日志", style="Panel.TLabel", foreground=TEAL, font=(FONT, 11)).pack(anchor="w", pady=(2, 4))
+        self.term = tk.Text(body, wrap="word", bg="#11111b", fg=TEXT, font=(MONO, 12),
                             insertbackground=TEXT, relief="flat", padx=12, pady=8)
         self.term.pack(fill="both", expand=True)
         for tag, color in [("cmd", BLUE), ("ok", GREEN), ("err", RED), ("warn", YELLOW), ("info", SUB), ("out", TEXT)]:
             self.term.tag_configure(tag, foreground=color)
 
-    def _set_initial_sash(self):
-        pass
+    # ---------- 运行状态 ----------
+    def refresh_health(self):
+        """后台探测，避免网络超时卡住界面。"""
+        if getattr(self, "_health_busy", False):
+            return
+        self._health_busy = True
+        threading.Thread(target=self._probe_health, daemon=True).start()
 
-    # ---------- 游戏选择与自动玩 ----------
-    def select_game(self, game):
-        self.selected_game = game
-        self.game_icon.config(text=game["icon"])
-        self.game_name.config(text=game["name"])
-        self.game_desc.config(text=f"{game['kind']}  ·  {game['desc']}")
-        self.steps_var.set(str(game["steps"]))
-        is_url = game["id"] == "url"
-        self.url_entry.config(state="normal" if is_url else "disabled")
-        if not is_url:
-            self.url_var.set("")
-        for gid, b in self.game_buttons.items():
-            b.config(style="GameActive.TButton" if gid == game["id"] else "Game.TButton")
+    def _probe_health(self):
+        try:
+            state = {
+                "infer": service_health(),
+                "browser": port_open(3000),
+                "engine": AUTOPLAY.exists() and Path(NODE).exists() and Path(EGO).exists(),
+                "static": static_ok(),
+            }
+        except Exception:
+            state = {"infer": None, "browser": False, "engine": False, "static": False}
+        self.q.put(("health", state))
 
+    def _apply_health(self, state):
+        infer = state.get("infer")
+        ok = {
+            "infer": infer is not None,
+            "browser": bool(state.get("browser")),
+            "engine": bool(state.get("engine")),
+            "static": bool(state.get("static")),
+        }
+        texts = {
+            "infer": ("在线 · 8909" if ok["infer"] else "未启动"),
+            "browser": ("已连接 · 3000" if ok["browser"] else "未连接"),
+            "engine": ("就绪" if ok["engine"] else "缺少依赖"),
+            "static": ("在线 · 8899" if ok["static"] else "按需自动启动"),
+        }
+        optional = {"static"}
+        for key, dot, val in self.checks:
+            good = ok[key] or key in optional
+            dot.config(fg=GREEN if ok[key] else (YELLOW if key in optional else RED))
+            val.config(text=texts[key], foreground=SUB if good else RED)
+
+        if ok["engine"] and ok["infer"]:
+            title, color = "运行正常", GREEN
+            sub = "模型与引擎均在线，随时可以开始自动玩"
+        elif ok["engine"]:
+            title, color = "可运行 · 模型未启动", YELLOW
+            sub = "本地引擎可用；需要视觉判读时点右侧「启动模型」"
+        else:
+            title, color = "环境异常", RED
+            sub = "缺少自动玩引擎或依赖（node / ego-browser）"
+        self.health_dot.config(fg=color)
+        self.health_title.config(text=title, foreground=color)
+        self.health_sub.config(text=sub)
+        if ok["infer"]:
+            self.fix_btn.grid_remove()
+        else:
+            self.fix_btn.grid()
+        if hasattr(self, "service_info"):
+            if infer:
+                self.service_info.config(text=f"运行中 · {json.dumps(infer, ensure_ascii=False)}")
+            else:
+                self.service_info.config(text="未启动（仅视觉判读需要；3D 射击不需要）")
+
+    def start_service_bg(self):
+        if service_health():
+            self.refresh_health()
+            return
+        self.fix_btn.config(state="disabled", text="启动中…")
+        threading.Thread(target=self._start_service_worker, daemon=True).start()
+
+    def _start_service_worker(self):
+        log = ROOT / "minecraft/runs/app-service.log"
+        log.parent.mkdir(parents=True, exist_ok=True)
+        lf = open(log, "ab")
+        try:
+            p = subprocess.Popen([PY, str(ROOT / "lumine2/workflow.py"), "serve", "--port", "8909"],
+                                 cwd=str(ROOT / "lumine2"), stdout=lf, stderr=subprocess.STDOUT,
+                                 env=ENV, start_new_session=True)
+            STATE_FILE.write_text(json.dumps({"pid": p.pid}, indent=2))
+            self.q.put(("out", f"[模型] 启动 pid={p.pid}\n"))
+            ok = False
+            for _ in range(40):
+                if service_health():
+                    ok = True
+                    break
+                time.sleep(0.5)
+            self.q.put(("out", "[模型] ✓ 已就绪\n" if ok else "[模型] ✗ 启动超时，详见 app-service.log\n"))
+        except Exception as e:
+            self.q.put(("out", f"[模型] ✗ {e}\n"))
+        finally:
+            try:
+                lf.close()
+            except Exception:
+                pass
+            self.q.put(("refresh", None))
+
+    # ---------- 自动玩 ----------
     def start_play(self):
         with self.proc_lock:
             if self.proc and self.proc.poll() is None:
-                messagebox.showwarning("忙碌", "已有自动玩任务在进行，请先停止或等待完成。")
+                messagebox.showwarning("忙碌", "已有任务在进行，请先停止或等待完成。")
                 return
-        g = self.selected_game
-        steps = self.steps_var.get().strip() or str(g["steps"])
-        mode = self.mode_var.get()
-        url = self.url_var.get().strip()
-        cmd = f'"{PY}" "{AUTOPLAY}" play {g["id"]} --steps {steps} --mode {mode}'
-        if g["id"] == "url":
-            if not url:
-                messagebox.showwarning("缺少网址", "请先在「网址」输入框填入网页游戏的地址。")
-                return
-            cmd += f' --url "{url}"'
-        self.term_insert(f"\n=== 自动玩：{g['icon']} {g['name']} · {steps} 步 · {mode} ===\n", "cmd")
+        self.term_insert("\n=== 开始自动玩 ===\n", "cmd")
         self.run_status.config(text="正在自动玩…", foreground=YELLOW)
         self.play_btn.config(state="disabled")
         self.stop_btn.config(state="normal")
-        self._run_bg(cmd, str(APP_DIR), g["name"])
+        self._run_bg(f'"{PY}" "{AUTOPLAY}" auto', str(APP_DIR), "自动玩")
 
     def toggle_advanced(self):
         """高级区用独立窗口打开，不干扰主界面布局。"""
@@ -438,7 +493,7 @@ class App:
             return
         win = tk.Toplevel(self.root)
         win.title("研发工具（内部使用）")
-        win.geometry("980x520")
+        win.geometry("980x560")
         win.configure(bg=PANEL)
         self._adv_win = win
         # 服务控制
@@ -448,7 +503,7 @@ class App:
         self.service_info = ttk.Label(svc, text="", style="CardSub.TLabel", wraplength=900)
         self.service_info.pack(anchor="w", padx=12)
         r = ttk.Frame(svc, style="Card.TFrame"); r.pack(fill="x", padx=12, pady=(6, 12))
-        ttk.Button(r, text="启动", style="Accent.TButton", command=self.start_service).pack(side="left", padx=(0, 6))
+        ttk.Button(r, text="启动", style="Accent.TButton", command=self.start_service_bg).pack(side="left", padx=(0, 6))
         ttk.Button(r, text="停止", style="Stop.TButton", command=self.stop_service).pack(side="left")
         # 研发命令
         cmds = ttk.Frame(win, style="Panel.TFrame"); cmds.pack(fill="both", expand=True, padx=12)
@@ -458,48 +513,29 @@ class App:
             for name, cmd, cwd in items:
                 ttk.Button(gf, text=name, style="TButton",
                            command=lambda c=cmd, d=cwd, n=name: (win.withdraw(), self.run_command(c, d, n))).pack(side="left", padx=2)
+        # 自定义网址（属于内部能力，不放主界面）
+        uf = ttk.Frame(win, style="Panel.TFrame"); uf.pack(fill="x", padx=12, pady=(8, 0))
+        ttk.Label(uf, text="自定义网址", style="Panel.TLabel", foreground=SUB, font=(FONT, 11, "bold")).pack(side="left", padx=(2, 8))
+        self.adv_url = tk.StringVar()
+        ttk.Entry(uf, textvariable=self.adv_url, width=54).pack(side="left", padx=(0, 6))
+        ttk.Button(uf, text="自动玩", style="TButton", command=self._play_adv_url).pack(side="left")
         # 报告
         rf = ttk.Frame(win, style="Panel.TFrame"); rf.pack(fill="x", padx=12, pady=12)
         ttk.Label(rf, text="报告", style="Panel.TLabel", foreground=SUB, font=(FONT, 11, "bold")).pack(side="left", padx=(2, 8))
         for label, path in REPORTS:
             ttk.Button(rf, text=label, style="TButton",
                        command=lambda p=path: self.open_report(p)).pack(side="left", padx=2)
-        self.refresh_status()
+        self.refresh_health()
+
+    def _play_adv_url(self):
+        url = self.adv_url.get().strip()
+        if not url:
+            messagebox.showwarning("缺少网址", "请填入网页游戏地址。")
+            return
+        self._adv_win.withdraw()
+        self.run_command(f'"{PY}" "{AUTOPLAY}" play url --url "{url}" --steps 12', str(APP_DIR), "自定义网址")
 
     # ---------- 服务（高级区） ----------
-    def refresh_status(self):
-        ok = port_open(8899) or True  # FPS 不需要服务；引擎随时可用
-        self.engine_dot.config(fg=GREEN)
-        self.engine_lbl.config(text="引擎就绪", foreground=GREEN)
-        h = service_health()
-        if hasattr(self, "service_info"):
-            if h:
-                self.service_info.config(text=f"运行中 · {json.dumps(h, ensure_ascii=False)}")
-            else:
-                self.service_info.config(text="未启动（仅部分游戏需要；3D 射击不需要）")
-
-    def start_service(self):
-        if service_health():
-            messagebox.showinfo("服务", "已在运行。")
-            return
-        log = ROOT / "minecraft/runs/app-service.log"
-        log.parent.mkdir(parents=True, exist_ok=True)
-        lf = open(log, "ab")
-        try:
-            p = subprocess.Popen([PY, str(ROOT / "lumine2/workflow.py"), "serve", "--port", "8909"],
-                                 cwd=str(ROOT / "lumine2"), stdout=lf, stderr=subprocess.STDOUT,
-                                 env=ENV, start_new_session=True)
-            STATE_FILE.write_text(json.dumps({"pid": p.pid}, indent=2))
-            self.term_insert(f"[服务] 启动 pid={p.pid}\n", "cmd")
-            for _ in range(40):
-                if service_health():
-                    self.term_insert("[服务] ✓ 就绪\n", "ok")
-                    break
-                time.sleep(0.5)
-        except Exception as e:
-            self.term_insert(f"[服务] ✗ {e}\n", "err")
-        self.refresh_status()
-
     def stop_service(self):
         pid = None
         if STATE_FILE.exists():
@@ -516,7 +552,7 @@ class App:
             STATE_FILE.unlink(missing_ok=True)
         except Exception as e:
             self.term_insert(f"[服务] 停止失败: {e}\n", "err")
-        self.refresh_status()
+        self.refresh_health()
 
     def open_report(self, path):
         # 用系统默认应用打开，主界面保持简洁
@@ -581,11 +617,20 @@ class App:
                 elif kind == "rc":
                     ok = val == 0
                     self.term_insert(f"\n[完成] 退出码 {val}\n", "ok" if ok else "err")
-                    self.run_status.config(text="就绪" if ok else f"失败 ({val})", foreground=SUB if ok else RED)
+                    self.last_result = (ok, time.strftime("%H:%M"))
+                    self.run_status.config(text=f"上次{'成功' if ok else '失败'} · {time.strftime('%H:%M')}",
+                                           foreground=GREEN if ok else RED)
                     self.stop_btn.config(state="disabled")
                     self.play_btn.config(state="normal")
                     with self.proc_lock:
                         self.proc = None
+                    self.refresh_health()
+                elif kind == "refresh":
+                    self.fix_btn.config(state="normal", text="启动模型")
+                    self.refresh_health()
+                elif kind == "health":
+                    self._health_busy = False
+                    self._apply_health(val)
         except queue.Empty:
             pass
         self.root.after(80, self.poll)

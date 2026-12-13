@@ -28,6 +28,7 @@ PLIST
 
 cp "$SRC" "$APP/Contents/Resources/console_app.py"
 cp "$(dirname "$SRC")/autoplay.py" "$APP/Contents/Resources/autoplay.py"
+cp "$(dirname "$SRC")/static_server.py" "$APP/Contents/Resources/static_server.py"
 
 cat > "$APP/Contents/MacOS/launcher" <<'LAUNCH'
 #!/bin/bash

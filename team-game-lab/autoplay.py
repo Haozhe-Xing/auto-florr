@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
-"""AutoPlay 引擎：选一款游戏 → 自动玩 → 出结果。
+"""AutoPlay 引擎：自动挑一款游戏 → 自动玩 → 出结果。
 
-GUI 只跟这个脚本对话：
+GUI 只调一个入口（用户不需要关心游戏分类）：
+    python3 autoplay.py auto [--steps N] [--mode team|solo|random]   # 自动轮转玩一回合
+对于内部调试/高级区仍有：
     python3 autoplay.py list                    # 列出游戏库（JSON）
-    python3 autoplay.py play <game_id> [--steps N] [--mode team|solo|random] [--seed N]
+    python3 autoplay.py play <game_id> [--steps N] [--mode team|solo|random] [--seed N] [--url U]
     python3 autoplay.py serve                   # 确保本地静态服务器在 8899
 
 内部按游戏类型自动选引擎：
     v2 通用探测引擎  —— 棋盘/网页小游戏（lights/mine/target/runner/coord，及自定义 URL）
     FPS 确定性引擎   —— 3D 射击（零 token 像素瞄准）
-这不是给用户的研发选项，只是内部的"性能细分"。
+这是内部"性能细分"，不对外暴露。
 """
 
 import argparse
@@ -29,6 +31,7 @@ HYBRID = ROOT / "hybrid"
 STATIC_PORT = 8899
 STATIC_ROOT = V2 / "games-local"
 RUN_LOG = ROOT / "app/runs/autoplay.log"
+ROTATION = ROOT / "app/.rotation.json"
 
 PY = sys.executable
 NODE = shutil.which("node") or "/Users/claw/.workbuddy/binaries/node/platforms/darwin-arm64/versions/22.23.4-6/bin/node"
@@ -63,24 +66,69 @@ def port_open(port, host="127.0.0.1"):
         return False
 
 
+def static_ok(timeout=1.5):
+    """端口在线不等于服务健康：必须真的能取到页面。"""
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{STATIC_PORT}/lights.html", timeout=timeout) as r:
+            return r.status == 200
+    except Exception:
+        return False
+
+
+def _pids_on_port(port):
+    try:
+        out = subprocess.run(["lsof", "-ti", f"-iTCP:{port}", "-sTCP:LISTEN"],
+                             capture_output=True, text=True).stdout
+        return [int(x) for x in out.split() if x.isdigit()]
+    except Exception:
+        return []
+
+
+def _reclaim_static_port():
+    """端口被占但拿不到页面时，回收我们自己的 static_server。"""
+    for pid in _pids_on_port(STATIC_PORT):
+        try:
+            cmd = subprocess.run(["lsof", "-a", "-p", str(pid), "-d", "cwd", "-Fn"],
+                                 capture_output=True, text=True).stdout
+        except Exception:
+            cmd = ""
+        if str(STATIC_ROOT) in cmd:
+            try:
+                os.kill(pid, 15)
+                print(f"[engine] 回收无响应的游戏服务 pid={pid}", flush=True)
+            except Exception:
+                pass
+    for _ in range(10):
+        if not port_open(STATIC_PORT):
+            return
+        time.sleep(0.2)
+
+
 def ensure_static_server():
-    """确保 8899 静态服务器在跑；没有就后台起一个。"""
-    if port_open(STATIC_PORT):
+    """确保 8899 有健康的静态服务器；没有就后台起一个多线程的。"""
+    if static_ok():
         print("[engine] 本地游戏服务已就绪", flush=True)
         return True
+    if port_open(STATIC_PORT):
+        _reclaim_static_port()
     if not STATIC_ROOT.exists():
         print("[engine] 缺少本地游戏目录", flush=True)
         return False
+    server_py = Path(__file__).resolve().parent / "static_server.py"
+    if not server_py.exists():
+        server_py = Path.home() / ".dsh" / "team-game" / "app" / "static_server.py"
     RUN_LOG.parent.mkdir(parents=True, exist_ok=True)
     lf = open(RUN_LOG, "ab")
-    subprocess.Popen([PY, "-m", "http.server", str(STATIC_PORT), "--bind", "127.0.0.1"],
+    # -S：不加载 site 注入（部分沙箱环境的 sitecustomize 会拦截 open，
+    # 导致 http.server 的 mimetypes 读取失败、页面变 404）。静态服务只用标准库。
+    subprocess.Popen([PY, "-S", str(server_py), str(STATIC_PORT), str(STATIC_ROOT)],
                      cwd=str(STATIC_ROOT), stdout=lf, stderr=subprocess.STDOUT,
                      env=ENV, start_new_session=True)
-    for _ in range(30):
-        if port_open(STATIC_PORT):
+    for _ in range(40):
+        if static_ok(timeout=0.8):
             print("[engine] 本地游戏服务已启动", flush=True)
             return True
-        time.sleep(0.2)
+        time.sleep(0.25)
     print("[engine] 本地游戏服务启动失败", flush=True)
     return False
 
@@ -127,9 +175,27 @@ def play_fps(game, steps, seed):
     return p.returncode
 
 
+def pick_next_game():
+    """内部轮转：每回合自动挑下一款，用户无需选择。跳过需要手动填网址的条目。"""
+    pool = [g for g in GAMES if g["id"] != "url"]
+    idx, rounds = 0, 0
+    if ROTATION.exists():
+        try:
+            state = json.loads(ROTATION.read_text(encoding="utf-8"))
+            idx = int(state.get("index", 0))
+            rounds = int(state.get("rounds", 0))
+        except Exception:
+            idx, rounds = 0, 0
+    game = pool[idx % len(pool)]
+    ROTATION.parent.mkdir(parents=True, exist_ok=True)
+    ROTATION.write_text(json.dumps({"index": (idx + 1) % len(pool), "rounds": rounds + 1,
+                                    "last": game["id"]}, ensure_ascii=False), encoding="utf-8")
+    return game, rounds + 1
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("action", choices=["list", "play", "serve"])
+    ap.add_argument("action", choices=["list", "play", "serve", "auto"])
     ap.add_argument("game_id", nargs="?")
     ap.add_argument("--steps", type=int, default=None)
     ap.add_argument("--mode", default="team", choices=["team", "solo", "random"])
@@ -142,6 +208,16 @@ def main():
         return 0
     if a.action == "serve":
         return 0 if ensure_static_server() else 1
+
+    if a.action == "auto":
+        game, rounds = pick_next_game()
+        steps = a.steps or game["steps"]
+        print(f"[round] 第 {rounds} 回合", flush=True)
+        if game["engine"] == "fps":
+            return play_fps(game, steps, a.seed)
+        ensure_static_server()
+        return play_v2(game, steps, a.mode)
+
     if a.action == "play":
         game = next((g for g in GAMES if g["id"] == a.game_id), None)
         if not game:
