@@ -55,6 +55,8 @@ scripts/vision-probe.py                视觉能力验证
 scripts/install-plugins.sh             插件安装一键脚本
 scripts/github-api-push.py             经 api.github.com 推送（本机 github.com:443 被代理拦，git push 会 502）
                                        ⚠️ 默认 merge 模式；--replace-tree 会删掉未列出的远端文件
+team-game-lab/                         macOS 桌面应用 AutoPlay：选模型 → 选本地游戏/网页 → 默认只观察
+team-game-lab/README.md                AutoPlay 使用说明、模型输出质量、安全边界与验证记录
 ```
 
 ## 关键事实（实测）

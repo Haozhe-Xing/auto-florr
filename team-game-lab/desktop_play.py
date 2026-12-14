@@ -155,9 +155,12 @@ def main():
         # models.decide() 返回的 action 已经是规范结构（mlx 来自动作协议，ollama 已归一到
         # mouse + keys_33ms）。再归一化一次会把 ollama 的 keys_33ms 丢掉，导致永远不出按键。
         action = r.get("action")
+        # 只新增诊断字段，不删改原有键；attempts/rawLen/validationIssues 便于观测解析质量。
         row = {"step": i, "shot": str(shot), "sec": r.get("sec"),
                "provider": r.get("provider"), "parseOk": bool(action),
-               "raw": str(r.get("raw", ""))[:400]}
+               "raw": str(r.get("raw", ""))[:400],
+               "rawLen": r.get("rawLen"), "attempts": r.get("attempts"),
+               "validationIssues": r.get("validationIssues")}
         if action:
             row["thought"] = action.get("thought")
             row["mouse"] = action.get("mouse")
@@ -182,6 +185,9 @@ def main():
         "withKeys": sum(1 for x in rows if x.get("keys")),
         "withMouse": sum(1 for x in rows if x.get("mouse") and
                          (x["mouse"].get("dx") or x["mouse"].get("dy"))),
+        # 新增：失败步数与触发重试的次数，用于衡量解析健壮性（原键全部保留）
+        "parseFail": sum(1 for x in rows if not x["parseOk"]),
+        "retries": sum(1 for x in rows if (x.get("attempts") or 1) > 1),
     }
     print("SUMMARY " + json.dumps(summary, ensure_ascii=False), flush=True)
     print(f"[done] 退出码 0", flush=True)

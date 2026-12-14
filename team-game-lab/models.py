@@ -30,12 +30,22 @@ OLLAMA = "http://127.0.0.1:11434"
 ACT = "http://127.0.0.1:8909/act"
 
 INTENT_PROMPT = (
-    "你是游戏操作决策器。看清画面后只输出一个 JSON，不要任何解释文字。格式：\n"
-    '{"thought":"一句话说明你要做什么","mouse":{"dx":0,"dy":0,"wheel":0},"keys":["W"]}\n'
-    "规则：dx/dy 是鼠标相对移动像素，范围 -150..150；wheel 是滚轮格数；"
-    "keys 是接下来 33 毫秒内的按键序列，可用的键：W A S D Space Shift Ctrl Enter Esc Tab E Q F R 1 2 3 4 5 0-9；"
-    "不用鼠标就把 dx/dy 设 0，不用键盘就给空数组。必须只输出 JSON。"
+    "你是游戏操作决策器。看清画面后，只输出一个 JSON 对象，禁止任何解释文字、代码围栏或多余前后缀。\n"
+    '唯一格式：{"thought":"一句话说明下一步","mouse":{"dx":0,"dy":0,"wheel":0},"keys":["W"]}\n'
+    "规则：dx/dy 是鼠标相对移动像素，范围 -150..150；wheel 是滚轮格数，范围 -10..10；"
+    "keys 是接下来 33 毫秒要按的键（字符串数组，不用键盘就给 []）。\n"
+    "可用键：W A S D E Q F R 等单个字母、0-9、方向键 Left/Right/Up/Down、"
+    "Space Shift Ctrl Alt Esc Enter Tab Backspace，以及鼠标键 LB/RB/MB；其它键一律不要用。\n"
+    '示例：{"thought":"向右移动","mouse":{"dx":0,"dy":0,"wheel":0},"keys":["D"]}\n'
+    "再次强调：回复必须恰好是一个能被直接解析的 JSON 对象。"
 )
+
+# 输出约束常量：供归一化与测试共用，避免提示词与校验漂移
+DXDY_LIMIT = 150          # 鼠标相对位移上限（像素）
+WHEEL_LIMIT = 10          # 单次滚轮格数上限
+NAMED_KEYS = ("Left", "Right", "Up", "Down", "Space", "Shift", "Ctrl", "Alt",
+              "Cmd", "Esc", "Escape", "Enter", "Return", "Tab", "Backspace")
+MOUSE_KEYS = ("LB", "RB", "MB")   # 鼠标按键，由执行层转成 cliclick 点击
 
 
 def http_json(url, payload=None, timeout=8):
@@ -179,54 +189,167 @@ def probe(cid):
 
 
 # ---------------------------------------------------------------- 决策
-def _norm_intent(obj):
-    """把模型给的 JSON 意图规范成动作结构；不合法就返回 None。"""
-    if not isinstance(obj, dict):
+def _canon_key(k):
+    """把单个键 token 规范到执行层 KEYMAP 可识别的形式；不在白名单返回 None。"""
+    s = str(k).strip()
+    if not s:
         return None
+    if s.upper() in MOUSE_KEYS:          # LB/RB/MB 大小写不敏感
+        return s.upper()
+    if len(s) == 1 and (s.isalpha() or s.isdigit()):
+        return s.lower()                 # 单个字母/数字统一小写
+    for name in NAMED_KEYS:              # 具名键大小写不敏感
+        if s.lower() == name.lower():
+            return name
+    return None
 
-    def as_int(v, lo=-10000, hi=10000):
+
+def _norm_intent_detailed(obj):
+    """把模型 JSON 意图规范成动作结构，并给出校验说明。
+
+    返回 (action|None, issues:list[str])。只有含动作字段的 dict 才被接受，
+    普通 JSON/纯文本一律返回 None，避免误判成动作。归一化是幂等的：
+    把本函数的输出再喂回来不会丢 keys_33ms（杜绝历史二次归一化 bug）。
+    """
+    issues = []
+    if not isinstance(obj, dict):
+        return None, ["顶层不是 JSON 对象"]
+    if not any(k in obj for k in ("mouse", "keys", "key", "keys_33ms")):
+        return None, ["缺少 mouse/keys/keys_33ms 动作字段"]
+
+    def as_int(v, lo, hi, label):
         try:
-            return max(lo, min(hi, int(float(v))))
+            n = int(float(v))
         except Exception:
+            issues.append(f"{label} 非数字，按 0 处理")
             return 0
+        if n < lo or n > hi:
+            issues.append(f"{label}={n} 越界，收敛到 [{lo},{hi}]")
+        return max(lo, min(hi, n))
 
-    mouse = obj.get("mouse") or {}
+    mouse = obj.get("mouse")
     if not isinstance(mouse, dict):
+        if mouse is not None:
+            issues.append("mouse 非对象，按全 0 处理")
         mouse = {}
-    keys = obj.get("keys") or obj.get("key") or []
-    if isinstance(keys, str):
-        keys = re.split(r"[\s,+]+", keys.strip())
-    if not isinstance(keys, list):
-        keys = []
-    clean = []
-    for k in keys[:8]:
-        k = str(k).strip()
-        if not k:
+    mx = as_int(mouse.get("dx", 0), -DXDY_LIMIT, DXDY_LIMIT, "dx")
+    my = as_int(mouse.get("dy", 0), -DXDY_LIMIT, DXDY_LIMIT, "dy")
+    mw = as_int(mouse.get("wheel", 0), -WHEEL_LIMIT, WHEEL_LIMIT, "wheel")
+
+    raw_keys = obj.get("keys", obj.get("key"))
+    if raw_keys is None and isinstance(obj.get("keys_33ms"), list):
+        # 兼容嵌套输入（含被二次归一化的场景）：摊平后重新校验
+        raw_keys = [k for chunk in obj["keys_33ms"] if isinstance(chunk, list) for k in chunk]
+    if isinstance(raw_keys, str):
+        raw_keys = re.split(r"[\s,+]+", raw_keys.strip())
+    if not isinstance(raw_keys, list):
+        if raw_keys is not None:
+            issues.append("keys 非数组，忽略")
+        raw_keys = []
+
+    canon = []
+    for k in raw_keys[:8]:
+        ck = _canon_key(k)
+        if ck is None:
+            issues.append(f"过滤非法按键 {str(k)[:16]!r}")
             continue
-        clean.append(k)
-    slices = [[k] for k in clean[:6]] if clean else []
+        canon.append(ck)
+    slices = [[k] for k in canon[:6]] if canon else []   # 空序列不臆造按键
+
+    thought = re.sub(r"\s+", " ", str(obj.get("thought", "") or ""))[:200]
     return {
-        "thought": str(obj.get("thought", ""))[:200],
-        "mouse": {"dx": as_int(mouse.get("dx", 0), -10000, 10000),
-                  "dy": as_int(mouse.get("dy", 0), -10000, 10000),
-                  "wheel": as_int(mouse.get("wheel", 0), -120, 120)},
+        "thought": thought.strip(),
+        "mouse": {"dx": mx, "dy": my, "wheel": mw},
         "keys_33ms": slices,
-    }
+    }, issues
+
+
+def _norm_intent(obj):
+    """_norm_intent_detailed 的薄封装，保持旧调用签名（返回 action|None）。"""
+    action, _ = _norm_intent_detailed(obj)
+    return action
+
+
+def _strip_trailing_commas(s):
+    return re.sub(r",\s*([}\]])", r"\1", s)
+
+
+def _brace_fragments(txt):
+    """扫描文本里所有顶层平衡的 {...} 片段，忽略字符串内的花括号。"""
+    frags = []
+    depth, start = 0, -1
+    in_str, esc = False, False
+    for i, ch in enumerate(txt):
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch == "{":
+            if depth == 0:
+                start = i
+            depth += 1
+        elif ch == "}" and depth > 0:
+            depth -= 1
+            if depth == 0 and start >= 0:
+                frags.append(txt[start:i + 1])
+                start = -1
+    return frags
+
+
+def _action_score(obj):
+    """候选 JSON 越像动作结构分越高；非 dict 记 -1。"""
+    if not isinstance(obj, dict):
+        return -1
+    score = 0
+    if isinstance(obj.get("mouse"), dict):
+        score += 4
+    if any(k in obj for k in ("keys", "key", "keys_33ms")):
+        score += 3
+    if "thought" in obj:
+        score += 1
+    return score
 
 
 def _parse_json(raw):
+    """稳健提取动作 JSON：支持围栏、前后解释文字、尾随逗号、多段候选取最像动作者。"""
     txt = (raw or "").strip()
-    try:
-        return json.loads(txt)
-    except Exception:
-        pass
-    m = re.search(r"\{.*\}", txt, re.S)
-    if m:
+    if not txt:
+        return None
+
+    def try_parse(s):
+        if not s:
+            return None
         try:
-            return json.loads(m.group(0))
+            return json.loads(s)
+        except Exception:
+            pass
+        try:
+            return json.loads(_strip_trailing_commas(s))
         except Exception:
             return None
-    return None
+
+    obj = try_parse(txt)                       # 整段就是一个 JSON 对象
+    if obj is not None:
+        return obj if _action_score(obj) > 0 else None   # 合法但非动作结构也拒绝
+    cands = []
+    for block in re.findall(r"```(?:json)?\s*(.*?)```", txt, re.S):   # markdown 围栏
+        obj = try_parse(block.strip())
+        if obj is not None:
+            cands.append(obj)
+    for frag in _brace_fragments(txt):         # 夹在解释文字里的平衡花括号
+        obj = try_parse(frag)
+        if obj is not None:
+            cands.append(obj)
+    if not cands:
+        return None
+    best = max(cands, key=_action_score)
+    return best if _action_score(best) > 0 else None   # 普通文本/无动作字段一律拒绝
 
 
 def decide_mlx(frames, instruction, history=None, max_tokens=96, mode="Adaptive Thinking", timeout=240):
@@ -234,9 +357,32 @@ def decide_mlx(frames, instruction, history=None, max_tokens=96, mode="Adaptive 
                "history": history or [], "maxTokens": max_tokens, "mode": mode}
     t0 = time.time()
     d = http_json(ACT, payload, timeout=timeout)
+    # 轻量补齐：不改原生 action 语义，仅保证执行层读取的字段一定存在
+    action = d.get("action")
+    if isinstance(action, dict):
+        mouse = action.get("mouse")
+        if not isinstance(mouse, dict):
+            action["mouse"] = {"dx": 0, "dy": 0, "wheel": 0}
+        else:
+            for k in ("dx", "dy", "wheel"):
+                mouse.setdefault(k, 0)
+        action.setdefault("keys_33ms", [])
     d["sec"] = round(time.time() - t0, 2)
     d["provider"] = "mlx"
+    d.setdefault("parseError", None if isinstance(action, dict) else "原生协议未返回 action 对象")
+    d.setdefault("attempts", 1)
     return d
+
+
+def _ollama_payload(model, imgs, system, user, max_tokens):
+    return {
+        "model": model["name"], "stream": False, "format": "json",
+        "messages": [
+            {"role": "system", "content": system},
+            {"role": "user", "content": user, "images": imgs},
+        ],
+        "options": {"temperature": 0, "num_predict": max_tokens},
+    }
 
 
 def decide_ollama(model, frames, instruction, history=None, max_tokens=256, timeout=240):
@@ -244,20 +390,32 @@ def decide_ollama(model, frames, instruction, history=None, max_tokens=256, time
     ctx = ""
     if history:
         ctx = "\n最近动作：" + " | ".join(str(h)[:120] for h in history[-2:])
-    payload = {
-        "model": model["name"], "stream": False, "format": "json",
-        "messages": [
-            {"role": "system", "content": INTENT_PROMPT},
-            {"role": "user", "content": instruction + ctx, "images": imgs},
-        ],
-        "options": {"temperature": 0, "num_predict": max_tokens},
-    }
+    base_user = instruction + ctx
     t0 = time.time()
-    d = http_json(f"{OLLAMA}/api/chat", payload, timeout=timeout)
-    raw = (d.get("message") or {}).get("content", "") or ""
-    action = _norm_intent(_parse_json(raw))
+    raw, action, parse_error, issues, attempts = "", None, None, [], 0
+    # 仅在解析/校验失败时追加一次带纠错说明的重试，最多两次请求
+    for attempt in range(2):
+        attempts = attempt + 1
+        user = base_user
+        if attempt and parse_error:
+            user += ("\n【纠错】上次输出无法转成合法动作：" + parse_error +
+                     "。请严格只输出一个符合格式的 JSON 对象，不要解释文字或代码围栏。")
+        payload = _ollama_payload(model, imgs, INTENT_PROMPT, user, max_tokens)
+        d = http_json(f"{OLLAMA}/api/chat", payload, timeout=timeout)
+        raw = (d.get("message") or {}).get("content", "") or ""
+        obj = _parse_json(raw)
+        if obj is None:
+            parse_error, issues = "无法解析为 JSON 动作对象", []
+            continue
+        action, issues = _norm_intent_detailed(obj)
+        if action is None:
+            parse_error = "动作结构不合法：" + ("；".join(issues[:3]) or "缺少动作字段")
+            continue
+        parse_error = None
+        break
     return {"ok": True, "provider": "ollama", "model": model["name"], "raw": raw,
-            "action": action, "parseError": None if action else "无法解析为 JSON 动作",
+            "rawLen": len(raw), "action": action, "parseError": parse_error,
+            "attempts": attempts, "validationIssues": issues,
             "sec": round(time.time() - t0, 2)}
 
 
