@@ -26,9 +26,9 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </dict></plist>
 PLIST
 
-cp "$SRC" "$APP/Contents/Resources/console_app.py"
-cp "$(dirname "$SRC")/autoplay.py" "$APP/Contents/Resources/autoplay.py"
-cp "$(dirname "$SRC")/static_server.py" "$APP/Contents/Resources/static_server.py"
+for f in console_app.py autoplay.py static_server.py models.py localgames.py webgames.py desktop_play.py; do
+  cp "$(dirname "$SRC")/$f" "$APP/Contents/Resources/$f"
+done
 
 cat > "$APP/Contents/MacOS/launcher" <<'LAUNCH'
 #!/bin/bash

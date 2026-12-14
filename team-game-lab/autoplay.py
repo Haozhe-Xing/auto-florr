@@ -37,25 +37,16 @@ PY = sys.executable
 NODE = shutil.which("node") or "/Users/claw/.workbuddy/binaries/node/platforms/darwin-arm64/versions/22.23.4-6/bin/node"
 EGO = shutil.which("ego-browser") or str(Path.home() / ".local/bin/ego-browser")
 ENV = os.environ.copy()
+# 去掉沙箱注入的 sitecustomize 代理（子进程脱离宿主会话后会导致读文件失败/404）
+ENV.pop("PYTHONPATH", None)
+ENV.pop("PYTHONSTARTUP", None)
 ENV["PATH"] = os.pathsep.join([str(Path(NODE).parent), str(Path(EGO).parent), "/opt/homebrew/bin", ENV.get("PATH", "")])
 
-# 游戏库：用户看到的就是这些。engine 是内部分工，不对外强调。
-GAMES = [
-    {"id": "lights",   "name": "灭灯",       "icon": "💡", "kind": "益智", "engine": "v2",
-     "desc": "5×5 点亮/熄灭，目标全灭。考验推演与规划。", "steps": 16, "url": f"http://127.0.0.1:{STATIC_PORT}/lights.html"},
-    {"id": "mine",     "name": "扫雷",       "icon": "💣", "kind": "益智", "engine": "v2",
-     "desc": "经典扫雷，翻开所有安全格。", "steps": 16, "url": f"http://127.0.0.1:{STATIC_PORT}/mine.html"},
-    {"id": "target",   "name": "精准点击",   "icon": "🎯", "kind": "精准", "engine": "v2",
-     "desc": "按提示点击移动目标，考验指针定位精度。", "steps": 8, "url": f"http://127.0.0.1:{STATIC_PORT}/target.html"},
-    {"id": "runner",   "name": "跑酷",       "icon": "🏃", "kind": "实时", "engine": "v2",
-     "desc": "实时躲避障碍，考验反应速度。", "steps": 12, "url": f"http://127.0.0.1:{STATIC_PORT}/runner.html"},
-    {"id": "coord",    "name": "坐标归位",   "icon": "➕", "kind": "控制", "engine": "v2",
-     "desc": "把三点移到目标位置，含执行延迟。", "steps": 12, "url": f"http://127.0.0.1:{STATIC_PORT}/coord.html"},
-    {"id": "fps",      "name": "3D 射击",    "icon": "🔫", "kind": "射击", "engine": "fps",
-     "desc": "第一人称射击，自动瞄准+开火（零模型开销）。", "steps": 8, "url": ""},
-    {"id": "url",      "name": "自定义网址", "icon": "🌐", "kind": "网页", "engine": "v2",
-     "desc": "输入任意网页游戏网址，自动探测玩法并开玩。", "steps": 12, "url": ""},
-]
+# 游戏库：单一数据源在 webgames.py（内置网页游戏 + 用户添加的网址）
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from webgames import list_games  # noqa: E402
+
+GAMES = list_games()
 
 
 def port_open(port, host="127.0.0.1"):
@@ -176,8 +167,8 @@ def play_fps(game, steps, seed):
 
 
 def pick_next_game():
-    """内部轮转：每回合自动挑下一款，用户无需选择。跳过需要手动填网址的条目。"""
-    pool = [g for g in GAMES if g["id"] != "url"]
+    """内部轮转：每回合自动挑下一款，用户无需选择。只轮转内置网页游戏。"""
+    pool = [g for g in GAMES if not g.get("custom")]
     idx, rounds = 0, 0
     if ROTATION.exists():
         try:
@@ -220,16 +211,16 @@ def main():
 
     if a.action == "play":
         game = next((g for g in GAMES if g["id"] == a.game_id), None)
+        if not game and a.url:
+            game = {"id": "custom", "name": "自定义网页", "icon": "🌐", "engine": "v2",
+                    "steps": a.steps or 12, "url": a.url}
         if not game:
             print(f"[error] 未知游戏: {a.game_id}", flush=True)
             return 2
         steps = a.steps or game["steps"]
         if game["engine"] == "v2":
-            if game["id"] == "url" and not a.url:
-                print("[error] 自定义游戏需要提供网址", flush=True)
-                return 2
             ensure_static_server()
-            return play_v2(game, steps, a.mode, a.url)
+            return play_v2(game, steps, a.mode, a.url or game.get("url"))
         elif game["engine"] == "fps":
             return play_fps(game, steps, a.seed)
     return 0
