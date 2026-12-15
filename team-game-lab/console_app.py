@@ -48,6 +48,7 @@ DESKTOP_PLAY = _in_bundle("desktop_play.py", ROOT / "app" / "desktop_play.py")
 LOCALGAMES = _in_bundle("localgames.py", ROOT / "app" / "localgames.py")
 WEBGAMES = _in_bundle("webgames.py", ROOT / "app" / "webgames.py")
 MODELS = _in_bundle("models.py", ROOT / "app" / "models.py")
+MC_CONTROLLER = _in_bundle("mc_controller.py", ROOT / "app" / "mc_controller.py")
 
 PY = sys.executable
 NODE = shutil.which("node") or str(Path.home() / ".workbuddy/binaries/node/platforms/darwin-arm64/versions/22.23.4-6/bin/node")
@@ -425,8 +426,9 @@ class App:
         ttk.Entry(act, textvariable=self.steps_var, width=5).pack(side="left")
         # 默认不接管键鼠：勾选后才允许移动鼠标/按键/启动全屏游戏
         self.control_var = tk.BooleanVar(value=False)
-        ttk.Checkbutton(act, text="允许接管键鼠", variable=self.control_var,
-                        style="Card.TCheckbutton").pack(side="left", padx=(12, 0))
+        self.control_check = ttk.Checkbutton(act, text="允许接管键鼠", variable=self.control_var,
+                                             style="Card.TCheckbutton")
+        self.control_check.pack(side="left", padx=(12, 0))
         self.run_status = ttk.Label(act, text="待机", style="Panel.TLabel", foreground=SUB)
         self.run_status.pack(side="left", padx=12)
         self.scope_hint = ttk.Label(act, text="默认只观察，不动键鼠；勾选左侧才允许接管",
@@ -435,6 +437,35 @@ class App:
         ttk.Button(act, text="清空日志", style="TButton",
                    command=lambda: self.term.delete("1.0", "end")).pack(side="right")
 
+        # ---- 运行方式（第二行，仅本地游戏分区显示） ----
+        self.mode_row = ttk.Frame(body, style="Panel.TFrame")
+        self.mode_row.pack(fill="x", pady=(0, 6))
+        ttk.Label(self.mode_row, text="运行方式", style="Panel.TLabel",
+                  foreground=SUB).pack(side="left", padx=(2, 6))
+        self.controller_var = tk.StringVar(value="input")
+        self._controller_labels = {
+            "input": "原链路（可观察/可授权接管）",
+            "mineflayer": "Minecraft 免占用（零键鼠/零桌面）",
+        }
+        self._controller_display = tk.StringVar(value=self._controller_labels["input"])
+        self.controller_box = ttk.Combobox(
+            self.mode_row, state="readonly", width=36, font=(FONT, 12),
+            textvariable=self._controller_display,
+            values=[self._controller_labels["input"], self._controller_labels["mineflayer"]])
+        self.controller_box.pack(side="left")
+        self.controller_box.bind("<<ComboboxSelected>>", self._on_controller_pick)
+        # MC 服地址 / 端口：仅 mineflayer 显示
+        self.mc_fields = ttk.Frame(self.mode_row, style="Panel.TFrame")
+        ttk.Label(self.mc_fields, text="MC 服地址", style="Panel.TLabel",
+                  foreground=SUB).pack(side="left", padx=(14, 4))
+        self.mc_host_var = tk.StringVar(value="127.0.0.1")
+        ttk.Entry(self.mc_fields, textvariable=self.mc_host_var, width=16).pack(side="left")
+        ttk.Label(self.mc_fields, text="端口", style="Panel.TLabel",
+                  foreground=SUB).pack(side="left", padx=(10, 4))
+        self.mc_port_var = tk.StringVar(value="25565")
+        ttk.Entry(self.mc_fields, textvariable=self.mc_port_var, width=7).pack(side="left")
+        self._on_controller_pick()   # 初始化显示/提示（默认 input）
+
         # ---- 日志 ----
         ttk.Label(body, text="运行日志", style="Panel.TLabel", foreground=TEAL, font=(FONT, 11)).pack(anchor="w", pady=(2, 3))
         self.term = tk.Text(body, wrap="word", bg="#11111b", fg=TEXT, font=(MONO, 11),
@@ -442,6 +473,27 @@ class App:
         self.term.pack(fill="both", expand=True)
         for tag, color in [("cmd", BLUE), ("ok", GREEN), ("err", RED), ("warn", YELLOW), ("info", SUB), ("out", TEXT)]:
             self.term.tag_configure(tag, foreground=color)
+
+    # ---------- 运行方式 ----------
+    def _on_controller_pick(self, _evt=None):
+        """切换运行方式：mineflayer 显示 MC 服地址/端口、禁用键鼠接管并改提示。"""
+        label = self._controller_display.get()
+        choice = next((k for k, v in self._controller_labels.items() if v == label), "input")
+        self.controller_var.set(choice)
+        if choice == "mineflayer":
+            self.mc_fields.pack(side="left")
+            self.control_var.set(False)
+            self.control_check.config(state="disabled")
+            self.scope_hint.config(
+                text="免占用：不截屏、不动键鼠、不启动客户端、不占桌面",
+                foreground=YELLOW)
+        else:
+            self.mc_fields.pack_forget()
+            self.control_check.config(state="normal")
+            self.scope_hint.config(
+                text="默认只观察，不动键鼠；勾选左侧才允许接管",
+                foreground=SUB)
+        self._refresh_controls()
 
     # ---------- 按钮状态 ----------
     def _refresh_controls(self):
@@ -459,7 +511,13 @@ class App:
             return
         self.stop_btn.config(state="disabled")
         blind = bool(self.model and self.model.get("drive") == "none")
-        self.play_btn.config(state="disabled" if (self.mode == "local" and blind) else "normal")
+        # 免占用模式目前只支持 Minecraft：非 MC 对象直接禁用开始键，避免点了才报错
+        wrong_kind = False
+        if (self.mode == "local" and getattr(self, "controller_var", None)
+                and self.controller_var.get() == "mineflayer"):
+            wrong_kind = bool(self.selected_local and self.selected_local.get("kind") != "minecraft")
+        self.play_btn.config(
+            state="disabled" if (self.mode == "local" and (blind or wrong_kind)) else "normal")
 
     # ---------- 模型 ----------
     def reload_models(self):
@@ -532,6 +590,12 @@ class App:
         self.tab_web.config(style="TabOn.TButton" if mode == "web" else "TabOff.TButton")
         self.add_btn.config(text="添加应用…" if mode == "local" else "添加网址…",
                             command=self.add_local_app if mode == "local" else self.add_web_url)
+        # 运行方式行只在本地游戏分区显示，网页分区隐藏
+        if hasattr(self, "mode_row"):
+            if mode == "web":
+                self.mode_row.pack_forget()
+            else:
+                self.mode_row.pack(fill="x", pady=(0, 6))
         self._layout_cards(force=True)
         self._update_hint()
         self._refresh_controls()
@@ -619,6 +683,7 @@ class App:
         self._layout_cards(force=True)
         kind = "本地游戏" if self.mode == "local" else "网页游戏"
         self.term_insert(f"[选择] {kind}：{it['name']}（{it.get('source','')}）\n", "info")
+        self._refresh_controls()
 
     # ---------- 添加 ----------
     def add_local_app(self):
@@ -857,15 +922,46 @@ class App:
                 messagebox.showwarning("模型不支持", "当前模型不能看图，请换一个视觉模型。")
                 return
             self.term_insert(f"\n=== 本地游戏：{it['name']} · {steps} 步 · {self.model['name']} ===\n", "cmd")
-            control = bool(self.control_var.get())
+            controller = self.controller_var.get()
             cmd = f'"{PY}" "{DESKTOP_PLAY}" --target "{it["id"]}" --steps {steps} --model "{self.model["id"]}"'
-            if control:
-                cmd += " --allow-control --launch --wait 12"
-                self.term_insert("[安全] 已允许接管键鼠：会移动鼠标、按键，并启动游戏\n", "warn")
-                self.root.iconify()
+            if controller == "mineflayer":
+                # 免占用链路目前只覆盖 Minecraft 协议型对象
+                if it.get("kind") != "minecraft":
+                    messagebox.showwarning(
+                        "不支持", "免占用模式目前只支持 Minecraft；请选 Minecraft 或切回原链路。")
+                    return
+                try:
+                    port = int(self.mc_port_var.get().strip())
+                except ValueError:
+                    port = 0
+                if not (1 <= port <= 65535):
+                    messagebox.showwarning("端口无效", "MC 端口需填 1-65535 的整数，请重新输入。")
+                    return
+                host = self.mc_host_var.get().strip() or "127.0.0.1"
+                pre = run_json(MC_CONTROLLER, "probe")
+                if not pre or not pre.get("ok"):
+                    hint = (pre or {}).get("hint") or (
+                        f"cd {ROOT / 'minecraft' / 'mineflayer-bridge'} && "
+                        "npm install mineflayer prismarine-viewer canvas")
+                    messagebox.showwarning("缺少依赖", f"Minecraft 免占用链路依赖不可用：\n{hint}")
+                    return
+                if self.control_var.get():
+                    self.term_insert("[安全] 免占用模式忽略接管键鼠\n", "warn")
+                    self.control_var.set(False)
+                cmd += f' --controller mineflayer --mc-host "{host}" --mc-port {port}'
+                self.term_insert("[安全] 免占用模式：不截屏、不动键鼠、不启动客户端、不占桌面\n", "warn")
+                self.run_status.config(text="正在连接 MC 服…", foreground=YELLOW)
             else:
-                self.term_insert("[安全] 观察模式：只判读画面，不移动鼠标、不按键、不启动游戏\n", "warn")
-            # MLX 模型要先有推理服务；没就绪就自动拉起，拉起后接着跑
+                # 原链路：默认观察，勾选才追加接管参数（行为不变）
+                control = bool(self.control_var.get())
+                if control:
+                    cmd += " --allow-control --launch --wait 12"
+                    self.term_insert("[安全] 已允许接管键鼠：会移动鼠标、按键，并启动游戏\n", "warn")
+                    self.root.iconify()
+                else:
+                    self.term_insert("[安全] 观察模式：只判读画面，不移动鼠标、不按键、不启动游戏\n", "warn")
+                self.run_status.config(text="正在启动游戏…" if control else "正在观察…", foreground=YELLOW)
+            # MLX 模型要先有推理服务；没就绪就自动拉起，拉起后接着跑（两种 controller 都需要）
             if self.model["kind"] == "mlx":
                 h = service_health()
                 if not (h and h.get("loaded")):
@@ -875,7 +971,6 @@ class App:
                     self._refresh_controls()
                     self.start_service_bg()
                     return
-            self.run_status.config(text="正在启动游戏…" if control else "正在观察…", foreground=YELLOW)
         else:
             it = self.selected_web
             if not it:
@@ -1007,10 +1102,15 @@ class App:
                     cmd, name = pending
                     if val:
                         self.term_insert("[模型] 就绪，继续\n", "ok")
-                        if "--allow-control" in cmd:
-                            self.root.iconify()
-                        self.run_status.config(text="正在启动游戏…" if "--allow-control" in cmd else "正在观察…",
-                                               foreground=YELLOW)
+                        if "--controller mineflayer" in cmd:
+                            # 免占用链路不最小化窗口、不接管键鼠
+                            self.run_status.config(text="正在连接 MC 服…", foreground=YELLOW)
+                        else:
+                            if "--allow-control" in cmd:
+                                self.root.iconify()
+                            self.run_status.config(
+                                text="正在启动游戏…" if "--allow-control" in cmd else "正在观察…",
+                                foreground=YELLOW)
                         self._run_bg(cmd, str(APP_DIR), name)
                         self._refresh_controls()
                     else:

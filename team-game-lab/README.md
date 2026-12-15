@@ -3,61 +3,44 @@
 一个 macOS 桌面应用：**选模型 → 选游戏对象 → 开始（默认只观察）→ 看结果**。
 
 游戏类型（棋盘 / 网页 / 3D 射击 / 本地 3D）属于内部性能细分，界面上不出现引擎名与分类，
-只体现在“用哪条链路把这一局跑完”。用户只需要关心三件事：模型是否在正常运行、用哪个模型、
-让模型玩哪个对象。
+只体现在"用哪条链路把这一局跑完"。
 
 ## 启动
 
 - 应用：`/Applications/AutoPlay.app`
 - 源码与重建：`~/.dsh/team-game/app/`
-
-| 文件 | 作用 |
-|---|---|
-| `console_app.py` | GUI 主程序（Python 标准库 + tkinter，零额外依赖） |
-| `models.py` | 模型库：扫描 MLX 权重 / Ollama 模型，统一决策接口与动作归一化 |
-| `localgames.py` | 本地游戏检测（.app / Minecraft / Steam / 手动添加） |
-| `webgames.py` | 网页游戏库（内置 7 个 + 用户添加网址，持久化） |
-| `desktop_play.py` | 本地游戏视觉驱动（截图 → 模型决策 → 可选键鼠执行） |
-| `autoplay.py` | 网页游戏引擎（v2 运行时探测 / 3D 射击确定性像素瞄准） |
-| `static_server.py` | 本地网页多线程静态服务 |
-| `test_model_output.py` | 模型输出解析/归一化的离线单元测试（mock HTTP，不联网） |
-| `build_app.sh` | 重新构建 `.app`（改完运行 `./build_app.sh`，再复制到 `/Applications`） |
-
-重建并覆盖已安装应用：
-
-```bash
-cd ~/.dsh/team-game/app
-./build_app.sh
-for f in AutoPlay.app/Contents/Resources/*; do
-  cp -f "$f" "/Applications/AutoPlay.app/Contents/Resources/$(basename "$f")"
-done
-```
-
-> 正在运行的应用窗口仍加载旧代码，退出后重新打开即生效。
+  - `console_app.py` — GUI 主程序（Python 标准库 + tkinter）
+  - `models.py` — 模型库：扫描 MLX 权重 / Ollama 模型，统一决策接口
+  - `localgames.py` — 本地游戏检测（.app / Minecraft / Steam / 手动添加）
+  - `webgames.py` — 网页游戏库（内置 + 用户添加网址，持久化）
+  - `desktop_play.py` — 本地游戏视觉驱动（窗口抓帧 → 模型决策 → 可选键鼠执行 / Mineflayer 协议控制）
+  - `mc_controller.py` — Minecraft 协议控制器（离屏视角、动作映射、状态示意图、bridge 生命周期）
+  - `mc_bridge.js` — Mineflayer bridge（stdin JSON 命令 → bot API，stdout 只输出 JSON 行）
+  - `autoplay.py` — 网页游戏引擎（v2 探测 / 3D 射击确定性瞄准）
+  - `static_server.py` — 本地网页多线程静态服务
+  - `build_app.sh` — 重新构建 `.app`（改完运行 `./build_app.sh`，再复制到 /Applications）
 
 ## 界面
 
 - **运行状态大卡**：`运行正常`（绿）/ `可运行 · 模型未就绪`（黄）/ `模型不可用 · 不能看图`（黄）/
   `环境异常`（红）；右侧「立即检测」，MLX 模型未加载时出现「启动模型」。
-  - 纯文本模型会明确提示“不能看图”，并说明**只影响本地游戏，游戏网页不受影响**。
-  - Ollama 未就绪提示“检查 Ollama”，MLX 未就绪提示“启动模型”，环境异常时提示“游戏网页仍可尝试”。
-  - 未选择模型也是独立状态，不会误报可运行。
 - **四项子状态**：推理模型、浏览器通道 `:3000`、本地驱动、游戏服务 `:8899`。
-  每项除主值外还有一行可操作提示（例如缺少依赖时指出具体缺什么）。
-- **使用的模型**：下拉列出本机全部可用模型，并标注来源、参数量、体积、能否看图、权重是否缺失；
-  切换后立即刷新状态大卡与开始按钮。
+- **使用的模型**：下拉列出本机全部可用模型，并标注来源、参数量、体积和能否看图：
+  - `MLX 本地` — 原生动作协议，可直接驱动游戏；
+  - `Ollama` — 带视觉的给结构化意图（宿主转成动作），纯文本的会明确提示"不能看图"。
 - **游戏对象**：两个分区。
   - `本地游戏` — 自动扫描已安装游戏（按 Info.plist 分类 / 发行商标识 / 名称线索 / Minecraft 版本 /
     Steam 库），提取真实图标显示；「添加应用…」可手动指定任意 `.app` 或目录。
   - `游戏网页` — 内置 7 个（灭灯、扫雷、精准点击、跑酷、坐标归位、3D 射击、2048），
     「添加网址…」可加任意网页游戏并持久保存。
-  - 卡片有明确的选中态（✓ 已选）、空状态提示和“本地游戏 N 款 · 游戏网页 N 个”统计。
 - **▶ 开始自动玩**：默认**只观察**（截图 + 模型判读 + 写日志），不移动鼠标、不按键、不启动游戏。
   勾选「允许接管键鼠」后才会真实操作，并在日志用黄色标出。
-  - 步数输入限定 1–100，非法输入弹窗提示并中止，不再静默回退成 3。
-  - 运行期间开始键禁用、停止键可用；后台线程启动的空窗期也不会重复触发。
-- **运行日志**：带 `[HH:MM:SS]` 时间戳；用户上滚查历史时不会被强制拽回底部。
-- **高级 ▾**（右上，折叠）：推理服务启停、自检/单测、报告入口。默认隐藏，属于研发工具，不出现在主界面。
+- **运行方式**（本地游戏分区、行动区下方第二行，网页分区隐藏）：下拉两项，内部值与显示文本固定为：
+  - `原链路（可观察/可授权接管）` → `--controller input`（默认），勾选「允许接管键鼠」才追加
+    `--allow-control --launch --wait 12`；
+  - `Minecraft 免占用（零键鼠/零桌面）` → `--controller mineflayer --mc-host <host> --mc-port <port>`，
+    出现 `MC 服地址` / `端口` 输入框（默认 `127.0.0.1` / `25565`），并自动禁用「允许接管键鼠」。
+- **高级 ▾**（右上，折叠）：推理服务启停、自检/单测、报告入口。默认隐藏。
 
 ## 两条内部链路
 
@@ -66,24 +49,63 @@ done
 | 本地游戏（NTE / Minecraft / 手动添加 / Steam） | `desktop_play.py`：截图 → 所选模型决策 → （授权后）cliclick 执行 | 是 |
 | 网页游戏（内置 + 自定义） | `autoplay.py`：v2 运行时探测 / 3D 射击确定性像素瞄准 | 否（零 token） |
 
-网页游戏走浏览器内部事件，不占用物理鼠标键盘；本地游戏只有画面，才需要视觉模型 + 系统级键鼠。
+网页游戏走浏览器内部事件，不占用物理鼠标键盘；本地游戏默认链路需要视觉模型 + 系统级键鼠，
+Minecraft 额外提供零物理键鼠、零桌面占用的协议链路。
 
-## 模型输出质量
+## 免占用键鼠 / 免占用桌面（Minecraft 专用）
 
-本地游戏链路的模型输出统一收敛成可执行动作：
+`desktop_play.py --controller` 决定链路，**只覆盖 Minecraft 这类协议型对象**；
+这不是“通用后台键鼠方案”，其它本地游戏仍走原链路。
 
-```json
-{"thought":"向右移动","mouse":{"dx":0,"dy":0,"wheel":0},"keys":["D"]}
+| 模式 | 视觉输入 | 动作输出 | 桌面占用 |
+|---|---|---|---|
+| `--controller input`（默认） | `screencapture -l <windowId>` 抓目标窗口，经 ctypes + CoreGraphics 枚举窗口；失败时明确告警并回退全屏截图 | observe 只判读；显式 `--allow-control` 后 cliclick | 不 open、不激活、不切前台；回退全屏时**可能截到前台用户桌面**（日志会告警） |
+| `--controller mineflayer` | prismarine-viewer + 无头 Chrome 离屏渲染 bot 第一人称视角；不可用则用结构化世界状态合成**状态示意图（不是真实画面）** | Mineflayer 协议命令（bot.setControlState / look / jump），绝不调用 cliclick | **零占用**：不截图、不启动/激活客户端、不显示浏览器窗口、不碰用户桌面 |
+
+GUI 接入（本地游戏分区的「运行方式」选 `Minecraft 免占用（零键鼠/零桌面）`）：
+
+- 开始前先跑 `python3 app/mc_controller.py probe`（`available()` 的 JSON，只查 node + mineflayer，
+  不联网、不启游戏）；缺依赖弹窗给出 `npm install` 命令并中止。只支持 `kind:minecraft` 的游戏对象，
+  端口须为 1-65535；需 localhost 原版服 + Mineflayer 依赖。
+- 该模式强制关闭并禁用「允许接管键鼠」，不追加 `--allow-control` / `--launch` / `--wait`，
+  不调用 `iconify()`；日志写 `[安全] 免占用模式：不截屏、不动键鼠、不启动客户端、不占桌面`，
+  状态显示「正在连接 MC 服…」。**默认视觉来源仍是状态示意图**（本环境离屏 3D 不可用，见下）。
+
+关键约束：
+
+- `--controller mineflayer` 即使传了 `--allow-control` / `--launch` 也会被忽略并打印 `[safe]` 提示；
+  不调用 `execute()`、`cliclick`、`localgames.launch()`、`capture_window()`、`screencapture`。
+- 该模式不依赖可见/前台的 Minecraft 客户端窗口；它连接的是 `localhost:25565` 上的原版 MC 服务器。
+- 离屏渲染失败时**绝不回退到截屏**：改由 bot 返回的方块/实体/坐标/血量生成状态示意图，
+  日志写 `viewMode:"schematic"` 与 `viewReason`，`SUMMARY` 写 `viewModes`；`viewMode:"offscreen"` 才是真实画面。
+- `steps.jsonl` 每行新增 `windowId`（input 模式可为具体值，mineflayer 固定 null）；
+  mineflayer 行额外含 `controller:"mineflayer"`、`viewMode`、`viewReason`、`commands`；
+  `SUMMARY` 额外含 `controller`、`commandsSent`、`viewModes`，原有字段全部保留。
+- `--window-id INT` 只影响 input 链路，用于手动覆盖自动匹配；不激活窗口。
+
+前置条件：
+
+1. 本机运行一个原版 Java 版 Minecraft 服务器（默认 `127.0.0.1:25565`，可用 `--mc-host/--mc-port/--mc-username` 覆盖）；
+2. Node.js 22+，并在 `~/.dsh/team-game/minecraft/mineflayer-bridge/` 执行
+   `npm install mineflayer prismarine-viewer canvas --no-audit --no-fund`
+   （本次实测 mineflayer + prismarine-viewer 共 187 个包；prismarine-viewer 运行还需要原生模块 canvas，
+   依赖规模明显增大；canvas 编译可能耗时数分钟）；
+3. 系统已安装 Chrome（用于 `--headless=new` 离屏截图）；**本环境实测 Chrome headless 截图 rc=133/挂起，
+   且 canvas 原生模块安装 21 分钟仍未产出 `build/Release/canvas.node`（prismarine-viewer 无法加载），
+   因此当前默认视觉来源是“状态示意图”，不是离屏 3D 画面**；offscreen 代码路径保留，失败自动降级；
+4. input 链路的窗口抓帧需要 macOS 屏幕录制权限；mineflayer 链路不需要该权限。
+   依赖缺失时 mineflayer 模式打印安装命令并以退出码 2 结束，不会启动游戏。
+
+验证（不占用键鼠、不截屏、不连真实 MC 服）：
+
+```bash
+python3 -m py_compile app/desktop_play.py app/mc_controller.py app/test_no_input.py
+python3 -m unittest app.test_no_input -v
+python3 -m unittest app.test_model_output -v
+python3 -S app/models.py list
 ```
 
-- 提示词明确要求“只输出一个 JSON”，给出坐标范围、滚轮范围、完整按键白名单和一个极简示例。
-- 解析器支持 markdown 代码围栏、前后解释文字、尾随逗号和多段候选 JSON，按“最像动作”的结构挑选；
-  普通文本或缺少动作字段的 JSON 一律拒绝，不会误判成动作。
-- 归一化幂等：非法键过滤、dx/dy 收敛到 ±150、wheel 收敛到 ±10、空按键序列不臆造。
-  历史上“二次归一化丢掉 `keys_33ms` 导致永远不出按键”的 bug 已有专门回归测试。
-- 仅在解析/校验失败时追加一次带纠错说明的重试（最多 2 次请求），常态不额外消耗 token。
-- 返回结构新增 `attempts`、`rawLen`、`validationIssues` 等诊断字段；
-  `steps.jsonl` 与原 `SUMMARY` 键向后兼容，新增 `parseFail` / `retries` 用于衡量解析质量。
+当前结果：`test_no_input` 14/14 通过，`test_model_output` 16/16 通过，`models.py list` 输出 5 个模型的合法 JSON。
 
 ## 安全默认值
 
@@ -91,7 +113,6 @@ done
    必须显式 `--allow-control` 才真实操作，`--launch` 也只在接管模式下由界面传入。
 2. **不启动全屏游戏**：未授权时不会拉起 Minecraft 之类的全屏程序，避免抢走当前桌面。
 3. **不占物理输入**：网页游戏通过浏览器内部事件驱动，不会移动你的光标。
-4. **状态不误报**：纯文本模型不会被误判为“可以开始自动玩”；本地游戏与游戏网页的模型要求分开判断。
 
 ## 进程判断（防止多开 / 进程堆积）
 
@@ -102,40 +123,21 @@ done
 状态文件（`.app.lock`、`.service-state.json`、`.active-model.json`、`.local-games.json`、
 `.webgames.json`、`runs/`）统一写 `~/.dsh/team-game/app/`，不写进 `.app` bundle。
 
-## 开发与验证
+## 已验证
 
-```bash
-cd ~/.dsh/team-game
-
-# 编译检查
-python3 -m py_compile app/console_app.py app/models.py app/desktop_play.py app/test_model_output.py
-
-# 模型输出离线单测（16 项，mock HTTP，不联网/不截图/不调用 cliclick/不启动游戏）
-python3 -m unittest app.test_model_output -v
-
-# 运行环境自检（8 项）
-python3 -S app/console_app.py --selfcheck
-```
-
-已验证：
-
-- 自检 8/8：引擎、本地驱动、node、ego-browser、cliclick、`:3000`、`:8899`、`:8909`。
-- 离线单测 16/16：围栏 JSON、前后解释文字、尾随逗号、乱文本拒绝、非法键过滤、越界收敛、
-  `keys_33ms` 幂等、MLX action 兼容、失败重试、纯文本模型拒绝。
-- 界面：模型下拉 5 项、本地游戏 2 张卡（NTE / Minecraft 26.4，真实图标）、网页游戏 7 张卡；
-  状态提示、卡片选中态、步数校验、日志时间戳均按上述行为工作；`<Configure>` 只在列数变化时重排，无死循环。
-- 状态语义：选纯文本模型时大卡翻黄并提示“不能看图”，且明确游戏网页不受影响。
+- 自检 8/8：引擎、本地驱动、node、ego-browser、cliclick、:3000、:8899、:8909。
+- 界面：模型下拉 5 项、本地游戏 2 张卡（NTE / Minecraft 26.4，真实图标）、网页游戏 7 张卡、
+  模式切换与卡片选择正常、高级窗口可开、布局不再反复重建。
+- 状态语义：选纯文本模型时大卡翻黄并提示"不能看图"，不再误报"可以开始自动玩"。
 - 网页闭环：GUI 内跑 3D 射击 3 步 → 2 命中、退出码 0。
-- 本地闭环（观察模式）：GUI 内跑 Minecraft 1 步 → `control:false`、无 cliclick 调用、退出码 0。
-- 路径锚点：从 `/Applications/AutoPlay.app` 副本跑自检仍能找到 5 个模型与 2 个本地游戏。
+- 本地闭环（观察模式）：GUI 内跑 Minecraft 1 步 → `control:false`、无 cliclick 调用、窗口不最小化、退出码 0。
+- 免占用单测：14 项（窗口抓帧命令/回退、窗口匹配、全部动作映射、依赖缺失提示、离屏失败走状态示意图、mineflayer 模式零截屏/零 cliclick/零 execute）。
+- 路径锚点：bundle 内跑自检仍能正确找到 5 个模型与 2 个本地游戏（数据写项目目录而非 bundle）。
 - 静态服务多线程 + `-S` 启动，连续请求稳定 200。
 
 ## 边界
 
 - 本地游戏能否真的被玩起来，取决于所选视觉模型的能力与游戏本身（联网 3D 游戏需要先完成登录/新手引导）。
-  当前可验证的是“能判读画面并给出合法动作”，效果强弱属于模型能力问题。
-- 网页类游戏依赖网关 `:3000` 与 ego-browser；3D 射击不依赖模型服务。
+  当前可验证的是"能判读画面并给出合法动作"，效果强弱属于模型能力问题。
+- 网页类游戏依赖网关 :3000 与 ego-browser；3D 射击不依赖模型服务。
 - 自定义网址能否玩通，取决于站点是否为单页、按键/点击可操作（iframe、需登录的站点不支持）。
-- UI 改动只做了静态检查与 `--selfcheck`，未做真机目视验收；新增 hint 行的视觉密度建议在真机打开确认。
-- 未执行真实键鼠接管测试：按“尽量不要占用用户键盘鼠标”的要求有意保留，需用户显式授权后再测。
-- 本项目源码位于 `~/.dsh/team-game/app/`；本目录 `team-game-lab/` 是 GitHub 存档副本，改动后需同步再推送。

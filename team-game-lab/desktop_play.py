@@ -1,18 +1,25 @@
 #!/usr/bin/env python3
-"""本地游戏视觉驱动：截图 → 所选模型决策 → 键鼠执行 → 下一帧。
+"""本地游戏视觉驱动：截图 → 所选模型决策 → 键鼠/协议执行 → 下一帧。
 
-和网页游戏的区别：网页游戏有结构化 DOM，走 v2 通用引擎；
-本地游戏只有画面，所以只能用视觉模型（MLX 原生动作协议 / Ollama 视觉意图）。
+两种控制器：
+  --controller input        原链路：窗口级（或全屏）截图 → 模型 → 可选 cliclick。
+                            默认只观察，不移动鼠标、不按键、不启动/激活游戏。
+  --controller mineflayer   Minecraft 零占用链路：Mineflayer 协议 bot + 离屏 bot 视角，
+                            不调用 screencapture / cliclick / open，不显示客户端窗口。
 
 用法：
   python3 desktop_play.py --target "minecraft:26.4" --steps 3                 # 只观察，不动键鼠
   python3 desktop_play.py --target "..." --steps 3 --allow-control            # 显式允许接管键鼠
-  python3 desktop_play.py --target ... --dry-run                              # 等价于默认观察模式
+  python3 desktop_play.py --target ... --controller mineflayer --steps 3       # 零物理键鼠 + 零桌面占用
 
 安全：**默认只判读画面，不移动鼠标、不按键、不启动游戏**。
-只有显式传 --allow-control 才会真实操作；--launch 也只在接管模式下由界面传。
+窗口级抓帧（ctypes + CoreGraphics 枚举窗口，screencapture -l）只服务 input 链路：
+它不切前台、不激活窗口；失败时明确告警并回退全屏截图（可能截到用户桌面）。
+mineflayer 链路完全不碰屏幕与桌面。
 """
 import argparse
+import ctypes
+import ctypes.util
 import json
 import re
 import subprocess
@@ -26,6 +33,7 @@ sys.path.insert(0, str(SRC))
 
 import localgames  # noqa: E402
 import models  # noqa: E402
+import mc_controller  # noqa: E402
 
 SHOT_W, SHOT_H = 1280, 720
 RUNS = ROOT / "app" / "runs"
@@ -40,6 +48,183 @@ KEYMAP = {
 KEYMAP.update({c: c for c in "abcdefghijklmnopqrstuvwxyz"})
 KEYMAP.update({str(i): str(i) for i in range(10)})
 
+# CoreGraphics / CoreFoundation 常量，避免依赖 pyobjc 或新增 pip 包
+K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY = 1
+K_CG_NULL_WINDOW_ID = 0
+K_CF_NUMBER_S_INT64 = 4          # CFNumberGetValue：窗口号/PID/layer
+K_CF_NUMBER_FLOAT64 = 6          # 边界 CGRect 的 X/Y/Width/Height
+K_CF_STRING_ENCODING_UTF8 = 0x08000100
+WINDOW_KEYS = ("kCGWindowNumber", "kCGWindowOwnerPID", "kCGWindowOwnerName",
+               "kCGWindowName", "kCGWindowLayer", "kCGWindowBounds")
+
+_CG = None
+_CF = None
+_LIBS_TRIED = False
+
+
+def _frameworks():
+    """惰性加载系统框架；任何失败都返回 (None, None)，让上层优雅降级。"""
+    global _CG, _CF, _LIBS_TRIED
+    if _LIBS_TRIED:
+        return _CG, _CF
+    _LIBS_TRIED = True
+    try:
+        cg_path = ctypes.util.find_library("CoreGraphics")
+        cf_path = ctypes.util.find_library("CoreFoundation")
+        if not cg_path or not cf_path:
+            return None, None
+        cg = ctypes.cdll.LoadLibrary(cg_path)
+        cf = ctypes.cdll.LoadLibrary(cf_path)
+        cg.CGWindowListCopyWindowInfo.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
+        cg.CGWindowListCopyWindowInfo.restype = ctypes.c_void_p
+        cf.CFArrayGetCount.argtypes = [ctypes.c_void_p]
+        cf.CFArrayGetCount.restype = ctypes.c_int
+        cf.CFArrayGetValueAtIndex.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        cf.CFArrayGetValueAtIndex.restype = ctypes.c_void_p
+        cf.CFDictionaryGetValue.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        cf.CFDictionaryGetValue.restype = ctypes.c_void_p
+        cf.CFStringCreateWithCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32]
+        cf.CFStringCreateWithCString.restype = ctypes.c_void_p
+        cf.CFStringGetCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int, ctypes.c_uint32]
+        cf.CFStringGetCString.restype = ctypes.c_bool
+        cf.CFNumberGetValue.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
+        cf.CFNumberGetValue.restype = ctypes.c_bool
+        cf.CFRelease.argtypes = [ctypes.c_void_p]
+        _CG, _CF = cg, cf
+    except Exception as e:
+        print(f"[warn] CoreGraphics 加载失败: {str(e)[:120]}", file=sys.stderr)
+        _CG = _CF = None
+    return _CG, _CF
+
+
+def _cf_str(cf, ref):
+    if not ref:
+        return ""
+    try:
+        buf = ctypes.create_string_buffer(2048)
+        if cf.CFStringGetCString(ref, buf, 2048, K_CF_STRING_ENCODING_UTF8):
+            return buf.value.decode("utf-8", "replace")
+    except Exception:
+        pass
+    return ""
+
+
+def _cf_num(cf, ref, kind):
+    if not ref:
+        return None
+    try:
+        val = ctypes.c_double(0) if kind == K_CF_NUMBER_FLOAT64 else ctypes.c_int64(0)
+        if cf.CFNumberGetValue(ref, kind, ctypes.byref(val)):
+            return val.value
+    except Exception:
+        pass
+    return None
+
+
+def list_windows():
+    """列出屏幕上的普通窗口；解析失败返回空列表，绝不抛异常。"""
+    cg, cf = _frameworks()
+    if cg is None or cf is None:
+        return []
+    arr = None
+    keys = {}
+    try:
+        arr = cg.CGWindowListCopyWindowInfo(K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY,
+                                            K_CG_NULL_WINDOW_ID)
+        if not arr:
+            return []
+        for name in WINDOW_KEYS:
+            keys[name] = cf.CFStringCreateWithCString(
+                None, name.encode("utf-8"), K_CF_STRING_ENCODING_UTF8)
+        count = max(0, cf.CFArrayGetCount(arr))
+        out = []
+        for i in range(count):
+            d = cf.CFArrayGetValueAtIndex(arr, i)
+            if not d:
+                continue
+            try:
+                num = _cf_num(cf, cf.CFDictionaryGetValue(d, keys["kCGWindowNumber"]),
+                              K_CF_NUMBER_S_INT64)
+                pid = _cf_num(cf, cf.CFDictionaryGetValue(d, keys["kCGWindowOwnerPID"]),
+                              K_CF_NUMBER_S_INT64)
+                layer = _cf_num(cf, cf.CFDictionaryGetValue(d, keys["kCGWindowLayer"]),
+                                K_CF_NUMBER_S_INT64)
+                bounds_ref = cf.CFDictionaryGetValue(d, keys["kCGWindowBounds"])
+                bounds = {}
+                if bounds_ref:
+                    for bk in ("X", "Y", "Width", "Height"):
+                        bkey = cf.CFStringCreateWithCString(
+                            None, bk.encode("utf-8"), K_CF_STRING_ENCODING_UTF8)
+                        try:
+                            bv = _cf_num(cf, cf.CFDictionaryGetValue(bounds_ref, bkey),
+                                         K_CF_NUMBER_FLOAT64)
+                        finally:
+                            cf.CFRelease(bkey)
+                        if bv is not None:
+                            bounds[bk] = float(bv)
+                out.append({
+                    "id": int(num or 0),
+                    "pid": int(pid or 0),
+                    "owner": _cf_str(cf, cf.CFDictionaryGetValue(d, keys["kCGWindowOwnerName"])),
+                    "name": _cf_str(cf, cf.CFDictionaryGetValue(d, keys["kCGWindowName"])),
+                    "layer": int(layer or 0),
+                    "bounds": bounds,
+                })
+            except Exception:
+                continue
+        return out
+    except Exception:
+        return []
+    finally:
+        for ref in keys.values():
+            try:
+                cf.CFRelease(ref)
+            except Exception:
+                pass
+        if arr:
+            try:
+                cf.CFRelease(arr)
+            except Exception:
+                pass
+
+
+def find_window_id(game):
+    """按游戏 kind/name 匹配普通窗口（layer==0）；找不到返回 None。
+
+    不激活、不 raise、不改变前后台顺序，只是读取窗口元数据。
+    """
+    try:
+        wins = [w for w in list_windows() if int(w.get("layer") or 0) == 0 and w.get("id")]
+    except Exception:
+        return None
+    if not wins:
+        return None
+
+    def text(w):
+        return f"{w.get('owner') or ''} {w.get('name') or ''}".lower()
+
+    if str(game.get("kind") or "").lower() == "minecraft":
+        matched = [w for w in wins if "minecraft" in text(w)]
+    else:
+        target = str(game.get("name") or "").strip().lower()
+        if not target:
+            return None
+        matched = [w for w in wins
+                   if target in text(w)
+                   or (w.get("name") and str(w["name"]).lower() in target)
+                   or (w.get("owner") and str(w["owner"]).lower() in target)]
+
+    def score(w):
+        t = text(w)
+        s = 2 if "minecraft" in str(w.get("name") or "").lower() else (
+            1 if "minecraft" in str(w.get("owner") or "").lower() else 0)
+        b = w.get("bounds") or {}
+        area = float(b.get("Width") or 0) * float(b.get("Height") or 0)
+        return (s, area)
+
+    matched.sort(key=score, reverse=True)
+    return matched[0]["id"] if matched else None
+
 
 def screen_size():
     try:
@@ -53,14 +238,36 @@ def screen_size():
         return 1920, 1080
 
 
-def capture(path):
-    subprocess.run(["screencapture", "-x", str(path)], check=True)
+def _resize_image(path):
     subprocess.run(["sips", "-z", str(SHOT_H), str(SHOT_W), str(path), "--out", str(path)],
                    check=True, capture_output=True)
+
+
+def capture(path):
+    """原链路：全屏截图（只服务 input 模式）。"""
+    subprocess.run(["screencapture", "-x", str(path)], check=True)
+    _resize_image(path)
     return path
 
 
+def capture_window(window_id, path):
+    """按窗口 ID 抓帧（只服务 input 模式），失败则明确告警并回退全屏。"""
+    if not window_id:
+        print("[warn] 无可用窗口 ID，窗口级抓帧不可用；回退全屏截图：可能截到前台用户桌面",
+              flush=True)
+        return capture(path)
+    try:
+        subprocess.run(["screencapture", "-x", "-l", str(window_id), str(path)], check=True)
+        _resize_image(path)
+        return path
+    except Exception as e:
+        print(f"[warn] 窗口级抓帧失败（windowId={window_id}: {str(e)[:120]}）；"
+              f"回退全屏截图：可能截到前台用户桌面", flush=True)
+        return capture(path)
+
+
 def execute(action, cursor, scale, logical, dry=False):
+    """原链路的物理键鼠执行：只有 input 模式且显式授权时才会走到这里。"""
     m = action.get("mouse") or {}
     dx = int(m.get("dx") or 0)
     dy = int(m.get("dy") or 0)
@@ -94,6 +301,165 @@ def execute(action, cursor, scale, logical, dry=False):
     return [cx, cy], calls, pressed
 
 
+def _log_row(log, row):
+    with open(log, "a", encoding="utf-8") as f:
+        f.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+
+def _base_row(i, shot, r, action):
+    """原日志字段，原样保留；新增字段由各模式自行补。"""
+    row = {"step": i, "shot": str(shot), "sec": r.get("sec"),
+           "provider": r.get("provider"), "parseOk": bool(action),
+           "raw": str(r.get("raw", ""))[:400],
+           "rawLen": r.get("rawLen"), "attempts": r.get("attempts"),
+           "validationIssues": r.get("validationIssues")}
+    if action:
+        row["thought"] = action.get("thought")
+        row["mouse"] = action.get("mouse")
+    else:
+        row["error"] = r.get("parseError") or "无动作"
+    return row
+
+
+def _base_summary(run_id, game, model, a, rows):
+    return {
+        "runId": run_id, "game": game["name"], "model": model["id"],
+        "steps": a.steps,
+        "parseOk": sum(1 for x in rows if x["parseOk"]),
+        "withKeys": sum(1 for x in rows if x.get("keys") or x.get("commands")),
+        "withMouse": sum(1 for x in rows if x.get("mouse") and
+                         (x["mouse"].get("dx") or x["mouse"].get("dy"))),
+        "parseFail": sum(1 for x in rows if not x["parseOk"]),
+        "retries": sum(1 for x in rows if (x.get("attempts") or 1) > 1),
+    }
+
+
+def run_input(game, model, a, window_id, out, log, instruction, run_id):
+    """原 input 链路：窗口抓帧（失败回退全屏）→ 模型 → 仅授权时 cliclick。"""
+    observe = a.dry_run or not a.allow_control
+    if a.launch and observe:
+        print("[safe] 观察模式不会启动游戏（需要 --allow-control）", flush=True)
+    if a.launch and not observe:
+        print(f"[local] 启动: {localgames.launch(game)}", flush=True)
+        time.sleep(max(2.0, a.wait))
+
+    logical = screen_size()
+    scale = logical[0] / SHOT_W
+    cursor = [logical[0] // 2, logical[1] // 2]
+    history = []
+    rows = []
+    print(f"[local] {game['name']}（{game['source']}）· 模型 {model['name']} · {a.steps} 步 · "
+          f"{'仅观察（不动键鼠）' if observe else '接管键鼠'}", flush=True)
+    print(f"[local] 屏幕逻辑 {logical[0]}x{logical[1]}，坐标倍率 {scale:.2f}，"
+          f"窗口 ID={window_id}，"
+          f"{'仅判读：不移动鼠标、不按键' if observe else '真实键鼠：会移动鼠标并按键'}",
+          flush=True)
+
+    for i in range(a.steps):
+        shot_path = out / f"frame-{i:02d}.png"
+        shot = capture_window(window_id, shot_path) if window_id else capture(shot_path)
+        try:
+            r = models.decide(model, [str(shot)], instruction, history, max_tokens=96)
+        except Exception as e:
+            print(f"[error] 第 {i} 步推理失败: {str(e)[:200]}", flush=True)
+            return 1
+        # models.decide() 返回的 action 已规范；二次归一化会丢 ollama 的 keys_33ms。
+        action = r.get("action")
+        row = _base_row(i, shot, r, action)
+        row["windowId"] = window_id
+        if action:
+            cursor, calls, pressed = execute(action, cursor, scale, logical, observe)
+            row["cursor"] = cursor
+            row["keys"] = pressed
+            row["calls"] = calls
+            print(f"step {i} {r.get('sec')}s thought={str(action.get('thought'))[:50]!r} "
+                  f"dxdy=({action['mouse']['dx']},{action['mouse']['dy']}) keys={pressed}",
+                  flush=True)
+        else:
+            print(f"step {i} {r.get('sec')}s 无可执行动作: {row['error']}", flush=True)
+        rows.append(row)
+        history.append(str(action or ""))
+        _log_row(log, row)
+
+    summary = _base_summary(run_id, game, model, a, rows)
+    summary["dryRun"] = observe
+    summary["control"] = not observe
+    print("SUMMARY " + json.dumps(summary, ensure_ascii=False), flush=True)
+    print("[done] 退出码 0", flush=True)
+    return 0
+
+
+def run_mineflayer(game, model, a, out, log, instruction, run_id):
+    """零占用链路：bot 视角离屏渲染 → 模型 → Mineflayer 协议命令。
+
+    全程不截图、不启动/激活客户端、不调用 cliclick、不碰用户桌面。
+    """
+    print("[safe] Mineflayer 模式不使用物理键鼠", flush=True)
+    if a.allow_control:
+        print("[safe] 已忽略 --allow-control（协议控制器无需系统级键鼠）", flush=True)
+    if a.launch:
+        print("[safe] 已忽略 --launch：不启动、不激活任何 Minecraft 客户端窗口", flush=True)
+
+    avail = mc_controller.available()
+    if not avail.get("ok"):
+        print(f"[error] Mineflayer 依赖不可用：{avail.get('hint')}", flush=True)
+        return 2
+
+    bridge = None
+    history = []
+    rows = []
+    commands_sent = 0
+    try:
+        bridge = mc_controller.start(a.mc_host, a.mc_port, a.mc_username)
+        print(f"[local] {game['name']} · 模型 {model['name']} · {a.steps} 步 · "
+              f"Mineflayer 协议控制（零桌面占用）", flush=True)
+        for i in range(a.steps):
+            view = bridge.render_view(out / f"frame-{i:02d}.png")
+            try:
+                r = models.decide(model, [view["path"]], instruction, history, max_tokens=96)
+            except Exception as e:
+                print(f"[error] 第 {i} 步推理失败: {str(e)[:200]}", flush=True)
+                return 1
+            action = r.get("action")
+            row = _base_row(i, view["path"], r, action)
+            row["windowId"] = None
+            row["controller"] = "mineflayer"
+            row["viewMode"] = view.get("mode")
+            row["viewReason"] = view.get("reason")
+            if action:
+                commands = bridge.apply(action)
+                commands_sent += len(commands)
+                row["commands"] = commands
+                print(f"step {i} {r.get('sec')}s view={view.get('mode')} "
+                      f"thought={str(action.get('thought'))[:50]!r} commands={len(commands)}",
+                      flush=True)
+            else:
+                row["commands"] = []
+                print(f"step {i} {r.get('sec')}s 无可执行动作: {row['error']}", flush=True)
+            rows.append(row)
+            history.append(str(action or ""))
+            _log_row(log, row)
+
+        summary = _base_summary(run_id, game, model, a, rows)
+        summary["dryRun"] = False
+        summary["control"] = False       # 没有系统级键鼠接管
+        summary["controller"] = "mineflayer"
+        summary["commandsSent"] = commands_sent
+        summary["viewModes"] = sorted({x.get("viewMode") for x in rows if x.get("viewMode")})
+        print("SUMMARY " + json.dumps(summary, ensure_ascii=False), flush=True)
+        print("[done] 退出码 0", flush=True)
+        return 0
+    except Exception as e:
+        print(f"[error] Mineflayer 链路失败: {str(e)[:300]}", flush=True)
+        return 1
+    finally:
+        if bridge is not None:
+            try:
+                bridge.stop()
+            except Exception:
+                pass
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--target", required=True, help="本地游戏 id（localgames.py scan 的 id）")
@@ -106,6 +472,13 @@ def main():
                     help="显式允许接管键鼠；不传则只观察画面、不操作")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--run-id", default=None)
+    ap.add_argument("--controller", choices=["input", "mineflayer"], default="input",
+                    help="input=原键鼠链路；mineflayer=协议控制（零物理键鼠 + 零桌面占用）")
+    ap.add_argument("--window-id", type=int, default=None,
+                    help="手动指定窗口 ID（仅 input 链路；不激活窗口）")
+    ap.add_argument("--mc-host", default="127.0.0.1")
+    ap.add_argument("--mc-port", type=int, default=25565)
+    ap.add_argument("--mc-username", default="AutoPlayBot")
     a = ap.parse_args()
 
     games = localgames.scan()
@@ -122,76 +495,17 @@ def main():
         return 2
 
     instruction = a.instruction or f"你正在玩 {game['name']}。观察画面，判断当前局面并给出下一步操作。"
-    # 默认只观察：不接管键鼠，也不启动游戏
-    observe = a.dry_run or not a.allow_control
-    if a.launch and observe:
-        print("[safe] 观察模式不会启动游戏（需要 --allow-control）", flush=True)
     run_id = a.run_id or f"local-{re.sub(r'[^A-Za-z0-9]+', '-', game['id'])}-{int(time.time())}"
     out = RUNS / run_id
     out.mkdir(parents=True, exist_ok=True)
     log = out / "steps.jsonl"
 
-    print(f"[local] {game['name']}（{game['source']}）· 模型 {model['name']} · {a.steps} 步 · "
-          f"{'仅观察（不动键鼠）' if observe else '接管键鼠'}", flush=True)
-    if a.launch and not observe:
-        print(f"[local] 启动: {localgames.launch(game)}", flush=True)
-        time.sleep(max(2.0, a.wait))
+    if a.controller == "mineflayer":
+        return run_mineflayer(game, model, a, out, log, instruction, run_id)
 
-    logical = screen_size()
-    scale = logical[0] / SHOT_W
-    cursor = [logical[0] // 2, logical[1] // 2]
-    history = []
-    rows = []
-    print(f"[local] 屏幕逻辑 {logical[0]}x{logical[1]}，坐标倍率 {scale:.2f}，"
-          f"{'仅判读：不移动鼠标、不按键' if observe else '真实键鼠：会移动鼠标并按键'}", flush=True)
-
-    for i in range(a.steps):
-        shot = capture(out / f"frame-{i:02d}.png")
-        try:
-            r = models.decide(model, [str(shot)], instruction, history, max_tokens=96)
-        except Exception as e:
-            print(f"[error] 第 {i} 步推理失败: {str(e)[:200]}", flush=True)
-            return 1
-        # models.decide() 返回的 action 已经是规范结构（mlx 来自动作协议，ollama 已归一到
-        # mouse + keys_33ms）。再归一化一次会把 ollama 的 keys_33ms 丢掉，导致永远不出按键。
-        action = r.get("action")
-        # 只新增诊断字段，不删改原有键；attempts/rawLen/validationIssues 便于观测解析质量。
-        row = {"step": i, "shot": str(shot), "sec": r.get("sec"),
-               "provider": r.get("provider"), "parseOk": bool(action),
-               "raw": str(r.get("raw", ""))[:400],
-               "rawLen": r.get("rawLen"), "attempts": r.get("attempts"),
-               "validationIssues": r.get("validationIssues")}
-        if action:
-            row["thought"] = action.get("thought")
-            row["mouse"] = action.get("mouse")
-            cursor, calls, pressed = execute(action, cursor, scale, logical, observe)
-            row["cursor"] = cursor
-            row["keys"] = pressed
-            row["calls"] = calls
-            print(f"step {i} {r.get('sec')}s thought={str(action.get('thought'))[:50]!r} "
-                  f"dxdy=({action['mouse']['dx']},{action['mouse']['dy']}) keys={pressed}", flush=True)
-        else:
-            row["error"] = r.get("parseError") or "无动作"
-            print(f"step {i} {r.get('sec')}s 无可执行动作: {row['error']}", flush=True)
-        rows.append(row)
-        history.append(str(action or ""))
-        with open(log, "a", encoding="utf-8") as f:
-            f.write(json.dumps(row, ensure_ascii=False) + "\n")
-
-    summary = {
-        "runId": run_id, "game": game["name"], "model": model["id"],
-        "steps": a.steps, "dryRun": observe, "control": not observe,
-        "parseOk": sum(1 for x in rows if x["parseOk"]),
-        "withKeys": sum(1 for x in rows if x.get("keys")),
-        "withMouse": sum(1 for x in rows if x.get("mouse") and
-                         (x["mouse"].get("dx") or x["mouse"].get("dy"))),
-        # 新增：失败步数与触发重试的次数，用于衡量解析健壮性（原键全部保留）
-        "parseFail": sum(1 for x in rows if not x["parseOk"]),
-        "retries": sum(1 for x in rows if (x.get("attempts") or 1) > 1),
-    }
-    print("SUMMARY " + json.dumps(summary, ensure_ascii=False), flush=True)
-    print(f"[done] 退出码 0", flush=True)
-    return 0
+    # input 链路：只读取窗口元数据；不 open、不 raise、不切前台
+    window_id = a.window_id if a.window_id is not None else find_window_id(game)
+    return run_input(game, model, a, window_id, out, log, instruction, run_id)
 
 
 if __name__ == "__main__":

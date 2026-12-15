@@ -26,7 +26,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </dict></plist>
 PLIST
 
-for f in console_app.py autoplay.py static_server.py models.py localgames.py webgames.py desktop_play.py; do
+for f in console_app.py autoplay.py static_server.py models.py localgames.py webgames.py desktop_play.py mc_controller.py mc_bridge.js; do
   cp "$(dirname "$SRC")/$f" "$APP/Contents/Resources/$f"
 done
 
