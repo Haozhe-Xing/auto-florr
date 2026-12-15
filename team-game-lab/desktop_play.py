@@ -14,7 +14,8 @@
 
 安全：**默认只判读画面，不移动鼠标、不按键、不启动游戏**。
 窗口级抓帧（ctypes + CoreGraphics 枚举窗口，screencapture -l）只服务 input 链路：
-它不切前台、不激活窗口；失败时明确告警并回退全屏截图（可能截到用户桌面）。
+它不切前台、不激活窗口；失败时明确报错并跳过该步，**默认绝不回退全屏截图**
+（仅显式 --allow-fullscreen-fallback 时才可能截到用户桌面）。
 mineflayer 链路完全不碰屏幕与桌面。
 """
 import argparse
@@ -239,40 +240,69 @@ def screen_size():
 
 
 def _resize_image(path):
-    subprocess.run(["sips", "-z", str(SHOT_H), str(SHOT_W), str(path), "--out", str(path)],
+    """等比缩放：长边最大 1280，不强制 16:9（避免画面被拉伸）。"""
+    subprocess.run(["sips", "-Z", str(SHOT_W), str(path), "--out", str(path)],
                    check=True, capture_output=True)
 
 
+def image_size(path):
+    """读实际像素宽高；解析失败返回 (SHOT_W, SHOT_H) 作为安全兜底。"""
+    try:
+        p = subprocess.run(["sips", "-g", "pixelWidth", "-g", "pixelHeight", str(path)],
+                           check=True, capture_output=True, text=True)
+        m_w = re.search(r"pixelWidth:\s*(\d+)", p.stdout)
+        m_h = re.search(r"pixelHeight:\s*(\d+)", p.stdout)
+        if m_w and m_h:
+            w, h = int(m_w.group(1)), int(m_h.group(1))
+            if w > 0 and h > 0:
+                return w, h
+    except Exception as e:
+        print(f"[warn] 读取图片尺寸失败: {str(e)[:120]}", flush=True)
+    return SHOT_W, SHOT_H
+
+
 def capture(path):
-    """原链路：全屏截图（只服务 input 模式）。"""
+    """原链路：全屏截图（只服务 input 模式，且仅在显式 fallback 时可达）。"""
     subprocess.run(["screencapture", "-x", str(path)], check=True)
     _resize_image(path)
     return path
 
 
-def capture_window(window_id, path):
-    """按窗口 ID 抓帧（只服务 input 模式），失败则明确告警并回退全屏。"""
+def capture_window(window_id, path, allow_fallback=False):
+    """按窗口 ID 抓帧（只服务 input 模式）；失败默认返回 None，绝不自动回退全屏。
+
+    allow_fallback 为真时才可能调用 capture()（可能截到用户桌面）。
+    """
     if not window_id:
-        print("[warn] 无可用窗口 ID，窗口级抓帧不可用；回退全屏截图：可能截到前台用户桌面",
-              flush=True)
+        if not allow_fallback:
+            print("[error] 无可用窗口 ID；按默认策略不回退全屏截图，跳过该步", flush=True)
+            return None
+        print("[warn] 无可用窗口 ID，已显式允许回退全屏截图：可能截到前台用户桌面", flush=True)
         return capture(path)
     try:
         subprocess.run(["screencapture", "-x", "-l", str(window_id), str(path)], check=True)
         _resize_image(path)
         return path
     except Exception as e:
-        print(f"[warn] 窗口级抓帧失败（windowId={window_id}: {str(e)[:120]}）；"
-              f"回退全屏截图：可能截到前台用户桌面", flush=True)
-        return capture(path)
+        print(f"[error] 窗口级抓帧失败（windowId={window_id}: {str(e)[:120]}）", flush=True)
+        if allow_fallback:
+            print("[warn] 已显式允许回退全屏截图：可能截到前台用户桌面", flush=True)
+            return capture(path)
+        print("[error] 按默认策略不回退全屏截图，跳过该步", flush=True)
+        return None
 
 
 def execute(action, cursor, scale, logical, dry=False):
-    """原链路的物理键鼠执行：只有 input 模式且显式授权时才会走到这里。"""
+    """原链路的物理键鼠执行：只有 input 模式且显式授权时才会走到这里。
+
+    scale 为 (scale_x, scale_y)，分别按实际截图的宽/高换算，避免拉伸导致坐标偏移。
+    """
     m = action.get("mouse") or {}
     dx = int(m.get("dx") or 0)
     dy = int(m.get("dy") or 0)
-    cx = max(1, min(logical[0] - 1, cursor[0] + int(dx * scale)))
-    cy = max(1, min(logical[1] - 1, cursor[1] + int(dy * scale)))
+    scale_x, scale_y = scale
+    cx = max(1, min(logical[0] - 1, cursor[0] + int(dx * scale_x)))
+    cy = max(1, min(logical[1] - 1, cursor[1] + int(dy * scale_y)))
     calls = []
     if not dry and (dx or dy):
         subprocess.run(["cliclick", f"m:{cx},{cy}"], capture_output=True)
@@ -335,7 +365,7 @@ def _base_summary(run_id, game, model, a, rows):
 
 
 def run_input(game, model, a, window_id, out, log, instruction, run_id):
-    """原 input 链路：窗口抓帧（失败回退全屏）→ 模型 → 仅授权时 cliclick。"""
+    """原 input 链路：抓帧（默认不回退全屏）→ 模型 → 仅授权时 cliclick。"""
     observe = a.dry_run or not a.allow_control
     if a.launch and observe:
         print("[safe] 观察模式不会启动游戏（需要 --allow-control）", flush=True)
@@ -344,20 +374,40 @@ def run_input(game, model, a, window_id, out, log, instruction, run_id):
         time.sleep(max(2.0, a.wait))
 
     logical = screen_size()
-    scale = logical[0] / SHOT_W
+    # 实际坐标倍率在每步抓帧后按图片真实宽高计算（init 时先给等比 1:1 占位）
+    scale = (1.0, 1.0)
     cursor = [logical[0] // 2, logical[1] // 2]
     history = []
     rows = []
     print(f"[local] {game['name']}（{game['source']}）· 模型 {model['name']} · {a.steps} 步 · "
           f"{'仅观察（不动键鼠）' if observe else '接管键鼠'}", flush=True)
-    print(f"[local] 屏幕逻辑 {logical[0]}x{logical[1]}，坐标倍率 {scale:.2f}，"
-          f"窗口 ID={window_id}，"
+    if a.allow_fullscreen_fallback:
+        print("[warn] 已显式启用全屏回退：无窗口 ID 时会调用 screencapture 全屏截图，"
+              "可能截到前台用户桌面！", flush=True)
+    print(f"[local] 屏幕逻辑 {logical[0]}x{logical[1]}，窗口 ID={window_id}，"
+          f"全屏回退={'显式允许' if a.allow_fullscreen_fallback else '默认禁止'}，"
           f"{'仅判读：不移动鼠标、不按键' if observe else '真实键鼠：会移动鼠标并按键'}",
           flush=True)
 
     for i in range(a.steps):
         shot_path = out / f"frame-{i:02d}.png"
-        shot = capture_window(window_id, shot_path) if window_id else capture(shot_path)
+        if window_id:
+            # 窗口抓帧失败一律不回退：capture_window 默认 allow_fallback=False
+            shot = capture_window(window_id, shot_path, allow_fallback=False)
+        elif a.allow_fullscreen_fallback:
+            shot = capture(shot_path)
+        else:
+            shot = None
+            print("[error] 无可用窗口 ID 且未显式 --allow-fullscreen-fallback；"
+                  f"第 {i} 步跳过，不截屏（不会截到用户桌面）", flush=True)
+        if not shot:
+            row = {"step": i, "shot": None, "parseOk": False, "error": "frameError",
+                   "windowId": window_id, "frameError": "窗口抓帧失败或未授权全屏截图"}
+            rows.append(row)
+            _log_row(log, row)
+            continue
+        img_w, img_h = image_size(shot)
+        scale = (logical[0] / img_w, logical[1] / img_h)
         try:
             r = models.decide(model, [str(shot)], instruction, history, max_tokens=96)
         except Exception as e:
@@ -367,12 +417,14 @@ def run_input(game, model, a, window_id, out, log, instruction, run_id):
         action = r.get("action")
         row = _base_row(i, shot, r, action)
         row["windowId"] = window_id
+        row["imageSize"] = [img_w, img_h]
         if action:
             cursor, calls, pressed = execute(action, cursor, scale, logical, observe)
             row["cursor"] = cursor
             row["keys"] = pressed
             row["calls"] = calls
-            print(f"step {i} {r.get('sec')}s thought={str(action.get('thought'))[:50]!r} "
+            print(f"step {i} {r.get('sec')}s img={img_w}x{img_h} scale=({scale[0]:.2f},{scale[1]:.2f}) "
+                  f"thought={str(action.get('thought'))[:50]!r} "
                   f"dxdy=({action['mouse']['dx']},{action['mouse']['dy']}) keys={pressed}",
                   flush=True)
         else:
@@ -404,6 +456,8 @@ def run_mineflayer(game, model, a, out, log, instruction, run_id):
     if not avail.get("ok"):
         print(f"[error] Mineflayer 依赖不可用：{avail.get('hint')}", flush=True)
         return 2
+    if not avail.get("offscreenReady", False):
+        print("[warn] 当前视觉：状态示意图（不是真实画面）", flush=True)
 
     bridge = None
     history = []
@@ -476,6 +530,8 @@ def main():
                     help="input=原键鼠链路；mineflayer=协议控制（零物理键鼠 + 零桌面占用）")
     ap.add_argument("--window-id", type=int, default=None,
                     help="手动指定窗口 ID（仅 input 链路；不激活窗口）")
+    ap.add_argument("--allow-fullscreen-fallback", action="store_true",
+                    help="显式允许无窗口 ID 时回退全屏截图（可能截到前台用户桌面）；默认禁止")
     ap.add_argument("--mc-host", default="127.0.0.1")
     ap.add_argument("--mc-port", type=int, default=25565)
     ap.add_argument("--mc-username", default="AutoPlayBot")

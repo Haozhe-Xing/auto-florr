@@ -18,6 +18,7 @@ import json
 import os
 import queue
 import re
+import shlex
 import shutil
 import signal
 import socket
@@ -214,6 +215,46 @@ def run_json(script, *args, timeout=25):
         return None
 
 
+# ---------------------------------------------------------------- 命令构造（纯函数，便于单测）
+_MC_HOST_RE = re.compile(r"^[A-Za-z0-9.:-]+$")
+
+
+def valid_mc_host(host):
+    """MC 服地址白名单：字母数字、点、连字符、冒号（IPv6）；空格/引号/斜杠一律拒绝。"""
+    return bool(_MC_HOST_RE.fullmatch(str(host or "").strip()))
+
+
+def build_local_cmd(py, script, target, steps, model_id, controller="input",
+                    host=None, port=None, allow_control=False):
+    """本地游戏命令：argv list，不经 shell。mineflayer 永远不带接管键鼠参数。"""
+    cmd = [str(py), str(script), "--target", str(target),
+           "--steps", str(steps), "--model", str(model_id)]
+    if controller == "mineflayer":
+        cmd += ["--controller", "mineflayer", "--mc-host", str(host),
+                "--mc-port", str(port)]
+    elif allow_control:
+        cmd += ["--allow-control", "--launch", "--wait", "12"]
+    return cmd
+
+
+def build_web_cmd(py, script, target, steps):
+    """网页游戏命令：argv list，不经 shell。"""
+    return [str(py), str(script), "play", str(target), "--steps", str(steps)]
+
+
+def cmd_display(cmd):
+    """日志显示命令：list 用 shlex.join；str（仅高级窗口硬编码命令）原样。"""
+    return shlex.join([str(x) for x in cmd]) if isinstance(cmd, (list, tuple)) else str(cmd)
+
+
+def cmd_has(cmd, *tokens):
+    """同时兼容 argv list 与旧字符串命令的 flag 判断。"""
+    if isinstance(cmd, (list, tuple)):
+        return all(str(t) in cmd for t in tokens)
+    text = str(cmd)
+    return all(str(t) in text for t in tokens)
+
+
 def selfcheck_text():
     models = run_json(MODELS, "list") or []
     games = run_json(LOCALGAMES, "scan") or []
@@ -258,11 +299,16 @@ class App:
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
         self.build()
         self._cleanup_orphans()
+        # 首帧显示后再扫描，避免开窗卡顿；仍在 Tk 主线程，安全操作控件
+        self.root.after(80, self._startup_scan)
+        self.poll()
+        self.root.after(3000, self._auto_health)
+
+    def _startup_scan(self):
+        """延迟到首帧之后的模型/游戏/健康扫描（不挪到后台线程操作 Tk）。"""
         self.reload_models()
         self.reload_games()
         self.refresh_health()
-        self.poll()
-        self.root.after(3000, self._auto_health)
 
     def _auto_health(self):
         self.refresh_health()
@@ -484,9 +530,18 @@ class App:
             self.mc_fields.pack(side="left")
             self.control_var.set(False)
             self.control_check.config(state="disabled")
+            # 用户主动选择时才探测；build() 里的初始化调用不做同步子进程扫描
+            pre = run_json(MC_CONTROLLER, "probe") if _evt is not None else None
+            if pre is not None:
+                self._mc_probe = pre
+            known = pre if pre is not None else (getattr(self, "_mc_probe", None) or {})
+            ready = bool(known.get("offscreenReady"))
+            visual = "离屏 3D 真实画面" if ready else "状态示意图（非真实画面）"
             self.scope_hint.config(
-                text="免占用：不截屏、不动键鼠、不启动客户端、不占桌面",
+                text=f"免占用：不截屏、不动键鼠、不占桌面；视觉：{visual}",
                 foreground=YELLOW)
+            if _evt is not None and not ready and hasattr(self, "term"):
+                self.term_insert(f"[视觉] 当前视觉：{visual}\n", "warn")
         else:
             self.mc_fields.pack_forget()
             self.control_check.config(state="normal")
@@ -923,7 +978,6 @@ class App:
                 return
             self.term_insert(f"\n=== 本地游戏：{it['name']} · {steps} 步 · {self.model['name']} ===\n", "cmd")
             controller = self.controller_var.get()
-            cmd = f'"{PY}" "{DESKTOP_PLAY}" --target "{it["id"]}" --steps {steps} --model "{self.model["id"]}"'
             if controller == "mineflayer":
                 # 免占用链路目前只覆盖 Minecraft 协议型对象
                 if it.get("kind") != "minecraft":
@@ -938,28 +992,40 @@ class App:
                     messagebox.showwarning("端口无效", "MC 端口需填 1-65535 的整数，请重新输入。")
                     return
                 host = self.mc_host_var.get().strip() or "127.0.0.1"
+                if not valid_mc_host(host):
+                    messagebox.showwarning(
+                        "MC 地址无效", "MC 服地址只允许字母、数字、点、连字符和冒号（IPv6）；"
+                                     "不能包含空格、引号或斜杠。")
+                    return
                 pre = run_json(MC_CONTROLLER, "probe")
+                self._mc_probe = pre
                 if not pre or not pre.get("ok"):
                     hint = (pre or {}).get("hint") or (
-                        f"cd {ROOT / 'minecraft' / 'mineflayer-bridge'} && "
-                        "npm install mineflayer prismarine-viewer canvas")
+                        "状态示意图模式只需 Node + mineflayer：\n"
+                        f"cd {ROOT / 'minecraft' / 'mineflayer-bridge'} && npm install mineflayer")
                     messagebox.showwarning("缺少依赖", f"Minecraft 免占用链路依赖不可用：\n{hint}")
                     return
+                if not pre.get("offscreenReady"):
+                    self.term_insert("[视觉] 当前视觉：状态示意图（不是真实画面）\n", "warn")
                 if self.control_var.get():
                     self.term_insert("[安全] 免占用模式忽略接管键鼠\n", "warn")
                     self.control_var.set(False)
-                cmd += f' --controller mineflayer --mc-host "{host}" --mc-port {port}'
+                cmd = build_local_cmd(PY, DESKTOP_PLAY, it["id"], steps, self.model["id"],
+                                      controller="mineflayer", host=host, port=port)
                 self.term_insert("[安全] 免占用模式：不截屏、不动键鼠、不启动客户端、不占桌面\n", "warn")
+                self.term_insert(f"[命令] {cmd_display(cmd)}\n", "info")
                 self.run_status.config(text="正在连接 MC 服…", foreground=YELLOW)
             else:
                 # 原链路：默认观察，勾选才追加接管参数（行为不变）
                 control = bool(self.control_var.get())
+                cmd = build_local_cmd(PY, DESKTOP_PLAY, it["id"], steps, self.model["id"],
+                                      allow_control=control)
                 if control:
-                    cmd += " --allow-control --launch --wait 12"
                     self.term_insert("[安全] 已允许接管键鼠：会移动鼠标、按键，并启动游戏\n", "warn")
                     self.root.iconify()
                 else:
                     self.term_insert("[安全] 观察模式：只判读画面，不移动鼠标、不按键、不启动游戏\n", "warn")
+                self.term_insert(f"[命令] {cmd_display(cmd)}\n", "info")
                 self.run_status.config(text="正在启动游戏…" if control else "正在观察…", foreground=YELLOW)
             # MLX 模型要先有推理服务；没就绪就自动拉起，拉起后接着跑（两种 controller 都需要）
             if self.model["kind"] == "mlx":
@@ -977,7 +1043,8 @@ class App:
                 messagebox.showwarning("未选择", "先选一个网页游戏。")
                 return
             self.term_insert(f"\n=== 网页游戏：{it['name']} · {steps} 步 ===\n", "cmd")
-            cmd = f'"{PY}" "{AUTOPLAY}" play "{it["id"]}" --steps {steps}'
+            cmd = build_web_cmd(PY, AUTOPLAY, it["id"], steps)
+            self.term_insert(f"[命令] {cmd_display(cmd)}\n", "info")
             self.run_status.config(text="正在自动玩…", foreground=YELLOW)
         self._run_bg(cmd, str(APP_DIR), it["name"])
         self._refresh_controls()
@@ -1030,7 +1097,9 @@ class App:
 
     def _worker(self, cmd, cwd):
         try:
-            p = subprocess.Popen(cmd, shell=True, cwd=cwd, stdout=subprocess.PIPE,
+            # argv list 一律 shell=False（GUI 生成，杜绝注入）；str 仅高级窗口硬编码命令保留 shell=True
+            shell = isinstance(cmd, str)
+            p = subprocess.Popen(cmd, shell=shell, cwd=cwd, stdout=subprocess.PIPE,
                                  stderr=subprocess.STDOUT, text=True, bufsize=1, env=ENV,
                                  start_new_session=True)
             with self.proc_lock:
@@ -1055,7 +1124,7 @@ class App:
             if self.proc and self.proc.poll() is None:
                 messagebox.showwarning("忙碌", "已有任务在执行。")
                 return
-        self.term_insert(f"\n$ {cmd}\n", "cmd")
+        self.term_insert(f"\n$ {cmd_display(cmd)}\n", "cmd")
         self.run_status.config(text="运行中…", foreground=YELLOW)
         self._run_bg(cmd, cwd, name)
         self._refresh_controls()
@@ -1102,14 +1171,14 @@ class App:
                     cmd, name = pending
                     if val:
                         self.term_insert("[模型] 就绪，继续\n", "ok")
-                        if "--controller mineflayer" in cmd:
+                        if cmd_has(cmd, "--controller", "mineflayer"):
                             # 免占用链路不最小化窗口、不接管键鼠
                             self.run_status.config(text="正在连接 MC 服…", foreground=YELLOW)
                         else:
-                            if "--allow-control" in cmd:
+                            if cmd_has(cmd, "--allow-control"):
                                 self.root.iconify()
                             self.run_status.config(
-                                text="正在启动游戏…" if "--allow-control" in cmd else "正在观察…",
+                                text="正在启动游戏…" if cmd_has(cmd, "--allow-control") else "正在观察…",
                                 foreground=YELLOW)
                         self._run_bg(cmd, str(APP_DIR), name)
                         self._refresh_controls()

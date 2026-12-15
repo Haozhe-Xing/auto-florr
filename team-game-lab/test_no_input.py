@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """零占用链路单测：不启动游戏、不发真实键鼠、不截屏、不连 MC 服务器。"""
+import argparse
 import json
 import subprocess
 import sys
@@ -37,27 +38,49 @@ class FakeBridge:
 
 
 class WindowCaptureTests(unittest.TestCase):
-    def test_capture_window_uses_window_id(self):
+    def test_capture_window_uses_window_id_and_aspect_preserving_resize(self):
         with mock.patch.object(desktop_play.subprocess, "run") as run:
             desktop_play.capture_window(4321, "/tmp/no-input-frame.png")
         args = run.call_args_list[0].args[0]
         self.assertEqual(args, ["screencapture", "-x", "-l", "4321", "/tmp/no-input-frame.png"])
-        self.assertEqual(run.call_args_list[1].args[0][0], "sips")
+        self.assertEqual(run.call_args_list[1].args[0],
+                         ["sips", "-Z", "1280", "/tmp/no-input-frame.png",
+                          "--out", "/tmp/no-input-frame.png"])
 
-    def test_capture_window_fallback_when_missing_id(self):
+    def test_capture_window_no_id_never_falls_back_by_default(self):
         with mock.patch.object(desktop_play, "capture", return_value="fallback") as cap:
             with mock.patch.object(desktop_play.subprocess, "run") as run:
-                self.assertEqual(desktop_play.capture_window(None, "/tmp/x.png"), "fallback")
-        cap.assert_called_once_with("/tmp/x.png")
+                self.assertIsNone(desktop_play.capture_window(None, "/tmp/x.png"))
+        cap.assert_not_called()
         run.assert_not_called()
 
-    def test_capture_window_fallback_on_error(self):
+    def test_capture_window_error_never_falls_back_by_default(self):
         err = subprocess.CalledProcessError(1, "screencapture")
         with mock.patch.object(desktop_play.subprocess, "run", side_effect=err) as run:
             with mock.patch.object(desktop_play, "capture", return_value="fallback") as cap:
-                self.assertEqual(desktop_play.capture_window(99, "/tmp/x.png"), "fallback")
-        cap.assert_called_once_with("/tmp/x.png")
+                self.assertIsNone(desktop_play.capture_window(99, "/tmp/x.png"))
+        cap.assert_not_called()
         run.assert_called_once()
+
+    def test_capture_window_explicit_fallback_only(self):
+        with mock.patch.object(desktop_play, "capture", return_value="fallback") as cap:
+            with mock.patch.object(desktop_play.subprocess, "run", side_effect=OSError("boom")):
+                self.assertEqual(
+                    desktop_play.capture_window(99, "/tmp/x.png", allow_fallback=True), "fallback")
+        cap.assert_called_once_with("/tmp/x.png")
+
+    def test_image_size_parses_sips_output(self):
+        out = "/tmp/x.png\n  pixelWidth: 1234\n  pixelHeight: 567\n"
+        with mock.patch.object(desktop_play.subprocess, "run",
+                               return_value=mock.Mock(stdout=out)) as run:
+            self.assertEqual(desktop_play.image_size("/tmp/x.png"), (1234, 567))
+        self.assertEqual(run.call_args.args[0],
+                         ["sips", "-g", "pixelWidth", "-g", "pixelHeight", "/tmp/x.png"])
+
+    def test_image_size_falls_back_on_bad_output(self):
+        with mock.patch.object(desktop_play.subprocess, "run",
+                               return_value=mock.Mock(stdout="garbage")):
+            self.assertEqual(desktop_play.image_size("/tmp/x.png"), (1280, 720))
 
     def test_list_windows_degrades_without_frameworks(self):
         with mock.patch.object(desktop_play, "_frameworks", return_value=(None, None)):
@@ -128,6 +151,85 @@ class DependencyTests(unittest.TestCase):
                         res = mc_controller.available()
         self.assertFalse(res["ok"])
         self.assertIn("npm install mineflayer", res["hint"])
+        self.assertFalse(res["offscreenReady"])
+        self.assertEqual(res["viewMode"], "schematic")
+
+    def test_available_reports_schematic_when_offscreen_missing(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            (base / "node_modules" / "mineflayer").mkdir(parents=True)
+            with mock.patch.object(mc_controller, "BRIDGE_DIR", base), \
+                 mock.patch.object(mc_controller, "_node_path", return_value="/bin/node"), \
+                 mock.patch.object(mc_controller, "CHROME", base / "absent-chrome"):
+                res = mc_controller.available()
+        self.assertTrue(res["ok"])
+        self.assertFalse(res["offscreenReady"])
+        self.assertEqual(res["viewMode"], "schematic")
+        self.assertIn("状态示意图模式只需 mineflayer", res["hint"])
+        self.assertIn("npm install prismarine-viewer canvas", res["offscreenHint"])
+
+    def test_available_reports_offscreen_when_all_deps_present(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            (base / "node_modules" / "mineflayer").mkdir(parents=True)
+            (base / "node_modules" / "prismarine-viewer").mkdir(parents=True)
+            canvas = base / "node_modules" / "canvas" / "build" / "Release" / "canvas.node"
+            canvas.parent.mkdir(parents=True)
+            canvas.write_bytes(b"x")
+            chrome = base / "Google Chrome"
+            chrome.write_bytes(b"x")
+            with mock.patch.object(mc_controller, "BRIDGE_DIR", base), \
+                 mock.patch.object(mc_controller, "_node_path", return_value="/bin/node"), \
+                 mock.patch.object(mc_controller, "CHROME", chrome):
+                res = mc_controller.available()
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["offscreenReady"])
+        self.assertEqual(res["viewMode"], "offscreen")
+        self.assertIsNone(res["hint"])
+
+
+class ExecuteScaleTests(unittest.TestCase):
+    def test_execute_uses_separate_axis_scales(self):
+        action = {"mouse": {"dx": 10, "dy": 20}, "keys_33ms": []}
+        with mock.patch.object(desktop_play.subprocess, "run") as run:
+            cursor, calls, _ = desktop_play.execute(
+                action, [100, 100], (2.0, 0.5), [1920, 1080], dry=False)
+        self.assertEqual(cursor, [120, 110])
+        self.assertEqual(calls, [{"tool": "mouse_move", "to": [120, 110]}])
+        run.assert_called_once_with(["cliclick", "m:120,110"], capture_output=True)
+
+    def test_execute_dry_run_does_not_move_mouse(self):
+        action = {"mouse": {"dx": 10, "dy": 20}, "keys_33ms": [["W"]]}
+        with mock.patch.object(desktop_play.subprocess, "run") as run:
+            cursor, calls, pressed = desktop_play.execute(
+                action, [100, 100], (2.0, 0.5), [1920, 1080], dry=True)
+        self.assertEqual(cursor, [120, 110])
+        # dry 只记录意图，不真正调用 cliclick
+        self.assertEqual(pressed, ["W"])
+        self.assertEqual(calls, [{"tool": "key", "key": "W"}])
+        run.assert_not_called()
+
+
+class RunInputFallbackTests(unittest.TestCase):
+    def test_no_window_no_flag_skips_step_without_capture(self):
+        game = {"id": "app:test", "name": "Test Game", "source": "app"}
+        model = {"id": "m", "name": "Model"}
+        args = argparse.Namespace(dry_run=True, allow_control=False, launch=False, wait=0,
+                                  steps=2, allow_fullscreen_fallback=False)
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td)
+            log = out / "steps.jsonl"
+            with mock.patch.object(desktop_play, "screen_size", return_value=(1920, 1080)), \
+                 mock.patch.object(desktop_play, "capture",
+                                   side_effect=AssertionError("不得全屏截图")), \
+                 mock.patch.object(desktop_play.models, "decide",
+                                   side_effect=AssertionError("无帧不得推理")):
+                rc = desktop_play.run_input(game, model, args, None, out, log, "go", "t1")
+            self.assertEqual(rc, 0)
+            rows = [json.loads(x) for x in log.read_text().splitlines()]
+            self.assertEqual(len(rows), 2)
+            self.assertTrue(all(r["error"] == "frameError" for r in rows))
+            self.assertEqual(list(out.glob("frame-*.png")), [])
 
 
 class SchematicFallbackTests(unittest.TestCase):

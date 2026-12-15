@@ -22,6 +22,8 @@ from pathlib import Path
 ROOT = Path.home() / ".dsh" / "team-game"
 BRIDGE_DIR = ROOT / "minecraft" / "mineflayer-bridge"
 BRIDGE_JS = Path(__file__).resolve().parent / "mc_bridge.js"
+# 与 mc_bridge.js 的 CHROME 常量保持一致
+CHROME = Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
 NODE_CANDIDATES = (
     "/Users/claw/.workbuddy/binaries/node/platforms/darwin-arm64/versions/22.23.4-6/bin/node",
     "/opt/homebrew/bin/node",
@@ -48,20 +50,52 @@ def _node_path():
     return None
 
 
+def _offscreen_ready():
+    """离屏 3D 真实画面所需三项都在：prismarine-viewer / canvas 原生模块 / Chrome。"""
+    viewer = (BRIDGE_DIR / "node_modules" / "prismarine-viewer").is_dir()
+    canvas = (BRIDGE_DIR / "node_modules" / "canvas" / "build" / "Release" / "canvas.node").is_file()
+    chrome = CHROME.exists()
+    return viewer and canvas and chrome
+
+
+OFFSCREEN_HINT = (
+    "可选：离屏 3D 真实画面需要 prismarine-viewer + canvas + Chrome：\n"
+    f"cd {BRIDGE_DIR} && npm install prismarine-viewer canvas --no-audit --no-fund；"
+    "并安装 Google Chrome。本机实测 Chrome headless rc=133/挂起、canvas.node 未产出，"
+    "当前不可用；默认状态示意图模式无需这些。"
+)
+
+
 def available():
-    """检查 node + mineflayer 依赖；不自动安装，只给明确安装命令。"""
+    """检查依赖并如实反映视觉模式；不自动安装，只给明确安装命令。
+
+    ok 只代表状态示意图模式可用（node + mineflayer）；离屏 3D 另由 offscreenReady 表示。
+    """
     node = _node_path()
     has_mineflayer = (BRIDGE_DIR / "node_modules" / "mineflayer").is_dir()
-    hint = f"cd {BRIDGE_DIR} && npm install mineflayer prismarine-viewer canvas"
+    offscreen = _offscreen_ready()
+    base = {
+        "node": node,
+        "mineflayer": has_mineflayer,
+        "offscreenReady": offscreen,
+        "viewMode": "offscreen" if offscreen else "schematic",
+        "offscreenHint": None if offscreen else OFFSCREEN_HINT,
+    }
     if not node or not has_mineflayer:
-        return {
+        base.update({
             "ok": False,
-            "node": node,
-            "mineflayer": has_mineflayer,
-            "hint": hint,
+            "hint": (f"状态示意图模式只需 Node + mineflayer：\n"
+                     f"cd {BRIDGE_DIR} && npm install mineflayer"),
             "reason": "node 未找到" if not node else "mineflayer 未安装",
-        }
-    return {"ok": True, "node": node, "bridge": str(BRIDGE_DIR), "hint": None}
+        })
+        return base
+    base.update({
+        "ok": True,
+        "bridge": str(BRIDGE_DIR),
+        "hint": (None if offscreen else
+                 "状态示意图模式只需 mineflayer（当前不是真实画面）"),
+    })
+    return base
 
 
 def action_to_commands(action):

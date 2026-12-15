@@ -59,17 +59,20 @@ Minecraft 额外提供零物理键鼠、零桌面占用的协议链路。
 
 | 模式 | 视觉输入 | 动作输出 | 桌面占用 |
 |---|---|---|---|
-| `--controller input`（默认） | `screencapture -l <windowId>` 抓目标窗口，经 ctypes + CoreGraphics 枚举窗口；失败时明确告警并回退全屏截图 | observe 只判读；显式 `--allow-control` 后 cliclick | 不 open、不激活、不切前台；回退全屏时**可能截到前台用户桌面**（日志会告警） |
+| `--controller input`（默认） | `screencapture -l <windowId>` 抓目标窗口，经 ctypes + CoreGraphics 枚举窗口；窗口抓帧失败**默认不回退**，该步记 `frameError` 并跳过；只有显式 `--allow-fullscreen-fallback` 才可能全屏截图。截图用 `sips -Z 1280` 等比缩放，按实际宽高分别换算 x/y 坐标 | observe 只判读；显式 `--allow-control` 后 cliclick | 不 open、不激活、不切前台；显式回退全屏时**可能截到前台用户桌面**（日志会醒目告警） |
 | `--controller mineflayer` | prismarine-viewer + 无头 Chrome 离屏渲染 bot 第一人称视角；不可用则用结构化世界状态合成**状态示意图（不是真实画面）** | Mineflayer 协议命令（bot.setControlState / look / jump），绝不调用 cliclick | **零占用**：不截图、不启动/激活客户端、不显示浏览器窗口、不碰用户桌面 |
 
 GUI 接入（本地游戏分区的「运行方式」选 `Minecraft 免占用（零键鼠/零桌面）`）：
 
-- 开始前先跑 `python3 app/mc_controller.py probe`（`available()` 的 JSON，只查 node + mineflayer，
-  不联网、不启游戏）；缺依赖弹窗给出 `npm install` 命令并中止。只支持 `kind:minecraft` 的游戏对象，
-  端口须为 1-65535；需 localhost 原版服 + Mineflayer 依赖。
+- 开始前先跑 `python3 app/mc_controller.py probe`（`available()` 的 JSON，查 node + mineflayer，
+  并用 `offscreenReady` / `viewMode` 如实反映离屏 3D 是否可用，不联网、不启游戏）；缺依赖弹窗给出
+  `npm install mineflayer` 命令并中止。只支持 `kind:minecraft` 的游戏对象，端口须为 1-65535；
+  MC 服地址只接受字母、数字、点、连字符、冒号（IPv6），含空格/引号/斜杠会被拒绝。
 - 该模式强制关闭并禁用「允许接管键鼠」，不追加 `--allow-control` / `--launch` / `--wait`，
   不调用 `iconify()`；日志写 `[安全] 免占用模式：不截屏、不动键鼠、不启动客户端、不占桌面`，
-  状态显示「正在连接 MC 服…」。**默认视觉来源仍是状态示意图**（本环境离屏 3D 不可用，见下）。
+  状态显示「正在连接 MC 服…」。选中该模式或启动时，若 `offscreenReady:false`，会用黄色日志明确写
+  「当前视觉：状态示意图（不是真实画面）」，状态提示同步标注。**默认视觉来源仍是状态示意图**
+  （本环境离屏 3D 不可用，见下）。
 
 关键约束：
 
@@ -86,26 +89,34 @@ GUI 接入（本地游戏分区的「运行方式」选 `Minecraft 免占用（�
 前置条件：
 
 1. 本机运行一个原版 Java 版 Minecraft 服务器（默认 `127.0.0.1:25565`，可用 `--mc-host/--mc-port/--mc-username` 覆盖）；
-2. Node.js 22+，并在 `~/.dsh/team-game/minecraft/mineflayer-bridge/` 执行
-   `npm install mineflayer prismarine-viewer canvas --no-audit --no-fund`
-   （本次实测 mineflayer + prismarine-viewer 共 187 个包；prismarine-viewer 运行还需要原生模块 canvas，
-   依赖规模明显增大；canvas 编译可能耗时数分钟）；
-3. 系统已安装 Chrome（用于 `--headless=new` 离屏截图）；**本环境实测 Chrome headless 截图 rc=133/挂起，
-   且 canvas 原生模块安装 21 分钟仍未产出 `build/Release/canvas.node`（prismarine-viewer 无法加载），
-   因此当前默认视觉来源是“状态示意图”，不是离屏 3D 画面**；offscreen 代码路径保留，失败自动降级；
-4. input 链路的窗口抓帧需要 macOS 屏幕录制权限；mineflayer 链路不需要该权限。
-   依赖缺失时 mineflayer 模式打印安装命令并以退出码 2 结束，不会启动游戏。
+2. **默认状态示意图模式只需 Node.js 22+ 和 mineflayer**：在
+   `~/.dsh/team-game/minecraft/mineflayer-bridge/` 执行 `npm install mineflayer` 即可；
+   视觉是结构化世界状态合成的状态示意图（不是真实画面），无需 Chrome / canvas；
+3. **可选：离屏 3D 真实画面**——需要 `prismarine-viewer` + `canvas` 原生模块
+   （`build/Release/canvas.node`）+ 本机 Chrome（用于 `--headless=new` 截图），安装命令：
+   `npm install prismarine-viewer canvas --no-audit --no-fund`。**本机实测不可用**：Chrome headless
+   截图 rc=133/挂起，且 canvas 安装 21 分钟仍未产出 `canvas.node`；`probe` 的
+   `offscreenReady:false` / `viewMode:"schematic"` 会如实反映，offscreen 代码路径保留但不默认启用；
+4. `desktop_play.py` 默认**不回退全屏截图**：无窗口 ID 或窗口抓帧失败时跳过该步并记 `frameError`；
+   只有显式传 `--allow-fullscreen-fallback` 才可能调用全屏 `screencapture`（可能截到前台用户桌面，
+   日志会醒目告警）；input 链路窗口抓帧还需要 macOS 屏幕录制权限。mineflayer 链路两者都不需要，
+   且完全不调用 `capture()` / `capture_window()`。依赖缺失时 mineflayer 模式打印安装命令并以退出码 2 结束。
 
 验证（不占用键鼠、不截屏、不连真实 MC 服）：
 
 ```bash
-python3 -m py_compile app/desktop_play.py app/mc_controller.py app/test_no_input.py
+python3 -m py_compile app/console_app.py app/desktop_play.py app/mc_controller.py \
+  app/test_no_input.py app/test_gui_commands.py
 python3 -m unittest app.test_no_input -v
+python3 -m unittest app.test_gui_commands -v
 python3 -m unittest app.test_model_output -v
-python3 -S app/models.py list
+python3 -S app/mc_controller.py probe
+python3 -S app/console_app.py --selfcheck
+node --check app/mc_bridge.js
 ```
 
-当前结果：`test_no_input` 14/14 通过，`test_model_output` 16/16 通过，`models.py list` 输出 5 个模型的合法 JSON。
+当前结果：`test_no_input` 22/22、`test_gui_commands` 7/7、`test_model_output` 16/16 全部通过；
+`probe` 输出合法 JSON（`offscreenReady:false` / `viewMode:"schematic"`），自检 8/8，`node --check` 通过。
 
 ## 安全默认值
 
@@ -113,6 +124,10 @@ python3 -S app/models.py list
    必须显式 `--allow-control` 才真实操作，`--launch` 也只在接管模式下由界面传入。
 2. **不启动全屏游戏**：未授权时不会拉起 Minecraft 之类的全屏程序，避免抢走当前桌面。
 3. **不占物理输入**：网页游戏通过浏览器内部事件驱动，不会移动你的光标。
+4. **不截用户桌面**：input 链路抓帧失败默认跳过该步；`--allow-fullscreen-fallback` 是唯一的全屏截图入口。
+5. **命令不经 shell**：GUI 生成的子进程命令是 argv list（含空格的 id、IPv6 地址都作为独立参数传递），
+   `_worker()` 对 list 使用 `shell=False`；只有高级窗口内部的硬编码 str 命令保留 `shell=True`，
+   日志用 `shlex.join` 显示。
 
 ## 进程判断（防止多开 / 进程堆积）
 
@@ -131,7 +146,11 @@ python3 -S app/models.py list
 - 状态语义：选纯文本模型时大卡翻黄并提示"不能看图"，不再误报"可以开始自动玩"。
 - 网页闭环：GUI 内跑 3D 射击 3 步 → 2 命中、退出码 0。
 - 本地闭环（观察模式）：GUI 内跑 Minecraft 1 步 → `control:false`、无 cliclick 调用、窗口不最小化、退出码 0。
-- 免占用单测：14 项（窗口抓帧命令/回退、窗口匹配、全部动作映射、依赖缺失提示、离屏失败走状态示意图、mineflayer 模式零截屏/零 cliclick/零 execute）。
+- 免占用单测：22 项（窗口抓帧命令/默认不回退/显式回退、等比缩放与 image_size、x/y 分轴倍率、
+  无窗口跳过且零截屏、窗口匹配、全部动作映射、依赖缺失与 offscreenReady 提示、
+  离屏失败走状态示意图、mineflayer 模式零截屏/零 cliclick/零 execute）。
+- GUI 命令单测 7 项：argv list 构造、含空格 id/IPv6 作为独立参数、mineflayer 不含 `--allow-control`、
+  MC 地址白名单校验、字符串命令兼容判断。
 - 路径锚点：bundle 内跑自检仍能正确找到 5 个模型与 2 个本地游戏（数据写项目目录而非 bundle）。
 - 静态服务多线程 + `-S` 启动，连续请求稳定 200。
 

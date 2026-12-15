@@ -29,9 +29,20 @@ function fail(id, reason) {
   send({ type: id === undefined ? 'error' : 'renderResult', id, ok: false,
          reason: String(reason && reason.message ? reason.message : reason).slice(0, 300) });
 }
+function errText(e) { return String(e && e.message ? e.message : e).slice(0, 300); }
+// 统一错误出口：只写 stderr，绝不污染 stdout 的 JSON 行协议
+function warn(tag, e) {
+  console.error('[bridge] ' + tag + ': ' + errText(e));
+}
+// 需要让 Python 侧知晓的失败才用它发 error JSON 行
+function warnSend(tag, e) {
+  warn(tag, e);
+  send({ type: 'error', where: tag, message: errText(e) });
+}
 
 let viewerFactory = null;
-try { viewerFactory = require('prismarine-viewer').mineflayer; } catch (e) { viewerFactory = null; }
+try { viewerFactory = require('prismarine-viewer').mineflayer; }
+catch (e) { viewerFactory = null; warn('viewer-require', e); }
 
 const bot = mineflayer.createBot({ host, port, username });
 let readySent = false;
@@ -46,7 +57,8 @@ function markReady() {
       viewerFactory(bot, { port: viewerPort, firstPerson: true, viewDistance: 2 });
       viewerStarted = true;
     } catch (e) {
-      send({ type: 'warn', message: 'viewer 启动失败: ' + String(e.message || e) });
+      warn('viewer-start', e);
+      send({ type: 'warn', message: 'viewer 启动失败: ' + errText(e) });
     }
   }
   send({ type: 'ready' });
@@ -61,8 +73,8 @@ function httpAlive(url) {
       const http = require('http');
       const req = http.get(url, (res) => { res.resume(); resolve(res.statusCode === 200); });
       req.setTimeout(1500, () => { req.destroy(); resolve(false); });
-      req.on('error', () => resolve(false));
-    } catch (e) { resolve(false); }
+      req.on('error', (e) => { warn('httpAlive.request', e); resolve(false); });
+    } catch (e) { warn('httpAlive', e); resolve(false); }
   });
 }
 
@@ -92,7 +104,8 @@ async function renderHeadless(outPath) {
     const st = fs.statSync(outPath);
     if (st.size < 2048) throw new Error('离屏截图内容为空');
   } finally {
-    try { fs.rmSync(profile, { recursive: true, force: true }); } catch (e) { /* ignore */ }
+    try { fs.rmSync(profile, { recursive: true, force: true }); }
+    catch (e) { warn('render-cleanup-profile', e); }
   }
 }
 
@@ -107,7 +120,7 @@ function worldState() {
         try {
           const b = bot.blockAt(new Vec3(Math.floor(p.x) + dx, base + dy, Math.floor(p.z) + dz));
           if (b && b.name) blocks.push({ x: dx, y: dy, z: dz, name: b.name });
-        } catch (e) { /* ignore */ }
+        } catch (e) { warn('worldState.blockAt', e); }
       }
     }
   }
@@ -137,7 +150,8 @@ async function handle(msg) {
     case 'control': {
       const state = msg.state && typeof msg.state === 'object' ? msg.state : {};
       for (const key of ['forward', 'back', 'left', 'right', 'jump', 'sneak', 'sprint']) {
-        try { bot.setControlState(key, !!state[key]); } catch (e) { /* ignore */ }
+        try { bot.setControlState(key, !!state[key]); }
+        catch (e) { warn('control.' + key, e); }
       }
       break;
     }
@@ -148,26 +162,33 @@ async function handle(msg) {
       if (bot.entity) {
         try {
           bot.look(bot.entity.yaw + yaw, clampPitch(bot.entity.pitch - pitch), true);
-        } catch (e) { /* ignore */ }
+        } catch (e) { warn('look', e); }
       }
       break;
     }
     case 'jump': {
       try {
         bot.setControlState('jump', true);
-        setTimeout(() => { try { bot.setControlState('jump', false); } catch (e) {} }, 60);
-      } catch (e) { /* ignore */ }
+        setTimeout(() => {
+          try { bot.setControlState('jump', false); }
+          catch (e) { warn('jump.reset', e); }
+        }, 60);
+      } catch (e) { warn('jump', e); }
       break;
     }
     case 'chat':
-      if (msg.text) { try { bot.chat(String(msg.text).slice(0, 200)); } catch (e) {} }
+      if (msg.text) {
+        try { bot.chat(String(msg.text).slice(0, 200)); }
+        catch (e) { warn('chat', e); }
+      }
       break;
     case 'render': {
       try {
         await renderHeadless(String(msg.path));
         send({ type: 'renderResult', id, ok: true, path: String(msg.path) });
       } catch (e) {
-        const reason = String(e && e.message || e);
+        const reason = errText(e);
+        warn('render', e);
         renderDisabled = reason;   // 环境性失败（如 Chrome 崩溃）不再每步重试
         send({ type: 'renderResult', id, ok: false, reason });
       }
@@ -191,7 +212,7 @@ function shutdown() {
   try {
     if (bot.viewer && typeof bot.viewer.close === 'function') bot.viewer.close();
     bot.end();
-  } catch (e) { /* ignore */ }
+  } catch (e) { warn('shutdown', e); }
   setTimeout(() => process.exit(0), 300);
 }
 
@@ -200,8 +221,9 @@ const rl = readline.createInterface({ input: process.stdin });
 rl.on('line', (line) => {
   if (!line.trim()) return;
   let msg;
-  try { msg = JSON.parse(line); } catch (e) { send({ type: 'error', message: 'bad JSON line' }); return; }
-  Promise.resolve(handle(msg)).catch((e) => send({ type: 'error', message: String(e && e.message || e) }));
+  try { msg = JSON.parse(line); }
+  catch (e) { warnSend('bad-json', e); send({ type: 'error', message: 'bad JSON line' }); return; }
+  Promise.resolve(handle(msg)).catch((e) => warnSend('handle', e));
 });
 rl.on('close', shutdown);
 process.on('SIGTERM', shutdown);
