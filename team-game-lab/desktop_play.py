@@ -488,8 +488,12 @@ def run_mineflayer(game, model, a, out, log, instruction, run_id):
                       f"thought={str(action.get('thought'))[:50]!r} commands={len(commands)}",
                       flush=True)
             else:
-                row["commands"] = []
-                print(f"step {i} {r.get('sec')}s 无可执行动作: {row['error']}", flush=True)
+                # 无动作也要发一帧全 False 的 control state，否则上一步按下的键会一直残留。
+                commands = bridge.apply({"keys_33ms": []})
+                commands_sent += len(commands)
+                row["commands"] = commands
+                print(f"step {i} {r.get('sec')}s 无可执行动作: {row['error']} "
+                      f"commands={len(commands)}", flush=True)
             rows.append(row)
             history.append(str(action or ""))
             _log_row(log, row)

@@ -306,33 +306,72 @@ class Controller:
         self.proc = proc
         self._stderr_file = stderr_file
         self._id = 0
+        self._buf = ""       # 跨 select 累积的半行（bridge 可能分多次写一行 JSON）
+
+    def _fd(self):
+        fn = getattr(self.proc.stdout, "fileno", None)
+        return fn() if callable(fn) else self.proc.stdout
 
     def _write(self, obj):
         if self.proc.poll() is not None:
             raise RuntimeError("Mineflayer bridge 已退出")
-        self.proc.stdin.write(json.dumps(obj, ensure_ascii=False) + "\n")
+        # 管道为二进制（text=False, bufsize=0）；自行编码并补换行。
+        self.proc.stdin.write((json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8"))
         self.proc.stdin.flush()
 
     def _read_line(self, timeout):
         deadline = time.monotonic() + max(0.0, timeout)
-        while time.monotonic() < deadline:
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError("等待 Mineflayer bridge 响应超时")
             try:
-                ready, _, _ = select.select([self.proc.stdout], [], [],
-                                            max(0.0, deadline - time.monotonic()))
+                ready, _, _ = select.select([self.proc.stdout], [], [], left)
             except (OSError, ValueError):
                 raise RuntimeError("Mineflayer bridge stdout 不可用")
             if not ready:
                 continue
-            line = self.proc.stdout.readline()
-            if not line:
-                raise RuntimeError("Mineflayer bridge 连接关闭")
             try:
-                msg = json.loads(line)
-            except (ValueError, TypeError):
-                continue
-            if isinstance(msg, dict):
-                return msg
-        raise TimeoutError("等待 Mineflayer bridge 响应超时")
+                chunk = os.read(self._fd(), 4096)
+            except (OSError, ValueError):
+                raise RuntimeError("Mineflayer bridge stdout 不可用")
+            if not chunk:
+                raise RuntimeError("Mineflayer bridge 连接关闭")
+            self._buf += chunk.decode("utf-8", "replace")
+            # 只有真正读到换行符才切出一行；半行继续攒，绝不调用阻塞的 readline()。
+            while "\n" in self._buf:
+                line, self._buf = self._buf.split("\n", 1)
+                if not line.strip():
+                    continue
+                try:
+                    msg = json.loads(line)
+                except (ValueError, TypeError):
+                    continue
+                if isinstance(msg, dict):
+                    return msg
+
+    def _drain_available(self):
+        """非阻塞丢弃非请求消息，避免缓冲区堆积（poll 用，不阻塞等待）。"""
+        try:
+            ready, _, _ = select.select([self.proc.stdout], [], [], 0)
+        except (OSError, ValueError):
+            return
+        if not ready:
+            return
+        try:
+            chunk = os.read(self._fd(), 4096)
+        except (OSError, ValueError):
+            return
+        if not chunk:
+            return
+        self._buf += chunk.decode("utf-8", "replace")
+        while "\n" in self._buf:
+            line, self._buf = self._buf.split("\n", 1)
+            if line.strip():
+                try:
+                    json.loads(line)   # 合法 JSON 行直接丢弃；非法行同样不回传
+                except (ValueError, TypeError):
+                    pass
 
     def _request(self, cmd, timeout=REQUEST_TIMEOUT):
         self._id += 1
@@ -347,7 +386,8 @@ class Controller:
             if msg.get("id") == cid:
                 return msg
             if msg.get("type") == "error":
-                print(f"[mc-bridge] {str(msg.get('message'))[:200]}", file=sys.stderr)
+                # fail-fast：bot 断线等错误不再当普通消息打印后空等到超时。
+                raise RuntimeError(str(msg.get("message"))[:200])
 
     def apply(self, action):
         """把模型动作转成协议命令并发送；返回命令列表供日志使用。"""
@@ -364,6 +404,10 @@ class Controller:
             if res.get("ok") and Path(res.get("path") or path).exists():
                 return {"mode": "offscreen", "path": str(path), "reason": None}
             reason = res.get("reason") or "bridge 未返回离屏画面"
+        except RuntimeError:
+            # bridge 显式报的 error（如 bot 已断开）属于连接级失败，必须 fail-fast，
+            # 让 run_mineflayer 的异常捕获尽早返回非 0，而不是退化成空示意图继续跑。
+            raise
         except Exception as e:
             reason = str(e)[:200]
         state = {}
@@ -379,12 +423,7 @@ class Controller:
     def poll(self):
         rc = self.proc.poll()
         if rc is None:
-            try:
-                ready, _, _ = select.select([self.proc.stdout], [], [], 0)
-                if ready and self.proc.stdout.readline():
-                    pass  # 非请求消息忽略，避免缓冲区堆积
-            except (OSError, ValueError):
-                pass
+            self._drain_available()   # 非请求消息忽略，避免缓冲区堆积
         return rc
 
     def stop(self):
@@ -409,9 +448,10 @@ class Controller:
                 except Exception:
                     pass
         try:
-            self.proc.stdout.close()
+            self.proc.stdout.close()   # 二进制流同样直接 close
         except Exception:
             pass
+        self._buf = ""
         if self._stderr_file is not None:
             try:
                 self._stderr_file.seek(0)
@@ -445,7 +485,7 @@ def start(host="127.0.0.1", port=25565, username="AutoPlayBot"):
         [avail["node"], str(BRIDGE_JS), "--host", str(host), "--port", str(port),
          "--username", str(username)],
         cwd=str(BRIDGE_DIR), env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-        stderr=stderr_file, text=True, bufsize=1, start_new_session=True)
+        stderr=stderr_file, text=False, bufsize=0, start_new_session=True)
     ctrl = Controller(proc, stderr_file)
     try:
         deadline = time.monotonic() + READY_TIMEOUT

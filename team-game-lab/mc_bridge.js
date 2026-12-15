@@ -48,6 +48,14 @@ const bot = mineflayer.createBot({ host, port, username });
 let readySent = false;
 let viewerPort = 38000 + (process.pid % 5000);
 let viewerStarted = false;
+let botDead = false;   // bot 断开后 fail-fast：后续命令一律立即返回 error，不再等超时
+
+function markBotDead(tag, e) {
+  if (botDead) return;
+  botDead = true;
+  warn(tag, e);
+  send({ type: 'error', message: 'Mineflayer bot 已断开' + (e ? '：' + errText(e) : '') });
+}
 
 function markReady() {
   if (readySent) return;
@@ -65,7 +73,8 @@ function markReady() {
 }
 bot.once('login', markReady);
 bot.once('spawn', markReady);
-bot.on('error', (e) => send({ type: 'error', message: String(e && e.message || e) }));
+bot.on('end', () => markBotDead('bot-end'));
+bot.on('error', (e) => markBotDead('bot-error', e));
 
 function httpAlive(url) {
   return new Promise((resolve) => {
@@ -78,7 +87,27 @@ function httpAlive(url) {
   });
 }
 
-let renderDisabled = null;   // 渲染在本机不可用时缓存原因，避免每步重复等待 Chrome 超时
+let renderDisabled = null;   // 环境性失败：永久缓存原因，避免每步重复等待 Chrome 超时
+let renderFailures = 0;      // 暂时性失败：允许重试，累计到阈值才永久禁用
+const RENDER_MAX_FAILURES = 3;
+// 环境性：本机缺少依赖/组件，重试无意义；暂时性：服务抖动/截图超时/内容为空，可恢复。
+const RENDER_ENV_MARKERS = ['Chrome', 'canvas', 'prismarine-viewer', '未找到'];
+const RENDER_TRANSIENT_MARKERS = ['服务未就绪', '超时', '内容为空'];
+
+function isEnvRenderFailure(reason) {
+  const s = String(reason || '');
+  return RENDER_ENV_MARKERS.some((k) => s.includes(k));
+}
+
+function noteRenderFailure(reason) {
+  if (isEnvRenderFailure(reason)) {
+    renderDisabled = reason;
+    return;
+  }
+  // 暂时性（含未列出的未知原因）先重试，不立即永久禁用。
+  renderFailures += 1;
+  if (renderFailures >= RENDER_MAX_FAILURES) renderDisabled = reason;
+}
 
 async function renderHeadless(outPath) {
   if (renderDisabled) throw new Error(renderDisabled);
@@ -146,6 +175,12 @@ function clampPitch(v) { return Math.max(-1.55, Math.min(1.55, v)); }
 
 async function handle(msg) {
   const id = msg.id;
+  // bot 已断开：control/look/jump/chat/state/render 立即回 error，不再空等到超时。
+  // stop 仍允许，保证退出时能正常回收进程。
+  if (botDead && msg.type !== 'stop') {
+    send({ type: 'error', id, message: 'Mineflayer bot 已断开，无法执行命令' });
+    return;
+  }
   switch (msg.type) {
     case 'control': {
       const state = msg.state && typeof msg.state === 'object' ? msg.state : {};
@@ -185,12 +220,13 @@ async function handle(msg) {
     case 'render': {
       try {
         await renderHeadless(String(msg.path));
+        renderFailures = 0;        // 成功一次即清零，暂时性失败确实可恢复
         send({ type: 'renderResult', id, ok: true, path: String(msg.path) });
       } catch (e) {
         const reason = errText(e);
         warn('render', e);
-        renderDisabled = reason;   // 环境性失败（如 Chrome 崩溃）不再每步重试
-        send({ type: 'renderResult', id, ok: false, reason });
+        noteRenderFailure(reason); // 环境性永久禁用；暂时性最多重试 3 次
+        fail(id, reason);
       }
       break;
     }
@@ -222,7 +258,7 @@ rl.on('line', (line) => {
   if (!line.trim()) return;
   let msg;
   try { msg = JSON.parse(line); }
-  catch (e) { warnSend('bad-json', e); send({ type: 'error', message: 'bad JSON line' }); return; }
+  catch (e) { warnSend('bad-json', e); return; }   // warnSend 已发一条 error，不再重复
   Promise.resolve(handle(msg)).catch((e) => warnSend('handle', e));
 });
 rl.on('close', shutdown);

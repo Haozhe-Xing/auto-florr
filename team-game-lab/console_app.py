@@ -37,6 +37,8 @@ ROOT = Path.home() / ".dsh" / "team-game"
 APP_DIR = ROOT / "app"                             # 状态/锁/运行产物固定写项目目录，不污染 bundle
 STATE_FILE = APP_DIR / ".service-state.json"
 LOCK_FILE = APP_DIR / ".app.lock"
+MAX_LOG_LINES = 2000                       # 运行日志最多保留的行数，防止无限增长
+KNOWN_SCRIPTS = ("console_app", "autoplay", "desktop_play", "mc_bridge")  # 孤儿归属校验用
 
 
 def _in_bundle(name, fallback):
@@ -315,29 +317,70 @@ class App:
         self.root.after(4000, self._auto_health)
 
     # ---------- 进程守卫 ----------
+    def _orphan_log(self, text):
+        """孤儿清理在 build() 之后运行，优先写日志；失败则落 stderr，绝不静默。"""
+        try:
+            self.term_insert(text, "warn")
+        except Exception:
+            print(text.strip(), file=sys.stderr)
+
     def _cleanup_orphans(self):
         cmd_lock = APP_DIR / ".command-pgid"
         if not cmd_lock.exists():
             return
         try:
-            pgid = int(cmd_lock.read_text().strip())
+            raw = cmd_lock.read_text().strip()
+        except Exception:
+            raw = ""
+        finally:
+            try:
+                cmd_lock.unlink(missing_ok=True)
+            except Exception:
+                pass
+        # 新格式 JSON {"pgid":..,"pid":..}；旧格式纯 int 保持原行为。
+        pgid = pid = None
+        try:
+            data = json.loads(raw)
+            if isinstance(data, dict):
+                pgid, pid = int(data.get("pgid")), int(data.get("pid"))
+            else:
+                pgid = int(data)
+        except Exception:
+            return
+        if pgid is None:
+            return
+        if pid is not None:
+            # PGID 可能被系统重用：先确认 PID 仍属于记录的进程组，且命令行是本项目脚本，
+            # 两项都满足才 killpg；无法确认则跳过，绝不误杀无关进程组。
+            try:
+                if os.getpgid(pid) != pgid:
+                    self._orphan_log(f"[清理] 跳过：pid={pid} 的进程组已变更（记录 pgid={pgid}）\n")
+                    return
+                out = subprocess.run(["ps", "-p", str(pid), "-o", "command="],
+                                     capture_output=True, text=True, timeout=3).stdout or ""
+                if not any(tok in out for tok in (str(ROOT),) + KNOWN_SCRIPTS):
+                    self._orphan_log(f"[清理] 跳过：pid={pid} 命令行不属于本项目（{out.strip()[:120]}）\n")
+                    return
+            except Exception as e:
+                self._orphan_log(f"[清理] 跳过：无法确认 pid={pid} 归属（{str(e)[:80]}）\n")
+                return
+        try:
             os.killpg(pgid, 0)
             os.killpg(pgid, signal.SIGTERM)
-            self.term_insert(f"[清理] 已终止上次遗留的进程组 pgid={pgid}\n", "warn")
+            self._orphan_log(f"[清理] 已终止上次遗留的进程组 pgid={pgid}\n")
         except (ProcessLookupError, ValueError, FileNotFoundError, PermissionError):
             pass
-        finally:
-            cmd_lock.unlink(missing_ok=True)
 
     def on_close(self):
         with self.proc_lock:
             p = self.proc
         if p and p.poll() is None:
-            if messagebox.askyesno("退出", "自动玩正在进行，退出将终止它。确定吗？"):
-                try:
-                    os.killpg(os.getpgid(p.pid), signal.SIGTERM)
-                except Exception:
-                    pass
+            if not messagebox.askyesno("退出", "自动玩正在进行，退出将终止它。确定吗？"):
+                return   # 点「否」：既不终止进程，也不关闭窗口
+            try:
+                os.killpg(os.getpgid(p.pid), signal.SIGTERM)
+            except Exception:
+                pass
         self.root.destroy()
 
     # ---------- UI ----------
@@ -777,15 +820,19 @@ class App:
         ttk.Button(win, text="添加", style="Accent.TButton", command=ok).pack(anchor="e", padx=16, pady=10)
 
     # ---------- 运行状态 ----------
-    def refresh_health(self):
+    def refresh_health(self, model=None):
         if self._health_busy:
             return
         self._health_busy = True
-        threading.Thread(target=self._probe_health, daemon=True).start()
+        # 捕获快照：探测在后台线程里进行，期间用户可能切换模型；
+        # 用发起时的模型算状态，回填时才不会与当前选中模型错配。
+        snapshot = model or self.model
+        threading.Thread(target=self._probe_health, args=(snapshot,), daemon=True).start()
 
-    def _probe_health(self):
+    def _probe_health(self, model=None):
+        mid = (model or {}).get("id") if isinstance(model, dict) else None
         try:
-            m = self.model
+            m = model
             h = service_health()
             tags = ollama_tags()
             model_ok = False
@@ -799,14 +846,20 @@ class App:
                 "engine": DESKTOP_PLAY.exists() and AUTOPLAY.exists()
                           and Path(NODE).exists() and Path(CLICLICK).exists(),
                 "model_ok": model_ok, "ollama": tags is not None,
+                "model_id": mid,
             }
         except Exception:
             state = {"infer": None, "browser": False, "static": False, "engine": False,
-                     "model_ok": False, "ollama": False}
+                     "model_ok": False, "ollama": False, "model_id": mid}
         self.q.put(("health", state))
 
     def _apply_health(self, s):
-        m = self.model
+        # 优先用探测快照里的 model_id 找回当时的模型；找不到再退回当前选中模型，
+        # 避免探测飞行中切模型导致状态与显示错配。
+        mid = s.get("model_id")
+        m = next((x for x in self.models if x.get("id") == mid), None) if mid else None
+        if m is None:
+            m = self.model
         mlx_loaded = bool(s.get("infer") and s["infer"].get("loaded"))
         ollama_online = bool(s.get("ollama"))
         is_mlx = bool(m and m["kind"] == "mlx")
@@ -860,6 +913,11 @@ class App:
         if self.mode == "web" and not ok["browser"]:
             title, color = "游戏网页不可用 · 通道未连接", RED
             sub = "请检查浏览器通道后重试；本地游戏不受影响"
+        elif self.mode == "web" and ok["browser"] and (blind or not m):
+            # 网页游戏用浏览器内部事件，不依赖当前模型；纯文本/未选模型不应把主状态
+            # 降级成「模型不可用」。四项子状态仍如实显示推理模型的能力。
+            title, color = "运行正常", GREEN
+            sub = "网页游戏不依赖当前模型；浏览器通道已连接，可以开始自动玩"
         elif not m:
             title, color = "未选择模型", YELLOW
             sub = "请在上方模型下拉框中选择一个可用模型"
@@ -897,8 +955,14 @@ class App:
         self._refresh_controls()
 
     def start_service_bg(self):
-        if service_health() and service_health().get("loaded"):
-            self.refresh_health()
+        h = service_health()   # 单次快照：避免两次调用结果抖动导致崩溃/误判
+        if h and h.get("loaded"):
+            if getattr(self, "_pending_play", None):
+                # 与 start_play 的竞态：那边刚判定未就绪设了 pending，这边已就绪，
+                # 直接入队让 poll 消费，否则 pending 会永久滞留。
+                self.q.put(("pending", True))
+            else:
+                self.refresh_health()
             return
         self.fix_btn.config(state="disabled", text="启动中…")
         threading.Thread(target=self._start_service_worker, daemon=True).start()
@@ -1106,7 +1170,8 @@ class App:
                 self.proc = p
             cmd_lock = APP_DIR / ".command-pgid"
             try:
-                cmd_lock.write_text(str(os.getpgid(p.pid)))
+                # 记录 PID + PGID，供下次启动时校验归属，防止 PGID 被系统重用后误杀。
+                cmd_lock.write_text(json.dumps({"pgid": os.getpgid(p.pid), "pid": p.pid}))
             except Exception:
                 pass
             for line in p.stdout:
@@ -1202,19 +1267,29 @@ class App:
 
     def term_insert(self, text, tag="out"):
         self.term.configure(state="normal")
-        # 每条日志带时间戳；子进程已自带时间戳的不重复加。
-        if text.strip() and not re.match(r"^\s*\[\d{2}:\d{2}:\d{2}\]", text):
-            lead = ""
-            while text and text[0] in "\r\n":
-                lead += text[0]
-                text = text[1:]
-            text = lead + time.strftime("[%H:%M:%S] ") + text
-        # 仅当用户停在底部时自动跟随；上滚查历史时不强行拽回。
-        follow = self.term.yview()[1] >= 0.995
-        self.term.insert("end", text, tag)
-        if follow:
-            self.term.see("end")
-        self.term.configure(state="disabled")
+        try:
+            # 每条日志带时间戳；子进程已自带时间戳的不重复加。
+            if text.strip() and not re.match(r"^\s*\[\d{2}:\d{2}:\d{2}\]", text):
+                lead = ""
+                while text and text[0] in "\r\n":
+                    lead += text[0]
+                    text = text[1:]
+                text = lead + time.strftime("[%H:%M:%S] ") + text
+            # 仅当用户停在底部时自动跟随；上滚查历史时不强行拽回。
+            follow = self.term.yview()[1] >= 0.995
+            self.term.insert("end", text, tag)
+            # 超出上限就删掉最早的行，只保留最近 MAX_LOG_LINES 行。
+            # 必须在 state="normal" 时删除；自动跟随逻辑保持不变。
+            try:
+                total = int(str(self.term.index("end")).split(".")[0])
+            except (ValueError, TypeError):
+                total = 0
+            if total > MAX_LOG_LINES:
+                self.term.delete("1.0", f"{total - MAX_LOG_LINES + 1}.0")
+            if follow:
+                self.term.see("end")
+        finally:
+            self.term.configure(state="disabled")
 
 
 # ---------------------------------------------------------------- 入口
