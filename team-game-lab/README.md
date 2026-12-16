@@ -7,9 +7,12 @@
 
 ## 启动
 
-- 应用：`/Applications/AutoPlay.app`
+- 应用：`/Applications/AutoPlay.app`（启动后是 Chrome `--app` 无地址栏独立窗口，观感等同原生应用）
 - 源码与重建：`~/.dsh/team-game/app/`
-  - `console_app.py` — GUI 主程序（Python 标准库 + tkinter）
+  - `webui_server.py` — Web UI 后端：本地 HTTP 服务（标准库），**直接复用 console_app 的纯函数与子进程逻辑**
+    （命令 argv 构造、host 校验、健康探测同源），对外提供 `/api/*` + 静态资源
+  - `web/index.html` / `web/style.css` / `web/app.js` — 现代深色控制台界面（原生 HTML/CSS/JS，零前端依赖）
+  - `console_app.py` — 逻辑底座 + CLI 自检（`--selfcheck`）；其 GUI 已被 Web UI 取代，但命令构造/健康/服务等纯函数仍是被复用与单测的单一来源
   - `models.py` — 模型库：扫描 MLX 权重 / Ollama 模型，统一决策接口
   - `localgames.py` — 本地游戏检测（.app / Minecraft / Steam / 手动添加）
   - `webgames.py` — 网页游戏库（内置 + 用户添加网址，持久化）
@@ -21,6 +24,9 @@
   - `build_app.sh` — 重新构建 `.app`（改完运行 `./build_app.sh`，再复制到 /Applications）
 
 ## 界面
+
+界面为现代深色控制台（Web 技术，无 tkinter 观感）：左侧主区是状态大卡 + 四项子状态 + 游戏卡片 + 运行控制，
+右侧独立日志栏带时间戳与语义色。后端逻辑与原先完全一致，界面仅负责展示与调用 `/api/*`。
 
 - **运行状态大卡**：`运行正常`（绿）/ `可运行 · 模型未就绪`（黄）/ `模型不可用 · 不能看图`（黄）/
   `环境异常`（红）；右侧「立即检测」，MLX 模型未加载时出现「启动模型」。

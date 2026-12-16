@@ -1,0 +1,650 @@
+#!/usr/bin/env python3
+"""AutoPlay Web UI 后端。
+
+设计原则：界面换了，逻辑没换。本服务直接复用 console_app 的所有纯函数与
+子进程构造逻辑（命令 argv list、host 校验、健康探测、单实例语义全部同源），
+只把 tkinter 的「控件回填」换成结构化 JSON + 日志队列。
+
+- 静态资源：web/ 下的 index.html / style.css / app.js / 图标
+- API：/api/state、/api/model、/api/select、/api/mode、/api/controller、
+      /api/scan、/api/add-local、/api/add-web、/api/service/*、/api/play、
+      /api/stop、/api/icon、/api/shutdown
+"""
+import json
+import os
+import queue
+import re
+import signal
+import subprocess
+import sys
+import threading
+import time
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, unquote, urlparse
+
+import console_app as core
+
+WEB_DIR = Path(__file__).resolve().parent / "web"
+PORT = 8791
+MAX_LOGS = 2000
+SHUTDOWN_DELAY = 3.0
+
+
+def now_ts():
+    return time.strftime("%H:%M:%S")
+
+
+class Backend:
+    def __init__(self):
+        self.models = []
+        self.model = None
+        self.local_items = []
+        self.web_items = []
+        self.selected_local = None
+        self.selected_web = None
+        self.mode = "local"
+        self.controller = "input"
+        self.mc_host = "127.0.0.1"
+        self.mc_port = "25565"
+        self.steps = 3
+        self.allow_control = False
+
+        self.logs = []                 # [{id, ts, tag, text}]
+        self._log_seq = 0
+        self.log_lock = threading.Lock()
+        self.q = queue.Queue()
+        self.proc = None
+        self.proc_lock = threading.Lock()
+        self._pending_play = None
+        self.health = self._empty_health()
+        self.mc_probe = None
+        self.run_status = {"text": "待机", "tone": "muted"}
+        self._shutdown_at = 0.0
+
+        self.reload_models()
+        self.reload_games()
+        self.mc_probe = core.run_json(core.MC_CONTROLLER, "probe", timeout=15)
+        threading.Thread(target=self._health_loop, daemon=True).start()
+        threading.Thread(target=self._pump, daemon=True).start()
+
+    # ---------------------------------------------------------------- 数据
+    def reload_models(self):
+        self.models = core.run_json(core.MODELS, "list") or []
+        cur = core.run_json(core.MODELS, "current") or {}
+        self.model = next((m for m in self.models if m["id"] == cur.get("id")), None) \
+            or (self.models[0] if self.models else None)
+
+    def reload_games(self):
+        self.local_items = core.run_json(core.LOCALGAMES, "scan") or []
+        self.web_items = core.run_json(core.WEBGAMES, "list") or []
+        if not self.selected_local or not any(g["id"] == self.selected_local["id"] for g in self.local_items):
+            self.selected_local = self.local_items[0] if self.local_items else None
+        if not self.selected_web or not any(g["id"] == self.selected_web["id"] for g in self.web_items):
+            self.selected_web = self.web_items[0] if self.web_items else None
+
+    def set_model(self, mid):
+        m = next((x for x in self.models if x["id"] == mid), None)
+        if not m:
+            return {"ok": False, "error": "未找到该模型"}
+        core.run_json(core.MODELS, "set", m["id"])
+        self.model = m
+        self.log(f"[模型] 已切换到 {m['name']}（{m['source']}）", "cmd")
+        if m["drive"] == "none":
+            self.log("[模型] 该模型不能看图，无法参与本地游戏决策", "warn")
+        # 切模型后健康缓存立即失效，由后台线程下一拍刷新
+        return {"ok": True}
+
+    def select(self, mode, gid):
+        items = self.local_items if mode == "local" else self.web_items
+        it = next((x for x in items if x["id"] == gid), None)
+        if not it:
+            return {"ok": False, "error": "未找到该游戏"}
+        if mode == "local":
+            self.selected_local = it
+            self.steps = int(it.get("steps") or self.steps)
+        else:
+            self.selected_web = it
+            self.steps = int(it.get("steps") or self.steps)
+        self.log(f"[选择] {'本地游戏' if mode == 'local' else '网页游戏'}：{it['name']}", "info")
+        return {"ok": True}
+
+    def set_mode(self, mode):
+        if mode not in ("local", "web"):
+            return {"ok": False, "error": "无效模式"}
+        self.mode = mode
+        return {"ok": True}
+
+    def set_controller(self, value, host=None, port=None, allow=None):
+        if value not in ("input", "mineflayer"):
+            return {"ok": False, "error": "无效运行方式"}
+        self.controller = value
+        if host is not None:
+            self.mc_host = str(host)
+        if port is not None:
+            self.mc_port = str(port)
+        if allow is not None:
+            self.allow_control = bool(allow)
+        if value == "mineflayer" and self.allow_control:
+            self.allow_control = False
+        if value == "mineflayer" and not (self.mc_probe or {}).get("offscreenReady"):
+            self.log("[视觉] 当前视觉：状态示意图（不是真实画面）", "warn")
+        return {"ok": True}
+
+    def scan(self):
+        self.reload_games()
+        self.mc_probe = core.run_json(core.MC_CONTROLLER, "probe", timeout=15)
+        self.log(f"[检测] 已更新：本地游戏 {len(self.local_items)} 款 · 游戏网页 {len(self.web_items)} 个", "info")
+        return {"ok": True}
+
+    def add_local(self, path):
+        if not path:
+            return {"ok": False, "error": "缺少路径"}
+        r = core.run_json(core.LOCALGAMES, "add", path)
+        self.reload_games()
+        self.log(f"[本地游戏] 已添加 {path}", "ok" if r else "warn")
+        return {"ok": bool(r), "error": None if r else "添加失败，请确认是 .app 路径"}
+
+    def add_web(self, url, name=None):
+        if not url:
+            return {"ok": False, "error": "缺少网址"}
+        args = [url] + ([name] if name else [])
+        r = core.run_json(core.WEBGAMES, "add", *args)
+        self.reload_games()
+        self.log(f"[网页游戏] 已添加 {url}", "ok" if r else "warn")
+        return {"ok": bool(r), "error": None if r else "添加失败"}
+
+    # ---------------------------------------------------------------- 日志
+    def log(self, text, tag="out"):
+        if not text:
+            return
+        with self.log_lock:
+            for line in str(text).splitlines() or [""]:
+                stamped = bool(line.strip() and not re.match(r"^\s*\[\d{2}:\d{2}:\d{2}\]", line))
+                self._log_seq += 1
+                self.logs.append({
+                    "id": self._log_seq,
+                    "ts": now_ts() if stamped else "",
+                    "tag": tag or core.App._classify(line),
+                    "text": line,
+                })
+            if len(self.logs) > MAX_LOGS:
+                del self.logs[:len(self.logs) - MAX_LOGS]
+
+    def logs_since(self, since):
+        with self.log_lock:
+            return [x for x in self.logs if x["id"] > since]
+
+    # ---------------------------------------------------------------- 健康
+    @staticmethod
+    def _empty_health():
+        return {"tone": "muted", "title": "检测中…", "sub": "正在检查模型与通道", "checks": [],
+                "needMlx": False, "serviceNote": "未启动（MLX 模型需要；Ollama 模型不需要）"}
+
+    def _health_loop(self):
+        while True:
+            try:
+                self.health = self._compute_health()
+            except Exception as e:
+                self.log(f"[健康] 探测异常：{e}", "warn")
+            time.sleep(2.5)
+
+    def _compute_health(self):
+        m = self.model
+        h = core.service_health()
+        tags = core.ollama_tags()
+        mlx_loaded = bool(h and h.get("loaded"))
+        ollama_online = tags is not None
+        is_mlx = bool(m and m["kind"] == "mlx")
+        is_ollama = bool(m and m["kind"] == "ollama")
+        blind = bool(m and m.get("drive") == "none")
+        model_ok = mlx_loaded if is_mlx else (
+            m["name"] in [x.get("name") for x in (tags or [])] if is_ollama else False)
+
+        ok = {
+            "infer": model_ok,
+            "browser": core.port_open(3000),
+            "engine": core.DESKTOP_PLAY.exists() and core.AUTOPLAY.exists()
+                      and Path(core.NODE).exists() and Path(core.CLICLICK).exists(),
+            "static": core.static_ok(),
+        }
+        if blind:
+            ok["infer"] = False
+
+        if blind:
+            texts = {"infer": "不能看图"}
+        elif not m:
+            texts = {"infer": "未选择模型"}
+        elif is_mlx:
+            texts = {"infer": "已加载" if mlx_loaded else "未启动"}
+        else:
+            texts = {"infer": "在线" if ok["infer"] else
+                     ("Ollama 无此模型" if ollama_online else "Ollama 未运行")}
+        texts["browser"] = "已连接 · 3000" if ok["browser"] else "未连接"
+        texts["engine"] = "就绪" if ok["engine"] else "缺少依赖"
+        texts["static"] = "在线 · 8899" if ok["static"] else "按需自动启动"
+
+        if blind:
+            h_infer = "换成带视觉的模型；游戏网页不受影响"
+        elif not m:
+            h_infer = "在模型下拉框选择一个模型"
+        elif is_mlx and not mlx_loaded:
+            h_infer = "点「启动模型」加载权重"
+        elif is_ollama and not ok["infer"]:
+            h_infer = "检查 Ollama 是否运行、是否已装该模型"
+        else:
+            h_infer = "模型已就绪"
+        hints = {
+            "infer": h_infer,
+            "browser": "游戏网页需要它，请检查浏览器通道" if not ok["browser"] else "游戏网页通道正常",
+            "engine": "缺少 node / cliclick 等依赖" if not ok["engine"] else "本地游戏可正常驱动",
+            "static": "打开内置游戏网页时会自动启动" if not ok["static"] else "内置游戏网页可玩",
+        }
+        labels = {"infer": "推理模型", "browser": "浏览器通道", "engine": "本地驱动", "static": "游戏服务"}
+        optional = {"static"}
+        checks = []
+        for key in ("infer", "browser", "engine", "static"):
+            checks.append({
+                "key": key, "label": labels[key], "ok": bool(ok[key]),
+                "optional": key in optional, "text": texts[key], "hint": hints[key],
+            })
+
+        if self.mode == "web" and not ok["browser"]:
+            title, tone, sub = "游戏网页不可用 · 通道未连接", "bad", "请检查浏览器通道后重试；本地游戏不受影响"
+        elif self.mode == "web" and ok["browser"] and (blind or not m):
+            title, tone, sub = "运行正常", "good", "网页游戏不依赖当前模型；浏览器通道已连接，可以开始自动玩"
+        elif not m:
+            title, tone, sub = "未选择模型", "warn", "请在模型下拉框中选择一个可用模型"
+        elif blind:
+            title, tone, sub = "模型不可用 · 不能看图", "warn", \
+                "当前模型是纯文本模型，玩不了本地游戏；换成带视觉的模型即可（游戏网页不受影响）"
+        elif ok["engine"] and ok["infer"]:
+            title, tone, sub = "运行正常", "good", f"{m['name']} 已就绪，可以开始自动玩"
+        elif ok["engine"]:
+            tone, title = "warn", "可运行 · 模型未就绪"
+            if is_mlx:
+                sub = "点「启动模型」加载权重后即可开始；也可直接点开始自动启动"
+            elif is_ollama and not ollama_online:
+                sub = "Ollama 未运行，请启动后重试"
+            else:
+                sub = "所选模型不可用，换一个模型或检查 Ollama"
+        else:
+            title, tone, sub = "环境异常", "bad", "缺少本地游戏依赖（node / cliclick）；游戏网页仍可尝试"
+
+        return {"tone": tone, "title": title, "sub": sub, "checks": checks,
+                "needMlx": bool(is_mlx and not mlx_loaded),
+                "serviceNote": f"运行中 · {json.dumps(h, ensure_ascii=False)}" if mlx_loaded
+                               else "未启动（MLX 模型需要；Ollama 模型不需要）"}
+
+    # ---------------------------------------------------------------- 服务
+    def start_service(self):
+        h = core.service_health()
+        if h and h.get("loaded"):
+            if self._pending_play:
+                self.q.put(("pending", True))
+            return {"ok": True, "msg": "模型已就绪"}
+        self.log("[模型] 正在启动推理服务…", "warn")
+        threading.Thread(target=self._service_worker, daemon=True).start()
+        return {"ok": True, "msg": "正在启动模型"}
+
+    def _service_worker(self):
+        log = core.ROOT / "minecraft/runs/app-service.log"
+        log.parent.mkdir(parents=True, exist_ok=True)
+        lf = open(log, "ab")
+        model_path = (self.model or {}).get("path") or str(core.ROOT / "lumine2")
+        try:
+            p = subprocess.Popen(
+                [core.PY, str(core.ROOT / "lumine2/workflow.py"), "serve",
+                 "--port", "8909", "--model", model_path],
+                cwd=str(core.ROOT / "lumine2"), stdout=lf, stderr=subprocess.STDOUT,
+                env=core.ENV, start_new_session=True)
+            core.STATE_FILE.write_text(json.dumps({"pid": p.pid}, indent=2))
+            self.q.put(("out", f"[模型] 启动 pid={p.pid} · {Path(model_path).name}\n"))
+            ok = False
+            for _ in range(60):
+                h = core.service_health()
+                if h and h.get("loaded"):
+                    ok = True
+                    break
+                time.sleep(0.5)
+            self.q.put(("out", "[模型] ✓ 已就绪\n" if ok else "[模型] ✗ 启动超时，详见 app-service.log\n"))
+            if self._pending_play:
+                self.q.put(("pending", ok))
+        except Exception as e:
+            self.q.put(("out", f"[模型] ✗ {e}\n"))
+        finally:
+            try:
+                lf.close()
+            except Exception:
+                pass
+            self.q.put(("refresh", None))
+
+    def stop_service(self):
+        pid = None
+        if core.STATE_FILE.exists():
+            try:
+                pid = json.loads(core.STATE_FILE.read_text()).get("pid")
+            except Exception:
+                pass
+        if not pid:
+            return {"ok": False, "error": "没有本程序启动的服务记录"}
+        try:
+            os.killpg(os.getpgid(pid), signal.SIGTERM)
+            self.log(f"[服务] 已停止 pid={pid}", "warn")
+            core.STATE_FILE.unlink(missing_ok=True)
+        except Exception as e:
+            self.log(f"[服务] 停止失败: {e}", "err")
+        return {"ok": True}
+
+    # ---------------------------------------------------------------- 运行
+    def start_play(self, payload):
+        with self.proc_lock:
+            if self.proc and self.proc.poll() is None:
+                return {"ok": False, "error": "已有任务在进行，请先停止或等待完成。"}
+
+        mode = payload.get("mode", self.mode)
+        self.set_mode(mode)
+        try:
+            steps = int(payload.get("steps", self.steps))
+        except (ValueError, TypeError):
+            return {"ok": False, "error": "步数需填 1-100 的整数"}
+        if not 1 <= steps <= 100:
+            return {"ok": False, "error": "步数需在 1-100 之间"}
+        self.steps = steps
+
+        if mode == "local":
+            it = self.selected_local
+            if not it:
+                return {"ok": False, "error": "先选一款本地游戏，或点「添加应用」"}
+            if not self.model or self.model["drive"] == "none":
+                return {"ok": False, "error": "当前模型不能看图，请换一个视觉模型"}
+            self.log(f"\n=== 本地游戏：{it['name']} · {steps} 步 · {self.model['name']} ===", "cmd")
+            controller = payload.get("controller", self.controller)
+            self.set_controller(controller, payload.get("mcHost"), payload.get("mcPort"), payload.get("allowControl"))
+            if controller == "mineflayer":
+                if it.get("kind") != "minecraft":
+                    return {"ok": False, "error": "免占用模式目前只支持 Minecraft；请选 Minecraft 或切回原链路"}
+                try:
+                    port = int(self.mc_port)
+                except ValueError:
+                    port = 0
+                if not 1 <= port <= 65535:
+                    return {"ok": False, "error": "MC 端口需填 1-65535 的整数"}
+                host = self.mc_host.strip() or "127.0.0.1"
+                if not core.valid_mc_host(host):
+                    return {"ok": False, "error": "MC 服地址只允许字母、数字、点、连字符和冒号（IPv6）"}
+                pre = core.run_json(core.MC_CONTROLLER, "probe", timeout=15)
+                self.mc_probe = pre
+                if not pre or not pre.get("ok"):
+                    hint = (pre or {}).get("hint") or \
+                        f"cd {core.ROOT / 'minecraft' / 'mineflayer-bridge'} && npm install mineflayer"
+                    return {"ok": False, "error": f"Minecraft 免占用链路依赖不可用：{hint}"}
+                if not pre.get("offscreenReady"):
+                    self.log("[视觉] 当前视觉：状态示意图（不是真实画面）", "warn")
+                if self.allow_control:
+                    self.log("[安全] 免占用模式忽略接管键鼠", "warn")
+                    self.allow_control = False
+                cmd = core.build_local_cmd(core.PY, core.DESKTOP_PLAY, it["id"], steps, self.model["id"],
+                                           controller="mineflayer", host=host, port=port)
+                self.log("[安全] 免占用模式：不截屏、不动键鼠、不启动客户端、不占桌面", "warn")
+                self.set_run("正在连接 MC 服…", "warn")
+            else:
+                control = bool(payload.get("allowControl", self.allow_control))
+                self.allow_control = control
+                cmd = core.build_local_cmd(core.PY, core.DESKTOP_PLAY, it["id"], steps, self.model["id"],
+                                           allow_control=control)
+                if control:
+                    self.log("[安全] 已允许接管键鼠：会移动鼠标、按键，并启动游戏", "warn")
+                    self.set_run("正在启动游戏…", "warn")
+                else:
+                    self.log("[安全] 观察模式：只判读画面，不移动鼠标、不按键、不启动游戏", "warn")
+                    self.set_run("正在观察…", "warn")
+            self.log(f"[命令] {core.cmd_display(cmd)}", "info")
+            if self.model["kind"] == "mlx":
+                h = core.service_health()
+                if not (h and h.get("loaded")):
+                    self._pending_play = (cmd, it["name"], "local")
+                    self.log("[模型] 推理服务未就绪，先自动启动…", "warn")
+                    self.set_run("正在启动模型…", "warn")
+                    self.start_service()
+                    return {"ok": True, "msg": "正在启动模型，就绪后自动继续"}
+        else:
+            it = self.selected_web
+            if not it:
+                return {"ok": False, "error": "先选一个网页游戏"}
+            self.log(f"\n=== 网页游戏：{it['name']} · {steps} 步 ===", "cmd")
+            cmd = core.build_web_cmd(core.PY, core.AUTOPLAY, it["id"], steps)
+            self.log(f"[命令] {core.cmd_display(cmd)}", "info")
+            self.set_run("正在自动玩…", "warn")
+
+        self._run_bg(cmd, str(core.APP_DIR))
+        return {"ok": True}
+
+    def set_run(self, text, tone):
+        self.run_status = {"text": text, "tone": tone}
+
+    def _run_bg(self, cmd, cwd):
+        threading.Thread(target=self._worker, args=(cmd, cwd), daemon=True).start()
+
+    def _worker(self, cmd, cwd):
+        try:
+            shell = isinstance(cmd, str)
+            p = subprocess.Popen(cmd, shell=shell, cwd=cwd, stdout=subprocess.PIPE,
+                                 stderr=subprocess.STDOUT, text=True, bufsize=1,
+                                 env=core.ENV, start_new_session=True)
+            with self.proc_lock:
+                self.proc = p
+            cmd_lock = core.APP_DIR / ".command-pgid"
+            try:
+                cmd_lock.write_text(json.dumps({"pgid": os.getpgid(p.pid), "pid": p.pid}))
+            except Exception:
+                pass
+            for line in p.stdout:
+                self.q.put(("out", line))
+            rc = p.wait()
+            cmd_lock.unlink(missing_ok=True)
+            self.q.put(("rc", rc))
+        except Exception as e:
+            (core.APP_DIR / ".command-pgid").unlink(missing_ok=True)
+            self.q.put(("out", f"[异常] {e}\n"))
+            self.q.put(("rc", -1))
+
+    def stop_command(self):
+        with self.proc_lock:
+            p = self.proc
+        if p and p.poll() is None:
+            try:
+                os.killpg(os.getpgid(p.pid), signal.SIGTERM)
+                self.log("[停止] 已发送 SIGTERM", "warn")
+                return {"ok": True}
+            except Exception as e:
+                self.log(f"[停止] 失败: {e}", "err")
+                return {"ok": False, "error": str(e)}
+        return {"ok": False, "error": "当前没有运行中的任务"}
+
+    def _pump(self):
+        while True:
+            try:
+                kind, val = self.q.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            if kind == "out":
+                self.log(val, core.App._classify(val))
+            elif kind == "rc":
+                ok = val == 0
+                self.log(f"\n[完成] 退出码 {val}", "ok" if ok else "err")
+                self.set_run(f"上次{'成功' if ok else '失败'} · {now_ts()}", "good" if ok else "bad")
+                with self.proc_lock:
+                    self.proc = None
+                self.health = self._compute_health()
+            elif kind == "refresh":
+                self.health = self._compute_health()
+            elif kind == "pending":
+                pending, self._pending_play = self._pending_play, None
+                if not pending:
+                    continue
+                cmd, name, mode = pending
+                if val:
+                    self.log("[模型] 就绪，继续", "ok")
+                    if core.cmd_has(cmd, "--controller", "mineflayer"):
+                        self.set_run("正在连接 MC 服…", "warn")
+                    else:
+                        self.set_run("正在启动游戏…" if core.cmd_has(cmd, "--allow-control") else "正在观察…", "warn")
+                    self._run_bg(cmd, str(core.APP_DIR))
+                else:
+                    self.set_run("模型未就绪", "bad")
+                    self.log("[模型] 启动失败，未开始任务", "err")
+
+    # ---------------------------------------------------------------- 状态输出
+    def state(self, since=0):
+        with self.proc_lock:
+            running = bool(self.proc and self.proc.poll() is None)
+        return {
+            "ok": True,
+            "models": self.models,
+            "model": self.model,
+            "modelLabel": core.App._model_label(self.model) if self.model else "没有可用模型 · 请先添加模型",
+            "localGames": self.local_items,
+            "webGames": self.web_items,
+            "selectedLocal": self.selected_local["id"] if self.selected_local else None,
+            "selectedWeb": self.selected_web["id"] if self.selected_web else None,
+            "mode": self.mode,
+            "controller": self.controller,
+            "mcHost": self.mc_host, "mcPort": self.mc_port,
+            "steps": self.steps, "allowControl": self.allow_control,
+            "health": self.health,
+            "mcProbe": self.mc_probe,
+            "running": running,
+            "runStatus": self.run_status,
+            "logs": self.logs_since(since),
+            "logCursor": self._log_seq,
+        }
+
+    def request_shutdown(self):
+        self._shutdown_at = time.time() + SHUTDOWN_DELAY
+
+    def should_shutdown(self):
+        return self._shutdown_at and time.time() >= self._shutdown_at
+
+
+BACKEND = Backend()
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "AutoPlay/2.0"
+
+    def log_message(self, fmt, *args):
+        pass  # 静默，避免污染日志
+
+    def _send(self, code, body, ctype="application/json; charset=utf-8", extra=None):
+        if isinstance(body, (dict, list)):
+            body = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        elif isinstance(body, str):
+            body = body.encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        for k, v in (extra or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def _json_body(self):
+        try:
+            n = int(self.headers.get("Content-Length", 0))
+            return json.loads(self.rfile.read(n) or b"{}") if n else {}
+        except Exception:
+            return {}
+
+    def do_GET(self):
+        u = urlparse(self.path)
+        path = u.path
+        if path == "/api/state":
+            qs = parse_qs(u.query)
+            try:
+                since = int(qs.get("since", ["0"])[0])
+            except ValueError:
+                since = 0
+            if BACKEND._shutdown_at:
+                BACKEND._shutdown_at = 0.0  # 有新轮询，取消退出
+            return self._send(200, BACKEND.state(since))
+        if path == "/api/icon":
+            raw = parse_qs(u.query).get("path", [""])[0]
+            fp = Path(unquote(raw))
+            try:
+                fp = fp.resolve()
+                if fp.is_file() and fp.suffix.lower() in (".png", ".jpg", ".jpeg", ".gif"):
+                    ctype = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+                             ".gif": "image/gif"}[fp.suffix.lower()]
+                    return self._send(200, fp.read_bytes(), ctype)
+            except Exception:
+                pass
+            return self._send(404, {"ok": False})
+        if path == "/favicon.ico":
+            return self._send(204, b"", "image/x-icon")
+
+        # 静态资源
+        rel = "index.html" if path in ("/", "") else path.lstrip("/")
+        safe = re.sub(r"[^A-Za-z0-9._/-]", "", rel)
+        fp = (WEB_DIR / safe).resolve()
+        if not str(fp).startswith(str(WEB_DIR.resolve())) or not fp.is_file():
+            return self._send(404, {"error": "not found"})
+        ctype = {".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8",
+                 ".js": "application/javascript; charset=utf-8", ".svg": "image/svg+xml"}.get(fp.suffix, "application/octet-stream")
+        return self._send(200, fp.read_bytes(), ctype)
+
+    def do_POST(self):
+        path = urlparse(self.path).path
+        b = self._json_body()
+        routes = {
+            "/api/model": lambda: BACKEND.set_model(b.get("id")),
+            "/api/select": lambda: BACKEND.select(b.get("mode", BACKEND.mode), b.get("id")),
+            "/api/mode": lambda: BACKEND.set_mode(b.get("mode")),
+            "/api/controller": lambda: BACKEND.set_controller(
+                b.get("value"), b.get("mcHost"), b.get("mcPort"), b.get("allowControl")),
+            "/api/scan": lambda: BACKEND.scan(),
+            "/api/add-local": lambda: BACKEND.add_local(b.get("path")),
+            "/api/add-web": lambda: BACKEND.add_web(b.get("url"), b.get("name")),
+            "/api/service/start": lambda: BACKEND.start_service(),
+            "/api/service/stop": lambda: BACKEND.stop_service(),
+            "/api/play": lambda: BACKEND.start_play(b),
+            "/api/stop": lambda: BACKEND.stop_command(),
+            "/api/shutdown": lambda: (BACKEND.request_shutdown(), {"ok": True})[1],
+        }
+        fn = routes.get(path)
+        if not fn:
+            return self._send(404, {"ok": False, "error": "not found"})
+        try:
+            return self._send(200, fn())
+        except Exception as e:
+            return self._send(200, {"ok": False, "error": str(e)})
+
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+def main():
+    srv = Server(("127.0.0.1", PORT), Handler)
+
+    def watch():
+        while not BACKEND.should_shutdown():
+            time.sleep(0.5)
+        srv.shutdown()
+
+    threading.Thread(target=watch, daemon=True).start()
+    try:
+        srv.serve_forever()
+    finally:
+        srv.server_close()
+    BACKEND.log("[系统] 服务已退出", "info")
+
+
+if __name__ == "__main__":
+    main()

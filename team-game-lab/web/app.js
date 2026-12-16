@@ -1,0 +1,301 @@
+/* AutoPlay Web UI — 纯原生 JS，零依赖 */
+(function () {
+  'use strict';
+  const $ = (s) => document.querySelector(s);
+  const $$ = (s) => Array.from(document.querySelectorAll(s));
+
+  const S = {
+    mode: 'local',
+    logCursor: 0,
+    follow: true,
+    toastTimer: null,
+    state: null,
+    busy: false,
+  };
+
+  const modelLabel = (m) => {
+    if (!m) return '没有可用模型';
+    const drive = { native: '原生动作', intent: '视觉意图', none: '纯文本' }[m.drive] || '';
+    return `${m.name} · ${m.source} · ${drive}`;
+  };
+
+  function toast(msg, kind) {
+    const el = $('#toast');
+    el.textContent = msg;
+    el.className = 'toast' + (kind ? ' ' + kind : '');
+    el.hidden = false;
+    clearTimeout(S.toastTimer);
+    S.toastTimer = setTimeout(() => { el.hidden = true; }, 3800);
+  }
+
+  async function api(path, body) {
+    const opt = body === undefined ? {} : {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    };
+    try {
+      const r = await fetch(path, opt);
+      return await r.json();
+    } catch (e) {
+      toast('无法连接本地服务：' + e.message, 'err');
+      return { ok: false, error: e.message };
+    }
+  }
+
+  function driveLabel(m) {
+    return { native: '能直接出动作', intent: '看画面给意图', none: '不能看图' }[m.drive] || '';
+  }
+
+  function renderHealth(d) {
+    const h = d.health || {};
+    const hero = $('#heroCard');
+    hero.classList.remove('tone-good', 'tone-warn', 'tone-bad');
+    hero.classList.add('tone-' + (h.tone || 'muted'));
+    $('#healthTitle').textContent = h.title || '—';
+    $('#healthSub').textContent = h.sub || '';
+    $('#serviceNote').textContent = h.serviceNote || '';
+    // 顶栏环境灯
+    const pill = $('#envPill');
+    pill.className = 'env-pill ' + (h.tone || '');
+    pill.querySelector('span:last-child').textContent =
+      h.tone === 'good' ? '运行正常' : h.tone === 'warn' ? '需注意' : h.tone === 'bad' ? '异常' : '检测中';
+
+    const wrap = $('#checks');
+    const checks = h.checks || [];
+    wrap.innerHTML = checks.map(c => {
+      const cls = c.ok ? '' : (c.optional ? ' is-warn' : ' is-bad');
+      return `<div class="check${cls}">
+        <div class="check-top"><span class="dot"></span><span class="check-label">${c.label}</span></div>
+        <div class="check-val">${c.text}</div>
+        <div class="check-hint">${c.hint}</div>
+      </div>`;
+    }).join('');
+
+    const fixBtn = $('#btnStartService');
+    fixBtn.hidden = !h.needMlx;
+  }
+
+  function renderModel(d) {
+    const sel = $('#modelSelect');
+    const models = d.models || [];
+    const cur = d.model ? d.model.id : '';
+    sel.innerHTML = models.map(m =>
+      `<option value="${m.id}"${m.id === cur ? ' selected' : ''}>${modelLabel(m)}</option>`
+    ).join('') || '<option value="">没有可用模型</option>';
+    const info = $('#modelInfo');
+    const m = d.model;
+    if (!m) { info.textContent = '没有可用模型 · 请先添加模型'; info.className = 'model-info warn'; }
+    else {
+      const bits = [m.source, m.params];
+      if (m.sizeGB) bits.push(m.sizeGB + 'GB');
+      bits.push(driveLabel(m));
+      info.textContent = bits.join(' · ');
+      info.className = 'model-info ' + ((m.drive !== 'none' && m.ready) ? 'good' : 'warn');
+    }
+  }
+
+  function iconHtml(it, isLocal) {
+    if (isLocal && it.icon) return `<img src="/api/icon?path=${encodeURIComponent(it.icon)}" alt="">`;
+    return it.icon || (isLocal ? '🎮' : '🌐');
+  }
+
+  function renderGames(d) {
+    const isLocal = d.mode === 'local';
+    const items = isLocal ? d.localGames : d.webGames;
+    const selected = isLocal ? d.selectedLocal : d.selectedWeb;
+    $('#scanHint').textContent = isLocal
+      ? `已检测到 ${items.length} 款` + (selected ? ' · 已选中' : ' · 点卡片选择')
+      : `${items.length} 个游戏网页` + (selected ? ' · 已选中' : ' · 点卡片选择');
+
+    const grid = $('#gameGrid');
+    if (!items.length) {
+      grid.innerHTML = `<div class="empty-hint">${isLocal
+        ? '未检测到已安装的游戏，点右上「添加」手动选一个应用。'
+        : '暂无游戏网页，点右上「添加」粘贴网址即可。'}</div>`;
+      return;
+    }
+    grid.innerHTML = items.map(it => {
+      const sel = it.id === selected;
+      const sub = isLocal ? (it.source || it.kind || '') : (it.url || it.source || '');
+      return `<div class="game-card${sel ? ' selected' : ''}" data-id="${it.id}">
+        <div class="game-icon">${iconHtml(it, isLocal)}</div>
+        <div class="game-meta"><div class="game-name">${it.name}</div><div class="game-sub">${sub}</div></div>
+        <span class="game-tag">● 已选中</span>
+      </div>`;
+    }).join('');
+    $$('.game-card').forEach(el => el.addEventListener('click', () => selectGame(el.dataset.id)));
+  }
+
+  function renderControl(d) {
+    $('#tabLocal').classList.toggle('active', d.mode === 'local');
+    $('#tabWeb').classList.toggle('active', d.mode === 'web');
+    $('#modeRow').hidden = d.mode !== 'local';
+    $('#controllerSelect').value = d.controller || 'input';
+    const mine = d.controller === 'mineflayer';
+    $('#mcFields').hidden = !mine;
+    $('#controlWrap').classList.toggle('disabled', mine);
+    $('#controlCheck').disabled = mine;
+    $('#controlCheck').checked = !!d.allowControl && !mine;
+    $('#mcHost').value = d.mcHost || '127.0.0.1';
+    $('#mcPort').value = d.mcPort || '25565';
+
+    const scope = $('#scopeHint');
+    if (mine) {
+      const off = !(d.mcProbe && d.mcProbe.offscreenReady);
+      scope.textContent = '免占用模式：不截屏、不动键鼠、不启动客户端、不占桌面。'
+        + (off ? ' 当前视觉为状态示意图（不是真实画面）。' : '');
+      scope.className = 'safety-hint warn';
+    } else if (d.allowControl) {
+      scope.textContent = '已允许接管键鼠：开始后会移动鼠标、按键并启动游戏。';
+      scope.className = 'safety-hint warn';
+    } else {
+      scope.textContent = '默认只观察画面，不移动鼠标、不按键、不启动游戏。';
+      scope.className = 'safety-hint';
+    }
+
+    const rs = $('#runState');
+    rs.className = 'run-state tone-' + (d.runStatus.tone || 'muted');
+    $('#runText').textContent = d.runStatus.text || '待机';
+    $('#btnPlay').disabled = !!d.running || S.busy;
+    $('#btnStop').disabled = !d.running;
+    $('#liveDot').classList.toggle('live', !!d.running);
+  }
+
+  function appendLogs(logs) {
+    if (!logs.length) return;
+    const body = $('#logBody');
+    const empty = $('#logEmpty');
+    if (empty) empty.remove();
+    for (const ln of logs) {
+      const line = document.createElement('div');
+      line.className = 'log-line tag-' + (ln.tag || 'out');
+      const ts = ln.ts ? `<span class="log-ts">[${ln.ts}]</span>` : '';
+      line.innerHTML = `${ts}<span class="log-text"></span>`;
+      line.querySelector('.log-text').textContent = ln.text;
+      body.appendChild(line);
+    }
+    // 限制 DOM 行数
+    while (body.children.length > 2000) body.removeChild(body.firstChild);
+    if (S.follow) body.scrollTop = body.scrollHeight;
+    const total = parseInt($('#logCount').textContent) || 0;
+    $('#logCount').textContent = (total + logs.length) + ' 条';
+  }
+
+  function render(d) {
+    S.state = d;
+    renderHealth(d);
+    renderModel(d);
+    renderGames(d);
+    renderControl(d);
+    appendLogs(d.logs || []);
+    S.logCursor = d.logCursor;
+  }
+
+  async function poll() {
+    try {
+      const r = await fetch('/api/state?since=' + S.logCursor);
+      const d = await r.json();
+      if (d.ok) render(d);
+    } catch (e) { /* 下一拍重试 */ }
+    setTimeout(poll, 700);
+  }
+
+  async function act(path, body, okMsg) {
+    const r = await api(path, body);
+    if (r.ok === false) { toast(r.error || '操作失败', 'err'); return false; }
+    if (okMsg) toast(okMsg, 'ok');
+    await refresh();
+    return true;
+  }
+
+  async function refresh() {
+    const r = await api('/api/state?since=0');
+    if (r.ok) render(r);
+  }
+
+  function selectGame(id) {
+    act('/api/select', { mode: S.state.mode, id });
+  }
+
+  function openAdd() {
+    const local = S.state.mode === 'local';
+    $('#modalTitle').textContent = local ? '添加本地游戏' : '添加游戏网页';
+    $('#modalBody').innerHTML = local
+      ? `<label>应用路径（.app 或游戏目录）</label>
+         <input id="addPath" type="text" placeholder="/Applications/某游戏.app">
+         <div class="modal-actions"><button class="btn btn-ghost" data-close>取消</button><button class="btn btn-primary" id="doAdd">添加</button></div>`
+      : `<label>游戏网址</label>
+         <input id="addUrl" type="text" placeholder="http://127.0.0.1:8899/lights.html">
+         <label>名称（可留空）</label>
+         <input id="addName" type="text" placeholder="我的游戏">
+         <div class="modal-actions"><button class="btn btn-ghost" data-close>取消</button><button class="btn btn-primary" id="doAdd">添加</button></div>`;
+    $('#modalMask').hidden = false;
+    $$('[data-close]').forEach(b => b.onclick = () => $('#modalMask').hidden = true);
+    $('#doAdd').onclick = async () => {
+      if (local) {
+        const path = $('#addPath').value.trim();
+        if (!path) return toast('请填应用路径', 'err');
+        if (await act('/api/add-local', { path }, '已添加')) $('#modalMask').hidden = true;
+      } else {
+        const url = $('#addUrl').value.trim();
+        if (!url) return toast('请填游戏网址', 'err');
+        if (await act('/api/add-web', { url, name: $('#addName').value.trim() }, '已添加')) $('#modalMask').hidden = true;
+      }
+    };
+  }
+
+  // ---------------- 事件绑定 ----------------
+  function bind() {
+    $('#btnRefresh').onclick = async () => { await act('/api/scan', {}, '已重新检测'); };
+    $('#btnStartService').onclick = async () => { await act('/api/service/start', {}, '正在启动模型'); };
+    $$('.tab').forEach(t => t.onclick = () => act('/api/mode', { mode: t.dataset.mode }));
+    $('#btnAdd').onclick = openAdd;
+    $('#modalClose').onclick = () => $('#modalMask').hidden = true;
+    $('#modalMask').onclick = (e) => { if (e.target.id === 'modalMask') $('#modalMask').hidden = true; };
+
+    $('#modelSelect').onchange = (e) => act('/api/model', { id: e.target.value }, '模型已切换');
+    $('#controllerSelect').onchange = (e) => act('/api/controller', { value: e.target.value });
+    $('#controlCheck').onchange = (e) => act('/api/controller', { value: $('#controllerSelect').value, allowControl: e.target.checked });
+    $('#mcHost').onchange = (e) => act('/api/controller', { value: 'mineflayer', mcHost: e.target.value });
+    $('#mcPort').onchange = (e) => act('/api/controller', { value: 'mineflayer', mcPort: e.target.value });
+
+    $('#stepsInput').onchange = (e) => {
+      let v = parseInt(e.target.value);
+      if (!v || v < 1 || v > 100) { toast('步数需为 1-100 的整数', 'err'); e.target.value = S.state.steps; return; }
+      S.steps = v;
+    };
+
+    $('#btnPlay').onclick = async () => {
+      const steps = parseInt($('#stepsInput').value);
+      const body = {
+        mode: S.state.mode,
+        steps: isNaN(steps) ? 0 : steps,
+        controller: $('#controllerSelect').value,
+        mcHost: $('#mcHost').value.trim(),
+        mcPort: $('#mcPort').value.trim(),
+        allowControl: $('#controlCheck').checked,
+      };
+      S.busy = true; renderControl(S.state);
+      const r = await api('/api/play', body);
+      S.busy = false;
+      if (r.ok === false) toast(r.error, 'err');
+      else if (r.msg) toast(r.msg, 'ok');
+      await refresh();
+    };
+    $('#btnStop').onclick = async () => act('/api/stop', {}, '已停止');
+
+    $('#logBody').onscroll = (e) => {
+      const el = e.target;
+      S.follow = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
+      $('#logAuto').textContent = S.follow ? '自动滚动 · 上滚可查看历史' : '已暂停滚动 · 点击查看最新';
+    };
+    $('#logAuto').onclick = () => { S.follow = true; const b = $('#logBody'); b.scrollTop = b.scrollHeight; };
+    $('#btnClearLog').onclick = () => { $('#logBody').innerHTML = '<div class="log-empty" id="logEmpty"><svg viewBox="0 0 24 24"><path d="M4 4h16v16H4zM8 9h8M8 13h8M8 17h5"/></svg><p>开始后，这里会显示模型判读与执行日志</p></div>'; $('#logCount').textContent = '0 条'; };
+
+    // 关闭窗口时通知后端优雅退出
+    window.addEventListener('pagehide', () => { navigator.sendBeacon('/api/shutdown', '{}'); });
+  }
+
+  bind();
+  poll();
+})();

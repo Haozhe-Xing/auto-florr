@@ -30,6 +30,7 @@ import urllib.request
 from pathlib import Path
 
 import tkinter as tk
+import tkinter.font as tkfont
 from tkinter import ttk, messagebox, filedialog
 
 SRC_DIR = Path(__file__).resolve().parent          # 脚本目录（开发态或 .app bundle 内）
@@ -66,17 +67,26 @@ ENV.pop("PYTHONSTARTUP", None)
 _path = [str(Path(NODE).parent), str(Path(EGO).parent), str(Path(CLICLICK).parent), ENV.get("PATH", "")]
 ENV["PATH"] = os.pathsep.join(dict.fromkeys(_path))
 
-BG = "#1e1e2e"
-PANEL = "#252538"
-PANEL2 = "#2c2c40"
-TEXT = "#cdd6f4"
-SUB = "#9399b2"
-BLUE = "#89b4fa"
-GREEN = "#a6e3a1"
-RED = "#f38ba8"
-YELLOW = "#f9e2af"
-TEAL = "#94e2d5"
-BORDER = "#313244"
+# 简洁现代浅色 palette：浅灰底 → 白面板 → 白卡片；层级靠 1px 边框与留白区分，
+# 语义色只用于圆点/文字/按钮，整卡不染色。单一强调色靛蓝。
+BG = "#F6F7F9"          # 应用底色（最底）
+PANEL = "#FFFFFF"       # 主面板白色
+PANEL2 = "#FFFFFF"      # 卡片白色
+CARD_SEL = "#FFFFFF"    # 选中卡片（白底，靠靛蓝边框区分）
+FIELD = "#FFFFFF"       # 输入框 / 下拉框（白底）
+TERM_BG = "#FCFCFD"     # 日志面板（极浅灰）
+DIVIDER = "#EEF0F3"     # 细分隔线
+BORDER = "#E6E8EC"      # 卡片描边
+TEXT = "#1F2430"        # 主文本
+SUB = "#6B7280"         # 次要文本
+BLUE = "#4F46E5"        # 唯一强调色：靛蓝
+GREEN = "#10B981"       # 成功绿
+RED = "#DC2626"         # 错误红
+YELLOW = "#D97706"      # 警告黄
+TEAL = "#4338CA"        # 点缀（日志标题/主按钮悬停，靛蓝深一档）
+TS = "#9CA3AF"          # 弱提示 / 日志时间戳
+ON_ACCENT = "#FFFFFF"   # 强调按钮上的白字
+RED_HI = "#B91C1C"      # 停止按钮悬停（深红）
 FONT = "PingFang SC"
 MONO = "Menlo"
 
@@ -103,6 +113,181 @@ REPORTS = [
     ("Minecraft 测试", ROOT / "minecraft/FINDINGS-mc.md"),
     ("论文精读", ROOT / "papers/FINDINGS-papers.md"),
 ]
+
+
+# ---------------------------------------------------------------- 现代圆角按钮
+class ModernButton(tk.Canvas):
+    """Canvas 自绘圆角按钮，取代 ttk.Button 的默认方角硬边框。
+
+    - 兼容 pack/grid（继承 Canvas）；兼容 .config(state=, text=, command=)；
+      容忍旧调用里的 style=/width=/padding= 等 ttk 参数而不报错。
+    - 尺寸按文字宽度自适应，<Configure> 时重绘，避免高分屏/字体变化错位。
+    - 只做 hover 换色，无动画；disabled 不触发命令也不 hover。
+    """
+
+    _H = 32           # 按钮高度（30-34 区间）
+    _PAD = 16         # 左右内边距（14-18 区间）
+    _R = 8            # 圆角半径
+
+    # variant -> (fill, hover, fg, border, font_size, bold)
+    _STYLES = {
+        "primary":      (BLUE,      TEAL,      ON_ACCENT, BLUE,      12, True),
+        "secondary":    (PANEL2,    "#F3F4F6", TEXT,      "#D1D5DB", 12, False),
+        "danger":       (RED,       RED_HI,    ON_ACCENT, RED,       12, True),
+        "ghost":        (PANEL,     "#EEF0F3", SUB,       PANEL,     11, False),
+        "tab_active":   ("#EEF2FF", "#E0E7FF", BLUE,      "#EEF2FF", 12, True),
+        "tab_inactive": (PANEL,     "#F3F4F6", SUB,       PANEL,     12, False),
+    }
+    # 旧 ttk style 名 -> variant，保证 switch_mode 等既有调用无需改动
+    _TTK_STYLE_MAP = {
+        "TButton": "secondary", "Accent.TButton": "primary",
+        "Stop.TButton": "danger", "Ghost.TButton": "ghost",
+        "TabOn.TButton": "tab_active", "TabOff.TButton": "tab_inactive",
+    }
+
+    def __init__(self, master, text="", command=None, variant="secondary",
+                 state="normal", style=None, width=None, padding=None, **kw):
+        if style is not None:                       # 容忍并映射旧 ttk style
+            variant = self._TTK_STYLE_MAP.get(str(style), variant)
+        if variant not in self._STYLES:
+            variant = "secondary"
+        self._variant = variant
+        self._text = str(text)
+        self._command = command
+        self._state = "disabled" if str(state) == "disabled" else "normal"
+        self._hover = False
+        self._pressed = False
+        self._cw = self._ch = 0   # 绘制缓存；不能叫 _w/_h，那是 tk 控件路径
+        self._font = self._make_font()
+        # 画布底色取当前界面统一白面板，圆角外露部分与父容器一致；容忍外部覆盖。
+        kw.setdefault("bg", PANEL)
+        kw.setdefault("highlightthickness", 0)
+        kw.setdefault("bd", 0)
+        kw.setdefault("relief", "flat")
+        kw.setdefault("takefocus", 0)
+        super().__init__(master, width=self._measure(), height=self._H, **kw)
+        tk.Canvas.configure(self, cursor="hand2" if self._state != "disabled" else "arrow")
+        self.bind("<Enter>", self._on_enter)
+        self.bind("<Leave>", self._on_leave)
+        self.bind("<ButtonPress-1>", self._on_press)
+        self.bind("<ButtonRelease-1>", self._on_release)
+        self.bind("<Configure>", self._draw)
+        self._draw()
+
+    def _make_font(self):
+        _, _, _, _, size, bold = self._STYLES[self._variant]
+        return tkfont.Font(family=FONT, size=size,
+                           weight="bold" if bold else "normal")
+
+    def _measure(self):
+        return max(44, self._font.measure(self._text) + 2 * self._PAD)
+
+    # ---------- 事件 ----------
+    def _on_enter(self, _evt=None):
+        if self._state == "disabled":
+            return
+        self._hover = True
+        self._draw()
+
+    def _on_leave(self, _evt=None):
+        self._pressed = False
+        if self._hover:
+            self._hover = False
+            self._draw()
+
+    def _on_press(self, _evt=None):
+        if self._state == "disabled":
+            return
+        self._pressed = True
+
+    def _on_release(self, _evt=None):
+        if self._state == "disabled" or not self._pressed:
+            return
+        self._pressed = False
+        if callable(self._command):
+            self._command()      # 一次点击 → 一次回调
+
+    # ---------- 兼容调用 ----------
+    def config(self, **kw):
+        if "style" in kw:
+            v = self._TTK_STYLE_MAP.get(str(kw.pop("style")))
+            if v:
+                self._variant = v
+                self._font = self._make_font()
+        if "variant" in kw:
+            v = kw.pop("variant")
+            if v in self._STYLES:
+                self._variant = v
+                self._font = self._make_font()
+        for k in ("width", "padding"):              # 忽略 ttk 尺寸参数
+            kw.pop(k, None)
+        if "text" in kw:
+            self._text = str(kw.pop("text"))
+        if "command" in kw:
+            self._command = kw.pop("command")
+        if "state" in kw:
+            self._state = "disabled" if str(kw.pop("state")) == "disabled" else "normal"
+            tk.Canvas.configure(self, cursor="hand2" if self._state != "disabled" else "arrow")
+            if self._state == "disabled":
+                self._hover = self._pressed = False
+        if kw:
+            try:
+                tk.Canvas.configure(self, **kw)
+            except tk.TclError:
+                pass
+        self._draw()
+        return self
+
+    configure = config
+
+    def cget(self, key):
+        if key == "state":
+            return self._state
+        if key == "text":
+            return self._text
+        if key == "command":
+            return self._command
+        return tk.Canvas.cget(self, key)
+
+    # ---------- 绘制 ----------
+    def _draw(self, _evt=None):
+        w, h = self._measure(), self._H
+        self.delete("all")
+        fill, hover, fg, border, _, _ = self._STYLES[self._variant]
+        if self._state == "disabled":
+            fill, fg, border = "#E5E7EB", TS, "#E5E7EB"
+        elif self._hover:
+            fill = hover
+        self._round_rect(w, h, self._R, fill, border)
+        self.create_text(w / 2, h / 2, text=self._text, font=self._font, fill=fg)
+        if w != self._cw or h != self._ch:           # 尺寸变了才 configure，避免 Configure 循环
+            self._cw, self._ch = w, h
+            tk.Canvas.configure(self, width=w, height=h)
+
+    def _round_rect(self, w, h, r, fill, outline):
+        """两条矩形 + 四个 pieslice 拼出圆角矩形，macOS Tk 稳定；带 1px 描边。"""
+        r = min(r, h / 2, w / 2)
+        self.create_rectangle(r, 0, w - r, h, fill=fill, outline="")
+        self.create_rectangle(0, r, w, h - r, fill=fill, outline="")
+        for x0, y0, x1, y1, start in (
+                (0, 0, 2 * r, 2 * r, 90),
+                (w - 2 * r, 0, w, 2 * r, 0),
+                (0, h - 2 * r, 2 * r, h, 180),
+                (w - 2 * r, h - 2 * r, w, h, 270)):
+            self.create_arc(x0, y0, x1, y1, start=start, extent=90,
+                            style="pieslice", fill=fill, outline="")
+        if outline and outline != fill:
+            for x0, y0, x1, y1, start in (
+                    (0, 0, 2 * r, 2 * r, 90),
+                    (w - 2 * r, 0, w, 2 * r, 0),
+                    (0, h - 2 * r, 2 * r, h, 180),
+                    (w - 2 * r, h - 2 * r, w, h, 270)):
+                self.create_arc(x0, y0, x1, y1, start=start, extent=90,
+                                style="arc", outline=outline)
+            self.create_line(r, 0, w - r, 0, fill=outline)
+            self.create_line(r, h, w - r, h, fill=outline)
+            self.create_line(0, r, 0, h - r, fill=outline)
+            self.create_line(w, r, w, h - r, fill=outline)
 
 
 # ---------------------------------------------------------------- 单实例守卫
@@ -392,145 +577,184 @@ class App:
 
         st = ttk.Style()
         st.theme_use("clam")
-        st.configure(".", background=BG, foreground=TEXT, font=(FONT, 13), borderwidth=0)
+        # 简洁现代：浅灰底 + 白面板/白卡片；层级靠 1px 边框与留白，不靠色块。
+        # 字体只保留 20 / 13 / 12 / 11 四档，圆点是图形不算字号。
+        st.configure(".", background=BG, foreground=TEXT, font=(FONT, 12), borderwidth=0)
         st.configure("TFrame", background=BG)
         st.configure("Panel.TFrame", background=PANEL)
         st.configure("Card.TFrame", background=PANEL2)
-        st.configure("TLabel", background=BG, foreground=TEXT, font=(FONT, 13))
-        st.configure("Panel.TLabel", background=PANEL, foreground=TEXT, font=(FONT, 13))
-        st.configure("Card.TLabel", background=PANEL2, foreground=TEXT, font=(FONT, 13))
+        st.configure("TLabel", background=BG, foreground=TEXT, font=(FONT, 12))
+        st.configure("Panel.TLabel", background=PANEL, foreground=TEXT, font=(FONT, 12))
+        st.configure("Card.TLabel", background=PANEL2, foreground=TEXT, font=(FONT, 12))
         st.configure("Sub.TLabel", background=PANEL2, foreground=SUB, font=(FONT, 11))
         st.configure("CardSub.TLabel", background=PANEL2, foreground=SUB, font=(FONT, 11))
-        st.configure("Hero.TLabel", background=PANEL, foreground=BLUE, font=(FONT, 15, "bold"))
-        st.configure("TButton", background=PANEL2, foreground=TEXT, font=(FONT, 12), padding=6)
-        st.map("TButton", background=[("active", BORDER)], foreground=[("active", BLUE)])
-        st.configure("Accent.TButton", background=BLUE, foreground="#11111b", font=(FONT, 15, "bold"), padding=12)
-        st.map("Accent.TButton", background=[("active", TEAL)])
-        st.configure("Stop.TButton", background=RED, foreground="#11111b", font=(FONT, 12, "bold"), padding=6)
-        st.configure("Card.TCheckbutton", background=BG, foreground=TEXT, font=(FONT, 11))
-        st.map("Card.TCheckbutton", background=[("active", BG)], foreground=[("active", BLUE)])
-        st.configure("TabOff.TButton", background=PANEL, foreground=SUB, font=(FONT, 13, "bold"), padding=(14, 6))
-        st.map("TabOff.TButton", background=[("active", BORDER)])
-        st.configure("TabOn.TButton", background=BORDER, foreground=BLUE, font=(FONT, 13, "bold"), padding=(14, 6))
-        st.configure("TEntry", fieldbackground="#181825", foreground=TEXT, insertcolor=TEXT,
-                     font=(FONT, 12), borderwidth=1)
-        st.configure("TCombobox", fieldbackground="#181825", foreground=TEXT, font=(FONT, 12),
-                     arrowcolor=TEXT, borderwidth=1)
-        st.map("TCombobox", fieldbackground=[("readonly", "#181825")],
-               foreground=[("readonly", TEXT)], selectbackground=[("readonly", "#181825")],
+        st.configure("Hero.TLabel", background=PANEL, foreground=TEXT, font=(FONT, 20, "bold"))
+        st.configure("BrandSub.TLabel", background=PANEL, foreground=SUB, font=(FONT, 12))
+        # 次级按钮：白底 + 1px 边框，悬停才轻微变化
+        st.configure("TButton", background=PANEL2, foreground=TEXT, font=(FONT, 12),
+                     padding=(12, 6), borderwidth=1, bordercolor=BORDER)
+        st.map("TButton", background=[("active", "#F9FAFB")], foreground=[("active", BLUE)])
+        # 主按钮：实心靛蓝白字；禁用退成浅灰，避免「看着能点」
+        st.configure("Accent.TButton", background=BLUE, foreground=ON_ACCENT,
+                     font=(FONT, 12, "bold"), padding=(14, 8), borderwidth=0)
+        st.map("Accent.TButton",
+               background=[("active", TEAL), ("disabled", "#E5E7EB")],
+               foreground=[("disabled", TS)])
+        # 危险按钮：红底白字
+        st.configure("Stop.TButton", background=RED, foreground=ON_ACCENT,
+                     font=(FONT, 12, "bold"), padding=(10, 6), borderwidth=0)
+        st.map("Stop.TButton",
+               background=[("active", RED_HI), ("disabled", "#E5E7EB")],
+               foreground=[("disabled", TS)])
+        # 右上角「高级」：纯文字幽灵按钮
+        st.configure("Ghost.TButton", background=PANEL, foreground=SUB,
+                     font=(FONT, 11), padding=(8, 4), borderwidth=0)
+        st.map("Ghost.TButton", background=[("active", "#F3F4F6")], foreground=[("active", TEXT)])
+        st.configure("Card.TCheckbutton", background=PANEL, foreground=TEXT, font=(FONT, 11))
+        st.map("Card.TCheckbutton", background=[("active", PANEL)], foreground=[("active", BLUE)])
+        # 分段标签：选中用靛蓝极浅底 + 靛蓝字，未选中灰字，克制无重边框
+        st.configure("TabOff.TButton", background=PANEL, foreground=SUB,
+                     font=(FONT, 12), padding=(14, 6), borderwidth=0)
+        st.map("TabOff.TButton", background=[("active", "#F9FAFB")], foreground=[("active", TEXT)])
+        st.configure("TabOn.TButton", background="#EEF2FF", foreground=BLUE,
+                     font=(FONT, 12, "bold"), padding=(14, 6), borderwidth=0)
+        st.configure("TEntry", fieldbackground=FIELD, foreground=TEXT, insertcolor=TEXT,
+                     font=(FONT, 12), borderwidth=1, bordercolor=BORDER, relief="flat")
+        st.configure("TCombobox", fieldbackground=FIELD, foreground=TEXT, font=(FONT, 12),
+                     arrowcolor=SUB, borderwidth=1, bordercolor=BORDER,
+                     selectbackground=FIELD, selectforeground=TEXT)
+        st.map("TCombobox", fieldbackground=[("readonly", FIELD)],
+               foreground=[("readonly", TEXT)], selectbackground=[("readonly", FIELD)],
                selectforeground=[("readonly", TEXT)])
+        st.configure("TScrollbar", background="#D1D5DB", troughcolor="#F3F4F6",
+                     borderwidth=0, arrowcolor=SUB)
+        st.map("TScrollbar", background=[("active", TS)])
 
-        # 顶栏
-        top = ttk.Frame(self.root, style="Panel.TFrame", height=52)
+        # 顶栏 64px：左主标题 + 灰副标题，右「高级 ▾」幽灵按钮，底部细分隔线
+        top = ttk.Frame(self.root, style="Panel.TFrame", height=64)
         top.pack(fill="x", side="top")
-        ttk.Label(top, text="  ▶ AutoPlay", style="Hero.TLabel").pack(side="left", padx=(6, 6))
-        ttk.Label(top, text="自动玩游戏", style="Panel.TLabel", foreground=SUB).pack(side="left")
-        ttk.Button(top, text="高级 ▾", style="TButton", command=self.toggle_advanced).pack(side="right", padx=12)
+        ttk.Label(top, text="AutoPlay", style="Hero.TLabel").pack(side="left", padx=(24, 0))
+        ttk.Label(top, text="自动玩游戏", style="BrandSub.TLabel").pack(side="left", padx=(12, 0))
+        ModernButton(top, text="高级 ▾", variant="ghost",
+                     command=self.toggle_advanced).pack(side="right", padx=20)
+        tk.Frame(self.root, bg=DIVIDER, height=1).pack(fill="x", side="top")
 
         body = ttk.Frame(self.root, style="Panel.TFrame")
-        body.pack(fill="both", expand=True, padx=16, pady=(4, 14))
+        body.pack(fill="both", expand=True, padx=20, pady=(16, 18))
 
-        # ---- 状态 + 模型 ----
-        card = ttk.Frame(body, style="Card.TFrame")
+        # ---- 状态 + 模型：白卡左右分区，中间 1px 竖分隔 ----
+        card = tk.Frame(body, bg=PANEL2, highlightbackground=BORDER, highlightthickness=1)
         card.pack(fill="x")
         inner = ttk.Frame(card, style="Card.TFrame")
-        inner.pack(fill="x", padx=18, pady=14)
-        self.health_dot = tk.Label(inner, text="●", fg=SUB, bg=PANEL2, font=(FONT, 26))
+        inner.pack(fill="x", padx=20, pady=18)
+        left = ttk.Frame(inner, style="Card.TFrame")
+        left.pack(side="left", fill="x", expand=True)
+        self.health_dot = tk.Label(left, text="●", fg=SUB, bg=PANEL2, font=(FONT, 14))
         self.health_dot.pack(side="left", padx=(0, 14))
-        txt = ttk.Frame(inner, style="Card.TFrame")
+        txt = ttk.Frame(left, style="Card.TFrame")
         txt.pack(side="left", fill="x", expand=True)
-        self.health_title = ttk.Label(txt, text="正在检测…", style="Card.TLabel", font=(FONT, 19, "bold"))
+        self.health_title = ttk.Label(txt, text="正在检测…", style="Card.TLabel", font=(FONT, 20, "bold"))
         self.health_title.pack(anchor="w")
-        self.health_sub = ttk.Label(txt, text="", style="CardSub.TLabel", font=(FONT, 11))
-        self.health_sub.pack(anchor="w", pady=(2, 0))
+        self.health_sub = ttk.Label(txt, text="", style="CardSub.TLabel", font=(FONT, 12),
+                                    wraplength=460, justify="left")
+        self.health_sub.pack(anchor="w", pady=(6, 0))
 
         right = ttk.Frame(inner, style="Card.TFrame")
         right.pack(side="right")
-        ttk.Label(right, text="使用的模型", style="CardSub.TLabel").grid(row=0, column=0, sticky="w")
-        self.model_box = ttk.Combobox(right, state="readonly", width=48, font=(FONT, 12))
-        self.model_box.grid(row=1, column=0, sticky="ew", pady=(2, 4))
+        tk.Frame(inner, bg=DIVIDER, width=1).pack(side="right", fill="y", padx=(0, 24))
+        ttk.Label(right, text="使用的模型", style="CardSub.TLabel",
+                  font=(FONT, 11, "bold")).grid(row=0, column=0, sticky="w", pady=(0, 6))
+        self.model_box = ttk.Combobox(right, state="readonly", width=46, font=(FONT, 12))
+        self.model_box.grid(row=1, column=0, sticky="ew", pady=(0, 6))
         self.model_box.bind("<<ComboboxSelected>>", self._on_model_pick)
         self.model_info = ttk.Label(right, text="", style="CardSub.TLabel", foreground=SUB,
-                                    wraplength=430, justify="left")
+                                    font=(FONT, 11), wraplength=420, justify="left")
         self.model_info.grid(row=2, column=0, sticky="w")
         btns = ttk.Frame(right, style="Card.TFrame")
-        btns.grid(row=3, column=0, sticky="ew", pady=(6, 0))
-        ttk.Button(btns, text="立即检测", style="TButton", command=self.refresh_health).pack(side="left")
-        self.fix_btn = ttk.Button(btns, text="启动模型", style="Accent.TButton", command=self.start_service_bg)
-        self.fix_btn.pack(side="left", padx=(6, 0))
+        btns.grid(row=3, column=0, sticky="ew", pady=(12, 0))
+        ModernButton(btns, text="立即检测", variant="secondary",
+                     command=self.refresh_health).pack(side="left")
+        self.fix_btn = ModernButton(btns, text="启动模型", variant="primary",
+                                    command=self.start_service_bg)
+        self.fix_btn.pack(side="left", padx=(10, 0))
 
-        # ---- 子状态 ----
+        # ---- 四项子状态：白底 1px 边框，等宽；语义色只落在圆点与文字 ----
         grid = ttk.Frame(body, style="Panel.TFrame")
-        grid.pack(fill="x", pady=(10, 0))
+        grid.pack(fill="x", pady=(16, 0))
         for i in range(4):
             grid.columnconfigure(i, weight=1, uniform="h")
         self.checks = []
         for i, (key, title) in enumerate([("infer", "推理模型"), ("browser", "浏览器通道"),
                                           ("engine", "本地驱动"), ("static", "游戏服务")]):
-            c = ttk.Frame(grid, style="Card.TFrame")
-            c.grid(row=0, column=i, sticky="nsew", padx=(0 if i == 0 else 8, 0))
+            c = tk.Frame(grid, bg=PANEL2, highlightbackground=BORDER, highlightthickness=1)
+            c.grid(row=0, column=i, sticky="nsew", padx=(0 if i == 0 else 12, 0))
             head = ttk.Frame(c, style="Card.TFrame")
-            head.pack(fill="x", padx=12, pady=(8, 0))
-            dot = tk.Label(head, text="●", fg=SUB, bg=PANEL2, font=(MONO, 10))
+            head.pack(fill="x", padx=16, pady=(14, 0))
+            dot = tk.Label(head, text="●", fg=SUB, bg=PANEL2, font=(FONT, 9))
             dot.pack(side="left")
-            ttk.Label(head, text=title, style="Card.TLabel", font=(FONT, 11, "bold")).pack(side="left", padx=(6, 0))
-            val = ttk.Label(c, text="检测中…", style="Card.TLabel", font=(FONT, 12, "bold"),
-                            wraplength=220, justify="left")
-            val.pack(anchor="w", padx=12, pady=(4, 0))
-            hint = ttk.Label(c, text="", style="CardSub.TLabel", wraplength=220, justify="left")
-            hint.pack(anchor="w", padx=12, pady=(1, 8))
+            ttk.Label(head, text=title, style="Card.TLabel",
+                      font=(FONT, 11)).pack(side="left", padx=(8, 0))
+            val = ttk.Label(c, text="检测中…", style="Card.TLabel", font=(FONT, 13, "bold"),
+                            wraplength=210, justify="left")
+            val.pack(anchor="w", padx=16, pady=(10, 0))
+            hint = ttk.Label(c, text="", style="CardSub.TLabel", font=(FONT, 11),
+                             wraplength=210, justify="left")
+            hint.pack(anchor="w", padx=16, pady=(4, 14))
             self.checks.append((key, dot, val, hint))
 
         # ---- 游戏对象选择 ----
         tabs = ttk.Frame(body, style="Panel.TFrame")
-        tabs.pack(fill="x", pady=(14, 6))
-        self.tab_local = ttk.Button(tabs, text="本地游戏", style="TabOn.TButton",
-                                    command=lambda: self.switch_mode("local"))
+        tabs.pack(fill="x", pady=(18, 10))
+        self.tab_local = ModernButton(tabs, text="本地游戏", variant="tab_active",
+                                      command=lambda: self.switch_mode("local"))
         self.tab_local.pack(side="left")
-        self.tab_web = ttk.Button(tabs, text="游戏网页", style="TabOff.TButton",
-                                  command=lambda: self.switch_mode("web"))
+        self.tab_web = ModernButton(tabs, text="游戏网页", variant="tab_inactive",
+                                    command=lambda: self.switch_mode("web"))
         self.tab_web.pack(side="left", padx=(6, 0))
-        self.scan_hint = ttk.Label(tabs, text="", style="Panel.TLabel", foreground=SUB, font=(FONT, 10))
-        self.scan_hint.pack(side="left", padx=12)
-        ttk.Button(tabs, text="重新检测", style="TButton", command=self.reload_games).pack(side="right")
-        self.add_btn = ttk.Button(tabs, text="添加应用…", style="TButton", command=self.add_local_app)
-        self.add_btn.pack(side="right", padx=(0, 6))
+        self.scan_hint = ttk.Label(tabs, text="", style="Panel.TLabel", foreground=SUB, font=(FONT, 11))
+        self.scan_hint.pack(side="left", padx=16)
+        ModernButton(tabs, text="重新检测", variant="secondary",
+                     command=self.reload_games).pack(side="right")
+        self.add_btn = ModernButton(tabs, text="添加应用…", variant="secondary",
+                                    command=self.add_local_app)
+        self.add_btn.pack(side="right", padx=(0, 10))
 
         self.picker = tk.Frame(body, bg=BG)
         self.picker.pack(fill="x")
-        self._cols = 4
+        self._col_width = 500   # 本地约 2 列 / 网页约 4 列（switch_mode 同步调整）
+        self._cols = 2
         # 只在列数变化时重排；否则 <Configure> 里销毁子控件会再次触发 Configure，
         # 形成无限重建（闪烁 + 高 CPU）。
         self.picker.bind("<Configure>", self._on_picker_configure)
 
-        # ---- 行动区 ----
+        # ---- 行动区第一行：开始 / 停止 / 步数 / 接管 / 状态 / 清空 ----
         act = ttk.Frame(body, style="Panel.TFrame")
-        act.pack(fill="x", pady=(12, 6))
-        self.play_btn = ttk.Button(act, text="▶  开始自动玩", style="Accent.TButton", command=self.start_play)
+        act.pack(fill="x", pady=(18, 6))
+        self.play_btn = ModernButton(act, text="开始自动玩", variant="primary", command=self.start_play)
         self.play_btn.pack(side="left")
-        self.stop_btn = ttk.Button(act, text="■ 停止", style="Stop.TButton", command=self.stop_command, state="disabled")
-        self.stop_btn.pack(side="left", padx=10)
-        ttk.Label(act, text="步数", style="Panel.TLabel", foreground=SUB).pack(side="left", padx=(10, 4))
+        self.stop_btn = ModernButton(act, text="停止", variant="danger",
+                                     command=self.stop_command, state="disabled")
+        self.stop_btn.pack(side="left", padx=(10, 0))
+        ttk.Label(act, text="步数", style="Panel.TLabel", foreground=SUB,
+                  font=(FONT, 11)).pack(side="left", padx=(20, 6))
         self.steps_var = tk.StringVar(value="3")
-        ttk.Entry(act, textvariable=self.steps_var, width=5).pack(side="left")
+        ttk.Entry(act, textvariable=self.steps_var, width=6).pack(side="left")
         # 默认不接管键鼠：勾选后才允许移动鼠标/按键/启动全屏游戏
         self.control_var = tk.BooleanVar(value=False)
         self.control_check = ttk.Checkbutton(act, text="允许接管键鼠", variable=self.control_var,
                                              style="Card.TCheckbutton")
-        self.control_check.pack(side="left", padx=(12, 0))
-        self.run_status = ttk.Label(act, text="待机", style="Panel.TLabel", foreground=SUB)
-        self.run_status.pack(side="left", padx=12)
-        self.scope_hint = ttk.Label(act, text="默认只观察，不动键鼠；勾选左侧才允许接管",
-                                    style="Panel.TLabel", foreground=SUB, font=(FONT, 10))
-        self.scope_hint.pack(side="left", padx=(0, 8))
-        ttk.Button(act, text="清空日志", style="TButton",
-                   command=lambda: self.term.delete("1.0", "end")).pack(side="right")
+        self.control_check.pack(side="left", padx=(20, 0))
+        self.run_status = ttk.Label(act, text="待机", style="Panel.TLabel", foreground=SUB,
+                                    font=(FONT, 11, "bold"))
+        self.run_status.pack(side="left", padx=(20, 0))
+        ModernButton(act, text="清空日志", variant="secondary",
+                     command=lambda: self.term.delete("1.0", "end")).pack(side="right")
 
-        # ---- 运行方式（第二行，仅本地游戏分区显示） ----
+        # ---- 行动区第二行：运行方式（限宽）+ MC 地址/端口（仅免占用）+ 提示 ----
         self.mode_row = ttk.Frame(body, style="Panel.TFrame")
         self.mode_row.pack(fill="x", pady=(0, 6))
         ttk.Label(self.mode_row, text="运行方式", style="Panel.TLabel",
-                  foreground=SUB).pack(side="left", padx=(2, 6))
+                  foreground=SUB, font=(FONT, 11)).pack(side="left", padx=(0, 10))
         self.controller_var = tk.StringVar(value="input")
         self._controller_labels = {
             "input": "原链路（可观察/可授权接管）",
@@ -538,7 +762,7 @@ class App:
         }
         self._controller_display = tk.StringVar(value=self._controller_labels["input"])
         self.controller_box = ttk.Combobox(
-            self.mode_row, state="readonly", width=36, font=(FONT, 12),
+            self.mode_row, state="readonly", width=30, font=(FONT, 12),
             textvariable=self._controller_display,
             values=[self._controller_labels["input"], self._controller_labels["mineflayer"]])
         self.controller_box.pack(side="left")
@@ -546,22 +770,40 @@ class App:
         # MC 服地址 / 端口：仅 mineflayer 显示
         self.mc_fields = ttk.Frame(self.mode_row, style="Panel.TFrame")
         ttk.Label(self.mc_fields, text="MC 服地址", style="Panel.TLabel",
-                  foreground=SUB).pack(side="left", padx=(14, 4))
+                  foreground=SUB, font=(FONT, 11)).pack(side="left", padx=(18, 6))
         self.mc_host_var = tk.StringVar(value="127.0.0.1")
-        ttk.Entry(self.mc_fields, textvariable=self.mc_host_var, width=16).pack(side="left")
+        ttk.Entry(self.mc_fields, textvariable=self.mc_host_var, width=18).pack(side="left")
         ttk.Label(self.mc_fields, text="端口", style="Panel.TLabel",
-                  foreground=SUB).pack(side="left", padx=(10, 4))
+                  foreground=SUB, font=(FONT, 11)).pack(side="left", padx=(16, 6))
         self.mc_port_var = tk.StringVar(value="25565")
-        ttk.Entry(self.mc_fields, textvariable=self.mc_port_var, width=7).pack(side="left")
+        ttk.Entry(self.mc_fields, textvariable=self.mc_port_var, width=8).pack(side="left")
+        # 弱提示：11px 灰字、限宽换行，默认安静；免占用时由 _on_controller_pick 变黄
+        self.scope_hint = ttk.Label(self.mode_row, text="默认只观察，不动键鼠；勾选左侧才允许接管",
+                                    style="Panel.TLabel", foreground=SUB, font=(FONT, 11),
+                                    wraplength=320, justify="left")
+        self.scope_hint.pack(side="right")
         self._on_controller_pick()   # 初始化显示/提示（默认 input）
 
         # ---- 日志 ----
-        ttk.Label(body, text="运行日志", style="Panel.TLabel", foreground=TEAL, font=(FONT, 11)).pack(anchor="w", pady=(2, 3))
-        self.term = tk.Text(body, wrap="word", bg="#11111b", fg=TEXT, font=(MONO, 11),
-                            insertbackground=TEXT, relief="flat", padx=10, pady=6, height=12)
-        self.term.pack(fill="both", expand=True)
-        for tag, color in [("cmd", BLUE), ("ok", GREEN), ("err", RED), ("warn", YELLOW), ("info", SUB), ("out", TEXT)]:
+        log_head = ttk.Frame(body, style="Panel.TFrame")
+        log_head.pack(fill="x", pady=(10, 6))
+        ttk.Label(log_head, text="运行日志", style="Panel.TLabel", foreground=TEAL,
+                  font=(FONT, 13, "bold")).pack(side="left")
+        tk.Frame(log_head, bg=DIVIDER, height=1).pack(side="left", fill="x", expand=True,
+                                                      padx=(12, 0))
+        log_box = ttk.Frame(body, style="Panel.TFrame")
+        log_box.pack(fill="both", expand=True)
+        self.term = tk.Text(log_box, wrap="word", bg=TERM_BG, fg=TEXT, font=(MONO, 11),
+                            insertbackground=TEXT, relief="flat", padx=12, pady=10, height=10,
+                            highlightthickness=1, highlightbackground=BORDER)
+        self.term.pack(side="left", fill="both", expand=True)
+        sb = ttk.Scrollbar(log_box, orient="vertical", command=self.term.yview)
+        sb.pack(side="right", fill="y")
+        self.term.configure(yscrollcommand=sb.set)
+        for tag, color in [("cmd", BLUE), ("ok", GREEN), ("err", RED), ("warn", YELLOW),
+                           ("info", SUB), ("out", TEXT), ("ts", TS)]:
             self.term.tag_configure(tag, foreground=color)
+        self.term.tag_raise("ts")   # 时间戳覆盖在正文语义色之上，但只作用于时间戳那段字符
 
     # ---------- 运行方式 ----------
     def _on_controller_pick(self, _evt=None):
@@ -694,6 +936,10 @@ class App:
                 self.mode_row.pack_forget()
             else:
                 self.mode_row.pack(fill="x", pady=(0, 6))
+        # 本地游戏卡片更宽（2 列），网页 4 列；同步列宽阈值与当前列数，
+        # 让 <Configure> 不会立刻把它们改回去（防死循环逻辑保持不变）。
+        self._col_width = 280 if mode == "web" else 500
+        self._cols = 4 if mode == "web" else 2
         self._layout_cards(force=True)
         self._update_hint()
         self._refresh_controls()
@@ -712,7 +958,9 @@ class App:
             self.scan_hint.config(text=f"{len(items)} 个游戏网页{sel}")
 
     def _on_picker_configure(self, event):
-        cols = max(1, min(6, event.width // 240))
+        # 防死循环核心不变：只在算出的列数真的变化时重排。
+        # _col_width 随模式切换（本地约 500 → 2 列，网页约 280 → 4 列）。
+        cols = max(1, min(6, event.width // getattr(self, "_col_width", 240)))
         if cols != self._cols:
             self._cols = cols
             self._layout_cards(force=True)
@@ -732,24 +980,37 @@ class App:
         if not items:
             tip = ("未检测到已安装的游戏。点右上「添加应用…」手动选一个 .app。"
                    if self.mode == "local" else "暂无游戏网页。点右上「添加网址…」添加网址后即可开始。")
-            empty = tk.Label(self.picker, text=tip, bg=BG, fg=SUB, font=(FONT, 12))
-            empty.grid(row=0, column=0, columnspan=cols, sticky="w", pady=18)
+            glyph = "🎮" if self.mode == "local" else "🌐"
+            empty = tk.Label(self.picker, text=f"{glyph}   {tip}", bg=BG, fg=SUB,
+                             font=(FONT, 12), anchor="w", justify="left", padx=16, pady=14)
+            empty.grid(row=0, column=0, columnspan=cols, sticky="ew", pady=(4, 0))
 
     def _make_card(self, parent, it, row, col, selected):
-        bg = "#313244" if selected else PANEL2
+        # 选中/未选中都是白底，只靠边框 + 左上角竖条 + 右上角「已选」区分层次。
+        bg = PANEL2
+        border = BLUE if selected else BORDER
         f = tk.Frame(parent, bg=bg,
-                     highlightbackground=(BLUE if selected else BORDER), highlightthickness=2)
-        f.grid(row=row, column=col, sticky="nsew", padx=(0 if col == 0 else 8, 0), pady=(0, 8))
-        line1 = tk.Frame(f, bg=bg)
-        line1.pack(fill="x", padx=10, pady=(8, 0))
+                     highlightbackground=border, highlightthickness=2 if selected else 1)
+        f.grid(row=row, column=col, sticky="nsew", padx=(0 if col == 0 else 12, 0), pady=(0, 12))
+        if selected:
+            # 左上角细靛蓝竖条（place 不参与 pack 布局，不挤压内容）
+            tk.Frame(f, bg=BLUE, width=3).place(x=0, y=0, relheight=1.0)
+        # 图标区固定尺寸：本地真实图标 40px；网页 emoji 落在浅灰小方块里。
+        icon_side = 44 if self.mode == "local" else 40
+        icon_bg = BG if self.mode == "web" else bg
+        icon_box = tk.Frame(f, bg=icon_bg, width=icon_side, height=icon_side)
+        icon_box.pack(side="left", padx=(14, 12), pady=14)
+        icon_box.pack_propagate(False)
         icon = it.get("icon")
         showed = False
         if icon and Path(icon).exists():
             try:
                 img = tk.PhotoImage(file=icon)
-                img = img.subsample(2, 2) if img.width() > 56 else img
-                self._imgs.append(img)
-                tk.Label(line1, image=img, bg=bg).pack(side="left", padx=(0, 8))
+                scale = max(1, (max(img.width(), img.height()) + 39) // 40)
+                if scale > 1:
+                    img = img.subsample(scale, scale)
+                self._imgs.append(img)   # 保持引用，防止被 GC 后图标消失
+                tk.Label(icon_box, image=img, bg=icon_bg).pack(expand=True)
                 showed = True
             except Exception:
                 showed = False
@@ -757,14 +1018,20 @@ class App:
             fallback = "🌐" if self.mode == "web" else "🎮"
             if icon and not ("/" in str(icon) or "\\" in str(icon)):
                 fallback = icon  # 网页游戏的 emoji 图标
-            tk.Label(line1, text=fallback, bg=bg, fg=TEXT, font=(FONT, 20)).pack(side="left", padx=(0, 8))
-        tk.Label(line1, text=it["name"], bg=bg, fg=TEXT if not selected else BLUE,
-                 font=(FONT, 12, "bold"), anchor="w").pack(side="left")
+            tk.Label(icon_box, text=fallback, bg=icon_bg, fg=TEXT,
+                     font=(FONT, 22)).pack(expand=True)
+        info = tk.Frame(f, bg=bg)
+        info.pack(side="left", fill="x", expand=True, pady=(16, 0))
+        tk.Label(info, text=it["name"], bg=bg, fg=TEXT,
+                 font=(FONT, 12, "bold"), anchor="w", wraplength=380,
+                 justify="left").pack(fill="x")
+        tk.Label(info, text=f"{it.get('source','')} · {it.get('note','')}"[:40], bg=bg, fg=SUB,
+                 font=(FONT, 11), anchor="w", wraplength=380,
+                 justify="left").pack(fill="x", pady=(5, 0))
         if selected:
-            tk.Label(line1, text="✓ 已选", bg=bg, fg=GREEN,
-                     font=(FONT, 10, "bold")).pack(side="left", padx=(6, 0))
-        tk.Label(f, text=f"{it.get('source','')} · {it.get('note','')}"[:38], bg=bg, fg=SUB,
-                 font=(FONT, 10), anchor="w").pack(fill="x", padx=10, pady=(1, 8))
+            # 右上角小灰字「已选」，替代大号绿色 ✓ 已选中；未选中不占位，避免拥挤。
+            tk.Label(f, text="已选", bg=bg, fg=SUB,
+                     font=(FONT, 11)).place(relx=1.0, x=-14, y=12, anchor="ne")
         self._bind_click(f, lambda: self._select(it))
 
     def _bind_click(self, w, fn):
@@ -817,7 +1084,8 @@ class App:
             self.reload_games()
             self.term_insert(f"[网页游戏] 已添加 {url}\n", "ok")
 
-        ttk.Button(win, text="添加", style="Accent.TButton", command=ok).pack(anchor="e", padx=16, pady=10)
+        ModernButton(win, text="添加", variant="primary",
+                     command=ok).pack(anchor="e", padx=16, pady=10)
 
     # ---------- 运行状态 ----------
     def refresh_health(self, model=None):
@@ -1129,8 +1397,10 @@ class App:
         self.service_info.pack(anchor="w", padx=12)
         r = ttk.Frame(svc, style="Card.TFrame")
         r.pack(fill="x", padx=12, pady=(6, 12))
-        ttk.Button(r, text="启动", style="Accent.TButton", command=self.start_service_bg).pack(side="left", padx=(0, 6))
-        ttk.Button(r, text="停止", style="Stop.TButton", command=self.stop_service).pack(side="left")
+        ModernButton(r, text="启动", variant="primary",
+                     command=self.start_service_bg).pack(side="left", padx=(0, 6))
+        ModernButton(r, text="停止", variant="danger",
+                     command=self.stop_service).pack(side="left")
         cmds = ttk.Frame(win, style="Panel.TFrame")
         cmds.pack(fill="both", expand=True, padx=12)
         for group, items in ADVANCED.items():
@@ -1138,14 +1408,14 @@ class App:
             gf.pack(fill="x", pady=6)
             ttk.Label(gf, text=group, style="Panel.TLabel", foreground=SUB, font=(FONT, 11, "bold")).pack(side="left", padx=(2, 8))
             for name, cmd, cwd in items:
-                ttk.Button(gf, text=name, style="TButton",
-                           command=lambda c=cmd, d=cwd, n=name: (win.withdraw(), self.run_command(c, d, n))).pack(side="left", padx=2)
+                ModernButton(gf, text=name, variant="secondary",
+                             command=lambda c=cmd, d=cwd, n=name: (win.withdraw(), self.run_command(c, d, n))).pack(side="left", padx=2)
         rf = ttk.Frame(win, style="Panel.TFrame")
         rf.pack(fill="x", padx=12, pady=12)
         ttk.Label(rf, text="报告", style="Panel.TLabel", foreground=SUB, font=(FONT, 11, "bold")).pack(side="left", padx=(2, 8))
         for label, path in REPORTS:
-            ttk.Button(rf, text=label, style="TButton",
-                       command=lambda p=path: self.open_report(p)).pack(side="left", padx=2)
+            ModernButton(rf, text=label, variant="secondary",
+                         command=lambda p=path: self.open_report(p)).pack(side="left", padx=2)
         self.refresh_health()
 
     def open_report(self, path):
@@ -1269,15 +1539,22 @@ class App:
         self.term.configure(state="normal")
         try:
             # 每条日志带时间戳；子进程已自带时间戳的不重复加。
-            if text.strip() and not re.match(r"^\s*\[\d{2}:\d{2}:\d{2}\]", text):
+            stamped = bool(text.strip() and not re.match(r"^\s*\[\d{2}:\d{2}:\d{2}\]", text))
+            ts_lead = 0
+            if stamped:
                 lead = ""
                 while text and text[0] in "\r\n":
                     lead += text[0]
                     text = text[1:]
+                ts_lead = len(lead)
                 text = lead + time.strftime("[%H:%M:%S] ") + text
             # 仅当用户停在底部时自动跟随；上滚查历史时不强行拽回。
             follow = self.term.yview()[1] >= 0.995
+            anchor = self.term.index("end-1c")
             self.term.insert("end", text, tag)
+            if stamped:
+                # 只给时间戳上柔和色，正文仍保留各自的语义色（不改变文本内容与跟随/限长逻辑）
+                self.term.tag_add("ts", f"{anchor}+{ts_lead}c", f"{anchor}+{ts_lead + 11}c")
             # 超出上限就删掉最早的行，只保留最近 MAX_LOG_LINES 行。
             # 必须在 state="normal" 时删除；自动跟随逻辑保持不变。
             try:

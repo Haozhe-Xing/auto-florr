@@ -26,9 +26,11 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </dict></plist>
 PLIST
 
-for f in console_app.py autoplay.py static_server.py models.py localgames.py webgames.py desktop_play.py mc_controller.py mc_bridge.js; do
+for f in console_app.py autoplay.py static_server.py models.py localgames.py webgames.py desktop_play.py mc_controller.py mc_bridge.js webui_server.py; do
   cp "$(dirname "$SRC")/$f" "$APP/Contents/Resources/$f"
 done
+mkdir -p "$APP/Contents/Resources/web"
+cp "$(dirname "$SRC")/web/"*.html "$(dirname "$SRC")/web/"*.css "$(dirname "$SRC")/web/"*.js "$APP/Contents/Resources/web/"
 
 cat > "$APP/Contents/MacOS/launcher" <<'LAUNCH'
 #!/bin/bash
@@ -36,7 +38,40 @@ cat > "$APP/Contents/MacOS/launcher" <<'LAUNCH'
 export PATH="/Users/claw/.workbuddy/binaries/python/versions/3.13.12/bin:/Users/claw/.workbuddy/binaries/node/platforms/darwin-arm64/versions/22.23.4-6/bin:/Users/claw/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
 PY="/Users/claw/.workbuddy/binaries/python/versions/3.13.12/bin/python3"
 APPRES="$(cd "$(dirname "$0")/../Resources" && pwd)"
-exec "$PY" "$APPRES/console_app.py" "$@"
+PORT=8791
+URL="http://127.0.0.1:$PORT/"
+
+# 已有实例在跑：直接把已开的窗口提到前面，不重复起服务。
+if curl -fsS --noproxy '*' "$URL" >/dev/null 2>&1; then
+  open "$URL" >/dev/null 2>&1
+  exit 0
+fi
+
+# 清掉沙箱注入，避免子进程读文件/HTTP 失败（沿用历史修复）。
+unset PYTHONPATH PYTHONSTARTUP
+
+# 后台启动本地服务，日志落盘便于排障。
+"$PY" -S "$APPRES/webui_server.py" >"$HOME/.dsh/team-game/app/webui.log" 2>&1 &
+SRV=$!
+
+# 等服务就绪（最多 ~10s）。
+for i in $(seq 1 50); do
+  if curl -fsS --noproxy '*' "$URL" >/dev/null 2>&1; then break; fi
+  sleep 0.2
+done
+
+# Chrome --app 模式：无地址栏、无标签栏的独立窗口，观感等同原生应用。
+CHROME="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+if [ -x "$CHROME" ]; then
+  # 不指定 --user-data-dir：独立 profile 在本机会被 Chrome 判为冲突而启动即退出。
+  "$CHROME" --app="$URL" --window-size=1360,900 \
+    --disable-background-networking --no-first-run --no-default-browser-check >/dev/null 2>&1 &
+else
+  open "$URL" >/dev/null 2>&1
+fi
+
+# launcher 保持前台，服务退出（窗口关闭 → pagehide → /api/shutdown）时回收。
+wait "$SRV" 2>/dev/null
 LAUNCH
 chmod +x "$APP/Contents/MacOS/launcher"
 
