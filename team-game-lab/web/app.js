@@ -7,11 +7,19 @@
   const S = {
     mode: 'local',
     logCursor: 0,
+    logMaxId: 0,
     follow: true,
     toastTimer: null,
     state: null,
     busy: false,
   };
+
+  // 所有进入 innerHTML 的动态文本都先转义，避免特殊字符破坏布局或注入
+  function esc(s) {
+    return String(s == null ? '' : s)
+      .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+  }
 
   const modelLabel = (m) => {
     if (!m) return '没有可用模型';
@@ -65,14 +73,18 @@
     wrap.innerHTML = checks.map(c => {
       const cls = c.ok ? '' : (c.optional ? ' is-warn' : ' is-bad');
       return `<div class="check${cls}">
-        <div class="check-top"><span class="dot"></span><span class="check-label">${c.label}</span></div>
-        <div class="check-val">${c.text}</div>
-        <div class="check-hint">${c.hint}</div>
+        <div class="check-top"><span class="dot"></span><span class="check-label">${esc(c.label)}</span></div>
+        <div class="check-val">${esc(c.text)}</div>
+        <div class="check-hint">${esc(c.hint)}</div>
       </div>`;
     }).join('');
 
+    // 启动/停止模型服务：按真实运行状态切换
     const fixBtn = $('#btnStartService');
-    fixBtn.hidden = !h.needMlx;
+    fixBtn.hidden = !h.needMlx && !d.serviceRunning;
+    fixBtn.textContent = d.serviceRunning ? '停止模型' : '启动模型';
+    fixBtn.classList.toggle('btn-danger-ghost', !!d.serviceRunning);
+    fixBtn.classList.toggle('btn-ghost', !d.serviceRunning);
   }
 
   function renderModel(d) {
@@ -80,7 +92,7 @@
     const models = d.models || [];
     const cur = d.model ? d.model.id : '';
     sel.innerHTML = models.map(m =>
-      `<option value="${m.id}"${m.id === cur ? ' selected' : ''}>${modelLabel(m)}</option>`
+      `<option value="${esc(m.id)}"${m.id === cur ? ' selected' : ''}>${esc(modelLabel(m))}</option>`
     ).join('') || '<option value="">没有可用模型</option>';
     const info = $('#modelInfo');
     const m = d.model;
@@ -96,7 +108,7 @@
 
   function iconHtml(it, isLocal) {
     if (isLocal && it.icon) return `<img src="/api/icon?path=${encodeURIComponent(it.icon)}" alt="">`;
-    return it.icon || (isLocal ? '🎮' : '🌐');
+    return esc(it.icon) || (isLocal ? '🎮' : '🌐');
   }
 
   function renderGames(d) {
@@ -117,9 +129,9 @@
     grid.innerHTML = items.map(it => {
       const sel = it.id === selected;
       const sub = isLocal ? (it.source || it.kind || '') : (it.url || it.source || '');
-      return `<div class="game-card${sel ? ' selected' : ''}" data-id="${it.id}">
+      return `<div class="game-card${sel ? ' selected' : ''}" data-id="${esc(it.id)}">
         <div class="game-icon">${iconHtml(it, isLocal)}</div>
-        <div class="game-meta"><div class="game-name">${it.name}</div><div class="game-sub">${sub}</div></div>
+        <div class="game-meta"><div class="game-name">${esc(it.name)}</div><div class="game-sub">${esc(sub)}</div></div>
         <span class="game-tag">● 已选中</span>
       </div>`;
     }).join('');
@@ -130,6 +142,10 @@
     $('#tabLocal').classList.toggle('active', d.mode === 'local');
     $('#tabWeb').classList.toggle('active', d.mode === 'web');
     $('#modeRow').hidden = d.mode !== 'local';
+    // 步数以选中游戏的后端配置为准；用户正在编辑时不打断
+    if (document.activeElement !== $('#stepsInput') && d.steps != null) {
+      $('#stepsInput').value = d.steps;
+    }
     $('#controllerSelect').value = d.controller || 'input';
     const mine = d.controller === 'mineflayer';
     $('#mcFields').hidden = !mine;
@@ -162,23 +178,25 @@
   }
 
   function appendLogs(logs) {
-    if (!logs.length) return;
+    // 按 id 去重：refresh 拉全量时也不能把已有日志重复刷进 DOM
+    const fresh = logs.filter(ln => ln.id > S.logMaxId);
+    if (!fresh.length) return;
     const body = $('#logBody');
     const empty = $('#logEmpty');
     if (empty) empty.remove();
-    for (const ln of logs) {
+    for (const ln of fresh) {
       const line = document.createElement('div');
       line.className = 'log-line tag-' + (ln.tag || 'out');
-      const ts = ln.ts ? `<span class="log-ts">[${ln.ts}]</span>` : '';
+      const ts = ln.ts ? `<span class="log-ts">[${esc(ln.ts)}]</span>` : '';
       line.innerHTML = `${ts}<span class="log-text"></span>`;
       line.querySelector('.log-text').textContent = ln.text;
       body.appendChild(line);
+      if (ln.id > S.logMaxId) S.logMaxId = ln.id;
     }
     // 限制 DOM 行数
     while (body.children.length > 2000) body.removeChild(body.firstChild);
     if (S.follow) body.scrollTop = body.scrollHeight;
-    const total = parseInt($('#logCount').textContent) || 0;
-    $('#logCount').textContent = (total + logs.length) + ' 条';
+    $('#logCount').textContent = S.logMaxId + ' 条';
   }
 
   function render(d) {
@@ -247,7 +265,10 @@
   // ---------------- 事件绑定 ----------------
   function bind() {
     $('#btnRefresh').onclick = async () => { await act('/api/scan', {}, '已重新检测'); };
-    $('#btnStartService').onclick = async () => { await act('/api/service/start', {}, '正在启动模型'); };
+    $('#btnStartService').onclick = async () => {
+      const stop = !!(S.state && S.state.serviceRunning);
+      await act(stop ? '/api/service/stop' : '/api/service/start', {}, stop ? '已停止模型' : '正在启动模型');
+    };
     $$('.tab').forEach(t => t.onclick = () => act('/api/mode', { mode: t.dataset.mode }));
     $('#btnAdd').onclick = openAdd;
     $('#modalClose').onclick = () => $('#modalMask').hidden = true;
@@ -259,10 +280,12 @@
     $('#mcHost').onchange = (e) => act('/api/controller', { value: 'mineflayer', mcHost: e.target.value });
     $('#mcPort').onchange = (e) => act('/api/controller', { value: 'mineflayer', mcPort: e.target.value });
 
-    $('#stepsInput').onchange = (e) => {
-      let v = parseInt(e.target.value);
+    $('#stepsInput').onchange = async (e) => {
+      const v = parseInt(e.target.value);
       if (!v || v < 1 || v > 100) { toast('步数需为 1-100 的整数', 'err'); e.target.value = S.state.steps; return; }
-      S.steps = v;
+      const r = await api('/api/steps', { steps: v });
+      if (r.ok === false) { toast(r.error || '步数设置失败', 'err'); e.target.value = S.state.steps; }
+      else S.state.steps = v; // 后端已确认，本地同步避免下次轮询回退
     };
 
     $('#btnPlay').onclick = async () => {
@@ -290,7 +313,11 @@
       $('#logAuto').textContent = S.follow ? '自动滚动 · 上滚可查看历史' : '已暂停滚动 · 点击查看最新';
     };
     $('#logAuto').onclick = () => { S.follow = true; const b = $('#logBody'); b.scrollTop = b.scrollHeight; };
-    $('#btnClearLog').onclick = () => { $('#logBody').innerHTML = '<div class="log-empty" id="logEmpty"><svg viewBox="0 0 24 24"><path d="M4 4h16v16H4zM8 9h8M8 13h8M8 17h5"/></svg><p>开始后，这里会显示模型判读与执行日志</p></div>'; $('#logCount').textContent = '0 条'; };
+    $('#btnClearLog').onclick = () => {
+      $('#logBody').innerHTML = '<div class="log-empty" id="logEmpty"><svg viewBox="0 0 24 24"><path d="M4 4h16v16H4zM8 9h8M8 13h8M8 17h5"/></svg><p>开始后，这里会显示模型判读与执行日志</p></div>';
+      S.logMaxId = S.logCursor; // 以当前游标为基线，避免历史日志被重新追加
+      $('#logCount').textContent = '0 条';
+    };
 
     // 关闭窗口时通知后端优雅退出
     window.addEventListener('pagehide', () => { navigator.sendBeacon('/api/shutdown', '{}'); });

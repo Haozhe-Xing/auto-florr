@@ -116,6 +116,16 @@ class Backend:
         self.mode = mode
         return {"ok": True}
 
+    def set_steps(self, steps):
+        try:
+            v = int(steps)
+        except (ValueError, TypeError):
+            return {"ok": False, "error": "步数需为 1-100 的整数"}
+        if not 1 <= v <= 100:
+            return {"ok": False, "error": "步数需在 1-100 之间"}
+        self.steps = v
+        return {"ok": True}
+
     def set_controller(self, value, host=None, port=None, allow=None):
         if value not in ("input", "mineflayer"):
             return {"ok": False, "error": "无效运行方式"}
@@ -320,21 +330,32 @@ class Backend:
                 pass
             self.q.put(("refresh", None))
 
+    @staticmethod
+    def _service_pid():
+        if not core.STATE_FILE.exists():
+            return None
+        try:
+            pid = json.loads(core.STATE_FILE.read_text()).get("pid")
+            if not pid:
+                return None
+            os.killpg(int(pid), 0)  # 探测进程组是否仍存在
+            return int(pid)
+        except (OSError, ValueError, TypeError):
+            return None
+
     def stop_service(self):
-        pid = None
-        if core.STATE_FILE.exists():
-            try:
-                pid = json.loads(core.STATE_FILE.read_text()).get("pid")
-            except Exception:
-                pass
+        pid = self._service_pid()
         if not pid:
-            return {"ok": False, "error": "没有本程序启动的服务记录"}
+            core.STATE_FILE.unlink(missing_ok=True)
+            self.health = self._compute_health()
+            return {"ok": False, "error": "当前没有运行中的模型服务"}
         try:
             os.killpg(os.getpgid(pid), signal.SIGTERM)
             self.log(f"[服务] 已停止 pid={pid}", "warn")
             core.STATE_FILE.unlink(missing_ok=True)
         except Exception as e:
             self.log(f"[服务] 停止失败: {e}", "err")
+        self.health = self._compute_health()
         return {"ok": True}
 
     # ---------------------------------------------------------------- 运行
@@ -514,6 +535,7 @@ class Backend:
             "mcHost": self.mc_host, "mcPort": self.mc_port,
             "steps": self.steps, "allowControl": self.allow_control,
             "health": self.health,
+            "serviceRunning": bool(self._service_pid()),
             "mcProbe": self.mc_probe,
             "running": running,
             "runStatus": self.run_status,
@@ -605,6 +627,7 @@ class Handler(BaseHTTPRequestHandler):
             "/api/model": lambda: BACKEND.set_model(b.get("id")),
             "/api/select": lambda: BACKEND.select(b.get("mode", BACKEND.mode), b.get("id")),
             "/api/mode": lambda: BACKEND.set_mode(b.get("mode")),
+            "/api/steps": lambda: BACKEND.set_steps(b.get("steps", BACKEND.steps)),
             "/api/controller": lambda: BACKEND.set_controller(
                 b.get("value"), b.get("mcHost"), b.get("mcPort"), b.get("allowControl")),
             "/api/scan": lambda: BACKEND.scan(),
