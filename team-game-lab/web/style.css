@@ -110,6 +110,7 @@ svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width:
 }
 .icon-btn:hover { background: var(--panel-2); color: var(--text); border-color: #3b4560; transform: translateY(-1px); }
 .icon-btn:active { transform: translateY(0); }
+.icon-btn.active { color: var(--accent); border-color: rgba(109,140,255,.5); background: var(--accent-soft); box-shadow: 0 0 0 3px rgba(109,140,255,.1), var(--hairline); }
 .icon-btn.tiny { width: 28px; height: 28px; border-radius: 8px; }
 .icon-btn.tiny svg { width: 15px; height: 15px; }
 
