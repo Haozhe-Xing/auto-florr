@@ -70,10 +70,11 @@
 
     const wrap = $('#checks');
     const checks = h.checks || [];
+    const checkIcons = { infer: '◈', browser: '◎', engine: '⚙', static: '▦' };
     wrap.innerHTML = checks.map(c => {
       const cls = c.ok ? '' : (c.optional ? ' is-warn' : ' is-bad');
       return `<div class="check${cls}">
-        <div class="check-top"><span class="dot"></span><span class="check-label">${esc(c.label)}</span></div>
+        <div class="check-top"><span class="dot"></span><span class="check-label">${esc(c.label)}</span><span class="check-ico">${checkIcons[c.key] || '·'}</span></div>
         <div class="check-val">${esc(c.text)}</div>
         <div class="check-hint">${esc(c.hint)}</div>
       </div>`;
@@ -314,7 +315,16 @@
     };
     $('#logAuto').onclick = () => { S.follow = true; const b = $('#logBody'); b.scrollTop = b.scrollHeight; };
     $('#btnClearLog').onclick = () => {
-      $('#logBody').innerHTML = '<div class="log-empty" id="logEmpty"><svg viewBox="0 0 24 24"><path d="M4 4h16v16H4zM8 9h8M8 13h8M8 17h5"/></svg><p>开始后，这里会显示模型判读与执行日志</p></div>';
+      $('#logBody').innerHTML = '<div class="log-empty" id="logEmpty">'
+        + '<svg viewBox="0 0 24 24"><path d="M4 4h16v16H4zM8 9h8M8 13h8M8 17h5"/></svg>'
+        + '<p>运行日志会在这里实时显示</p>'
+        + '<div class="guide">'
+        + '<div class="guide-step"><span class="guide-num">1</span><div><b>选游戏</b><small>点左侧卡片选中目标游戏</small></div></div>'
+        + '<div class="guide-step"><span class="guide-num">2</span><div><b>选模型</b><small>本地游戏需带视觉的模型</small></div></div>'
+        + '<div class="guide-step"><span class="guide-num">3</span><div><b>开始自动玩</b><small>默认只观察，不动键鼠</small></div></div>'
+        + '</div>'
+        + '<div class="guide-note"><span class="lock">●</span> 安全默认：不移动鼠标、不按键、不启动游戏</div>'
+        + '</div>';
       S.logMaxId = S.logCursor; // 以当前游标为基线，避免历史日志被重新追加
       $('#logCount').textContent = '0 条';
     };
