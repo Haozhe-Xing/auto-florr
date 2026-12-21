@@ -8,6 +8,7 @@
     mode: 'web',
     logCursor: 0,
     logMaxId: 0,
+    logShown: 0,      // 当前日志区实际显示的条数（清空后从 0 重新计）
     follow: true,
     toastTimer: null,
     state: null,
@@ -200,10 +201,12 @@
       body.appendChild(line);
       if (ln.id > S.logMaxId) S.logMaxId = ln.id;
     }
+    S.logShown += fresh.length;
     // 限制 DOM 行数
-    while (body.children.length > 2000) body.removeChild(body.firstChild);
+    while (body.children.length > 2000) { body.removeChild(body.firstChild); S.logShown--; }
+    if (S.logShown < 0) S.logShown = 0;
     if (S.follow) body.scrollTop = body.scrollHeight;
-    $('#logCount').textContent = S.logMaxId + ' 条';
+    $('#logCount').textContent = S.logShown + ' 条';
   }
 
   // ---------------- 后台浮窗（原生 WKWebView 置顶窗口，经 JS 桥接） ----------------
@@ -319,8 +322,9 @@
     $('#mcPort').onchange = (e) => act('/api/controller', { value: 'mineflayer', mcPort: e.target.value });
 
     $('#stepsInput').onchange = async (e) => {
-      const v = parseInt(e.target.value);
-      if (!v || v < 1 || v > 100) { toast('步数需为 1-100 的整数', 'err'); e.target.value = S.state.steps; return; }
+      const raw = String(e.target.value).trim();
+      const v = /^\d+$/.test(raw) ? parseInt(raw, 10) : NaN;
+      if (!(v >= 1 && v <= 100)) { toast('步数需为 1-100 的整数', 'err'); e.target.value = S.state.steps; return; }
       const r = await api('/api/steps', { steps: v });
       if (r.ok === false) { toast(r.error || '步数设置失败', 'err'); e.target.value = S.state.steps; }
       else S.state.steps = v; // 后端已确认，本地同步避免下次轮询回退
@@ -379,6 +383,7 @@
         + '<div class="guide-note"><span class="lock">●</span> 安全默认：不移动鼠标、不按键、不启动游戏</div>'
         + '</div>';
       S.logMaxId = S.logCursor; // 以当前游标为基线，避免历史日志被重新追加
+      S.logShown = 0;
       $('#logCount').textContent = '0 条';
     };
 

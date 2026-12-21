@@ -36,6 +36,21 @@ def now_ts():
     return time.strftime("%H:%M:%S")
 
 
+def parse_int_strict(v):
+    """严格整数解析：接受 int / 整值 float / 纯数字字符串；拒绝 bool、非整浮点、空值、对象。"""
+    if isinstance(v, bool):
+        return None
+    if isinstance(v, int):
+        return v
+    if isinstance(v, float):
+        return int(v) if v.is_integer() else None
+    if isinstance(v, str):
+        s = v.strip()
+        if re.fullmatch(r"[+-]?\d+", s):
+            return int(s)
+    return None
+
+
 class Backend:
     def __init__(self):
         self.models = []
@@ -52,6 +67,7 @@ class Backend:
         self.mc_host = "127.0.0.1"
         self.mc_port = "25565"
         self.steps = 3
+        self._steps_custom = False     # 用户手动设过步数后，选游戏不再静默覆盖
         self.allow_control = False
 
         self.logs = []                 # [{id, ts, tag, text}]
@@ -60,6 +76,7 @@ class Backend:
         self.q = queue.Queue()
         self.proc = None
         self.proc_lock = threading.Lock()
+        self._stopping = False         # 用户主动 stop 标记：rc 到达时按「已停止」处理而非失败
         self._pending_play = None
         self.health = self._empty_health()
         self.mc_probe = None
@@ -106,9 +123,10 @@ class Backend:
             return {"ok": False, "error": "未找到该游戏"}
         if mode == "local":
             self.selected_local = it
-            self.steps = int(it.get("steps") or self.steps)
         else:
             self.selected_web = it
+        # 保留用户手设的步数；未手设时沿用该游戏默认步数
+        if not self._steps_custom:
             self.steps = int(it.get("steps") or self.steps)
         self.log(f"[选择] {'本地游戏' if mode == 'local' else '网页游戏'}：{it['name']}", "info")
         return {"ok": True}
@@ -120,13 +138,13 @@ class Backend:
         return {"ok": True}
 
     def set_steps(self, steps):
-        try:
-            v = int(steps)
-        except (ValueError, TypeError):
+        v = parse_int_strict(steps)
+        if v is None:
             return {"ok": False, "error": "步数需为 1-100 的整数"}
         if not 1 <= v <= 100:
             return {"ok": False, "error": "步数需在 1-100 之间"}
         self.steps = v
+        self._steps_custom = True
         return {"ok": True}
 
     def set_controller(self, value, host=None, port=None, allow=None):
@@ -152,21 +170,32 @@ class Backend:
         return {"ok": True}
 
     def add_local(self, path):
+        path = str(path or "").strip()
         if not path:
             return {"ok": False, "error": "缺少路径"}
         r = core.run_json(core.LOCALGAMES, "add", path)
         self.reload_games()
-        self.log(f"[本地游戏] 已添加 {path}", "ok" if r else "warn")
-        return {"ok": bool(r), "error": None if r else "添加失败，请确认是 .app 路径"}
+        if r:
+            self.log(f"[本地游戏] 已添加 {path}", "ok")
+            return {"ok": True, "error": None}
+        self.log(f"[本地游戏] 添加失败：{path}（不是可识别的 .app 或游戏目录）", "warn")
+        return {"ok": False, "error": "添加失败，请确认是 .app 路径"}
 
     def add_web(self, url, name=None):
+        url = str(url or "").strip()
         if not url:
             return {"ok": False, "error": "缺少网址"}
+        if not url.startswith(("http://", "https://", "file://")):
+            self.log(f"[网页游戏] 添加失败：网址需以 http/https/file 开头（{url}）", "warn")
+            return {"ok": False, "error": "网址需以 http://、https:// 或 file:// 开头"}
         args = [url] + ([name] if name else [])
         r = core.run_json(core.WEBGAMES, "add", *args)
         self.reload_games()
-        self.log(f"[网页游戏] 已添加 {url}", "ok" if r else "warn")
-        return {"ok": bool(r), "error": None if r else "添加失败"}
+        if r:
+            self.log(f"[网页游戏] 已添加 {url}", "ok")
+            return {"ok": True, "error": None}
+        self.log(f"[网页游戏] 添加失败：{url}", "warn")
+        return {"ok": False, "error": "添加失败（网址无效或写入失败）"}
 
     # ---------------------------------------------------------------- 日志
     def log(self, text, tag="out"):
@@ -367,16 +396,54 @@ class Backend:
             if self.proc and self.proc.poll() is None:
                 return {"ok": False, "error": "已有任务在进行，请先停止或等待完成。"}
 
+        # ── 第一段：只校验，不改任何状态（校验失败后 mode / autoLoop / steps 必须原样） ──
         mode = payload.get("mode", self.mode)
-        self.set_mode(mode)
-        # 只有显式后台自动玩才开启续跑；手动点任何一次都关闭，避免误续跑。
-        self.auto_loop = (mode == "auto")
-        try:
-            steps = int(payload.get("steps", self.steps))
-        except (ValueError, TypeError):
+        if mode not in ("local", "web", "auto"):
+            return {"ok": False, "error": "无效模式（可选 web / local / auto）"}
+        steps = parse_int_strict(payload.get("steps", self.steps))
+        if steps is None:
             return {"ok": False, "error": "步数需填 1-100 的整数"}
         if not 1 <= steps <= 100:
             return {"ok": False, "error": "步数需在 1-100 之间"}
+
+        controller = payload.get("controller", self.controller)
+        host_raw = payload.get("mcHost", self.mc_host)
+        port_raw = payload.get("mcPort", self.mc_port)
+        allow_raw = payload.get("allowControl", self.allow_control)
+        local_it = web_it = None
+        mc_host = mc_port = None
+        pre = None
+        if mode == "local":
+            local_it = self.selected_local
+            if not local_it:
+                return {"ok": False, "error": "先选一款本地游戏，或点「添加应用」"}
+            if not self.model or self.model["drive"] == "none":
+                return {"ok": False, "error": "当前模型不能看图，请换一个视觉模型"}
+            if controller not in ("input", "mineflayer"):
+                return {"ok": False, "error": "无效运行方式"}
+            if controller == "mineflayer":
+                if local_it.get("kind") != "minecraft":
+                    return {"ok": False, "error": "免占用模式目前只支持 Minecraft；请选 Minecraft 或切回原链路"}
+                mc_port = parse_int_strict(port_raw)
+                if mc_port is None or not 1 <= mc_port <= 65535:
+                    return {"ok": False, "error": "MC 端口需填 1-65535 的整数"}
+                mc_host = str(host_raw or "127.0.0.1").strip() or "127.0.0.1"
+                if not core.valid_mc_host(mc_host):
+                    return {"ok": False, "error": "MC 服地址只允许字母、数字、点、连字符和冒号（IPv6）"}
+                pre = core.run_json(core.MC_CONTROLLER, "probe", timeout=15)
+                if not pre or not pre.get("ok"):
+                    hint = (pre or {}).get("hint") or \
+                        f"cd {core.ROOT / 'minecraft' / 'mineflayer-bridge'} && npm install mineflayer"
+                    return {"ok": False, "error": f"Minecraft 免占用链路依赖不可用：{hint}"}
+        elif mode == "web":
+            web_it = self.selected_web
+            if not web_it:
+                return {"ok": False, "error": "先选一个网页游戏"}
+
+        # ── 第二段：校验通过，提交状态并启动 ──
+        self.mode = mode
+        # 只有显式后台自动玩才开启续跑；手动点任何一次都关闭，避免误续跑。
+        self.auto_loop = (mode == "auto")
         self.steps = steps
 
         if mode == "auto":
@@ -387,45 +454,22 @@ class Backend:
             self.log(f"[命令] {core.cmd_display(cmd)}", "info")
             self.set_run("后台自动玩中…", "ok")
         elif mode == "local":
-            it = self.selected_local
-            if not it:
-                return {"ok": False, "error": "先选一款本地游戏，或点「添加应用」"}
-            if not self.model or self.model["drive"] == "none":
-                return {"ok": False, "error": "当前模型不能看图，请换一个视觉模型"}
-            self.log(f"\n=== 本地游戏：{it['name']} · {steps} 步 · {self.model['name']} ===", "cmd")
-            controller = payload.get("controller", self.controller)
-            self.set_controller(controller, payload.get("mcHost"), payload.get("mcPort"), payload.get("allowControl"))
+            self.set_controller(controller, host_raw, port_raw, allow_raw)
+            self.log(f"\n=== 本地游戏：{local_it['name']} · {steps} 步 · {self.model['name']} ===", "cmd")
             if controller == "mineflayer":
-                if it.get("kind") != "minecraft":
-                    return {"ok": False, "error": "免占用模式目前只支持 Minecraft；请选 Minecraft 或切回原链路"}
-                try:
-                    port = int(self.mc_port)
-                except ValueError:
-                    port = 0
-                if not 1 <= port <= 65535:
-                    return {"ok": False, "error": "MC 端口需填 1-65535 的整数"}
-                host = self.mc_host.strip() or "127.0.0.1"
-                if not core.valid_mc_host(host):
-                    return {"ok": False, "error": "MC 服地址只允许字母、数字、点、连字符和冒号（IPv6）"}
-                pre = core.run_json(core.MC_CONTROLLER, "probe", timeout=15)
                 self.mc_probe = pre
-                if not pre or not pre.get("ok"):
-                    hint = (pre or {}).get("hint") or \
-                        f"cd {core.ROOT / 'minecraft' / 'mineflayer-bridge'} && npm install mineflayer"
-                    return {"ok": False, "error": f"Minecraft 免占用链路依赖不可用：{hint}"}
                 if not pre.get("offscreenReady"):
                     self.log("[视觉] 当前视觉：状态示意图（不是真实画面）", "warn")
                 if self.allow_control:
                     self.log("[安全] 免占用模式忽略接管键鼠", "warn")
                     self.allow_control = False
-                cmd = core.build_local_cmd(core.PY, core.DESKTOP_PLAY, it["id"], steps, self.model["id"],
-                                           controller="mineflayer", host=host, port=port)
+                cmd = core.build_local_cmd(core.PY, core.DESKTOP_PLAY, local_it["id"], steps, self.model["id"],
+                                           controller="mineflayer", host=mc_host, port=mc_port)
                 self.log("[安全] 免占用模式：不截屏、不动键鼠、不启动客户端、不占桌面", "warn")
                 self.set_run("正在连接 MC 服…", "warn")
             else:
-                control = bool(payload.get("allowControl", self.allow_control))
-                self.allow_control = control
-                cmd = core.build_local_cmd(core.PY, core.DESKTOP_PLAY, it["id"], steps, self.model["id"],
+                control = bool(self.allow_control)
+                cmd = core.build_local_cmd(core.PY, core.DESKTOP_PLAY, local_it["id"], steps, self.model["id"],
                                            allow_control=control)
                 if control:
                     self.log("[安全] 已允许接管键鼠：会移动鼠标、按键，并启动游戏", "warn")
@@ -437,17 +481,14 @@ class Backend:
             if self.model["kind"] == "mlx":
                 h = core.service_health()
                 if not (h and h.get("loaded")):
-                    self._pending_play = (cmd, it["name"], "local")
+                    self._pending_play = (cmd, local_it["name"], "local")
                     self.log("[模型] 推理服务未就绪，先自动启动…", "warn")
                     self.set_run("正在启动模型…", "warn")
                     self.start_service()
                     return {"ok": True, "msg": "正在启动模型，就绪后自动继续"}
         else:
-            it = self.selected_web
-            if not it:
-                return {"ok": False, "error": "先选一个网页游戏"}
-            self.log(f"\n=== 网页游戏：{it['name']} · {steps} 步 ===", "cmd")
-            cmd = core.build_web_cmd(core.PY, core.AUTOPLAY, it["id"], steps)
+            self.log(f"\n=== 网页游戏：{web_it['name']} · {steps} 步 ===", "cmd")
+            cmd = core.build_web_cmd(core.PY, core.AUTOPLAY, web_it["id"], steps)
             self.log(f"[命令] {core.cmd_display(cmd)}", "info")
             self.set_run("正在自动玩…", "warn")
 
@@ -494,7 +535,33 @@ class Backend:
         steps = self.steps
         cmd = core.build_auto_cmd(core.PY, core.AUTOPLAY, steps)
         self.log(f"\n=== 后台自动玩 · 下一回合 · {steps} 步 ===", "cmd")
+        # 新回合真正开始后立刻回到「运行中」文案（否则第 2 回合起仍停在「准备下一回合…」）
+        self.set_run("后台自动玩中…", "ok")
         self._run_bg(cmd, str(core.APP_DIR))
+
+    def _kill_proc(self, sig):
+        with self.proc_lock:
+            p = self.proc
+        if p and p.poll() is None:
+            try:
+                os.killpg(os.getpgid(p.pid), sig)
+                return True
+            except Exception:
+                return False
+        return False
+
+    def shutdown_cleanup(self):
+        """服务退出前终止正在跑的任务进程组，避免关窗后子进程（autoplay.py / ego-browser）成为孤儿。"""
+        self.auto_loop = False
+        self._pending_play = None
+        if self._kill_proc(signal.SIGTERM):
+            for _ in range(12):
+                with self.proc_lock:
+                    p = self.proc
+                if not p or p.poll() is not None:
+                    break
+                time.sleep(0.1)
+            self._kill_proc(signal.SIGKILL)
 
     def stop_command(self):
         # 停止后台自动玩：先关续跑标志（即使在回合间隙也算成功），再杀当前进程
@@ -504,15 +571,20 @@ class Backend:
             p = self.proc
         if p and p.poll() is None:
             try:
+                with self.proc_lock:
+                    self._stopping = True
                 os.killpg(os.getpgid(p.pid), signal.SIGTERM)
-                self.log("[停止] 已发送 SIGTERM", "warn")
+                self.log("[停止] 正在停止当前任务…", "warn")
+                self.set_run("正在停止…", "warn")
                 return {"ok": True}
             except Exception as e:
+                with self.proc_lock:
+                    self._stopping = False
                 self.log(f"[停止] 失败: {e}", "err")
                 return {"ok": False, "error": str(e)}
         if was_auto:
             self.log("[停止] 已结束后台自动玩（当前处于回合间隙）", "warn")
-            self.set_run("已停止后台自动玩", "muted")
+            self.set_run("已停止", "muted")
             return {"ok": True}
         return {"ok": False, "error": "当前没有运行中的任务"}
 
@@ -526,9 +598,17 @@ class Backend:
                 self.log(val, core.App._classify(val))
             elif kind == "rc":
                 ok = val == 0
-                self.log(f"\n[完成] 退出码 {val}", "ok" if ok else "err")
                 with self.proc_lock:
+                    was_stopping = self._stopping
+                    self._stopping = False
                     self.proc = None
+                if was_stopping:
+                    # 用户主动停止：不是失败，也不触发续跑、不写红色「上次失败」
+                    self.log(f"[停止] 已停止（进程退出码 {val}）", "warn")
+                    self.set_run("已停止", "muted")
+                    self.health = self._compute_health()
+                    continue
+                self.log(f"\n[完成] 退出码 {val}", "ok" if ok else "err")
                 # 后台自动玩：一回合正常结束后稍等片刻自动续跑下一回合。
                 if self.auto_loop and ok:
                     self.set_run("后台自动玩中 · 准备下一回合…", "ok")
@@ -669,7 +749,8 @@ class Handler(BaseHTTPRequestHandler):
             "/api/model": lambda: BACKEND.set_model(b.get("id")),
             "/api/select": lambda: BACKEND.select(b.get("mode", BACKEND.mode), b.get("id")),
             "/api/mode": lambda: BACKEND.set_mode(b.get("mode")),
-            "/api/steps": lambda: BACKEND.set_steps(b.get("steps", BACKEND.steps)),
+            "/api/steps": lambda: BACKEND.set_steps(b["steps"]) if "steps" in b else
+                {"ok": False, "error": "步数需为 1-100 的整数"},
             "/api/controller": lambda: BACKEND.set_controller(
                 b.get("value"), b.get("mcHost"), b.get("mcPort"), b.get("allowControl")),
             "/api/scan": lambda: BACKEND.scan(),
@@ -701,6 +782,7 @@ def main():
     def watch():
         while not BACKEND.should_shutdown():
             time.sleep(0.5)
+        BACKEND.shutdown_cleanup()
         srv.shutdown()
 
     threading.Thread(target=watch, daemon=True).start()

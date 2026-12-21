@@ -121,6 +121,8 @@ svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width:
   gap: 18px; padding: 20px 26px 24px;
 }
 .main-col, .log-col { min-height: 0; display: flex; flex-direction: column; gap: 16px; overflow-y: auto; }
+/* 关键：滚动容器里的卡片不允许被 flex 压缩（否则窗口偏矮时状态大卡被压扁 + overflow:hidden 裁掉内容） */
+.main-col > * { flex-shrink: 0; }
 .main-col::-webkit-scrollbar, .log-body::-webkit-scrollbar { width: 8px; }
 .main-col::-webkit-scrollbar-thumb, .log-body::-webkit-scrollbar-thumb { background: #313a4e; border-radius: 8px; }
 .main-col::-webkit-scrollbar-thumb:hover, .log-body::-webkit-scrollbar-thumb:hover { background: #3d4860; }

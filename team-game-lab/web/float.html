@@ -8,7 +8,8 @@
   *{box-sizing:border-box;margin:0;padding:0}
   html,body{height:100%;overflow:hidden;background:transparent;color:#eef2f9;
     font-family:-apple-system,"PingFang SC","Helvetica Neue",sans-serif;font-size:13px;-webkit-font-smoothing:antialiased}
-  body{padding:12px;user-select:none}
+  body{padding:12px;-webkit-user-select:none;user-select:none;-webkit-user-drag:none;cursor:default}
+  ::selection{background:transparent}
   .fw{position:relative;height:100%;border-radius:16px;overflow:hidden;
     background:linear-gradient(160deg,#161b25,#10141c);border:1px solid #2b3446;
     box-shadow:0 14px 40px rgba(0,0,0,.5),inset 0 1px 0 rgba(255,255,255,.05);
@@ -85,20 +86,26 @@
   };
   function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')}
 
-  // 拖动：把增量发给原生层移动 NSWindow（WKWebView 内无权移动窗口）
-  var head = $('#fwHead'), dragging = false, sx=0, sy=0;
+  // 拖动：拖动期间把全局鼠标位置同步给原生层（原生用 NSEvent.mouseLocation 绝对定位窗口），
+  // 不再用 clientX 相对增量——窗口跟着鼠标移动会让 clientX 震荡、回弹。
+  var head = $('#fwHead'), dragging = false;
+  function endDrag(){
+    if (!dragging) return;
+    dragging = false; head.classList.remove('dragging');
+    native('dragEnd');
+  }
   head.addEventListener('mousedown', function(e){
-    if (e.target.id === 'fwClose') return;
-    dragging = true; sx = e.clientX; sy = e.clientY;
+    if (e.target && e.target.closest && e.target.closest('#fwClose')) return;
+    dragging = true;
     head.classList.add('dragging');
+    native('dragStart');
     e.preventDefault();
   });
-  window.addEventListener('mousemove', function(e){
-    if (!dragging) return;
-    native('move', {dx: e.clientX - sx, dy: e.clientY - sy});
-    sx = e.clientX; sy = e.clientY;
-  });
-  window.addEventListener('mouseup', function(){ dragging=false; head.classList.remove('dragging'); });
+  window.addEventListener('mousemove', function(){ if (dragging) native('dragMove'); });
+  window.addEventListener('mouseup', endDrag);
+  window.addEventListener('blur', endDrag);
+  document.addEventListener('selectstart', function(e){ e.preventDefault(); });
+  document.addEventListener('dragstart', function(e){ e.preventDefault(); });
 
   $('#fwClose').onclick = function(){ native('close'); };
   $('#fwHome').onclick = function(){ native('focusMain'); };
@@ -106,26 +113,45 @@
     try { await fetch('/api/stop', {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'}); } catch(e){}
   };
 
+  function toneClass(t){
+    t = String(t || 'muted');
+    return t === 'ok' ? 'good' : (t === 'good' || t === 'warn' || t === 'bad') ? t : 'muted';
+  }
+
   function render(d){
     var h = d.health || {};
+    var rs = d.runStatus || {};
     var root = $('#fwRoot');
-    root.className = 'fw tone-' + (h.tone || 'muted');
-    $('#fwTitle').textContent = h.title || '—';
-    $('#fwSub').textContent = h.sub || '';
+    var busy = !!(d.running || d.autoLoop);
+    if (busy){
+      // 运行中优先展示任务状态：不再停留在健康态「运行正常」
+      root.className = 'fw tone-' + (d.autoLoop ? (rs.tone === 'bad' ? 'bad' : 'good') : toneClass(rs.tone));
+      $('#fwTitle').textContent = rs.text || (d.autoLoop ? '后台自动玩中…' : '正在运行…');
+      $('#fwSub').textContent = d.autoLoop ? '后台自动玩 · 不占用键鼠和桌面' : '运行中 · 可随时停止';
+    } else {
+      root.className = 'fw tone-' + toneClass(h.tone);
+      $('#fwTitle').textContent = h.title || '—';
+      $('#fwSub').textContent = h.sub || '';
+    }
     var isLocal = d.mode === 'local';
     var items = isLocal ? d.localGames : d.webGames;
     var sid = isLocal ? d.selectedLocal : d.selectedWeb;
     var game = (items||[]).find(function(x){return x.id===sid});
     $('#fwGame').textContent = game ? game.name : '未选择';
     $('#fwSteps').textContent = d.steps != null ? d.steps + ' 步' : '—';
-    var logs = d.logs || [], last = logs[logs.length-1];
+    var lines = (d.logs || []).filter(function(x){ return x && String(x.text || '').trim(); });
+    var tail = lines.slice(-2);
     var log = $('#fwLog');
-    if (last){
+    if (tail.length){
       log.textContent = '';
-      var ts = document.createElement('span'); ts.className='ts'; ts.textContent='['+(last.ts||'')+'] ';
-      log.appendChild(ts); log.appendChild(document.createTextNode(last.text||''));
+      tail.forEach(function(ln, i){
+        if (i) log.appendChild(document.createElement('br'));
+        var ts = document.createElement('span'); ts.className='ts'; ts.textContent='['+(ln.ts||'')+'] ';
+        log.appendChild(ts); log.appendChild(document.createTextNode(String(ln.text || '').trim()));
+      });
+      log.scrollTop = log.scrollHeight;
     } else { log.textContent = '等待运行日志…'; }
-    $('#fwStop').disabled = !d.running;
+    $('#fwStop').disabled = !busy;
   }
   async function poll(){
     try { var r = await fetch('/api/state?since=0'); var d = await r.json(); if (d.ok) render(d); } catch(e){}

@@ -384,6 +384,9 @@ def run_input(game, model, a, window_id, out, log, instruction, run_id):
     if a.allow_fullscreen_fallback:
         print("[warn] 已显式启用全屏回退：无窗口 ID 时会调用 screencapture 全屏截图，"
               "可能截到前台用户桌面！", flush=True)
+    if not window_id and not a.allow_fullscreen_fallback:
+        print("[hint] 没检测到该游戏的窗口：请先启动游戏并保持窗口打开；"
+              "或切到「游戏网页」标签用后台自动玩（不占用桌面）。", flush=True)
     print(f"[local] 屏幕逻辑 {logical[0]}x{logical[1]}，窗口 ID={window_id}，"
           f"全屏回退={'显式允许' if a.allow_fullscreen_fallback else '默认禁止'}，"
           f"{'仅判读：不移动鼠标、不按键' if observe else '真实键鼠：会移动鼠标并按键'}",
@@ -436,6 +439,14 @@ def run_input(game, model, a, window_id, out, log, instruction, run_id):
     summary = _base_summary(run_id, game, model, a, rows)
     summary["dryRun"] = observe
     summary["control"] = not observe
+    if rows and not any(r.get("shot") for r in rows):
+        # 一步都没抓到时不要以退出码 0 收尾：否则界面会显示绿色「上次成功」，掩盖“游戏没开窗口”
+        summary["noWindow"] = True
+        print("[error] 未检测到游戏窗口，本局一步都没有执行（退出码 2）。"
+              "请先启动游戏并保持窗口打开，或切到「游戏网页」标签。", flush=True)
+        print("SUMMARY " + json.dumps(summary, ensure_ascii=False), flush=True)
+        print("[done] 退出码 2", flush=True)
+        return 2
     print("SUMMARY " + json.dumps(summary, ensure_ascii=False), flush=True)
     print("[done] 退出码 0", flush=True)
     return 0

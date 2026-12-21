@@ -225,7 +225,8 @@ class RunInputFallbackTests(unittest.TestCase):
                  mock.patch.object(desktop_play.models, "decide",
                                    side_effect=AssertionError("无帧不得推理")):
                 rc = desktop_play.run_input(game, model, args, None, out, log, "go", "t1")
-            self.assertEqual(rc, 0)
+            # 一步都没抓到画面（未开游戏窗口）应以退出码 2 收尾，不能再误报成功（退出码 0）
+            self.assertEqual(rc, 2)
             rows = [json.loads(x) for x in log.read_text().splitlines()]
             self.assertEqual(len(rows), 2)
             self.assertTrue(all(r["error"] == "frameError" for r in rows))

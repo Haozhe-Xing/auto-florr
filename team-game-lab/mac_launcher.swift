@@ -30,9 +30,16 @@ class FloatBridge: NSObject, WKScriptMessageHandler {
         case "close":
             owner?.closeFloat()
         case "move":
+            // 兼容旧版相对增量协议（已弃用，拖动改用 dragStart/dragMove/dragEnd 绝对定位）
             let dx = body["dx"] as? CGFloat ?? 0
             let dy = body["dy"] as? CGFloat ?? 0
             owner?.moveFloat(dx: dx, dy: dy)
+        case "dragStart":
+            owner?.dragStartFloat()
+        case "dragMove":
+            owner?.dragMoveFloat()
+        case "dragEnd":
+            owner?.dragEndFloat()
         case "focusMain":
             owner?.focusMain()
         default: break
@@ -64,6 +71,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         mainWindow.titlebarAppearsTransparent = true
         mainWindow.titleVisibility = .hidden
         mainWindow.minSize = NSSize(width: 900, height: 620)
+        // 由 ARC 持有强引用；不交给 NSWindow 关闭时自动 release，避免二次释放崩溃
+        mainWindow.isReleasedWhenClosed = false
 
         mainWebView = WKWebView(frame: mainWindow.contentView!.bounds, configuration: cfg)
         mainWebView.autoresizingMask = [.width, .height]
@@ -94,6 +103,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         fw.backgroundColor = .clear
         fw.isOpaque = false
         fw.hasShadow = true
+        // 关键：程序化创建的 NSWindow 默认 isReleasedWhenClosed=true，
+        // close() 会自动 release 一次，随后 ARC 强引用置 nil 再释放一次 → SIGSEGV。
+        fw.isReleasedWhenClosed = false
 
         let fcc = WKUserContentController()
         fcc.add(floatBridge, name: "autofloat")
@@ -111,9 +123,34 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func closeFloat() {
-        floatWindow?.close()
-        floatWindow = nil
+        if let fw = floatWindow {
+            // 先摘掉强引用再关闭，双保险防止关闭回调里二次释放
+            floatWindow = nil
+            dragOffset = nil
+            fw.isReleasedWhenClosed = false
+            fw.orderOut(nil)
+            fw.close()
+        }
         notifyMainFloat(false)
+    }
+
+    // 拖动：用全局鼠标位置定位窗口，避免拖动中窗口跟着鼠标移动导致 clientX 抖动/回弹
+    private var dragOffset: NSPoint?
+
+    func dragStartFloat() {
+        guard let fw = floatWindow else { return }
+        let m = NSEvent.mouseLocation
+        dragOffset = NSPoint(x: m.x - fw.frame.origin.x, y: m.y - fw.frame.origin.y)
+    }
+
+    func dragMoveFloat() {
+        guard let fw = floatWindow, let off = dragOffset else { return }
+        let m = NSEvent.mouseLocation
+        fw.setFrameOrigin(NSPoint(x: m.x - off.x, y: m.y - off.y))
+    }
+
+    func dragEndFloat() {
+        dragOffset = nil
     }
 
     func moveFloat(dx: CGFloat, dy: CGFloat) {
