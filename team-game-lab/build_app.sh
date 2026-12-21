@@ -116,7 +116,17 @@ sips -s format icns "$APP/Contents/Resources/AppIcon.png" --out "$APP/Contents/R
 rm -f "$APP/Contents/Resources/AppIcon.png"
 
 # 注册 Launch Services（让 Finder 认识新 app）
-/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP" 2>/dev/null || true
+LSREG=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
+"$LSREG" -f "$APP" 2>/dev/null || true
+
+# 安装到 /Applications：若已安装则先备份旧版再替换，避免用户双击到过期壳。
+INSTALLED=/Applications/AutoPlay.app
+if [ -d "$INSTALLED" ]; then
+  rm -rf "${INSTALLED}.old" 2>/dev/null || true
+  mv "$INSTALLED" "${INSTALLED}.old" 2>/dev/null || true
+fi
+cp -R "$APP" "$INSTALLED" 2>/dev/null && { echo "INSTALLED: $INSTALLED"; "$LSREG" -f "$INSTALLED" 2>/dev/null || true; } \
+  || echo "WARN: 无法安装到 $INSTALLED（权限不足），可用 open \"$APP\" 启动构建版"
 
 echo "BUILT: $APP"
-echo "启动: open \"$APP\""
+echo "启动: open \"$INSTALLED\""
