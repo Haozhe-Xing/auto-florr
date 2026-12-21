@@ -5,7 +5,7 @@
   const $$ = (s) => Array.from(document.querySelectorAll(s));
 
   const S = {
-    mode: 'local',
+    mode: 'web',
     logCursor: 0,
     logMaxId: 0,
     follow: true,
@@ -142,8 +142,13 @@
 
   function renderControl(d) {
     $('#tabLocal').classList.toggle('active', d.mode === 'local');
-    $('#tabWeb').classList.toggle('active', d.mode === 'web');
+    $('#tabWeb').classList.toggle('active', d.mode === 'web' || d.mode === 'auto');
     $('#modeRow').hidden = d.mode !== 'local';
+    // 后台自动玩 banner：auto 模式进行中时高亮，按钮变"停止后台玩"
+    const autoOn = !!d.autoLoop;
+    $('#autoBanner').classList.toggle('active', autoOn);
+    $('#btnAutoText').textContent = autoOn ? '停止后台玩' : '开始后台玩';
+    $('#btnAuto').disabled = S.busy;
     // 步数以选中游戏的后端配置为准；用户正在编辑时不打断
     if (document.activeElement !== $('#stepsInput') && d.steps != null) {
       $('#stepsInput').value = d.steps;
@@ -323,8 +328,10 @@
 
     $('#btnPlay').onclick = async () => {
       const steps = parseInt($('#stepsInput').value);
+      // 手动开始只用当前标签的 mode（local/web）；auto 由专门的后台按钮控制
+      const tabMode = $('#tabLocal').classList.contains('active') ? 'local' : 'web';
       const body = {
-        mode: S.state.mode,
+        mode: tabMode,
         steps: isNaN(steps) ? 0 : steps,
         controller: $('#controllerSelect').value,
         mcHost: $('#mcHost').value.trim(),
@@ -339,6 +346,20 @@
       await refresh();
     };
     $('#btnStop').onclick = async () => act('/api/stop', {}, '已停止');
+    $('#btnAuto').onclick = async () => {
+      const steps = parseInt($('#stepsInput').value);
+      const isOn = !!S.state.autoLoop;
+      if (isOn) {
+        await act('/api/stop', {}, '已停止后台自动玩');
+      } else {
+        S.busy = true; renderControl(S.state);
+        const r = await api('/api/play', { mode: 'auto', steps: isNaN(steps) ? 0 : steps });
+        S.busy = false;
+        if (r.ok === false) toast(r.error, 'err');
+        else toast('后台自动玩已启动，不占用键鼠和桌面', 'ok');
+        await refresh();
+      }
+    };
 
     $('#logBody').onscroll = (e) => {
       const el = e.target;

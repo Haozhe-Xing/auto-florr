@@ -429,6 +429,11 @@ def build_web_cmd(py, script, target, steps):
     return [str(py), str(script), "play", str(target), "--steps", str(steps)]
 
 
+def build_auto_cmd(py, script, steps):
+    """后台自动轮转命令：每回合自动挑一款零依赖网页游戏，argv list 不经 shell。"""
+    return [str(py), str(script), "auto", "--steps", str(steps), "--v2-only"]
+
+
 def cmd_display(cmd):
     """日志显示命令：list 用 shlex.join；str（仅高级窗口硬编码命令）原样。"""
     return shlex.join([str(x) for x in cmd]) if isinstance(cmd, (list, tuple)) else str(cmd)

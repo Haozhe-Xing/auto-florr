@@ -166,9 +166,15 @@ def play_fps(game, steps, seed):
     return p.returncode
 
 
-def pick_next_game():
-    """内部轮转：每回合自动挑下一款，用户无需选择。只轮转内置网页游戏。"""
+def pick_next_game(v2_only=False):
+    """内部轮转：每回合自动挑下一款，用户无需选择。只轮转内置网页游戏。
+
+    v2_only=True 时排除 fps（3D 射击依赖 8909 推理服务，未启动会失败），
+    只保留零依赖、可后台自动跑的 v2 网页游戏。后台自动玩默认走这条。
+    """
     pool = [g for g in GAMES if not g.get("custom")]
+    if v2_only:
+        pool = [g for g in pool if g.get("engine") == "v2"]
     idx, rounds = 0, 0
     if ROTATION.exists():
         try:
@@ -192,6 +198,7 @@ def main():
     ap.add_argument("--mode", default="team", choices=["team", "solo", "random"])
     ap.add_argument("--seed", type=int, default=7)
     ap.add_argument("--url", default=None, help="自定义游戏网址（game_id=url 时）")
+    ap.add_argument("--v2-only", action="store_true", help="auto 轮转时只跑零依赖的 v2 网页游戏（排除需推理服务的 fps）")
     a = ap.parse_args()
 
     if a.action == "list":
@@ -201,7 +208,7 @@ def main():
         return 0 if ensure_static_server() else 1
 
     if a.action == "auto":
-        game, rounds = pick_next_game()
+        game, rounds = pick_next_game(v2_only=a.v2_only)
         steps = a.steps or game["steps"]
         print(f"[round] 第 {rounds} 回合", flush=True)
         if game["engine"] == "fps":

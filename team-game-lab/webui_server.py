@@ -44,7 +44,10 @@ class Backend:
         self.web_items = []
         self.selected_local = None
         self.selected_web = None
-        self.mode = "local"
+        # 默认走网页游戏：ego-browser 在独立浏览器进程里玩，不占用用户键鼠/桌面，
+        # 开箱即用。本地游戏链路需游戏窗口且默认观察模式，容易空转，故不作为默认。
+        self.mode = "web"
+        self.auto_loop = False   # 后台自动玩：一回合结束后自动续跑，直到用户停止
         self.controller = "input"
         self.mc_host = "127.0.0.1"
         self.mc_port = "25565"
@@ -111,7 +114,7 @@ class Backend:
         return {"ok": True}
 
     def set_mode(self, mode):
-        if mode not in ("local", "web"):
+        if mode not in ("local", "web", "auto"):
             return {"ok": False, "error": "无效模式"}
         self.mode = mode
         return {"ok": True}
@@ -366,6 +369,8 @@ class Backend:
 
         mode = payload.get("mode", self.mode)
         self.set_mode(mode)
+        # 只有显式后台自动玩才开启续跑；手动点任何一次都关闭，避免误续跑。
+        self.auto_loop = (mode == "auto")
         try:
             steps = int(payload.get("steps", self.steps))
         except (ValueError, TypeError):
@@ -374,7 +379,14 @@ class Backend:
             return {"ok": False, "error": "步数需在 1-100 之间"}
         self.steps = steps
 
-        if mode == "local":
+        if mode == "auto":
+            # 后台自动玩：自动轮转零依赖网页游戏，不占键鼠/桌面，也不需要视觉模型。
+            self.log(f"\n=== 后台自动玩 · 每回合 {steps} 步 · 自动轮转网页游戏 ===", "cmd")
+            self.log("[安全] 后台模式：ego-browser 独立进程操作页面，不占用键鼠、不弹前台", "warn")
+            cmd = core.build_auto_cmd(core.PY, core.AUTOPLAY, steps)
+            self.log(f"[命令] {core.cmd_display(cmd)}", "info")
+            self.set_run("后台自动玩中…", "ok")
+        elif mode == "local":
             it = self.selected_local
             if not it:
                 return {"ok": False, "error": "先选一款本地游戏，或点「添加应用」"}
@@ -471,7 +483,23 @@ class Backend:
             self.q.put(("out", f"[异常] {e}\n"))
             self.q.put(("rc", -1))
 
+    def _auto_continue(self):
+        """后台自动玩：延迟后自动触发下一回合（不再重复走 start_play 的模式判断）。"""
+        time.sleep(3)
+        if not self.auto_loop:
+            return
+        with self.proc_lock:
+            if self.proc and self.proc.poll() is None:
+                return
+        steps = self.steps
+        cmd = core.build_auto_cmd(core.PY, core.AUTOPLAY, steps)
+        self.log(f"\n=== 后台自动玩 · 下一回合 · {steps} 步 ===", "cmd")
+        self._run_bg(cmd, str(core.APP_DIR))
+
     def stop_command(self):
+        # 停止后台自动玩：先关续跑标志（即使在回合间隙也算成功），再杀当前进程
+        was_auto = self.auto_loop
+        self.auto_loop = False
         with self.proc_lock:
             p = self.proc
         if p and p.poll() is None:
@@ -482,6 +510,10 @@ class Backend:
             except Exception as e:
                 self.log(f"[停止] 失败: {e}", "err")
                 return {"ok": False, "error": str(e)}
+        if was_auto:
+            self.log("[停止] 已结束后台自动玩（当前处于回合间隙）", "warn")
+            self.set_run("已停止后台自动玩", "muted")
+            return {"ok": True}
         return {"ok": False, "error": "当前没有运行中的任务"}
 
     def _pump(self):
@@ -495,9 +527,18 @@ class Backend:
             elif kind == "rc":
                 ok = val == 0
                 self.log(f"\n[完成] 退出码 {val}", "ok" if ok else "err")
-                self.set_run(f"上次{'成功' if ok else '失败'} · {now_ts()}", "good" if ok else "bad")
                 with self.proc_lock:
                     self.proc = None
+                # 后台自动玩：一回合正常结束后稍等片刻自动续跑下一回合。
+                if self.auto_loop and ok:
+                    self.set_run("后台自动玩中 · 准备下一回合…", "ok")
+                    self.log("[后台] 3 秒后自动开始下一回合（点停止可随时结束）", "info")
+                    threading.Thread(target=self._auto_continue, daemon=True).start()
+                else:
+                    if self.auto_loop and not ok:
+                        self.log("[后台] 本回合失败，停止自动续跑", "warn")
+                        self.auto_loop = False
+                    self.set_run(f"上次{'成功' if ok else '失败'} · {now_ts()}", "good" if ok else "bad")
                 self.health = self._compute_health()
             elif kind == "refresh":
                 self.health = self._compute_health()
@@ -531,6 +572,7 @@ class Backend:
             "selectedLocal": self.selected_local["id"] if self.selected_local else None,
             "selectedWeb": self.selected_web["id"] if self.selected_web else None,
             "mode": self.mode,
+            "autoLoop": self.auto_loop,
             "controller": self.controller,
             "mcHost": self.mc_host, "mcPort": self.mc_port,
             "steps": self.steps, "allowControl": self.allow_control,
