@@ -23,14 +23,27 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>LSUIElement</key><false/>
+  <key>NSAppTransportSecurity</key><dict>
+    <key>NSAllowsLocalNetworking</key><true/>
+  </dict>
 </dict></plist>
 PLIST
 
-for f in console_app.py autoplay.py static_server.py models.py localgames.py webgames.py desktop_play.py mc_controller.py mc_bridge.js webui_server.py; do
+for f in console_app.py autoplay.py static_server.py models.py localgames.py webgames.py desktop_play.py mc_controller.py mc_bridge.js webui_server.py mac_launcher.swift; do
   cp "$(dirname "$SRC")/$f" "$APP/Contents/Resources/$f"
 done
 mkdir -p "$APP/Contents/Resources/web"
 cp "$(dirname "$SRC")/web/"*.html "$(dirname "$SRC")/web/"*.css "$(dirname "$SRC")/web/"*.js "$APP/Contents/Resources/web/"
+
+# 编译原生启动器：NSWindow + WKWebView，零 Chrome 依赖
+SWIFT="/usr/bin/swiftc"
+if [ -x "$SWIFT" ]; then
+  "$SWIFT" "$APP/Contents/Resources/mac_launcher.swift" -o "$APP/Contents/MacOS/AutoPlayNative" \
+    || { echo "ERROR: 原生启动器编译失败"; exit 1; }
+else
+  echo "ERROR: 找不到 swiftc，无法构建原生窗口"
+  exit 1
+fi
 
 cat > "$APP/Contents/MacOS/launcher" <<'LAUNCH'
 #!/bin/bash
@@ -38,40 +51,27 @@ cat > "$APP/Contents/MacOS/launcher" <<'LAUNCH'
 export PATH="/Users/claw/.workbuddy/binaries/python/versions/3.13.12/bin:/Users/claw/.workbuddy/binaries/node/platforms/darwin-arm64/versions/22.23.4-6/bin:/Users/claw/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
 PY="/Users/claw/.workbuddy/binaries/python/versions/3.13.12/bin/python3"
 APPRES="$(cd "$(dirname "$0")/../Resources" && pwd)"
+NATIVE="$(cd "$(dirname "$0")" && pwd)/AutoPlayNative"
 PORT=8791
 URL="http://127.0.0.1:$PORT/"
 
-# 已有实例在跑：直接把已开的窗口提到前面，不重复起服务。
-if curl -fsS --noproxy '*' "$URL" >/dev/null 2>&1; then
-  open "$URL" >/dev/null 2>&1
-  exit 0
+# 已有服务在跑：说明已有实例，直接拉起原生窗口（原生层会加载同一服务）。
+if ! curl -fsS --noproxy '*' "$URL" >/dev/null 2>&1; then
+  # 清掉沙箱注入，避免子进程读文件/HTTP 失败（沿用历史修复）。
+  unset PYTHONPATH PYTHONSTARTUP
+  # 后台启动本地服务，日志落盘便于排障。
+  "$PY" -S "$APPRES/webui_server.py" >"$HOME/.dsh/team-game/app/webui.log" 2>&1 &
+  SRV=$!
+  # 等服务就绪（最多 ~10s）。
+  for i in $(seq 1 50); do
+    if curl -fsS --noproxy '*' "$URL" >/dev/null 2>&1; then break; fi
+    sleep 0.2
+  done
 fi
 
-# 清掉沙箱注入，避免子进程读文件/HTTP 失败（沿用历史修复）。
-unset PYTHONPATH PYTHONSTARTUP
-
-# 后台启动本地服务，日志落盘便于排障。
-"$PY" -S "$APPRES/webui_server.py" >"$HOME/.dsh/team-game/app/webui.log" 2>&1 &
-SRV=$!
-
-# 等服务就绪（最多 ~10s）。
-for i in $(seq 1 50); do
-  if curl -fsS --noproxy '*' "$URL" >/dev/null 2>&1; then break; fi
-  sleep 0.2
-done
-
-# Chrome --app 模式：无地址栏、无标签栏的独立窗口，观感等同原生应用。
-CHROME="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
-if [ -x "$CHROME" ]; then
-  # 不指定 --user-data-dir：独立 profile 在本机会被 Chrome 判为冲突而启动即退出。
-  "$CHROME" --app="$URL" --window-size=1360,900 \
-    --disable-background-networking --no-first-run --no-default-browser-check >/dev/null 2>&1 &
-else
-  open "$URL" >/dev/null 2>&1
-fi
-
-# launcher 保持前台，服务退出（窗口关闭 → pagehide → /api/shutdown）时回收。
-wait "$SRV" 2>/dev/null
+# 原生窗口：NSWindow + WKWebView，零 Chrome 依赖。
+# 窗口关闭时原生层 POST /api/shutdown，服务在 SHUTDOWN_DELAY 后自行退出。
+exec "$NATIVE"
 LAUNCH
 chmod +x "$APP/Contents/MacOS/launcher"
 

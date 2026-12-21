@@ -7,11 +7,14 @@
 
 ## 启动
 
-- 应用：`/Applications/AutoPlay.app`（启动后是 Chrome `--app` 无地址栏独立窗口，观感等同原生应用）
+- 应用：`/Applications/AutoPlay.app`（**原生 macOS 窗口**：Swift `NSWindow + WKWebView` 启动器，零 Chrome 依赖）
 - 源码与重建：`~/.dsh/team-game/app/`
+  - `mac_launcher.swift` — 原生启动器：主窗口用 WKWebView 加载本地服务；后台浮窗是原生置顶 `NSWindow`；
+    通过 JS 桥接（`window.webkit.messageHandlers`）与页面双向通信；关窗时 POST `/api/shutdown` 回收服务
   - `webui_server.py` — Web UI 后端：本地 HTTP 服务（标准库），**直接复用 console_app 的纯函数与子进程逻辑**
     （命令 argv 构造、host 校验、健康探测同源），对外提供 `/api/*` + 静态资源
   - `web/index.html` / `web/style.css` / `web/app.js` — 现代深色控制台界面（原生 HTML/CSS/JS，零前端依赖）
+  - `web/float.html` — 原生浮窗内容页：自包含样式，轮询 `/api/state` 显示状态，拖动/关闭/回主界面经桥接交给原生层
   - `console_app.py` — 逻辑底座 + CLI 自检（`--selfcheck`）；其 GUI 已被 Web UI 取代，但命令构造/健康/服务等纯函数仍是被复用与单测的单一来源
   - `models.py` — 模型库：扫描 MLX 权重 / Ollama 模型，统一决策接口
   - `localgames.py` — 本地游戏检测（.app / Minecraft / Steam / 手动添加）
@@ -28,10 +31,10 @@
 界面为现代深色控制台（Web 技术，无 tkinter 观感）：左侧主区是状态大卡 + 四项子状态 + 游戏卡片 + 运行控制，
 右侧独立日志栏带时间戳与语义色。后端逻辑与原先完全一致，界面仅负责展示与调用 `/api/*`。
 
-- **后台浮窗**（顶栏「▣」按钮，再点关闭）：开启后是一个**始终置顶、可拖动**的独立小窗，
-  主窗口最小化后仍可见，方便后台挂机时盯状态。优先用浏览器画中画窗口（`documentPictureInPicture`），
-  不支持时降级为页内 `fixed` 浮窗（拖动顶部移动，主窗口最小化时不可见）。浮窗实时显示运行状态、
-  当前游戏、步数和最新一条日志，带「回主界面」与「停止」按钮；数据由主页面轮询统一推送，与控制台一致。
+- **后台浮窗**（顶栏「▣」按钮，再点关闭）：开启后是**原生置顶窗口**（`NSWindow`，`level = .floating`），
+  主窗口最小化后仍可见，方便后台挂机时盯状态。拖动顶部移动、关闭、回主界面都经 JS 桥接交给原生层处理；
+  浮窗自己轮询 `/api/state` 显示运行状态、当前游戏、步数和最新一条日志，带「回主界面」与「停止」按钮，
+  数据与控制台一致。整套不依赖 Chrome 的画中画能力。
 
 - **运行状态大卡**：`运行正常`（绿）/ `可运行 · 模型未就绪`（黄）/ `模型不可用 · 不能看图`（黄）/
   `环境异常`（红）；顶栏「⟳」按钮重新检测，MLX 模型未加载时出现「启动模型」，

@@ -12,9 +12,7 @@
     toastTimer: null,
     state: null,
     busy: false,
-    floatMode: null,   // 'pip' | 'inline' | null
-    floatWin: null,    // 画中画 window
-    floatEl: null,     // 页内降级浮窗节点
+    floatMode: null,   // 原生浮窗开关（'native' | null）
   };
 
   // 所有进入 innerHTML 的动态文本都先转义，避免特殊字符破坏布局或注入
@@ -203,215 +201,34 @@
     $('#logCount').textContent = S.logMaxId + ' 条';
   }
 
-  // ---------------- 后台浮窗（画中画 / 页内降级） ----------------
-  // 画中画窗口是独立 document，样式与 HTML 必须自包含，不能依赖主页面的 style.css
-  const FLOAT_CSS = `
-    .fw-host{box-sizing:border-box;position:relative;height:100%;padding:14px;background:transparent;color:#eef2f9;
-      font-family:-apple-system,"PingFang SC","Helvetica Neue",sans-serif;font-size:13px;-webkit-font-smoothing:antialiased;overflow:hidden}
-    .fw-host *{box-sizing:border-box;margin:0;padding:0}
-    .fw{position:relative;height:100%;border-radius:16px;overflow:hidden;
-      background:linear-gradient(160deg,#161b25,#10141c);border:1px solid #2b3446;
-      box-shadow:0 14px 40px rgba(0,0,0,.5),inset 0 1px 0 rgba(255,255,255,.05);
-      display:flex;flex-direction:column}
-    .fw::before{content:"";position:absolute;inset:0;pointer-events:none;
-      background:radial-gradient(150px 90px at 12% -10%,rgba(109,140,255,.22),transparent 60%)}
-    .fw-head{display:flex;align-items:center;justify-content:space-between;gap:8px;
-      padding:12px 14px 10px;position:relative;cursor:grab;user-select:none}
-    .fw-head.dragging{cursor:grabbing}
-    .fw-drag{flex:1;display:flex;align-items:center;gap:8px;font-size:10.5px;color:#6c7891}
-    .fw-drag b{color:#aab5cc;font-size:11px;font-weight:650;letter-spacing:.3px}
-    .fw-x{width:26px;height:26px;border-radius:8px;background:#1b2130;border:1px solid #272f40;
-      color:#aab5cc;cursor:pointer;display:grid;place-items:center;font-size:15px;line-height:1}
-    .fw-x:hover{color:#fff;border-color:#3b4560}
-    .fw-body{position:relative;padding:2px 16px 14px;flex:1;display:flex;flex-direction:column;gap:11px}
-    .fw-status{display:flex;align-items:center;gap:11px}
-    .fw-orb{width:34px;height:34px;border-radius:50%;flex:0 0 34px;display:grid;place-items:center;
-      background:#202737;border:1px solid #2b3446}
-    .fw-orb span{width:12px;height:12px;border-radius:50%;background:#fbbf24}
-    .fw.tone-good .fw-orb span{background:#34d399;box-shadow:0 0 12px rgba(52,211,153,.85);
-      animation:fwPulse 1.8s ease-in-out infinite}
-    .fw.tone-bad .fw-orb span{background:#fb7185;box-shadow:0 0 12px rgba(251,113,133,.8)}
-    .fw.tone-warn .fw-orb span{background:#fbbf24}
-    @keyframes fwPulse{0%,100%{opacity:1;transform:scale(1)}50%{opacity:.55;transform:scale(.82)}}
-    .fw-title{font-size:15px;font-weight:700;line-height:1.25}
-    .fw-sub{font-size:11px;color:#8b97b0;margin-top:2px}
-    .fw-grid{display:flex;gap:8px}
-    .fw-cell{flex:1;background:rgba(255,255,255,.035);border:1px solid #232b3b;border-radius:10px;padding:8px 10px}
-    .fw-cell label{display:block;font-size:9.5px;color:#6c7891;margin-bottom:3px}
-    .fw-cell div{font-size:12px;color:#dbe3f2;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-    .fw-log{margin-top:auto;background:rgba(0,0,0,.22);border-radius:9px;padding:8px 10px;
-      font-size:10.5px;color:#9aa6bd;line-height:1.5;max-height:52px;overflow:hidden;position:relative}
-    .fw-log .ts{color:#5f6b84;margin-right:6px}
-    .fw-actions{display:flex;gap:8px;padding:0 16px 14px;position:relative}
-    .fw-btn{flex:1;padding:9px;border-radius:10px;border:1px solid #272f40;background:#1b2130;
-      color:#c6d0e4;font-size:11.5px;font-weight:600;cursor:pointer;transition:.18s}
-    .fw-btn:hover:not(:disabled){border-color:#3b4560;color:#fff}
-    .fw-btn.stop{background:linear-gradient(135deg,#fb7185,#e05268);border-color:transparent;color:#fff}
-    .fw-btn.stop:disabled{background:#1b2130;border-color:#272f40;color:#5b667e;cursor:default}
-    .fw-btn.home{background:var(--accent-soft,#6d8cff22);border-color:#3a4666;color:#a9bcff}
-  `;
-
-  function floatTemplate() {
-    return `<div class="fw-host"><div class="fw tone-muted" id="fwRoot">
-      <div class="fw-head" id="fwHead">
-        <div class="fw-drag"><b>◆ AutoPlay</b><span>后台浮窗 · 拖动此处移动</span></div>
-        <button class="fw-x" id="fwClose" title="关闭浮窗">×</button>
-      </div>
-      <div class="fw-body">
-        <div class="fw-status">
-          <div class="fw-orb"><span></span></div>
-          <div><div class="fw-title" id="fwTitle">检测中…</div><div class="fw-sub" id="fwSub">正在检查模型与通道</div></div>
-        </div>
-        <div class="fw-grid">
-          <div class="fw-cell"><label>游戏</label><div id="fwGame">—</div></div>
-          <div class="fw-cell"><label>步数</label><div id="fwSteps">—</div></div>
-        </div>
-        <div class="fw-log" id="fwLog"><span class="ts">—</span>等待运行日志…</div>
-      </div>
-      <div class="fw-actions">
-        <button class="fw-btn home" id="fwHome">回主界面</button>
-        <button class="fw-btn stop" id="fwStop" disabled>停止</button>
-      </div>
-    </div></div>`;
+  // ---------------- 后台浮窗（原生 WKWebView 置顶窗口，经 JS 桥接） ----------------
+  function isNative() {
+    return !!(window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.autoplay);
   }
-
-  function floatDoc() {
-    return S.floatMode === 'pip' && S.floatWin ? S.floatWin.document : document;
+  function nativeFloat(action) {
+    if (!isNative()) return false;
+    window.webkit.messageHandlers.autoplay.postMessage({ action: action });
+    return true;
   }
-
-  function renderFloat(d) {
-    if (!S.floatMode || !d) return;
-    const doc = floatDoc();
-    const root = doc.getElementById('fwRoot');
-    if (!root) return;
-    const h = d.health || {};
-    root.className = 'fw tone-' + (h.tone || 'muted');
-    const set = (id, v) => { const el = doc.getElementById(id); if (el) el.textContent = v; };
-    set('fwTitle', h.title || '—');
-    set('fwSub', h.sub || '');
-    const isLocal = d.mode === 'local';
-    const items = isLocal ? d.localGames : d.webGames;
-    const sid = isLocal ? d.selectedLocal : d.selectedWeb;
-    const game = (items || []).find(x => x.id === sid);
-    set('fwGame', game ? game.name : '未选择');
-    set('fwSteps', d.steps != null ? String(d.steps) + ' 步' : '—');
-    const logs = d.logs || [];
-    const last = logs[logs.length - 1];
-    const logEl = doc.getElementById('fwLog');
-    if (logEl) {
-      if (last) {
-        logEl.textContent = '';
-        const ts = doc.createElement('span'); ts.className = 'ts'; ts.textContent = '[' + (last.ts || '') + '] ';
-        logEl.appendChild(ts);
-        logEl.appendChild(doc.createTextNode(last.text || ''));
-      } else { logEl.textContent = '等待运行日志…'; }
-    }
-    const stop = doc.getElementById('fwStop');
-    if (stop) stop.disabled = !d.running;
-  }
-
-  function injectFloatCss(doc) {
-    if (doc.getElementById('fwStyle')) return;
-    const st = doc.createElement('style');
-    st.id = 'fwStyle';
-    st.textContent = FLOAT_CSS;
-    doc.head.appendChild(st);
-  }
-
-  function bindFloatWindow(doc) {
-    const close = doc.getElementById('fwClose');
-    if (close) close.onclick = () => closeFloat();
-    const home = doc.getElementById('fwHome');
-    if (home) home.onclick = () => {
-      if (S.floatMode === 'pip') { try { window.focus(); } catch (e) {} }
-      toast('已回到主界面', 'ok');
-    };
-    const stop = doc.getElementById('fwStop');
-    if (stop) stop.onclick = async () => {
-      const r = await api('/api/stop', {});
-      if (r.ok !== false) toast('已停止', 'ok');
-      await refresh();
-    };
-    const head = doc.getElementById('fwHead');
-    if (head && S.floatMode !== 'pip') makeFloatDraggable(head);
-  }
-
-  function makeFloatDraggable(handle) {
-    let sx = 0, sy = 0, ox = 0, oy = 0, dragging = false;
-    const el = S.floatEl;
-    if (!el) return;
-    handle.addEventListener('pointerdown', (e) => {
-      if (e.target.id === 'fwClose') return;
-      dragging = true; sx = e.clientX; sy = e.clientY;
-      const r = el.getBoundingClientRect(); ox = r.left; oy = r.top;
-      el.style.left = ox + 'px'; el.style.top = oy + 'px'; el.style.right = 'auto'; el.style.bottom = 'auto';
-      handle.classList.add('dragging');
-      handle.setPointerCapture(e.pointerId);
-    });
-    handle.addEventListener('pointermove', (e) => {
-      if (!dragging) return;
-      const nx = Math.max(0, Math.min(window.innerWidth - el.offsetWidth, ox + e.clientX - sx));
-      const ny = Math.max(0, Math.min(window.innerHeight - el.offsetHeight, oy + e.clientY - sy));
-      el.style.left = nx + 'px'; el.style.top = ny + 'px';
-    });
-    const up = (e) => { if (!dragging) return; dragging = false; handle.classList.remove('dragging'); try { handle.releasePointerCapture(e.pointerId); } catch (_) {} };
-    handle.addEventListener('pointerup', up);
-    handle.addEventListener('pointercancel', up);
-    el.style.position = 'fixed'; el.style.zIndex = '9999';
-    el.style.width = '300px'; el.style.height = '330px';
-  }
-
-  async function openFloat() {
-    if (S.floatMode) return;
-    // 优先用画中画：真正的系统级置顶 + 可拖动，主窗口最小化后仍可见
-    if (window.documentPictureInPicture && documentPictureInPicture.requestWindow) {
-      try {
-        const win = await documentPictureInPicture.requestWindow({ width: 320, height: 350 });
-        S.floatMode = 'pip';
-        S.floatWin = win;
-        injectFloatCss(win.document);
-        win.document.body.style.cssText = 'height:100%;margin:0;overflow:hidden;';
-        win.document.body.innerHTML = floatTemplate();
-        bindFloatWindow(win.document);
-        renderFloat(S.state);
-        win.addEventListener('pagehide', () => {
-          S.floatMode = null; S.floatWin = null; syncFloatBtn();
-        });
-        syncFloatBtn();
-        toast('后台浮窗已开启 · 始终置顶，拖动顶部移动', 'ok');
-        return;
-      } catch (e) { /* 用户取消或不支持 → 降级 */ }
-    }
-    // 降级：页内可拖动浮窗（主窗口最小化时不可见，但不依赖画中画支持）
-    injectFloatCss(document);
-    const el = document.createElement('div');
-    el.id = 'fwInline';
-    el.innerHTML = floatTemplate();
-    // 默认停在右上角，避免未拖动时留在文档流原点被 overflow:hidden 裁掉
-    el.style.cssText = 'position:fixed;z-index:9999;left:24px;top:96px;width:300px;height:330px;';
-    document.body.appendChild(el);
-    S.floatMode = 'inline';
-    S.floatEl = el;
-    bindFloatWindow(document);
-    makeFloatDraggable(el.querySelector('#fwHead'));
-    renderFloat(S.state);
-    syncFloatBtn();
-    toast('后台浮窗已开启 · 拖动顶部移动', 'ok');
-  }
-
-  function closeFloat() {
-    if (S.floatMode === 'pip' && S.floatWin) {
-      try { S.floatWin.close(); } catch (e) {}
-    }
-    if (S.floatEl) { S.floatEl.remove(); S.floatEl = null; }
-    S.floatMode = null; S.floatWin = null;
-    syncFloatBtn();
-  }
-
   function syncFloatBtn() {
     const b = $('#btnFloat');
     if (b) b.classList.toggle('active', !!S.floatMode);
     if (b) b.title = S.floatMode ? '关闭后台浮窗' : '后台浮窗（置顶可拖动）';
+  }
+  // 原生层回传浮窗开关状态，保持按钮高亮一致
+  window.__nativeFloat = function(open) { S.floatMode = open ? 'native' : null; syncFloatBtn(); };
+  function openFloat() {
+    if (S.floatMode) return;
+    if (nativeFloat('floatOpen')) {
+      S.floatMode = 'native'; syncFloatBtn();
+      return;
+    }
+    // 非原生容器（如普通浏览器调试）下无原生浮窗能力，给出明确提示
+    toast('后台浮窗需在 AutoPlay 桌面应用中使用', 'err');
+  }
+  function closeFloat() {
+    nativeFloat('floatClose');
+    S.floatMode = null; syncFloatBtn();
   }
 
   function render(d) {
@@ -422,7 +239,6 @@
     renderControl(d);
     appendLogs(d.logs || []);
     S.logCursor = d.logCursor;
-    renderFloat(d);
   }
 
   async function poll() {
