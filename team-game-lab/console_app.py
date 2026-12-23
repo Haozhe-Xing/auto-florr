@@ -53,6 +53,18 @@ LOCALGAMES = _in_bundle("localgames.py", ROOT / "app" / "localgames.py")
 WEBGAMES = _in_bundle("webgames.py", ROOT / "app" / "webgames.py")
 MODELS = _in_bundle("models.py", ROOT / "app" / "models.py")
 MC_CONTROLLER = _in_bundle("mc_controller.py", ROOT / "app" / "mc_controller.py")
+MC_SERVER = _in_bundle("mc_server.py", ROOT / "app" / "mc_server.py")
+
+# 后台玩 MC 的默认提示词：与 mc_controller._draw_schematic 的真实图例严格一致，
+# 明确区分水域/敌对生物与陆地，避免模型在状态示意图里"脑补草地"并反复溺水。
+MC_AUTO_INSTRUCTION = (
+    "你在《我的世界》生存模式控制一个 bot。图片是 bot 周围的状态示意图（非真实 3D 画面）："
+    "左上角是坐标/生命/饥饿，右上角图例为黄色=bot、蓝色=水、灰色=石头、绿色=草地、"
+    "棕色=泥土或树木、红色=敌对生物、紫色=其他实体。蓝色格子是水，长时间泡水会溺水；"
+    "红色方块是危险怪物。请移动到绿色/棕色/灰色陆地，远离蓝色水域和红色怪物；"
+    "若四周全是水，用 Space 跳跃上浮并配合 W/A/S/D 游向最近的岸边，或用鼠标 dx 转向。"
+    "只输出合法动作 JSON，把要按的键放进 keys_33ms。"
+)
 
 PY = sys.executable
 # MLX 权重（mlx_vlm）装在 modelscope-env，系统 / launcher 的 python3 没有该依赖
@@ -435,6 +447,15 @@ def build_web_cmd(py, script, target, steps):
 def build_auto_cmd(py, script, steps):
     """后台自动轮转命令：每回合自动挑一款零依赖网页游戏，argv list 不经 shell。"""
     return [str(py), str(script), "auto", "--steps", str(steps), "--v2-only"]
+
+
+def build_mc_auto_cmd(py, script, target, steps, model_id, host="127.0.0.1",
+                      port=25565, instruction=MC_AUTO_INSTRUCTION):
+    """Minecraft 后台协议控制命令：零键鼠、零桌面、不经 shell，内置修正后的图例提示词。"""
+    return [str(py), str(script),
+            "--target", str(target), "--steps", str(steps), "--model", str(model_id),
+            "--controller", "mineflayer", "--mc-host", str(host), "--mc-port", str(port),
+            "--mc-username", "AutoPlayBot", "--instruction", str(instruction)]
 
 
 def cmd_display(cmd):

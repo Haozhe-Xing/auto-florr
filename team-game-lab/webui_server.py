@@ -7,8 +7,8 @@
 
 - 静态资源：web/ 下的 index.html / style.css / app.js / 图标
 - API：/api/state、/api/model、/api/select、/api/mode、/api/controller、
-      /api/scan、/api/add-local、/api/add-web、/api/service/*、/api/play、
-      /api/stop、/api/icon、/api/shutdown
+      /api/scan、/api/add-local、/api/add-web、/api/service/*、/api/mc/server、
+      /api/play、/api/stop、/api/icon、/api/shutdown
 """
 import json
 import os
@@ -64,6 +64,11 @@ class Backend:
         # 开箱即用。本地游戏链路需游戏窗口且默认观察模式，容易空转，故不作为默认。
         self.mode = "web"
         self.auto_loop = False   # 后台自动玩：一回合结束后自动续跑，直到用户停止
+        self.mc_loop = False     # Minecraft 后台协议玩（零键鼠/零桌面）
+        self._loop_kind = None   # "web" | "mc"，决定续跑命令构造
+        self._mc_target = "minecraft:default"
+        self._mc_model = None
+        self.mc_stats = {"rounds": 0, "steps": 0, "parseOk": 0, "lastRound": None}
         self.controller = "input"
         self.mc_host = "127.0.0.1"
         self.mc_port = "25565"
@@ -87,6 +92,10 @@ class Backend:
         self.reload_models()
         self.reload_games()
         self.mc_probe = core.run_json(core.MC_CONTROLLER, "probe", timeout=15)
+        self.mc_server = core.run_json(core.MC_SERVER, "status", timeout=10) or {
+            "ok": True, "running": False, "managed": False, "port": 25565,
+            "version": "26.1", "hint": "本地服务端未启动，开始 MC 后台玩时自动拉起",
+        }
         threading.Thread(target=self._health_loop, daemon=True).start()
         threading.Thread(target=self._pump, daemon=True).start()
 
@@ -245,12 +254,18 @@ class Backend:
         model_ok = mlx_loaded if is_mlx else (
             m["name"] in [x.get("name") for x in (tags or [])] if is_ollama else False)
 
+        mc_port = None
+        try:
+            mc_port = int(self.mc_port)
+        except (TypeError, ValueError):
+            mc_port = 25565
         ok = {
             "infer": model_ok,
             "browser": core.port_open(3000),
             "engine": core.DESKTOP_PLAY.exists() and core.AUTOPLAY.exists()
                       and Path(core.NODE).exists() and Path(core.CLICLICK).exists(),
             "static": core.static_ok(),
+            "mc": core.port_open(mc_port) if 1 <= mc_port <= 65535 else False,
         }
         if blind:
             ok["infer"] = False
@@ -267,6 +282,7 @@ class Backend:
         texts["browser"] = "已连接 · 3000" if ok["browser"] else "未连接"
         texts["engine"] = "就绪" if ok["engine"] else "缺少依赖"
         texts["static"] = "在线 · 8899" if ok["static"] else "按需自动启动"
+        texts["mc"] = f"在线 · {mc_port}" if ok["mc"] else "按需自动启动"
 
         if blind:
             h_infer = "换成带视觉的模型；游戏网页不受影响"
@@ -283,11 +299,13 @@ class Backend:
             "browser": "游戏网页需要它，请检查浏览器通道" if not ok["browser"] else "游戏网页通道正常",
             "engine": "缺少 node / cliclick 等依赖" if not ok["engine"] else "本地游戏可正常驱动",
             "static": "打开内置游戏网页时会自动启动" if not ok["static"] else "内置游戏网页可玩",
+            "mc": "MC 后台玩时自动拉起本地 26.1 离线服务端" if not ok["mc"] else "协议 bot 可直连本地服务端",
         }
-        labels = {"infer": "推理模型", "browser": "浏览器通道", "engine": "本地驱动", "static": "游戏服务"}
-        optional = {"static"}
+        labels = {"infer": "推理模型", "browser": "浏览器通道", "engine": "本地驱动",
+                  "static": "游戏服务", "mc": "MC 本地服"}
+        optional = {"static", "mc"}
         checks = []
-        for key in ("infer", "browser", "engine", "static"):
+        for key in ("infer", "browser", "engine", "static", "mc"):
             checks.append({
                 "key": key, "label": labels[key], "ok": bool(ok[key]),
                 "optional": key in optional, "text": texts[key], "hint": hints[key],
@@ -408,8 +426,8 @@ class Backend:
 
         # ── 第一段：只校验，不改任何状态（校验失败后 mode / autoLoop / steps 必须原样） ──
         mode = payload.get("mode", self.mode)
-        if mode not in ("local", "web", "auto"):
-            return {"ok": False, "error": "无效模式（可选 web / local / auto）"}
+        if mode not in ("local", "web", "auto", "mc"):
+            return {"ok": False, "error": "无效模式（可选 web / local / auto / mc）"}
         steps = parse_int_strict(payload.get("steps", self.steps))
         if steps is None:
             return {"ok": False, "error": "步数需填 1-100 的整数"}
@@ -423,7 +441,26 @@ class Backend:
         local_it = web_it = None
         mc_host = mc_port = None
         pre = None
-        if mode == "local":
+        mc_target = None
+        if mode == "mc":
+            if not self.model or self.model["drive"] == "none":
+                return {"ok": False, "error": "MC 后台玩需要带视觉的模型，请换一个视觉模型"}
+            if self.model["kind"] == "ollama" and core.ollama_tags() is None:
+                return {"ok": False, "error": "Ollama 未运行，请先启动 Ollama，或改用 MLX 模型"}
+            mc_port = parse_int_strict(port_raw, allow_str=True)
+            if mc_port is None or not 1 <= mc_port <= 65535:
+                return {"ok": False, "error": "MC 端口需填 1-65535 的整数"}
+            mc_host = str(host_raw or "127.0.0.1").strip() or "127.0.0.1"
+            if not core.valid_mc_host(mc_host):
+                return {"ok": False, "error": "MC 服地址只允许字母、数字、点、连字符和冒号（IPv6）"}
+            pre = core.run_json(core.MC_CONTROLLER, "probe", timeout=15)
+            if not pre or not pre.get("ok"):
+                hint = (pre or {}).get("hint") or \
+                    f"cd {core.ROOT / 'minecraft' / 'mineflayer-bridge'} && npm install mineflayer"
+                return {"ok": False, "error": f"Minecraft 免占用链路依赖不可用：{hint}"}
+            mc_target = next((g["id"] for g in self.local_items if g.get("kind") == "minecraft"),
+                             "minecraft:default")
+        elif mode == "local":
             local_it = self.selected_local
             if not local_it:
                 return {"ok": False, "error": "先选一款本地游戏，或点「添加应用」"}
@@ -453,12 +490,49 @@ class Backend:
                 return {"ok": False, "error": "先选一个网页游戏"}
 
         # ── 第二段：校验通过，提交状态并启动 ──
-        self.mode = mode
-        # 只有显式后台自动玩才开启续跑；手动点任何一次都关闭，避免误续跑。
-        self.auto_loop = (mode == "auto")
+        self.mode = "local" if mode == "mc" else mode
+        # 只有显式后台自动玩 / MC 后台玩才开启续跑；手动点任何一次都关闭，避免误续跑。
+        self.auto_loop = mode in ("auto", "mc")
+        self.mc_loop = mode == "mc"
+        self._loop_kind = "mc" if mode == "mc" else ("web" if mode == "auto" else None)
         self.steps = steps
 
-        if mode == "auto":
+        if mode == "mc":
+            # 自动确保本地 26.1 离线服务端在线（已在线则复用，不重复起 java）。
+            self.log(f"\n=== Minecraft 后台玩 · 每回合 {steps} 步 · 协议控制（零键鼠 / 零桌面） ===", "cmd")
+            sr = core.run_json(core.MC_SERVER, "start", "--port", str(mc_port), timeout=75)
+            if not sr or not sr.get("ok"):
+                self.auto_loop = False
+                self.mc_loop = False
+                self._loop_kind = None
+                err = (sr or {}).get("error") or "本地 MC 服务端启动失败"
+                self.log(f"[MC 服] ✗ {err}", "err")
+                self.set_run("MC 服未就绪", "bad")
+                return {"ok": False, "error": err}
+            self.mc_server = sr.get("status") or core.run_json(core.MC_SERVER, "status", timeout=10)
+            self.log("[MC 服] " + ("复用已运行的本地服务端" if sr.get("reused")
+                                 else "已启动本地 26.1 离线服务端"), "ok")
+            self.mc_probe = pre
+            self._mc_target = mc_target
+            self._mc_model = self.model["id"]
+            self.mc_host = mc_host
+            self.mc_port = str(mc_port)
+            if not pre.get("offscreenReady"):
+                self.log("[视觉] 当前视觉：状态示意图（不是真实画面）", "warn")
+            self.log("[安全] 不截屏、不动键鼠、不启动客户端、不占用户桌面", "warn")
+            cmd = core.build_mc_auto_cmd(core.PY, core.DESKTOP_PLAY, mc_target, steps,
+                                         self.model["id"], host=mc_host, port=mc_port)
+            self.log(f"[命令] {core.cmd_display(cmd)}", "info")
+            if self.model["kind"] == "mlx":
+                h = core.service_health()
+                if not (h and h.get("loaded")):
+                    self._pending_play = (cmd, "Minecraft 后台玩", "mc")
+                    self.log("[模型] 推理服务未就绪，先自动启动…", "warn")
+                    self.set_run("正在启动模型…", "warn")
+                    self.start_service()
+                    return {"ok": True, "msg": "正在启动模型，就绪后自动继续"}
+            self.set_run("MC 后台玩中…", "ok")
+        elif mode == "auto":
             # 后台自动玩：自动轮转零依赖网页游戏，不占键鼠/桌面，也不需要视觉模型。
             self.log(f"\n=== 后台自动玩 · 每回合 {steps} 步 · 自动轮转网页游戏 ===", "cmd")
             self.log("[安全] 后台模式：ego-browser 独立进程操作页面，不占用键鼠、不弹前台", "warn")
@@ -545,10 +619,18 @@ class Backend:
             if self.proc and self.proc.poll() is None:
                 return
         steps = self.steps
-        cmd = core.build_auto_cmd(core.PY, core.AUTOPLAY, steps)
-        self.log(f"\n=== 后台自动玩 · 下一回合 · {steps} 步 ===", "cmd")
+        if self._loop_kind == "mc":
+            cmd = core.build_mc_auto_cmd(core.PY, core.DESKTOP_PLAY, self._mc_target, steps,
+                                         self._mc_model, host=self.mc_host, port=self.mc_port)
+            label = "Minecraft 后台玩"
+            running_text = "MC 后台玩中…"
+        else:
+            cmd = core.build_auto_cmd(core.PY, core.AUTOPLAY, steps)
+            label = "后台自动玩"
+            running_text = "后台自动玩中…"
+        self.log(f"\n=== {label} · 下一回合 · {steps} 步 ===", "cmd")
         # 新回合真正开始后立刻回到「运行中」文案（否则第 2 回合起仍停在「准备下一回合…」）
-        self.set_run("后台自动玩中…", "ok")
+        self.set_run(running_text, "ok")
         self._run_bg(cmd, str(core.APP_DIR))
 
     def _kill_proc(self, sig):
@@ -563,8 +645,10 @@ class Backend:
         return False
 
     def shutdown_cleanup(self):
-        """服务退出前终止正在跑的任务进程组，避免关窗后子进程（autoplay.py / ego-browser）成为孤儿。"""
+        """服务退出前终止正在跑的任务进程组，避免关窗后子进程（autoplay.py / ego-browser / mc_bridge）成为孤儿。"""
         self.auto_loop = False
+        self.mc_loop = False
+        self._loop_kind = None
         self._pending_play = None
         if self._kill_proc(signal.SIGTERM):
             for _ in range(12):
@@ -574,11 +658,15 @@ class Backend:
                     break
                 time.sleep(0.1)
             self._kill_proc(signal.SIGKILL)
+        # 只回收由本软件拉起的 MC 服务端；用户自建服不动
+        core.run_json(core.MC_SERVER, "stop", timeout=15)
 
     def stop_command(self):
-        # 停止后台自动玩：先关续跑标志（即使在回合间隙也算成功），再杀当前进程
+        # 停止后台自动玩 / MC 后台玩：先关续跑标志（即使在回合间隙也算成功），再杀当前进程
         was_auto = self.auto_loop
         self.auto_loop = False
+        self.mc_loop = False
+        self._loop_kind = None
         with self.proc_lock:
             p = self.proc
         if p and p.poll() is None:
@@ -600,6 +688,23 @@ class Backend:
             return {"ok": True}
         return {"ok": False, "error": "当前没有运行中的任务"}
 
+    def mc_server_action(self, action, port=None):
+        """手动启停内置本地 MC 服务端；MC 后台玩进行中不允许直接关服。"""
+        if action not in ("start", "stop", "status"):
+            return {"ok": False, "error": "无效操作"}
+        if action == "stop" and (self.mc_loop or self._loop_kind == "mc"):
+            return {"ok": False, "error": "请先停止 MC 后台玩，再关闭本地服务端"}
+        p = port if port is not None else self.mc_port
+        args = ["--port", str(p)] if action != "stop" else []
+        r = core.run_json(core.MC_SERVER, action, *args, timeout=75)
+        if not r or not r.get("ok"):
+            return {"ok": False, "error": (r or {}).get("error") or "MC 服务端操作失败"}
+        self.mc_server = core.run_json(core.MC_SERVER, "status", timeout=10) or r.get("status") or self.mc_server
+        self.health = self._compute_health()
+        self.log(f"[MC 服] {'已启动' if action == 'start' else '已停止'} · 端口 {p}",
+                 "ok" if action == "start" else "warn")
+        return {"ok": True, "mcServer": self.mc_server}
+
     def _pump(self):
         while True:
             try:
@@ -608,6 +713,18 @@ class Backend:
                 continue
             if kind == "out":
                 self.log(val, core.App._classify(val))
+                if self._loop_kind == "mc" and str(val).startswith("SUMMARY "):
+                    try:
+                        s = json.loads(str(val).split("SUMMARY ", 1)[1])
+                        self.mc_stats = {
+                            "rounds": self.mc_stats["rounds"] + 1,
+                            "steps": int(s.get("steps") or 0),
+                            "parseOk": int(s.get("parseOk") or 0),
+                            "commandsSent": int(s.get("commandsSent") or 0),
+                            "lastRound": now_ts(),
+                        }
+                    except (ValueError, TypeError, KeyError):
+                        pass
             elif kind == "rc":
                 ok = val == 0
                 with self.proc_lock:
@@ -621,15 +738,18 @@ class Backend:
                     self.health = self._compute_health()
                     continue
                 self.log(f"\n[完成] 退出码 {val}", "ok" if ok else "err")
-                # 后台自动玩：一回合正常结束后稍等片刻自动续跑下一回合。
+                # 后台自动玩 / MC 后台玩：一回合正常结束后稍等片刻自动续跑下一回合。
                 if self.auto_loop and ok:
-                    self.set_run("后台自动玩中 · 准备下一回合…", "ok")
+                    label = "MC 后台玩" if self._loop_kind == "mc" else "后台自动玩"
+                    self.set_run(f"{label}中 · 准备下一回合…", "ok")
                     self.log("[后台] 3 秒后自动开始下一回合（点停止可随时结束）", "info")
                     threading.Thread(target=self._auto_continue, daemon=True).start()
                 else:
                     if self.auto_loop and not ok:
                         self.log("[后台] 本回合失败，停止自动续跑", "warn")
                         self.auto_loop = False
+                        self.mc_loop = False
+                        self._loop_kind = None
                     self.set_run(f"上次{'成功' if ok else '失败'} · {now_ts()}", "good" if ok else "bad")
                 self.health = self._compute_health()
             elif kind == "refresh":
@@ -641,7 +761,9 @@ class Backend:
                 cmd, name, mode = pending
                 if val:
                     self.log("[模型] 就绪，继续", "ok")
-                    if core.cmd_has(cmd, "--controller", "mineflayer"):
+                    if mode == "mc":
+                        self.set_run("MC 后台玩中…", "ok")
+                    elif core.cmd_has(cmd, "--controller", "mineflayer"):
                         self.set_run("正在连接 MC 服…", "warn")
                     else:
                         self.set_run("正在启动游戏…" if core.cmd_has(cmd, "--allow-control") else "正在观察…", "warn")
@@ -665,6 +787,9 @@ class Backend:
             "selectedWeb": self.selected_web["id"] if self.selected_web else None,
             "mode": self.mode,
             "autoLoop": self.auto_loop,
+            "mcLoop": self.mc_loop,
+            "mcStats": dict(self.mc_stats),
+            "mcServer": dict(self.mc_server or {}),
             "controller": self.controller,
             "mcHost": self.mc_host, "mcPort": self.mc_port,
             "steps": self.steps, "allowControl": self.allow_control,
@@ -770,6 +895,8 @@ class Handler(BaseHTTPRequestHandler):
             "/api/add-web": lambda: BACKEND.add_web(b.get("url"), b.get("name")),
             "/api/service/start": lambda: BACKEND.start_service(),
             "/api/service/stop": lambda: BACKEND.stop_service(),
+            "/api/mc/server": lambda: BACKEND.mc_server_action(
+                b.get("action", "status"), b.get("port")),
             "/api/play": lambda: BACKEND.start_play(b),
             "/api/stop": lambda: BACKEND.stop_command(),
             "/api/shutdown": lambda: (BACKEND.request_shutdown(), {"ok": True})[1],

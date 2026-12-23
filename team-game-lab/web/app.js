@@ -72,7 +72,7 @@
 
     const wrap = $('#checks');
     const checks = h.checks || [];
-    const checkIcons = { infer: '◈', browser: '◎', engine: '⚙', static: '▦' };
+    const checkIcons = { infer: '◈', browser: '◎', engine: '⚙', static: '▦', mc: '⛏' };
     wrap.innerHTML = checks.map(c => {
       const cls = c.ok ? '' : (c.optional ? ' is-warn' : ' is-bad');
       return `<div class="check${cls}">
@@ -150,6 +150,24 @@
     $('#autoBanner').classList.toggle('active', autoOn);
     $('#btnAutoText').textContent = autoOn ? '停止后台玩' : '开始后台玩';
     $('#btnAuto').disabled = S.busy;
+    // Minecraft 后台玩 banner：mcLoop 进行中时高亮，按钮变「停止 MC 后台玩」
+    const mcOn = !!d.mcLoop;
+    $('#mcBanner').classList.toggle('active', mcOn);
+    $('#btnMcAutoText').textContent = mcOn ? '停止 MC 后台玩' : '开始 MC 后台玩';
+    $('#btnMcAuto').disabled = S.busy;
+    const ms = d.mcStats || {};
+    const st = $('#mcStats');
+    st.hidden = !ms.rounds;
+    st.textContent = ms.rounds
+      ? `已跑 ${ms.rounds} 轮 · 上轮 ${ms.parseOk}/${ms.steps} 合法` : '';
+    const msrv = d.mcServer || {};
+    const srvBtn = $('#btnMcServer');
+    srvBtn.textContent = '本地服：' + (msrv.running ? '在线' : '未启动');
+    srvBtn.classList.toggle('online', !!msrv.running);
+    srvBtn.disabled = S.busy || mcOn;
+    srvBtn.title = msrv.running
+      ? (msrv.managed ? '点击停止由本软件启动的本地 MC 服' : '当前为外部已有的 MC 服，不会被本软件停止')
+      : '点击启动本地 26.1 离线 MC 服';
     // 步数以选中游戏的后端配置为准；用户正在编辑时不打断
     if (document.activeElement !== $('#stepsInput') && d.steps != null) {
       $('#stepsInput').value = d.steps;
@@ -180,9 +198,10 @@
     const rs = $('#runState');
     rs.className = 'run-state tone-' + (d.runStatus.tone || 'muted');
     $('#runText').textContent = d.runStatus.text || '待机';
+    const anyRunning = !!d.running || !!d.autoLoop || !!d.mcLoop;
     $('#btnPlay').disabled = !!d.running || S.busy;
-    $('#btnStop').disabled = !d.running;
-    $('#liveDot').classList.toggle('live', !!d.running);
+    $('#btnStop').disabled = !anyRunning;
+    $('#liveDot').classList.toggle('live', anyRunning);
   }
 
   function appendLogs(logs) {
@@ -352,6 +371,35 @@
       await refresh();
     };
     $('#btnStop').onclick = async () => act('/api/stop', {}, '已停止');
+    $('#btnMcAuto').onclick = async () => {
+      const steps = parseInt($('#stepsInput').value, 10);
+      if (S.state.mcLoop) {
+        await act('/api/stop', {}, '已停止 MC 后台玩');
+        return;
+      }
+      if (!(steps >= 1 && steps <= 100)) { toast('步数需为 1-100 的整数', 'err'); return; }
+      S.busy = true; renderControl(S.state);
+      const r = await api('/api/play', {
+        mode: 'mc', steps,
+        mcHost: $('#mcHost').value.trim(),
+        mcPort: $('#mcPort').value.trim(),
+      });
+      S.busy = false;
+      if (r.ok === false) toast(r.error, 'err');
+      else toast('MC 后台玩已启动，零键鼠零桌面', 'ok');
+      await refresh();
+    };
+    $('#btnMcServer').onclick = async () => {
+      const running = !!(S.state && S.state.mcServer && S.state.mcServer.running);
+      if (running && !(S.state.mcServer.managed)) {
+        toast('当前是外部 MC 服，本软件不会停止它', 'warn');
+        return;
+      }
+      await act('/api/mc/server', {
+        action: running ? 'stop' : 'start',
+        port: $('#mcPort').value.trim(),
+      }, running ? '本地 MC 服已停止' : '本地 MC 服已启动');
+    };
     $('#btnAuto').onclick = async () => {
       const steps = parseInt($('#stepsInput').value);
       const isOn = !!S.state.autoLoop;
