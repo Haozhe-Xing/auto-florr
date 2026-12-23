@@ -159,7 +159,7 @@
     const st = $('#mcStats');
     st.hidden = !ms.rounds;
     st.textContent = ms.rounds
-      ? `已跑 ${ms.rounds} 轮 · 上轮 ${ms.parseOk}/${ms.steps} 合法` : '';
+      ? `已跑 ${ms.rounds} 轮 · 上轮 ${ms.parseOk}/${ms.steps} 合法 · 脱困 ${ms.escapes || 0} 次 · 位移 ${Number(ms.travel || 0).toFixed(1)} 格` : '';
     const msrv = d.mcServer || {};
     const srvBtn = $('#btnMcServer');
     srvBtn.textContent = '本地服：' + (msrv.running ? '在线' : '未启动');

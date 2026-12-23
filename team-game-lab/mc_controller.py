@@ -8,6 +8,7 @@
     并写入日志的 viewMode/viewReason，绝不回退到截屏。
 """
 import json
+import math
 import os
 import select
 import shutil
@@ -38,6 +39,11 @@ REQUEST_TIMEOUT = 60.0
 LOOK_SCALE = 0.15
 
 CONTROL_KEYS = ("forward", "back", "left", "right", "jump", "sneak", "sprint")
+
+# 卡住检测与自动脱困：连续 N 步水平位移小于 STUCK_EPS 即视为顶墙/受阻，
+# 由控制器注入转向+跳跃/侧移命令，打破「一直按 W」的死循环。
+STUCK_THRESHOLD = 3
+STUCK_EPS = 0.08
 
 
 def _node_path():
@@ -148,6 +154,23 @@ def action_to_commands(action):
     return commands
 
 
+def escape_commands(phase):
+    """纯函数：卡住时按相位轮换的脱困命令（转向 + 跳跃/侧移，附带来源标记）。"""
+    plans = (
+        (1.57, {"forward": True, "jump": True}),
+        (-1.57, {"forward": True, "jump": True}),
+        (3.14, {"forward": True, "right": True, "jump": True}),
+        (0.8, {"back": True, "left": True, "jump": True}),
+    )
+    yaw, pressed = plans[int(phase) % len(plans)]
+    state = {k: False for k in CONTROL_KEYS}
+    state.update(pressed)
+    return [
+        {"type": "look", "yaw": yaw, "pitch": 0, "source": "auto-escape"},
+        {"type": "control", "state": state, "source": "auto-escape"},
+    ]
+
+
 # ---------------------------------------------------------------- 状态示意图（纯标准库）
 FONT = {
     "A": ["01110", "10001", "10001", "11111", "10001", "10001", "10001"],
@@ -193,6 +216,8 @@ FONT = {
     "(": ["00010", "00100", "01000", "01000", "01000", "00100", "00010"],
     ")": ["01000", "00100", "00010", "00010", "00010", "00100", "01000"],
     ",": ["00000", "00000", "00000", "00000", "00100", "00100", "01000"],
+    "=": ["00000", "00000", "11111", "00000", "11111", "00000", "00000"],
+    "!": ["00100", "00100", "00100", "00100", "00100", "00000", "00100"],
     " ": ["00000"] * 7,
 }
 
@@ -212,6 +237,12 @@ def _block_color(name):
             return color
     h = zlib.crc32(n.encode("utf-8", "replace"))
     return (70 + h % 150, 70 + (h >> 8) % 150, 70 + (h >> 16) % 150)
+
+
+def to_local(dx, dz, yaw):
+    """世界偏移 (dx,dz) → bot 朝向局部坐标：右=+x，前=+y（图上向上）。"""
+    return (dx * math.cos(yaw) + dz * math.sin(yaw),
+            dx * math.sin(yaw) - dz * math.cos(yaw))
 
 
 def _draw_schematic(state, path):
@@ -240,6 +271,16 @@ def _draw_schematic(state, path):
                         rect(cx + gx * scale, y + gy * scale, scale, scale, color)
             cx += 6 * scale
 
+    def num(v):
+        try:
+            return float(v)
+        except (TypeError, ValueError):
+            return 0.0
+
+    # 把世界坐标旋转到以 bot 朝向为基准的局部坐标：右=+x，前=+y（图上向上）。
+    # 这样模型看到的「上方」就是 W(forward)，「右方」就是 D(right)，与动作语义一致。
+    yaw = num(state.get("yaw"))
+
     cell, radius = 27, 10
     gx0, gy0 = 24, 150
     rect(gx0 - 3, gy0 - 3, (2 * radius + 1) * cell + 6,
@@ -248,42 +289,61 @@ def _draw_schematic(state, path):
         if not isinstance(blk, dict) or int(blk.get("y") or 0) != 0:
             continue
         bx, bz = int(blk.get("x") or 0), int(blk.get("z") or 0)
-        if abs(bx) > radius or abs(bz) > radius:
+        lr, lf = to_local(bx, bz, yaw)
+        rx, ry = int(round(lr)), int(round(lf))
+        if abs(rx) > radius or abs(ry) > radius:
             continue
-        rect(gx0 + (bx + radius) * cell, gy0 + (bz + radius) * cell,
+        rect(gx0 + (rx + radius) * cell, gy0 + (radius - ry) * cell,
              cell - 2, cell - 2, _block_color(blk.get("name")))
+    # y=+1 齐头障碍：格子右上角亮色小方块，提示前方有墙需跳跃或转向
+    for blk in state.get("blocks") or []:
+        if not isinstance(blk, dict) or int(blk.get("y") or 0) != 1:
+            continue
+        bx, bz = int(blk.get("x") or 0), int(blk.get("z") or 0)
+        lr, lf = to_local(bx, bz, yaw)
+        rx, ry = int(round(lr)), int(round(lf))
+        if abs(rx) > radius or abs(ry) > radius:
+            continue
+        rect(gx0 + (rx + radius) * cell + 13, gy0 + (radius - ry) * cell + 1,
+             12, 12, (235, 240, 250))
     rect(gx0 + radius * cell - 3, gy0 + radius * cell - 3, cell + 2, cell + 2, (250, 246, 120))
+    # 顶部白条 = bot 正前方（W 方向）
+    rect(gx0 + radius * cell + 8, gy0 - 1, 11, 4, (240, 245, 255))
     hostile = ("zombie", "skeleton", "creeper", "spider", "enderman", "witch")
     for ent in state.get("entities") or []:
         if not isinstance(ent, dict):
             continue
         ex, ez = int(ent.get("x") or 0), int(ent.get("z") or 0)
-        if abs(ex) > radius or abs(ez) > radius:
+        lr, lf = to_local(ex, ez, yaw)
+        rx, ry = int(round(lr)), int(round(lf))
+        if abs(rx) > radius or abs(ry) > radius:
             continue
         nm = str(ent.get("name") or "").lower()
         color = (236, 78, 78) if any(t in nm for t in hostile) else (196, 118, 230)
-        rect(gx0 + (ex + radius) * cell + 9, gy0 + (ez + radius) * cell + 9, 10, 10, color)
-
-    def num(v):
-        try:
-            return float(v)
-        except (TypeError, ValueError):
-            return 0.0
+        rect(gx0 + (rx + radius) * cell + 9, gy0 + (radius - ry) * cell + 9, 10, 10, color)
 
     pos = state.get("pos") or {}
+    stuck = int(num(state.get("stuckSteps")))
+    escapes = int(num(state.get("escapeCount")))
+    travel = num(state.get("travel"))
     text("BOT STATE MAP - NOT A REAL SCREENSHOT", 24, 22, (255, 190, 120), 2)
-    text("OFFSCREEN RENDER UNAVAILABLE - STRUCTURE FALLBACK", 24, 45, (235, 150, 150), 1)
+    text("VIEW ROTATED TO BOT FACING - FWD IS UP", 24, 45, (150, 220, 170), 1)
     text("POS %.1f,%.1f,%.1f" % (num(pos.get("x")), num(pos.get("y")), num(pos.get("z"))),
          24, 78)
     text("HP %d FOOD %d" % (int(num(state.get("health"))), int(num(state.get("food")))), 24, 108)
-    px = 640
+    px = 620
     text(f"BLOCKS {len(state.get('blocks') or [])} ENTITIES {len(state.get('entities') or [])}",
          px, 150)
-    text("YELLOW=BOT  RED=HOSTILE  PURPLE=OTHER", px, 180, (200, 208, 220), 1)
-    text("PURPLE SQUARES ARE MARKERS, NOT TEXTURES", px, 200, (160, 168, 180), 1)
+    text("W=UP  S=DOWN  A=LEFT  D=RIGHT", px, 172, (150, 220, 170), 1)
+    text("YELLOW=BOT GREEN=GRASS BROWN=DIRT WOOD", px, 194, (200, 208, 220), 1)
+    text("BLUE=WATER GRAY=STONE RED=HOSTILE", px, 216, (200, 208, 220), 1)
+    text("PURPLE=OTHER DARK=AIR WHITE=WALL", px, 238, (160, 168, 180), 1)
+    text(f"STUCK={stuck} ESCAPES={escapes} TRAVEL={travel:.1f}", px, 260,
+         (255, 140, 120) if stuck >= STUCK_THRESHOLD - 1 else (200, 208, 220), 1)
+    text("WHITE MARK = BLOCK AHEAD JUMP OR TURN", px, 288, (190, 200, 215), 1)
     hp = max(0.0, min(1.0, num(state.get("health")) / 20.0))
-    rect(px, 240, 300, 22, (60, 64, 72))
-    rect(px, 240, int(300 * hp), 22, (90, 200, 110))
+    rect(px, 320, 300, 22, (60, 64, 72))
+    rect(px, 320, int(300 * hp), 22, (90, 200, 110))
 
     def chunk(tag, data):
         return struct.pack(">I", len(data)) + tag + data + struct.pack(
@@ -302,11 +362,23 @@ def _draw_schematic(state, path):
 
 # ---------------------------------------------------------------- bridge 控制
 class Controller:
+    # 类级默认值：兼容绕过 __init__ 的单元测试构造
+    _last_pos = None
+    _stuck_steps = 0
+    _escape_count = 0
+    _escape_phase = 0
+    _travel = 0.0
+
     def __init__(self, proc, stderr_file=None):
         self.proc = proc
         self._stderr_file = stderr_file
         self._id = 0
         self._buf = ""       # 跨 select 累积的半行（bridge 可能分多次写一行 JSON）
+        self._last_pos = None
+        self._stuck_steps = 0
+        self._escape_count = 0
+        self._escape_phase = 0
+        self._travel = 0.0
 
     def _fd(self):
         fn = getattr(self.proc.stdout, "fileno", None)
@@ -389,11 +461,43 @@ class Controller:
                 # fail-fast：bot 断线等错误不再当普通消息打印后空等到超时。
                 raise RuntimeError(str(msg.get("message"))[:200])
 
+    def _note_state(self, state):
+        """依据连续帧位置更新卡住计数与累计位移，并写回给示意图/模型。"""
+        if not isinstance(state, dict):
+            return state
+        pos = state.get("pos") or {}
+        try:
+            x, z = float(pos.get("x")), float(pos.get("z"))
+        except (TypeError, ValueError):
+            return state
+        if self._last_pos is not None:
+            dist = math.hypot(x - self._last_pos[0], z - self._last_pos[1])
+            self._travel += dist
+            if dist < STUCK_EPS:
+                self._stuck_steps += 1
+            else:
+                self._stuck_steps = 0
+                self._last_pos = (x, z)
+        else:
+            self._last_pos = (x, z)
+        state["stuckSteps"] = self._stuck_steps
+        state["escapeCount"] = self._escape_count
+        state["travel"] = round(self._travel, 2)
+        return state
+
     def apply(self, action):
-        """把模型动作转成协议命令并发送；返回命令列表供日志使用。"""
+        """把模型动作转成协议命令并发送；连续卡住时自动附加脱困命令。"""
         commands = action_to_commands(action)
         for cmd in commands:
             self._write(cmd)
+        if self._stuck_steps >= STUCK_THRESHOLD:
+            extra = escape_commands(self._escape_phase)
+            for cmd in extra:
+                self._write(cmd)
+            commands.extend(extra)
+            self._stuck_steps = 0
+            self._escape_count += 1
+            self._escape_phase += 1
         return commands
 
     def render_view(self, path):
@@ -402,6 +506,12 @@ class Controller:
         try:
             res = self._request({"type": "render", "path": str(path)}, timeout=45)
             if res.get("ok") and Path(res.get("path") or path).exists():
+                try:
+                    st = self._request({"type": "state"}, timeout=10)
+                    if st.get("ok") and isinstance(st.get("data"), dict):
+                        self._note_state(st["data"])
+                except Exception:
+                    pass
                 return {"mode": "offscreen", "path": str(path), "reason": None}
             reason = res.get("reason") or "bridge 未返回离屏画面"
         except RuntimeError:
@@ -417,6 +527,7 @@ class Controller:
                 state = res["data"]
         except Exception:
             pass
+        self._note_state(state)
         _draw_schematic(state, path)
         return {"mode": "schematic", "path": str(path), "reason": reason}
 

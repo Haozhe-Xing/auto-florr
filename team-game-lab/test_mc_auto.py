@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Minecraft 后台玩（软件内置链路）契约单测。"""
+import math
 import sys
 import unittest
 from pathlib import Path
@@ -7,6 +8,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import console_app as core
+import mc_controller
 import mc_server
 
 
@@ -14,10 +16,76 @@ class McAutoInstructionTests(unittest.TestCase):
     def test_legend_matches_schematic(self):
         s = core.MC_AUTO_INSTRUCTION
         for token in ("黄色=bot", "蓝色=水", "灰色=石头", "绿色=草地",
-                      "棕色=泥土或树木", "红色=敌对生物", "紫色=其他实体"):
+                      "棕色=泥土或树木", "红色=敌对生物", "紫色=其他实体",
+                      "白色小方块", "STUCK", "上方=前方(W)"):
             self.assertIn(token, s)
         self.assertIn("溺水", s)
         self.assertIn("Space", s)
+
+
+class McStuckEscapeTests(unittest.TestCase):
+    def _controller(self):
+        class _FakeProc:
+            def poll(self):
+                return None
+        return mc_controller.Controller(_FakeProc())
+
+    def test_to_local_aligns_facing_with_up(self):
+        # yaw=0 朝 -Z：前方一格 (0,-1) → 局部前方 +1、右方 0
+        self.assertEqual(mc_controller.to_local(0, -1, 0.0), (0.0, 1.0))
+        # yaw=π/2 朝 +X：前方一格 (1,0) → 局部前方 +1；右手边 (0,1) → 局部右方 +1
+        r, f = mc_controller.to_local(1, 0, math.pi / 2)
+        self.assertAlmostEqual(r, 0.0, places=6)
+        self.assertAlmostEqual(f, 1.0, places=6)
+        r, f = mc_controller.to_local(0, 1, math.pi / 2)
+        self.assertAlmostEqual(r, 1.0, places=6)
+        self.assertAlmostEqual(f, 0.0, places=6)
+
+    def test_escape_commands_rotate_and_jump(self):
+        plans = [mc_controller.escape_commands(i) for i in range(4)]
+        self.assertEqual(len({p[0]["yaw"] for p in plans}), 4)
+        for cmds in plans:
+            self.assertEqual([c["type"] for c in cmds], ["look", "control"])
+            self.assertTrue(all(c.get("source") == "auto-escape" for c in cmds))
+            self.assertTrue(cmds[1]["state"]["jump"])
+
+    def test_note_state_counts_stuck_and_travel(self):
+        ctrl = self._controller()
+        # 第一帧锚定基准位置，之后每帧相同位置计一次无位移
+        for _ in range(mc_controller.STUCK_THRESHOLD + 1):
+            st = ctrl._note_state({"pos": {"x": 10.0, "y": 64.0, "z": 20.0}})
+        self.assertEqual(st["stuckSteps"], mc_controller.STUCK_THRESHOLD)
+        self.assertEqual(st["escapeCount"], 0)
+        self.assertAlmostEqual(st["travel"], 0.0)
+        st = ctrl._note_state({"pos": {"x": 12.0, "y": 64.0, "z": 20.0}})
+        self.assertEqual(st["stuckSteps"], 0)
+        self.assertAlmostEqual(st["travel"], 2.0)
+
+    def test_apply_injects_escape_when_stuck(self):
+        ctrl = self._controller()
+        sent = []
+        ctrl._write = lambda obj: sent.append(obj)
+        for _ in range(mc_controller.STUCK_THRESHOLD + 1):
+            ctrl._note_state({"pos": {"x": 10.0, "y": 64.0, "z": 20.0}})
+        cmds = ctrl.apply({"keys_33ms": ["w"]})
+        self.assertGreaterEqual(len(cmds), 3)
+        self.assertTrue(any(c.get("source") == "auto-escape" for c in cmds))
+        self.assertEqual(ctrl._escape_count, 1)
+        self.assertEqual(ctrl._stuck_steps, 0)
+        self.assertEqual(len(sent), len(cmds))
+
+    def test_draw_schematic_writes_png_with_wall_marker(self):
+        import tempfile
+        state = {
+            "pos": {"x": 1.0, "y": 64.0, "z": 1.0}, "yaw": 0.0,
+            "health": 20, "food": 20, "stuckSteps": 3, "escapeCount": 1, "travel": 4.5,
+            "blocks": [{"x": 0, "y": 0, "z": -1, "name": "grass"},
+                       {"x": 0, "y": 1, "z": -1, "name": "dirt"}],
+            "entities": [],
+        }
+        with tempfile.TemporaryDirectory() as d:
+            p = mc_controller._draw_schematic(state, Path(d) / "map.png")
+            self.assertTrue(p.read_bytes().startswith(b"\x89PNG\r\n\x1a\n"))
 
 
 class McAutoCommandTests(unittest.TestCase):
@@ -62,6 +130,39 @@ class McServerModuleTests(unittest.TestCase):
     def test_port_open_false_on_closed_port(self):
         # 选一个高位冷门端口，验证探测失败路径不抛异常
         self.assertFalse(mc_server.port_open(59997, timeout=0.2))
+
+
+class McInferenceRetryTests(unittest.TestCase):
+    def test_recovers_from_transient_ollama_drop(self):
+        from unittest import mock
+        import desktop_play
+        calls = {"n": 0}
+        sleeps = []
+
+        def fake_decide(*args, **kwargs):
+            calls["n"] += 1
+            if calls["n"] < 3:
+                raise OSError("Remote end closed connection without response")
+            return {"action": {"keys_33ms": ["w"]}}
+
+        with mock.patch.object(desktop_play.models, "decide", side_effect=fake_decide):
+            r = desktop_play.decide_with_retry(
+                {}, ["frame.png"], "inst", [], attempts=3, sleep=sleeps.append)
+        self.assertEqual(r["action"]["keys_33ms"], ["w"])
+        self.assertEqual(calls["n"], 3)
+        self.assertEqual(len(sleeps), 2)
+
+    def test_raises_after_all_attempts(self):
+        from unittest import mock
+        import desktop_play
+
+        def always_fail(*args, **kwargs):
+            raise OSError("Remote end closed connection without response")
+
+        with mock.patch.object(desktop_play.models, "decide", side_effect=always_fail):
+            with self.assertRaises(OSError):
+                desktop_play.decide_with_retry(
+                    {}, ["frame.png"], "inst", [], attempts=2, sleep=lambda _: None)
 
 
 if __name__ == "__main__":

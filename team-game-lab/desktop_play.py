@@ -472,6 +472,21 @@ def run_input(game, model, a, window_id, out, log, instruction, run_id):
     return 0
 
 
+def decide_with_retry(model, frames, instruction, history, max_tokens=96,
+                      attempts=3, sleep=time.sleep):
+    """推理瞬断重试：Ollama 偶发断连不应中断整个后台续跑循环。"""
+    last_err = None
+    for i in range(max(1, attempts)):
+        try:
+            return models.decide(model, frames, instruction, history, max_tokens=max_tokens)
+        except Exception as e:
+            last_err = e
+            print(f"[warn] 推理异常（{i + 1}/{attempts}）: {str(e)[:120]}", flush=True)
+            if i + 1 < attempts:
+                sleep(0.6 * (i + 1))
+    raise last_err
+
+
 def run_mineflayer(game, model, a, out, log, instruction, run_id):
     """零占用链路：bot 视角离屏渲染 → 模型 → Mineflayer 协议命令。
 
@@ -501,9 +516,9 @@ def run_mineflayer(game, model, a, out, log, instruction, run_id):
         for i in range(a.steps):
             view = bridge.render_view(out / f"frame-{i:02d}.png")
             try:
-                r = models.decide(model, [view["path"]], instruction, history, max_tokens=96)
+                r = decide_with_retry(model, [view["path"]], instruction, history, max_tokens=96)
             except Exception as e:
-                print(f"[error] 第 {i} 步推理失败: {str(e)[:200]}", flush=True)
+                print(f"[error] 第 {i} 步推理连续失败: {str(e)[:200]}", flush=True)
                 return 1
             action = r.get("action")
             row = _base_row(i, view["path"], r, action)
@@ -515,9 +530,10 @@ def run_mineflayer(game, model, a, out, log, instruction, run_id):
                 commands = bridge.apply(action)
                 commands_sent += len(commands)
                 row["commands"] = commands
+                escaped = any(c.get("source") == "auto-escape" for c in commands)
                 print(f"step {i} {r.get('sec')}s view={view.get('mode')} "
-                      f"thought={str(action.get('thought'))[:50]!r} commands={len(commands)}",
-                      flush=True)
+                      f"thought={str(action.get('thought'))[:50]!r} commands={len(commands)}"
+                      f"{' escape=1' if escaped else ''}", flush=True)
             else:
                 # 无动作也要发一帧全 False 的 control state，否则上一步按下的键会一直残留。
                 commands = bridge.apply({"keys_33ms": []})
@@ -535,6 +551,8 @@ def run_mineflayer(game, model, a, out, log, instruction, run_id):
         summary["controller"] = "mineflayer"
         summary["commandsSent"] = commands_sent
         summary["viewModes"] = sorted({x.get("viewMode") for x in rows if x.get("viewMode")})
+        summary["escapes"] = getattr(bridge, "_escape_count", 0)
+        summary["travel"] = round(getattr(bridge, "_travel", 0.0), 2)
         print("SUMMARY " + json.dumps(summary, ensure_ascii=False), flush=True)
         print("[done] 退出码 0", flush=True)
         return 0

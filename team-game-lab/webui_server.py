@@ -68,7 +68,8 @@ class Backend:
         self._loop_kind = None   # "web" | "mc"，决定续跑命令构造
         self._mc_target = "minecraft:default"
         self._mc_model = None
-        self.mc_stats = {"rounds": 0, "steps": 0, "parseOk": 0, "lastRound": None}
+        self.mc_stats = {"rounds": 0, "steps": 0, "parseOk": 0, "commandsSent": 0,
+                         "escapes": 0, "travel": 0.0, "lastRound": None}
         self.controller = "input"
         self.mc_host = "127.0.0.1"
         self.mc_port = "25565"
@@ -721,6 +722,8 @@ class Backend:
                             "steps": int(s.get("steps") or 0),
                             "parseOk": int(s.get("parseOk") or 0),
                             "commandsSent": int(s.get("commandsSent") or 0),
+                            "escapes": int(s.get("escapes") or 0),
+                            "travel": round(float(s.get("travel") or 0), 2),
                             "lastRound": now_ts(),
                         }
                     except (ValueError, TypeError, KeyError):
@@ -737,7 +740,13 @@ class Backend:
                     self.set_run("已停止", "muted")
                     self.health = self._compute_health()
                     continue
-                self.log(f"\n[完成] 退出码 {val}", "ok" if ok else "err")
+                if self._loop_kind == "mc" and self.mc_stats["rounds"]:
+                    st = self.mc_stats
+                    self.log(f"\n[完成] 第 {st['rounds']} 轮 · {st['parseOk']}/{st['steps']} 合法动作 · "
+                             f"{st['commandsSent']} 条命令 · 脱困 {st['escapes']} 次 · "
+                             f"位移 {st['travel']:.1f} 格 · 退出码 {val}", "ok" if ok else "err")
+                else:
+                    self.log(f"\n[完成] 退出码 {val}", "ok" if ok else "err")
                 # 后台自动玩 / MC 后台玩：一回合正常结束后稍等片刻自动续跑下一回合。
                 if self.auto_loop and ok:
                     label = "MC 后台玩" if self._loop_kind == "mc" else "后台自动玩"
