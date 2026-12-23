@@ -1532,6 +1532,15 @@ class App:
 
     @staticmethod
     def _classify(line):
+        # SUMMARY 行的颜色以内容为准：无窗口 / 判读全失败时不能标成绿色 ok
+        if line.lstrip().startswith("SUMMARY "):
+            if '"noWindow": true' in line or re.search(r'"parseFail":\s*[1-9]\d*', line):
+                return "err"
+            if re.search(r'"parseOk":\s*0\b', line):
+                return "warn"
+        m = re.search(r"\[done\] 退出码\s+(\d+)", line)
+        if m and int(m.group(1)) != 0:
+            return "err"
         if any(k in line for k in ("✗", "FAIL", "Error", "error", "Traceback", "Exception", "[error]")):
             return "err"
         if any(k in line for k in ("✓", "PASS", "OK", "成功", "就绪", "SUMMARY", "[done]")):

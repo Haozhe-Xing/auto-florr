@@ -36,15 +36,16 @@ def now_ts():
     return time.strftime("%H:%M:%S")
 
 
-def parse_int_strict(v):
-    """严格整数解析：接受 int / 整值 float / 纯数字字符串；拒绝 bool、非整浮点、空值、对象。"""
+def parse_int_strict(v, allow_str=False):
+    """严格整数解析：接受 int / 整值 float；allow_str=True 时另接受纯数字字符串（表单输入用）。
+    拒绝 bool、非整浮点、空值、对象及默认模式下的字符串数字。"""
     if isinstance(v, bool):
         return None
     if isinstance(v, int):
         return v
     if isinstance(v, float):
         return int(v) if v.is_integer() else None
-    if isinstance(v, str):
+    if allow_str and isinstance(v, str):
         s = v.strip()
         if re.fullmatch(r"[+-]?\d+", s):
             return int(s)
@@ -424,7 +425,7 @@ class Backend:
             if controller == "mineflayer":
                 if local_it.get("kind") != "minecraft":
                     return {"ok": False, "error": "免占用模式目前只支持 Minecraft；请选 Minecraft 或切回原链路"}
-                mc_port = parse_int_strict(port_raw)
+                mc_port = parse_int_strict(port_raw, allow_str=True)
                 if mc_port is None or not 1 <= mc_port <= 65535:
                     return {"ok": False, "error": "MC 端口需填 1-65535 的整数"}
                 mc_host = str(host_raw or "127.0.0.1").strip() or "127.0.0.1"
