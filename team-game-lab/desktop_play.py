@@ -292,6 +292,28 @@ def capture_window(window_id, path, allow_fallback=False):
         return None
 
 
+# cliclick 的 kp: 只接受特殊键名；字母与数字必须用 t:<text> 输入，否则会静默失败。
+CLICLICK_SPECIAL = {
+    "left": "arrow-left", "right": "arrow-right", "up": "arrow-up", "down": "arrow-down",
+    "space": "space", "escape": "esc", "esc": "esc", "enter": "return", "return": "return",
+    "tab": "tab", "backspace": "delete", "delete": "delete", "command": "cmd", "cmd": "cmd",
+    "ctrl": "ctrl", "alt": "alt", "fn": "fn", "shift": "shift",
+}
+CLICLICK_SPECIAL.update({f"f{i}": f"f{i}" for i in range(1, 17)})
+
+
+def _run_cliclick(args, dry=False):
+    """执行 cliclick 并在失败时显式报错，避免按键被静默吞掉。"""
+    if dry:
+        return True
+    r = subprocess.run(["cliclick"] + list(args), capture_output=True, text=True)
+    if r.returncode:
+        msg = (r.stderr or r.stdout or "").strip().replace("\n", " ")[:200]
+        print(f"[error] cliclick {' '.join(args)} 失败: {msg}", flush=True)
+        return False
+    return True
+
+
 def execute(action, cursor, scale, logical, dry=False):
     """原链路的物理键鼠执行：只有 input 模式且显式授权时才会走到这里。
 
@@ -305,27 +327,25 @@ def execute(action, cursor, scale, logical, dry=False):
     cy = max(1, min(logical[1] - 1, cursor[1] + int(dy * scale_y)))
     calls = []
     if not dry and (dx or dy):
-        subprocess.run(["cliclick", f"m:{cx},{cy}"], capture_output=True)
+        _run_cliclick([f"m:{cx},{cy}"], dry)
         calls.append({"tool": "mouse_move", "to": [cx, cy]})
     if m.get("wheel"):
         clicks = int(m["wheel"])
-        if not dry:
-            subprocess.run(["cliclick", f"w:{clicks}"], capture_output=True)
+        _run_cliclick([f"w:{clicks}"], dry)
         calls.append({"tool": "wheel", "clicks": clicks})
     pressed = []
     for chunk in action.get("keys_33ms", []):
         for k in chunk:
             if k in ("LB", "RB", "MB"):
                 btn = {"LB": "left", "RB": "right", "MB": "middle"}[k]
-                if not dry:
-                    subprocess.run(["cliclick", f"c:{btn}"], capture_output=True)
+                _run_cliclick([f"c:{btn}"], dry)
                 calls.append({"tool": "click", "button": btn})
                 continue
             key = KEYMAP.get(k) or KEYMAP.get(k.capitalize())
             if not key:
                 continue
-            if not dry:
-                subprocess.run(["cliclick", f"kp:{key}"], capture_output=True)
+            special = CLICLICK_SPECIAL.get(key)
+            _run_cliclick([f"kp:{special}" if special else f"t:{key}"], dry)
             pressed.append(k)
             calls.append({"tool": "key", "key": k})
     return [cx, cy], calls, pressed

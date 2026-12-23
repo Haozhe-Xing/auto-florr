@@ -196,7 +196,17 @@ class ExecuteScaleTests(unittest.TestCase):
                 action, [100, 100], (2.0, 0.5), [1920, 1080], dry=False)
         self.assertEqual(cursor, [120, 110])
         self.assertEqual(calls, [{"tool": "mouse_move", "to": [120, 110]}])
-        run.assert_called_once_with(["cliclick", "m:120,110"], capture_output=True)
+        run.assert_called_once_with(["cliclick", "m:120,110"], capture_output=True, text=True)
+
+    def test_execute_letter_and_special_keys(self):
+        """字母/数字键走 cliclick t:，特殊键走 kp:；kp: 不接受普通字符。"""
+        action = {"mouse": {}, "keys_33ms": [["W", "Space"]]}
+        with mock.patch.object(desktop_play.subprocess, "run") as run:
+            _, _, pressed = desktop_play.execute(
+                action, [100, 100], (1.0, 1.0), [1920, 1080], dry=False)
+        self.assertEqual(pressed, ["W", "Space"])
+        self.assertEqual([c.args[0] for c in run.call_args_list],
+                         [["cliclick", "t:w"], ["cliclick", "kp:space"]])
 
     def test_execute_dry_run_does_not_move_mouse(self):
         action = {"mouse": {"dx": 10, "dy": 20}, "keys_33ms": [["W"]]}
