@@ -225,6 +225,8 @@
   }
   // 原生层回传浮窗开关状态，保持按钮高亮一致
   window.__nativeFloat = function(open) { S.floatMode = open ? 'native' : null; syncFloatBtn(); };
+  // 浮窗「回主界面」后的可观测反馈
+  window.__nativeFocus = function() { toast('已回到主界面', 'ok'); };
   function openFloat() {
     if (S.floatMode) return;
     if (nativeFloat('floatOpen')) {

@@ -55,6 +55,9 @@ MODELS = _in_bundle("models.py", ROOT / "app" / "models.py")
 MC_CONTROLLER = _in_bundle("mc_controller.py", ROOT / "app" / "mc_controller.py")
 
 PY = sys.executable
+# MLX 权重（mlx_vlm）装在 modelscope-env，系统 / launcher 的 python3 没有该依赖
+_MLX_PY = Path.home() / "modelscope-env/bin/python"
+MLX_PY = str(_MLX_PY) if _MLX_PY.exists() else PY
 NODE = shutil.which("node") or str(Path.home() / ".workbuddy/binaries/node/platforms/darwin-arm64/versions/22.23.4-6/bin/node")
 EGO = shutil.which("ego-browser") or str(Path.home() / ".local/bin/ego-browser")
 CLICLICK = shutil.which("cliclick") or "/opt/homebrew/bin/cliclick"
@@ -1244,22 +1247,31 @@ class App:
         log = ROOT / "minecraft/runs/app-service.log"
         log.parent.mkdir(parents=True, exist_ok=True)
         lf = open(log, "ab")
-        model_path = (self.model or {}).get("path") or str(ROOT / "lumine2")
+        model_name = Path((self.model or {}).get("path") or str(ROOT / "lumine2")).name
         try:
-            p = subprocess.Popen([PY, str(ROOT / "lumine2/workflow.py"), "serve",
-                                  "--port", "8909", "--model", model_path],
+            # workflow.py serve 只接受 --port；MLX 权重固定从 lumine2 目录加载，
+            # 且必须用装有 mlx_vlm 的 MLX_PY 启动（不能用 launcher 的 python3）。
+            p = subprocess.Popen([MLX_PY, str(ROOT / "lumine2/workflow.py"), "serve",
+                                  "--port", "8909"],
                                  cwd=str(ROOT / "lumine2"), stdout=lf, stderr=subprocess.STDOUT,
                                  env=ENV, start_new_session=True)
             STATE_FILE.write_text(json.dumps({"pid": p.pid}, indent=2))
-            self.q.put(("out", f"[模型] 启动 pid={p.pid} · {Path(model_path).name}\n"))
+            self.q.put(("out", f"[模型] 启动 pid={p.pid} · {model_name}\n"))
             ok = False
-            for _ in range(60):
+            exited = False
+            for _ in range(360):  # 19GB 权重预加载可能需数分钟
+                if p.poll() is not None:
+                    exited = True
+                    break
                 h = service_health()
                 if h and h.get("loaded"):
                     ok = True
                     break
                 time.sleep(0.5)
-            self.q.put(("out", "[模型] ✓ 已就绪\n" if ok else "[模型] ✗ 启动超时，详见 app-service.log\n"))
+            msg = "[模型] ✓ 已就绪\n" if ok else (
+                "[模型] ✗ 启动进程已退出（见 app-service.log）\n" if exited
+                else "[模型] ✗ 加载超时（180s），详见 app-service.log\n")
+            self.q.put(("out", msg))
             if getattr(self, "_pending_play", None):
                 self.q.put(("pending", ok))
         except Exception as e:

@@ -335,23 +335,32 @@ class Backend:
         log = core.ROOT / "minecraft/runs/app-service.log"
         log.parent.mkdir(parents=True, exist_ok=True)
         lf = open(log, "ab")
-        model_path = (self.model or {}).get("path") or str(core.ROOT / "lumine2")
+        model_name = Path((self.model or {}).get("path") or str(core.ROOT / "lumine2")).name
         try:
+            # workflow.py serve 只接受 --port；MLX 权重固定从 lumine2 目录加载，
+            # 且必须用装有 mlx_vlm 的 MLX_PY 启动（不能用 launcher 的 python3）。
             p = subprocess.Popen(
-                [core.PY, str(core.ROOT / "lumine2/workflow.py"), "serve",
-                 "--port", "8909", "--model", model_path],
+                [core.MLX_PY, str(core.ROOT / "lumine2/workflow.py"), "serve",
+                 "--port", "8909"],
                 cwd=str(core.ROOT / "lumine2"), stdout=lf, stderr=subprocess.STDOUT,
                 env=core.ENV, start_new_session=True)
             core.STATE_FILE.write_text(json.dumps({"pid": p.pid}, indent=2))
-            self.q.put(("out", f"[模型] 启动 pid={p.pid} · {Path(model_path).name}\n"))
+            self.q.put(("out", f"[模型] 启动 pid={p.pid} · {model_name}\n"))
             ok = False
-            for _ in range(60):
+            exited = False
+            for _ in range(360):  # 19GB 权重预加载可能需数分钟
+                if p.poll() is not None:
+                    exited = True
+                    break
                 h = core.service_health()
                 if h and h.get("loaded"):
                     ok = True
                     break
                 time.sleep(0.5)
-            self.q.put(("out", "[模型] ✓ 已就绪\n" if ok else "[模型] ✗ 启动超时，详见 app-service.log\n"))
+            msg = "[模型] ✓ 已就绪\n" if ok else (
+                "[模型] ✗ 启动进程已退出（见 app-service.log）\n" if exited
+                else "[模型] ✗ 加载超时（180s），详见 app-service.log\n")
+            self.q.put(("out", msg))
             if self._pending_play:
                 self.q.put(("pending", ok))
         except Exception as e:
@@ -420,6 +429,8 @@ class Backend:
                 return {"ok": False, "error": "先选一款本地游戏，或点「添加应用」"}
             if not self.model or self.model["drive"] == "none":
                 return {"ok": False, "error": "当前模型不能看图，请换一个视觉模型"}
+            if self.model["kind"] == "ollama" and core.ollama_tags() is None:
+                return {"ok": False, "error": "Ollama 未运行，请先启动 Ollama，或改用 MLX 模型 / 游戏网页"}
             if controller not in ("input", "mineflayer"):
                 return {"ok": False, "error": "无效运行方式"}
             if controller == "mineflayer":

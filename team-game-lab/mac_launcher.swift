@@ -91,6 +91,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     // MARK: 原生浮窗
     func openFloat() {
         if let fw = floatWindow, fw.isVisible {
+            // 若此前点过「回主界面」（浮窗让位为普通层级），重开时恢复置顶
+            fw.level = .floating
             fw.makeKeyAndOrderFront(nil)
             return
         }
@@ -163,8 +165,18 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func focusMain() {
+        // 主窗可能被关过（浮窗还在时应用不退出），先确保窗口可重新显示
+        if mainWindow.isMiniaturized { mainWindow.deminiaturize(nil) }
+        // 浮窗 level=.floating 会恒盖在主窗之上：点「回主界面」时让浮窗退出置顶并退到主窗后，
+        // 主窗才真正可见可操作；再次点顶栏浮窗按钮会把浮窗重新置顶。
+        if let fw = floatWindow {
+            fw.level = .normal
+            fw.orderBack(nil)
+        }
         mainWindow.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+        mainWebView.evaluateJavaScript(
+            "window.__nativeFocus && window.__nativeFocus()", completionHandler: nil)
     }
 
     // 通知主页面浮窗开关状态，保持按钮高亮同步
