@@ -41,22 +41,30 @@ class McStuckEscapeTests(unittest.TestCase):
         self.assertAlmostEqual(r, 1.0, places=6)
         self.assertAlmostEqual(f, 0.0, places=6)
 
-    def test_escape_commands_rotate_and_jump(self):
-        plans = [mc_controller.escape_commands(i) for i in range(4)]
-        self.assertEqual(len({p[0]["yaw"] for p in plans}), 4)
+    def test_escape_ladder_repath_jump_backoff(self):
+        # 攻略阶梯：先重规划（不跳）→ 单次跳 → 后退转向，禁止连续瞎跳
+        plans = [mc_controller.escape_commands(i) for i in range(3)]
+        self.assertEqual([p[0]["step"] for p in plans], ["repath", "jump", "backoff"])
+        self.assertFalse(plans[0][1]["state"]["jump"])
+        self.assertTrue(plans[1][1]["state"]["jump"])
+        self.assertTrue(plans[2][1]["state"]["back"])
         for cmds in plans:
             self.assertEqual([c["type"] for c in cmds], ["look", "control"])
             self.assertTrue(all(c.get("source") == "auto-escape" for c in cmds))
-            self.assertTrue(cmds[1]["state"]["jump"])
 
-    def test_note_state_counts_stuck_and_travel(self):
+    def test_note_state_uses_net_progress_anchor(self):
         ctrl = self._controller()
-        # 第一帧锚定基准位置，之后每帧相同位置计一次无位移
+        # 第一帧锚定基准位置，之后每帧相同位置计一次未取得净进展
         for _ in range(mc_controller.STUCK_THRESHOLD + 1):
             st = ctrl._note_state({"pos": {"x": 10.0, "y": 64.0, "z": 20.0}})
         self.assertEqual(st["stuckSteps"], mc_controller.STUCK_THRESHOLD)
         self.assertEqual(st["escapeCount"], 0)
         self.assertAlmostEqual(st["travel"], 0.0)
+        # 原地来回抖动：帧间位移累加，但净进展仍为 0 → 照样判卡（攻略核心）
+        st = ctrl._note_state({"pos": {"x": 10.3, "y": 64.0, "z": 20.0}})
+        self.assertEqual(st["stuckSteps"], mc_controller.STUCK_THRESHOLD + 1)
+        self.assertAlmostEqual(st["travel"], 0.3)
+        self.assertAlmostEqual(st["netProgress"], 0.3)
         st = ctrl._note_state({"pos": {"x": 12.0, "y": 64.0, "z": 20.0}})
         self.assertEqual(st["stuckSteps"], 0)
         self.assertAlmostEqual(st["travel"], 2.0)
@@ -73,6 +81,35 @@ class McStuckEscapeTests(unittest.TestCase):
         self.assertEqual(ctrl._escape_count, 1)
         self.assertEqual(ctrl._stuck_steps, 0)
         self.assertEqual(len(sent), len(cmds))
+
+    def test_apply_prefers_pathfinder_explore_and_repath(self):
+        ctrl = self._controller()
+        sent = []
+        ctrl._write = lambda obj: sent.append(obj)
+        ctrl._note_state({"pos": {"x": 10.0, "y": 64.0, "z": 20.0},
+                          "pathfinder": {"enabled": True}})
+        cmds = ctrl.apply({"keys_33ms": ["w"]})
+        self.assertEqual(cmds[0]["type"], "explore")
+        self.assertNotIn("control", [c["type"] for c in cmds])
+        for _ in range(mc_controller.STUCK_THRESHOLD + 1):
+            ctrl._note_state({"pos": {"x": 10.0, "y": 64.0, "z": 20.0},
+                              "pathfinder": {"enabled": True}})
+        cmds = ctrl.apply({"keys_33ms": ["w"]})
+        self.assertIn("repath", [c["type"] for c in cmds])
+        self.assertIn("explore", [c["type"] for c in cmds])
+        self.assertEqual(ctrl._escape_count, 1)
+
+    def test_ladder_exhaustion_marks_unreachable(self):
+        ctrl = self._controller()
+        ctrl._write = lambda obj: None
+        ctrl._note_state({"pos": {"x": 10.0, "y": 64.0, "z": 20.0}})
+        needed = mc_controller.MAX_LADDER_CYCLES * len(mc_controller.ESCAPE_ORDER)
+        for _ in range(needed):
+            for _ in range(mc_controller.STUCK_THRESHOLD + 1):
+                ctrl._note_state({"pos": {"x": 10.0, "y": 64.0, "z": 20.0}})
+            ctrl.apply({"keys_33ms": ["w"]})
+        self.assertTrue(ctrl._unreachable)
+        self.assertEqual(ctrl._ladder_phase, 0)
 
     def test_draw_schematic_writes_png_with_wall_marker(self):
         import tempfile
@@ -185,6 +222,22 @@ class McRoundStatsTests(unittest.TestCase):
             self.assertAlmostEqual(restored["totalTravel"], 6.0)
             self.assertEqual(len(mc_stats.recent(p, 1)), 1)
             self.assertEqual(mc_stats.recent(p, 10)[0]["rc"], 0)
+
+
+class McGuidePolicyTests(unittest.TestCase):
+    def test_default_policy_and_guide_hint(self):
+        import mc_guide
+        p = mc_guide.load_policy("/nonexistent/policy.json")
+        self.assertEqual(p["escapeLadder"]["order"], ["repath", "jump", "backoff"])
+        self.assertEqual(p["progressAnchor"]["basis"], "net_progress")
+        self.assertIn("净进展", mc_guide.guide_hint())
+        self.assertIn("瞎跳", mc_guide.guide_hint())
+
+    def test_policy_file_maps_guide_rules(self):
+        import mc_guide
+        p = mc_guide.load_policy()
+        self.assertIn("repath", mc_guide.escape_order(p))
+        self.assertGreaterEqual(mc_guide.max_ladder_cycles(p), 1)
 
 
 if __name__ == "__main__":

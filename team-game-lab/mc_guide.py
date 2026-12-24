@@ -1,0 +1,87 @@
+#!/usr/bin/env python3
+"""AutoPlay 攻略官产出的策略配置读取器。
+
+攻略库位于 ~/.dsh/team-game/app/guides/（可由 autoplay-guides 专家刷新），
+安装版 Resources/guides/ 内附一份默认基线。所有读取失败都回退到内置默认策略，
+保证攻略是增强而不是主链路依赖。
+"""
+import json
+import os
+from pathlib import Path
+
+USER_GUIDES_DIR = Path.home() / ".dsh/team-game/app/guides"
+BUNDLE_GUIDES_DIR = Path(__file__).resolve().parent / "guides"
+
+DEFAULTS = {
+    "progressAnchor": {"eps": 0.35, "threshold": 3, "basis": "net_progress"},
+    "escapeLadder": {"first": "repath", "order": ["repath", "jump", "backoff"]},
+    "giveUpAfter": {"maxLadderCycles": 3, "onExhaust": "report_unreachable"},
+    "movements": {"liquidCost": 10, "allowWater": False, "priority": "dry_landing"},
+    "navigator": {"engine": "mineflayer-pathfinder", "goal": "GoalNear"},
+}
+
+HINT = ("攻略：看净进展而非帧间抖动；卡住先重规划路径，再单次跳跃，最后后退转向；"
+        "优先干燥落脚点，避开水域与红色怪物，阶梯用尽换目标不无限瞎跳")
+
+
+def policy_path():
+    """优先用户可刷新目录，其次安装版内置基线。"""
+    for d in (USER_GUIDES_DIR, BUNDLE_GUIDES_DIR):
+        p = d / "mc_guide_policy.json"
+        if p.is_file():
+            return p
+    return USER_GUIDES_DIR / "mc_guide_policy.json"
+
+
+def load_policy(path=None):
+    """把攻略策略 JSON 归并到默认配置上，返回规范化字典。"""
+    out = json.loads(json.dumps(DEFAULTS))
+    p = Path(path) if path else policy_path()
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        for rule in data.get("rules") or []:
+            name, cfg = rule.get("name"), rule.get("config")
+            if not name or not isinstance(cfg, dict):
+                continue
+            if name in out and isinstance(out[name], dict):
+                out[name].update(cfg)
+    except (OSError, ValueError, TypeError):
+        pass
+    return out
+
+
+def progress_cfg(policy=None):
+    return (policy or load_policy())["progressAnchor"]
+
+
+def escape_order(policy=None):
+    order = (policy or load_policy())["escapeLadder"].get("order") or DEFAULTS["escapeLadder"]["order"]
+    return [x for x in order if x in ("repath", "jump", "backoff")] or DEFAULTS["escapeLadder"]["order"]
+
+
+def max_ladder_cycles(policy=None):
+    try:
+        return max(1, int((policy or load_policy())["giveUpAfter"].get("maxLadderCycles", 3)))
+    except (TypeError, ValueError):
+        return 3
+
+
+def guide_hint():
+    return HINT
+
+
+def knowledge_titles():
+    """列出当前已入库的攻略标题，供 UI / 日志展示。"""
+    out = []
+    for d in (USER_GUIDES_DIR, BUNDLE_GUIDES_DIR):
+        try:
+            for p in sorted(d.glob("*.md")):
+                for line in p.read_text(encoding="utf-8").splitlines()[:8]:
+                    if line.startswith("title:"):
+                        t = line.split(":", 1)[1].strip()
+                        if t not in out:
+                            out.append(t)
+                        break
+        except OSError:
+            continue
+    return out

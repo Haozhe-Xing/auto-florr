@@ -1,0 +1,62 @@
+{
+  "generatedAt": "2026-12-24 22:03:20",
+  "rules": [
+    {
+      "name": "progressAnchor",
+      "config": {
+        "eps": 0.35,
+        "threshold": 5,
+        "basis": "net_progress"
+      },
+      "why": "判卡看『相对锚点净进展』而非帧间位移之和，避免来回抖动被误算为探索。"
+    },
+    {
+      "name": "escapeLadder",
+      "config": {
+        "first": "repath",
+        "order": [
+          "repath",
+          "jump",
+          "backoff"
+        ]
+      },
+      "why": "脱困阶梯第一步先重规划路径，而不是立刻跳跃。"
+    },
+    {
+      "name": "escapeLadder",
+      "config": {
+        "order": [
+          "repath",
+          "jump",
+          "backoff"
+        ]
+      },
+      "why": "脱困最后一级后退并转向，重新选择方向。"
+    },
+    {
+      "name": "giveUpAfter",
+      "config": {
+        "maxLadderCycles": 3,
+        "onExhaust": "report_unreachable"
+      },
+      "why": "阶梯用尽后如实标记 unreachable 并换目标，不无限重试。"
+    },
+    {
+      "name": "movements",
+      "config": {
+        "liquidCost": 4,
+        "allowWater": false,
+        "priority": "dry_landing"
+      },
+      "why": "移动规则提高液体代价，优先干燥落脚点、避开水域。"
+    },
+    {
+      "name": "navigator",
+      "config": {
+        "engine": "mineflayer-pathfinder",
+        "goal": "GoalXZ"
+      },
+      "why": "用 A* 寻路器替代手写按键试错，自动绕开障碍。"
+    }
+  ]
+}

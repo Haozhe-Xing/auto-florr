@@ -29,11 +29,12 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </dict></plist>
 PLIST
 
-for f in console_app.py autoplay.py static_server.py models.py localgames.py webgames.py desktop_play.py mc_controller.py mc_server.py mc_stats.py mc_bridge.js webui_server.py mac_launcher.swift; do
+for f in console_app.py autoplay.py static_server.py models.py localgames.py webgames.py desktop_play.py mc_controller.py mc_server.py mc_stats.py mc_guide.py mc_bridge.js webui_server.py mac_launcher.swift; do
   cp "$(dirname "$SRC")/$f" "$APP/Contents/Resources/$f"
 done
-mkdir -p "$APP/Contents/Resources/web"
+mkdir -p "$APP/Contents/Resources/web" "$APP/Contents/Resources/guides"
 cp "$(dirname "$SRC")/web/"*.html "$(dirname "$SRC")/web/"*.css "$(dirname "$SRC")/web/"*.js "$APP/Contents/Resources/web/"
+cp "$(dirname "$SRC")/guides/"*.json "$(dirname "$SRC")/guides/"*.md "$APP/Contents/Resources/guides/" 2>/dev/null || true
 
 # 编译原生启动器：NSWindow + WKWebView，零 Chrome 依赖
 SWIFT="/usr/bin/swiftc"

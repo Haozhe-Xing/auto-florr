@@ -472,18 +472,32 @@ def run_input(game, model, a, window_id, out, log, instruction, run_id):
     return 0
 
 
+_FALLBACK_MODEL = None
+
+
 def decide_with_retry(model, frames, instruction, history, max_tokens=96,
                       attempts=3, sleep=time.sleep):
-    """推理瞬断重试：Ollama 偶发断连不应中断整个后台续跑循环。"""
+    """推理瞬断重试 + MLX 不可用时自动降级到 Ollama 视觉模型，避免中断后台续跑。"""
+    global _FALLBACK_MODEL
+    use = _FALLBACK_MODEL or model
     last_err = None
     for i in range(max(1, attempts)):
         try:
-            return models.decide(model, frames, instruction, history, max_tokens=max_tokens)
+            return models.decide(use, frames, instruction, history, max_tokens=max_tokens)
         except Exception as e:
             last_err = e
             print(f"[warn] 推理异常（{i + 1}/{attempts}）: {str(e)[:120]}", flush=True)
             if i + 1 < attempts:
                 sleep(0.6 * (i + 1))
+    if use is model and str(model.get("kind")) == "mlx":
+        fb = models.get("ollama:gemma4:latest")
+        if not fb:
+            fb = next((m for m in models.list_models()
+                       if m.get("kind") == "ollama" and m.get("vision")), None)
+        if fb:
+            print(f"[warn] MLX 连续失败，自动降级到 {fb['id']}", flush=True)
+            _FALLBACK_MODEL = fb
+            return models.decide(fb, frames, instruction, history, max_tokens=max_tokens)
     raise last_err
 
 

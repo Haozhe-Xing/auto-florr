@@ -23,7 +23,8 @@
   - `mc_controller.py` — Minecraft 协议控制器（离屏视角、动作映射、相对朝向状态示意图、卡住检测与自动脱困、bridge 生命周期）
   - `mc_server.py` — 内置本地 26.1 离线服务端管理（复用已运行服、只回收自己启动的进程组）
   - `mc_stats.py` — 每轮完成自动落盘 JSONL、累计脱困次数/位移与重启恢复
-  - `mc_bridge.js` — Mineflayer bridge（stdin JSON 命令 → bot API，stdout 只输出 JSON 行）
+  - `mc_guide.py` — 读取攻略官产出的 `guides/mc_guide_policy.json`，驱动净进展判据与脱困阶梯（缺失时回退默认）
+  - `mc_bridge.js` — Mineflayer bridge（stdin JSON 命令 → bot API，stdout 只输出 JSON 行；接入 mineflayer-pathfinder A* 寻路）
   - `autoplay.py` — 网页游戏引擎（v2 探测 / 3D 射击确定性瞄准）
   - `static_server.py` — 本地网页多线程静态服务
   - `build_app.sh` — 重新构建 `.app`（改完运行 `./build_app.sh`，再复制到 /Applications）
@@ -70,8 +71,15 @@
   - 内置与状态示意图真实图例一致的提示词：示意图按 bot 朝向旋转（上方=W 前进、右方=D、左方=A、下方=S），
     图例为黄色=bot / 绿色=草地 / 棕色=泥土或树木 / 蓝色=水 / 灰色=石头 / 红色=敌对生物 / 紫色=其他实体 /
     深色=空气 / 格子右上角白块=齐头障碍；避开水域与怪物、被水包围时跳跃上浮，避免模型在示意图里脑补草地并溺水。
-  - **卡住检测与自动脱困**：连续 3 步水平位移小于 0.08 格即判定顶墙，控制器自动注入「转向 + 跳跃/侧移」命令
-    并把 `STUCK / ESCAPES / TRAVEL` 写进示意图与提示词，打破「一直按 W 顶墙」的死循环。
+  - **攻略驱动的导航与脱困**（由 `autoplay-guides` 查攻略专家产出策略，见 `guides/`）：
+    `mc_bridge.js` 接入 `mineflayer-pathfinder`（A* 寻路、`liquidCost=10` 高液体代价、禁跑酷、安全下落 ≤3），
+    在已加载区块里优先挑选「干燥落脚点」并远离敌对生物，由寻路器主导移动，模型只做视角微调；
+    Python 侧按**相对锚点净进展**判卡（而非帧间位移之和，避免原地来回抖动被误算成探索），
+    卡住时走 `repath → jump → backoff` 三级阶梯，阶梯用尽标记 `unreachable` 并换目标，不无限瞎跳。
+    `NET / STUCK / LADDER / UNREACH / ESCAPES / TRAVEL` 实时写进示意图与提示词。
+    攻略知识库与策略可由专家刷新：`~/.dsh/team-game/app/guides/*.md`、`mc_guide_policy.json`。
+    A* 寻路依赖 `mineflayer-pathfinder@2.4.5`（装在 `~/.dsh/team-game/minecraft/mineflayer-bridge`，
+    缺失时自动降级为传统按键控制）：`npm install mineflayer-pathfinder@2.4.5 --no-audit --no-fund`。
   - **每轮跑完自动统计**：`SUMMARY` 与完成日志均带当轮 `escapes` / `travel` 与累计值；每轮自动追加一行到
     `~/.dsh/team-game/app/mc-rounds.jsonl`（含时间、轮次、合法动作、命令数、脱困、位移、退出码），
     服务重启后自动恢复累计，不丢历史。

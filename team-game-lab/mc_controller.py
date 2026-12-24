@@ -20,6 +20,8 @@ import time
 import zlib
 from pathlib import Path
 
+import mc_guide
+
 ROOT = Path.home() / ".dsh" / "team-game"
 BRIDGE_DIR = ROOT / "minecraft" / "mineflayer-bridge"
 BRIDGE_JS = Path(__file__).resolve().parent / "mc_bridge.js"
@@ -40,10 +42,15 @@ LOOK_SCALE = 0.15
 
 CONTROL_KEYS = ("forward", "back", "left", "right", "jump", "sneak", "sprint")
 
-# 卡住检测与自动脱困：连续 N 步水平位移小于 STUCK_EPS 即视为顶墙/受阻，
-# 由控制器注入转向+跳跃/侧移命令，打破「一直按 W」的死循环。
-STUCK_THRESHOLD = 3
-STUCK_EPS = 0.08
+# 攻略驱动（autoplay-guides / mc_guide_policy.json）：
+# 判卡看「相对锚点的净进展」而非帧间位移之和，避免原地来回抖动被误算为探索；
+# 脱困采用 repath → jump → backoff 三级阶梯，用尽则报 unreachable 并换目标，不无限瞎跳。
+_PROGRESS = mc_guide.progress_cfg()
+STUCK_THRESHOLD = int(_PROGRESS.get("threshold", 3))
+STUCK_EPS = float(_PROGRESS.get("eps", 0.35))
+PROGRESS_ANCHOR_EPS = 1.0       # 相对锚点净移动 ≥ 1 格才算实质进展
+MAX_LADDER_CYCLES = mc_guide.max_ladder_cycles()
+ESCAPE_ORDER = mc_guide.escape_order()
 
 
 def _node_path():
@@ -154,20 +161,24 @@ def action_to_commands(action):
     return commands
 
 
-def escape_commands(phase):
-    """纯函数：卡住时按相位轮换的脱困命令（转向 + 跳跃/侧移，附带来源标记）。"""
-    plans = (
-        (1.57, {"forward": True, "jump": True}),
-        (-1.57, {"forward": True, "jump": True}),
-        (3.14, {"forward": True, "right": True, "jump": True}),
-        (0.8, {"back": True, "left": True, "jump": True}),
-    )
-    yaw, pressed = plans[int(phase) % len(plans)]
+def escape_commands(phase, order=None):
+    """攻略三级脱困阶梯：repath（先重规划、不跳）→ jump（单次跳）→ backoff（后退转向）。
+
+    纯函数，方便单测钉住阶梯顺序与「禁止连续盲跳」。
+    """
+    order = list(order or ESCAPE_ORDER)
+    step = order[int(phase) % len(order)] if order else "repath"
+    plans = {
+        "repath": (0.9, {"forward": True, "right": True}),
+        "jump": (1.57, {"forward": True, "jump": True}),
+        "backoff": (2.6, {"back": True, "left": True}),
+    }
+    yaw, pressed = plans.get(step, plans["repath"])
     state = {k: False for k in CONTROL_KEYS}
     state.update(pressed)
     return [
-        {"type": "look", "yaw": yaw, "pitch": 0, "source": "auto-escape"},
-        {"type": "control", "state": state, "source": "auto-escape"},
+        {"type": "look", "yaw": yaw, "pitch": 0, "source": "auto-escape", "step": step},
+        {"type": "control", "state": state, "source": "auto-escape", "step": step},
     ]
 
 
@@ -338,12 +349,16 @@ def _draw_schematic(state, path):
     text("YELLOW=BOT GREEN=GRASS BROWN=DIRT WOOD", px, 194, (200, 208, 220), 1)
     text("BLUE=WATER GRAY=STONE RED=HOSTILE", px, 216, (200, 208, 220), 1)
     text("PURPLE=OTHER DARK=AIR WHITE=WALL", px, 238, (160, 168, 180), 1)
-    text(f"STUCK={stuck} ESCAPES={escapes} TRAVEL={travel:.1f}", px, 260,
+    text(f"STUCK={stuck} ESCAPES={escapes} TRAVEL={travel:.1f}", px, 258,
          (255, 140, 120) if stuck >= STUCK_THRESHOLD - 1 else (200, 208, 220), 1)
-    text("WHITE MARK = BLOCK AHEAD JUMP OR TURN", px, 288, (190, 200, 215), 1)
+    text(f"NET={num(state.get('netProgress')):.1f} LADDER={int(num(state.get('ladderPhase')))} "
+         f"UNREACH={1 if state.get('unreachable') else 0}", px, 278,
+         (255, 140, 120) if state.get("unreachable") else (190, 200, 215), 1)
+    text("GUIDE: A* DRY LAND - NO BLIND JUMP", px, 298, (150, 220, 170), 1)
+    text("WHITE MARK = BLOCK AHEAD JUMP OR TURN", px, 318, (190, 200, 215), 1)
     hp = max(0.0, min(1.0, num(state.get("health")) / 20.0))
-    rect(px, 320, 300, 22, (60, 64, 72))
-    rect(px, 320, int(300 * hp), 22, (90, 200, 110))
+    rect(px, 346, 300, 22, (60, 64, 72))
+    rect(px, 346, int(300 * hp), 22, (90, 200, 110))
 
     def chunk(tag, data):
         return struct.pack(">I", len(data)) + tag + data + struct.pack(
@@ -364,9 +379,14 @@ def _draw_schematic(state, path):
 class Controller:
     # 类级默认值：兼容绕过 __init__ 的单元测试构造
     _last_pos = None
+    _anchor = None
     _stuck_steps = 0
     _escape_count = 0
     _escape_phase = 0
+    _ladder_phase = 0
+    _unreachable = False
+    _net_progress = 0.0
+    _pathfinder_available = False
     _travel = 0.0
 
     def __init__(self, proc, stderr_file=None):
@@ -375,9 +395,14 @@ class Controller:
         self._id = 0
         self._buf = ""       # 跨 select 累积的半行（bridge 可能分多次写一行 JSON）
         self._last_pos = None
+        self._anchor = None
         self._stuck_steps = 0
         self._escape_count = 0
         self._escape_phase = 0
+        self._ladder_phase = 0
+        self._unreachable = False
+        self._net_progress = 0.0
+        self._pathfinder_available = False
         self._travel = 0.0
 
     def _fd(self):
@@ -462,7 +487,7 @@ class Controller:
                 raise RuntimeError(str(msg.get("message"))[:200])
 
     def _note_state(self, state):
-        """依据连续帧位置更新卡住计数与累计位移，并写回给示意图/模型。"""
+        """攻略判据：相对锚点的净进展，而非帧间位移之和（避免来回抖动被算成探索）。"""
         if not isinstance(state, dict):
             return state
         pos = state.get("pos") or {}
@@ -470,34 +495,73 @@ class Controller:
             x, z = float(pos.get("x")), float(pos.get("z"))
         except (TypeError, ValueError):
             return state
+        pf = state.get("pathfinder") or {}
+        self._pathfinder_available = bool(pf.get("enabled"))
         if self._last_pos is not None:
-            dist = math.hypot(x - self._last_pos[0], z - self._last_pos[1])
-            self._travel += dist
-            if dist < STUCK_EPS:
+            self._travel += math.hypot(x - self._last_pos[0], z - self._last_pos[1])
+        if self._anchor is None:
+            self._anchor = (x, z)
+            self._net_progress = 0.0
+        else:
+            net = math.hypot(x - self._anchor[0], z - self._anchor[1])
+            self._net_progress = round(net, 2)
+            if net >= PROGRESS_ANCHOR_EPS:
+                # 真正离开锚点 ≥ 1 格：重置锚点与脱困阶梯
+                self._anchor = (x, z)
+                self._net_progress = 0.0
+                self._stuck_steps = 0
+                self._ladder_phase = 0
+                self._unreachable = False
+            elif self._last_pos is None or math.hypot(x - self._last_pos[0], z - self._last_pos[1]) < STUCK_EPS:
                 self._stuck_steps += 1
             else:
-                self._stuck_steps = 0
-                self._last_pos = (x, z)
-        else:
-            self._last_pos = (x, z)
+                # 有抖动但没离开锚点（绕圈/贴墙来回蹭）同样累积卡住计数
+                self._stuck_steps += 1
+        self._last_pos = (x, z)
         state["stuckSteps"] = self._stuck_steps
         state["escapeCount"] = self._escape_count
         state["travel"] = round(self._travel, 2)
+        state["netProgress"] = self._net_progress
+        state["ladderPhase"] = self._ladder_phase
+        state["unreachable"] = self._unreachable
         return state
 
     def apply(self, action):
-        """把模型动作转成协议命令并发送；连续卡住时自动附加脱困命令。"""
-        commands = action_to_commands(action)
-        for cmd in commands:
-            self._write(cmd)
+        """按攻略驱动移动：A* 寻路优先，卡住走 repath→jump→backoff 三级阶梯。"""
+        commands = []
+        if self._pathfinder_available:
+            # 攻略：由 A* 寻路器主导移动，模型只做视角微调，不再直接按 W 顶墙。
+            exp = {"type": "explore", "source": "guide-pathfinder"}
+            self._write(exp)
+            commands.append(exp)
+            for cmd in action_to_commands(action):
+                if cmd.get("type") == "look":
+                    self._write(cmd)
+                    commands.append(cmd)
+        else:
+            commands = action_to_commands(action)
+            for cmd in commands:
+                self._write(cmd)
+
         if self._stuck_steps >= STUCK_THRESHOLD:
-            extra = escape_commands(self._escape_phase)
+            if self._pathfinder_available:
+                # 阶梯第 1 级：先真停旧路径并重规划，不立刻盲跳
+                rp = {"type": "repath", "source": "auto-escape", "step": "repath"}
+                self._write(rp)
+                commands.append(rp)
+            extra = escape_commands(self._ladder_phase)
             for cmd in extra:
                 self._write(cmd)
             commands.extend(extra)
             self._stuck_steps = 0
             self._escape_count += 1
             self._escape_phase += 1
+            self._ladder_phase += 1
+            if self._ladder_phase >= MAX_LADDER_CYCLES * max(1, len(ESCAPE_ORDER)):
+                # 攻略：阶梯用尽 → 如实标记 unreachable，换目标，不无限瞎跳
+                self._unreachable = True
+                self._anchor = self._last_pos
+                self._ladder_phase = 0
         return commands
 
     def render_view(self, path):

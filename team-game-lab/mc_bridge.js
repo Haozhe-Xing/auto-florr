@@ -45,6 +45,160 @@ try { viewerFactory = require('prismarine-viewer').mineflayer; }
 catch (e) { viewerFactory = null; warn('viewer-require', e); }
 
 const bot = mineflayer.createBot({ host, port, username });
+
+// 按攻略接入 mineflayer-pathfinder：A* 寻路 + 高液体代价 + 禁跑酷 + 安全下落。
+// 不装/装不上时降级为传统按键控制，绝不拖垮主链路。
+let pf = null;
+let pfGoals = null;
+let pfMovements = null;
+let currentGoal = null;      // [x, y, z]
+let pathResets = 0;
+let pathfinderEnabled = false;
+try {
+  const mod = require('mineflayer-pathfinder');
+  pf = mod;
+  pfGoals = mod.goals || {};
+  bot.loadPlugin(mod.pathfinder);
+} catch (e) {
+  pf = null;
+  warn('pathfinder-unavailable', e);
+}
+bot.on('path_reset', () => { pathResets += 1; });
+bot.on('goal_reached', () => { currentGoal = null; });
+
+// Mineflayer 4.x 的 blockAt() 不直接提供 solid/liquid，需查 minecraft-data 注册表。
+// bot.registry / bot.version 要等 login 后才有，必须运行时取，不能在模块加载时缓存。
+function getMcData() {
+  if (bot.registry && bot.registry.blocksByName) return bot.registry;
+  try { return require('minecraft-data')(bot.version); } catch (e) { return null; }
+}
+function blockSolid(b) {
+  if (!b) return false;
+  if (typeof b.solid === 'boolean') return b.solid;
+  // 26.1 registry 用 boundingBox / shapes 描述碰撞体，没有 solid 布尔字段
+  const info = getMcData()?.blocksByName?.[b.name];
+  return !!(info && (info.boundingBox === 'block' || (info.shapes && info.shapes.length)));
+}
+function blockLiquid(b) {
+  if (!b) return false;
+  if (typeof b.liquid === 'boolean') return b.liquid;
+  return /(^|_)(water|lava|bubble_column)($|_)/i.test(b.name || '');
+}
+
+// 攻略三类出口：dry（干燥落脚点，最优先）> breath（可呼吸空间，中间目标）>
+// passage（可通行水道，兜底脱离局部死路）。均避开 9 格内敌对生物。
+function chooseExploreGoal(prefer) {
+  if (!pf || !bot.entity || !getMcData()) return null;
+  const Vec3 = bot.vec3 ? bot.vec3 : require('vec3');
+  const p = bot.entity.position;
+  const base = Math.floor(p.y);
+  const hostile = /(zombie|skeleton|creeper|spider|enderman|witch|drowned)/i;
+  const mobs = Object.values(bot.entities || {}).filter((e) =>
+    e && e.position && e !== bot.entity && hostile.test(e.name || e.type || ''));
+  const diag = { sampled: 0, nullBlock: 0, mob: 0, dry: 0, breath: 0, passage: 0 };
+  const candidates = [];
+  for (let dz = -20; dz <= 20; dz += 2) {
+    for (let dx = -20; dx <= 20; dx += 2) {
+      const dist = Math.hypot(dx, dz);
+      if (dist < 4 || dist > 20) continue;
+      const x = Math.floor(p.x) + dx;
+      const z = Math.floor(p.z) + dz;
+      let foot, head, ground;
+      try {
+        foot = bot.blockAt(new Vec3(x, base, z));
+        head = bot.blockAt(new Vec3(x, base + 1, z));
+        ground = bot.blockAt(new Vec3(x, base - 1, z));
+      } catch (e) { diag.nullBlock += 1; continue; }
+      diag.sampled += 1;
+      if (!foot || !head || !ground || !foot.name || !head.name || !ground.name) {
+        diag.nullBlock += 1; continue;
+      }
+      if (blockLiquid(head) || blockSolid(head)) continue;   // 头位必须可呼吸
+      if (mobs.some((m) => Math.hypot(m.position.x - (p.x + dx),
+                                      m.position.z - (p.z + dz)) < 9)) { diag.mob += 1; continue; }
+      const dry = !blockLiquid(foot) && !blockSolid(foot) && !blockLiquid(ground) && blockSolid(ground);
+      const breath = dry || (!blockSolid(foot) && !blockLiquid(foot) && blockSolid(ground));
+      const passage = breath || !blockSolid(foot);
+      if (!passage) continue;
+      if (dry) diag.dry += 1;
+      else if (breath) diag.breath += 1;
+      else diag.passage += 1;
+      let score = (dry ? 60 : breath ? 25 : 5) - Math.abs(dist - 12) * 0.8;
+      if (prefer && (prefer[0] || prefer[1])) {
+        const n = Math.hypot(prefer[0], prefer[1]) || 1;
+        score += 14 * (dx * prefer[0] + dz * prefer[1]) / (n * dist);
+      }
+      candidates.push({ x, y: base, z, score, tier: dry ? 'dry' : breath ? 'breath' : 'passage' });
+    }
+  }
+  if (!candidates.length) {
+    warn('chooseExploreGoal', JSON.stringify(diag));
+    return null;
+  }
+  candidates.sort((a, b) => b.score - a.score);
+  return candidates[Math.min(2, candidates.length - 1)];
+}
+
+// Movements 依赖 bot.registry 与已加载区块，必须在 spawn + waitForChunksToLoad 之后构造。
+let chunksReady = false;
+async function ensureChunks() {
+  if (chunksReady) return true;
+  try {
+    if (typeof bot.waitForChunksToLoad === 'function') {
+      await Promise.race([
+        bot.waitForChunksToLoad(),
+        new Promise((resolve) => setTimeout(resolve, 8000)),
+      ]);
+    }
+    chunksReady = true;
+  } catch (e) { warn('waitForChunksToLoad', e); }
+  return chunksReady;
+}
+
+function initPathfinder() {
+  if (!pf || !bot.pathfinder || pathfinderEnabled) return;
+  try {
+    pfMovements = new pf.Movements(bot);
+    pfMovements.canDig = true;           // 攻略：允许挖穿软方块/树叶，走出密林与口袋地形
+    pfMovements.allowParkour = false;    // 不跑酷跳崖
+    pfMovements.maxDropDown = 3;         // 限制安全下落高度
+    pfMovements.liquidCost = 4;          // 攻略数值：提高液体代价，优先干燥落脚点
+    pfMovements.allowSprinting = true;
+    bot.pathfinder.setMovements(pfMovements);
+    bot.pathfinder.thinkTimeout = 8000;
+    pathfinderEnabled = true;
+  } catch (e) {
+    pf = null;
+    pathfinderEnabled = false;
+    warn('pathfinder-movements', e);
+  }
+}
+
+function checkGoalReached() {
+  if (!currentGoal || !bot.entity) return;
+  const p = bot.entity.position;
+  if (Math.hypot(p.x - currentGoal[0], p.z - currentGoal[2]) < 2.5) {
+    try { bot.pathfinder.stop(); } catch (e) { warn('goal.stop', e); }
+    currentGoal = null;
+  }
+}
+
+function setExploreGoal(prefer, force) {
+  if (!pf || !pfGoals.GoalNear || !pathfinderEnabled) return null;
+  checkGoalReached();
+  if (currentGoal && !force) return currentGoal;
+  const g = chooseExploreGoal(prefer);
+  if (!g) return null;
+  try {
+    bot.pathfinder.setGoal(new pfGoals.GoalNear(g.x, g.y, g.z, 2), true);
+    currentGoal = [g.x, g.y, g.z];
+  } catch (e) {
+    warn('setExploreGoal', e);
+    return null;
+  }
+  return currentGoal;
+}
+
 let readySent = false;
 let viewerPort = 38000 + (process.pid % 5000);
 let viewerStarted = false;
@@ -72,7 +226,11 @@ function markReady() {
   send({ type: 'ready' });
 }
 bot.once('login', markReady);
-bot.once('spawn', markReady);
+bot.once('spawn', () => {
+  markReady();
+  // 攻略：导航前确保目标区域区块已加载，避免选不到干燥落脚点。
+  ensureChunks().then(initPathfinder);
+});
 bot.on('end', () => markBotDead('bot-end'));
 bot.on('error', (e) => markBotDead('bot-error', e));
 
@@ -139,6 +297,7 @@ async function renderHeadless(outPath) {
 }
 
 function worldState() {
+  checkGoalReached();
   const p = bot.entity ? bot.entity.position : { x: 0, y: 0, z: 0 };
   const base = Math.floor(p.y);
   const Vec3 = bot.vec3 ? bot.vec3 : require('vec3');
@@ -169,6 +328,12 @@ function worldState() {
     yaw: bot.entity ? bot.entity.yaw : 0,
     pitch: bot.entity ? bot.entity.pitch : 0,
     blocks, entities,
+    pathfinder: {
+      enabled: pathfinderEnabled,
+      navigating: !!currentGoal,
+      goal: currentGoal,
+      resets: pathResets,
+    },
   };
 }
 
@@ -183,9 +348,38 @@ async function handle(msg) {
     return;
   }
   switch (msg.type) {
+    case 'explore': {
+      // 攻略：由 A* 寻路器主导移动，模型只给方向偏好；避免持续按 W 顶墙。
+      await ensureChunks();
+      initPathfinder();
+      const prefer = Array.isArray(msg.prefer) ? msg.prefer : null;
+      const force = !!msg.force;
+      const g = pathfinderEnabled ? setExploreGoal(prefer, force) : null;
+      send({ type: 'exploreResult', id, ok: !!g,
+             goal: g, enabled: pathfinderEnabled, resets: pathResets });
+      break;
+    }
+    case 'repath': {
+      // 攻略脱困阶梯第 1 级：先真停旧路径，再重新规划，而不是立刻盲跳。
+      await ensureChunks();
+      initPathfinder();
+      if (pathfinderEnabled) {
+        try { bot.pathfinder.stop(); } catch (e) { warn('repath.stop', e); }
+        currentGoal = null;
+      }
+      const prefer = Array.isArray(msg.prefer) ? msg.prefer : null;
+      const g = pathfinderEnabled ? setExploreGoal(prefer, true) : null;
+      send({ type: 'repathResult', id, ok: !!g, goal: g, enabled: pathfinderEnabled });
+      break;
+    }
     case 'control': {
       const state = msg.state && typeof msg.state === 'object' ? msg.state : {};
-      for (const key of ['forward', 'back', 'left', 'right', 'jump', 'sneak', 'sprint']) {
+      // A* 导航期间不把模型的 WASD 长按直接覆盖到物理控制位，避免顶墙打断寻路；
+      // jump/sneak/sprint 仍保留给脱困阶梯与模型微调。
+      const keys = pathfinderEnabled && currentGoal
+        ? ['jump', 'sneak', 'sprint']
+        : ['forward', 'back', 'left', 'right', 'jump', 'sneak', 'sprint'];
+      for (const key of keys) {
         try { bot.setControlState(key, !!state[key]); }
         catch (e) { warn('control.' + key, e); }
       }
