@@ -25,11 +25,13 @@ from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
 import console_app as core
+import mc_stats
 
 WEB_DIR = Path(__file__).resolve().parent / "web"
 PORT = 8791
 MAX_LOGS = 2000
 SHUTDOWN_DELAY = 3.0
+MC_STATS_FILE = core.APP_DIR / "mc-rounds.jsonl"
 
 
 def now_ts():
@@ -69,7 +71,10 @@ class Backend:
         self._mc_target = "minecraft:default"
         self._mc_model = None
         self.mc_stats = {"rounds": 0, "steps": 0, "parseOk": 0, "commandsSent": 0,
-                         "escapes": 0, "travel": 0.0, "lastRound": None}
+                         "escapes": 0, "travel": 0.0, "totalEscapes": 0,
+                         "totalTravel": 0.0, "lastRound": None}
+        self._mc_round_pending = False
+        self._load_mc_stats()
         self.controller = "input"
         self.mc_host = "127.0.0.1"
         self.mc_port = "25565"
@@ -99,6 +104,21 @@ class Backend:
         }
         threading.Thread(target=self._health_loop, daemon=True).start()
         threading.Thread(target=self._pump, daemon=True).start()
+
+    # ---------------------------------------------------------------- MC 每轮统计
+    def _load_mc_stats(self):
+        """服务重启后从 JSONL 恢复累计轮次/脱困次数/位移，保证统计不丢。"""
+        mc_stats.load(MC_STATS_FILE, self.mc_stats)
+
+    def _record_mc_round(self, rc):
+        """每轮跑完自动落盘一行统计，并累加累计脱困次数与位移。"""
+        mc_stats.record(MC_STATS_FILE, self.mc_stats, now_ts(), rc)
+
+    def mc_stats_report(self, limit=20):
+        """返回累计统计与最近 N 轮明细（供查询/报表）。"""
+        return {"ok": True, "stats": dict(self.mc_stats),
+                "file": str(MC_STATS_FILE),
+                "recent": mc_stats.recent(MC_STATS_FILE, limit)}
 
     # ---------------------------------------------------------------- 数据
     def reload_models(self):
@@ -717,15 +737,19 @@ class Backend:
                 if self._loop_kind == "mc" and str(val).startswith("SUMMARY "):
                     try:
                         s = json.loads(str(val).split("SUMMARY ", 1)[1])
+                        st = self.mc_stats
                         self.mc_stats = {
-                            "rounds": self.mc_stats["rounds"] + 1,
+                            "rounds": st["rounds"] + 1,
                             "steps": int(s.get("steps") or 0),
                             "parseOk": int(s.get("parseOk") or 0),
                             "commandsSent": int(s.get("commandsSent") or 0),
                             "escapes": int(s.get("escapes") or 0),
                             "travel": round(float(s.get("travel") or 0), 2),
+                            "totalEscapes": st.get("totalEscapes", 0),
+                            "totalTravel": st.get("totalTravel", 0.0),
                             "lastRound": now_ts(),
                         }
+                        self._mc_round_pending = True
                     except (ValueError, TypeError, KeyError):
                         pass
             elif kind == "rc":
@@ -740,11 +764,15 @@ class Backend:
                     self.set_run("已停止", "muted")
                     self.health = self._compute_health()
                     continue
+                if self._loop_kind == "mc" and self._mc_round_pending:
+                    self._mc_round_pending = False
+                    self._record_mc_round(val)
                 if self._loop_kind == "mc" and self.mc_stats["rounds"]:
                     st = self.mc_stats
                     self.log(f"\n[完成] 第 {st['rounds']} 轮 · {st['parseOk']}/{st['steps']} 合法动作 · "
-                             f"{st['commandsSent']} 条命令 · 脱困 {st['escapes']} 次 · "
-                             f"位移 {st['travel']:.1f} 格 · 退出码 {val}", "ok" if ok else "err")
+                             f"{st['commandsSent']} 条命令 · 脱困 {st['escapes']} 次(累计 {st['totalEscapes']}) · "
+                             f"位移 {st['travel']:.1f} 格(累计 {st['totalTravel']:.1f}) · 退出码 {val}",
+                             "ok" if ok else "err")
                 else:
                     self.log(f"\n[完成] 退出码 {val}", "ok" if ok else "err")
                 # 后台自动玩 / MC 后台玩：一回合正常结束后稍等片刻自动续跑下一回合。
@@ -854,6 +882,9 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         u = urlparse(self.path)
         path = u.path
+        if path == "/api/mc/stats":
+            limit = parse_int_strict(parse_qs(u.query).get("limit", ["20"])[0])
+            return self._send(200, BACKEND.mc_stats_report(limit or 20))
         if path == "/api/state":
             qs = parse_qs(u.query)
             try:

@@ -22,6 +22,7 @@
   - `desktop_play.py` — 本地游戏视觉驱动（窗口抓帧 → 模型决策 → 可选键鼠执行 / Mineflayer 协议控制）
   - `mc_controller.py` — Minecraft 协议控制器（离屏视角、动作映射、相对朝向状态示意图、卡住检测与自动脱困、bridge 生命周期）
   - `mc_server.py` — 内置本地 26.1 离线服务端管理（复用已运行服、只回收自己启动的进程组）
+  - `mc_stats.py` — 每轮完成自动落盘 JSONL、累计脱困次数/位移与重启恢复
   - `mc_bridge.js` — Mineflayer bridge（stdin JSON 命令 → bot API，stdout 只输出 JSON 行）
   - `autoplay.py` — 网页游戏引擎（v2 探测 / 3D 射击确定性瞄准）
   - `static_server.py` — 本地网页多线程静态服务
@@ -70,13 +71,15 @@
     图例为黄色=bot / 绿色=草地 / 棕色=泥土或树木 / 蓝色=水 / 灰色=石头 / 红色=敌对生物 / 紫色=其他实体 /
     深色=空气 / 格子右上角白块=齐头障碍；避开水域与怪物、被水包围时跳跃上浮，避免模型在示意图里脑补草地并溺水。
   - **卡住检测与自动脱困**：连续 3 步水平位移小于 0.08 格即判定顶墙，控制器自动注入「转向 + 跳跃/侧移」命令
-    并把 `STUCK / ESCAPES / TRAVEL` 写进示意图与提示词，打破「一直按 W 顶墙」的死循环；`SUMMARY` 与完成日志
-    均带 `escapes`、`travel` 统计。
+    并把 `STUCK / ESCAPES / TRAVEL` 写进示意图与提示词，打破「一直按 W 顶墙」的死循环。
+  - **每轮跑完自动统计**：`SUMMARY` 与完成日志均带当轮 `escapes` / `travel` 与累计值；每轮自动追加一行到
+    `~/.dsh/team-game/app/mc-rounds.jsonl`（含时间、轮次、合法动作、命令数、脱困、位移、退出码），
+    服务重启后自动恢复累计，不丢历史。
   - 通过 `desktop_play.py --controller mineflayer` 以协议 bot 控制，每 `步数` 步为一回合，3 秒后自动续跑，
-    banner 上实时显示已跑轮次、合法动作数、脱困次数与位移；**不截屏、不动键鼠、不启动/激活任何 MC 客户端窗口**。
+    banner 上实时显示已跑轮次、合法动作数、当轮与累计脱困次数/位移；**不截屏、不动键鼠、不启动/激活任何 MC 客户端窗口**。
   - 需要带视觉的模型（Ollama 视觉模型或 MLX 模型）；离屏 3D 渲染依赖不齐时自动用状态示意图并显示提示。
-  - 对应 API：`POST /api/play {"mode":"mc","steps":20,...}`、`POST /api/mc/server {"action":"start|stop"}`；
-    `/api/state` 新增 `mcLoop`、`mcStats`、`mcServer` 字段。
+  - 对应 API：`POST /api/play {"mode":"mc","steps":20,...}`、`POST /api/mc/server {"action":"start|stop"}`、
+    `GET /api/mc/stats?limit=20`（累计统计 + 最近轮次明细）；`/api/state` 新增 `mcLoop`、`mcStats`、`mcServer` 字段。
 - **▶ 开始自动玩**：手动跑当前标签选中的一款（默认只观察截图 + 模型判读 + 写日志，不移动鼠标、不按键、
   不启动游戏）。勾选「允许接管键鼠」后才会真实操作，并在日志用黄色标出。本地游戏若未开窗口，
   默认禁止全屏回退以免截到用户桌面：会明确提示「请先启动游戏或切到游戏网页标签」，且一步未执行时

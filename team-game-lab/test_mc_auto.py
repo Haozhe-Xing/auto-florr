@@ -165,5 +165,27 @@ class McInferenceRetryTests(unittest.TestCase):
                     {}, ["frame.png"], "inst", [], attempts=2, sleep=lambda _: None)
 
 
+class McRoundStatsTests(unittest.TestCase):
+    def test_record_persists_and_restores_totals(self):
+        import tempfile
+        import mc_stats
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "rounds.jsonl"
+            stats = {"rounds": 0, "steps": 20, "parseOk": 20, "commandsSent": 25,
+                     "escapes": 3, "travel": 4.25, "totalEscapes": 0, "totalTravel": 0.0}
+            mc_stats.record(p, stats, "20:00:00", 0)
+            stats["rounds"] += 1
+            stats["escapes"], stats["travel"] = 2, 1.75
+            mc_stats.record(p, stats, "20:00:30", 0)
+            self.assertEqual(stats["totalEscapes"], 5)
+            self.assertAlmostEqual(stats["totalTravel"], 6.0)
+            restored = mc_stats.load(p, {"rounds": 0, "totalEscapes": 0, "totalTravel": 0.0})
+            self.assertEqual(restored["rounds"], 2)
+            self.assertEqual(restored["totalEscapes"], 5)
+            self.assertAlmostEqual(restored["totalTravel"], 6.0)
+            self.assertEqual(len(mc_stats.recent(p, 1)), 1)
+            self.assertEqual(mc_stats.recent(p, 10)[0]["rc"], 0)
+
+
 if __name__ == "__main__":
     unittest.main()
