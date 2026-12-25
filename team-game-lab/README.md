@@ -23,8 +23,9 @@
   - `mc_controller.py` — Minecraft 协议控制器（离屏视角、动作映射、相对朝向状态示意图、卡住检测与自动脱困、bridge 生命周期）
   - `mc_server.py` — 内置本地 26.1 离线服务端管理（复用已运行服、只回收自己启动的进程组）
   - `mc_stats.py` — 每轮完成自动落盘 JSONL、累计脱困次数/位移与重启恢复
-  - `mc_guide.py` — 读取攻略官产出的 `guides/mc_guide_policy.json`，驱动净进展判据与脱困阶梯（缺失时回退默认）
-  - `mc_bridge.js` — Mineflayer bridge（stdin JSON 命令 → bot API，stdout 只输出 JSON 行；接入 mineflayer-pathfinder A* 寻路）
+  - `mc_guide.py` — 按 mtime 热读取攻略官产出的 `guides/mc_guide_policy.json`，驱动净进展判据、脱困阶梯与 Movements 参数（缺失时回退默认）
+  - `mc_guide_refresh.py` + `guide_lookup.py` — 攻略官自动刷新闭环：按最近轮次统计诊断症状 → 联网查具体子问题 → 抽取高相关要点入库 → 合并生成策略 → 下一轮自动生效
+  - `mc_bridge.js` — Mineflayer bridge（stdin JSON 命令 → bot API，stdout 只输出 JSON 行；按攻略策略接入 mineflayer-pathfinder A* 寻路、真停与复用 goal 脱困）
   - `autoplay.py` — 网页游戏引擎（v2 探测 / 3D 射击确定性瞄准）
   - `static_server.py` — 本地网页多线程静态服务
   - `build_app.sh` — 重新构建 `.app`（改完运行 `./build_app.sh`，再复制到 /Applications）
@@ -72,14 +73,20 @@
     图例为黄色=bot / 绿色=草地 / 棕色=泥土或树木 / 蓝色=水 / 灰色=石头 / 红色=敌对生物 / 紫色=其他实体 /
     深色=空气 / 格子右上角白块=齐头障碍；避开水域与怪物、被水包围时跳跃上浮，避免模型在示意图里脑补草地并溺水。
   - **攻略驱动的导航与脱困**（由 `autoplay-guides` 查攻略专家产出策略，见 `guides/`）：
-    `mc_bridge.js` 接入 `mineflayer-pathfinder`（A* 寻路、`liquidCost=10` 高液体代价、禁跑酷、安全下落 ≤3），
-    在已加载区块里优先挑选「干燥落脚点」并远离敌对生物，由寻路器主导移动，模型只做视角微调；
-    Python 侧按**相对锚点净进展**判卡（而非帧间位移之和，避免原地来回抖动被误算成探索），
+    `mc_bridge.js` 接入 `mineflayer-pathfinder`（A* 寻路、`liquidCost=4` / `digCost=4` / `placeCost=12`、
+    `allow1by1towers`、禁跑酷、安全下落 ≤3、`thinkTimeout=8000`），在已加载区块里优先挑选「干燥落脚点」
+    并远离敌对生物，由寻路器主导移动，模型只做视角微调；按上游 PR #393 给 2.4.5 的
+    `getMoveDiagonal` 幂等补上 `if (y === 1) return`（禁止会撞角的对角跳，消除反复 `path_reset('stuck')`）；
+    `repath` 先 `stop() + setGoal(null) + 清控制位` 真停，再用**同一个 goal 对象**重设，避免换对象触发 `GoalChanged`。
+    Python 侧按**相对锚点净进展**判卡（锚点 2 格 / 7 步，而非帧间位移之和，避免正常绕障被误判卡住），
     卡住时走 `repath → jump → backoff` 三级阶梯，阶梯用尽标记 `unreachable` 并换目标，不无限瞎跳。
     `NET / STUCK / LADDER / UNREACH / ESCAPES / TRAVEL` 实时写进示意图与提示词。
-    攻略知识库与策略可由专家刷新：`~/.dsh/team-game/app/guides/*.md`、`mc_guide_policy.json`。
+    **攻略自动刷新**：每轮结束检查最近 8 轮统计，若脱困均值 ≥2.2 或位移均值 <4.0 且距上次刷新 ≥15 分钟，
+    后台自动联网查具体攻略、按主题词门禁抽取要点、更新 `guides/*.md` 与 `mc_guide_policy.json`；
+    banner 上可点「刷新攻略」立即手动触发，策略在下一轮自动生效（联网失败时保留旧策略，绝不中断主链路）。
     A* 寻路依赖 `mineflayer-pathfinder@2.4.5`（装在 `~/.dsh/team-game/minecraft/mineflayer-bridge`，
-    缺失时自动降级为传统按键控制）：`npm install mineflayer-pathfinder@2.4.5 --no-audit --no-fund`。
+    2.4.5 对角跳补丁由 `mc_controller.ensure_pathfinder_patch()` 启动时幂等应用；缺失时降级为传统按键控制）：
+    `npm install mineflayer-pathfinder@2.4.5 --no-audit --no-fund`。
   - **每轮跑完自动统计**：`SUMMARY` 与完成日志均带当轮 `escapes` / `travel` 与累计值；每轮自动追加一行到
     `~/.dsh/team-game/app/mc-rounds.jsonl`（含时间、轮次、合法动作、命令数、脱困、位移、退出码），
     服务重启后自动恢复累计，不丢历史。
@@ -87,7 +94,10 @@
     banner 上实时显示已跑轮次、合法动作数、当轮与累计脱困次数/位移；**不截屏、不动键鼠、不启动/激活任何 MC 客户端窗口**。
   - 需要带视觉的模型（Ollama 视觉模型或 MLX 模型）；离屏 3D 渲染依赖不齐时自动用状态示意图并显示提示。
   - 对应 API：`POST /api/play {"mode":"mc","steps":20,...}`、`POST /api/mc/server {"action":"start|stop"}`、
-    `GET /api/mc/stats?limit=20`（累计统计 + 最近轮次明细）；`/api/state` 新增 `mcLoop`、`mcStats`、`mcServer` 字段。
+    `GET /api/mc/stats?limit=20`（累计统计 + 最近轮次明细）、
+    `GET /api/mc/guides`（知识库标题 / 可执行策略 / 最近刷新诊断）、
+    `POST /api/mc/guides/refresh {"force":true}`（手动触发攻略刷新）；
+    `/api/state` 新增 `mcLoop`、`mcStats`、`mcGuides`、`mcServer` 字段。
 - **▶ 开始自动玩**：手动跑当前标签选中的一款（默认只观察截图 + 模型判读 + 写日志，不移动鼠标、不按键、
   不启动游戏）。勾选「允许接管键鼠」后才会真实操作，并在日志用黄色标出。本地游戏若未开窗口，
   默认禁止全屏回退以免截到用户桌面：会明确提示「请先启动游戏或切到游戏网页标签」，且一步未执行时

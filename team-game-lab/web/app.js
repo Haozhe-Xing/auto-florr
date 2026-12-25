@@ -160,6 +160,18 @@
     st.hidden = !ms.rounds;
     st.textContent = ms.rounds
       ? `已跑 ${ms.rounds} 轮 · 上轮 ${ms.parseOk}/${ms.steps} 合法 · 脱困 ${ms.escapes || 0} 次(累计 ${ms.totalEscapes || 0}) · 位移 ${Number(ms.travel || 0).toFixed(1)} 格(累计 ${Number(ms.totalTravel || 0).toFixed(1)})` : '';
+    const mg = d.mcGuides || {};
+    const gBtn = $('#btnMcGuide');
+    const gEl = $('#mcGuideStatus');
+    gBtn.disabled = S.busy || !!mg.refreshing;
+    gBtn.textContent = mg.refreshing ? '刷新中…' : '刷新攻略';
+    const lr = mg.lastRefresh || {};
+    const ruleCount = (mg.policy && mg.policy.rules ? Object.keys(mg.policy.rules).length : 0);
+    gEl.textContent = mg.refreshing ? '攻略：自动刷新中…'
+      : `攻略：${ruleCount} 条策略` + (lr.at ? ` · 上次 ${String(lr.at).slice(11, 16)}` : ' · 自动待命');
+    gEl.title = lr.ok === false
+      ? (lr.reason || '上次刷新无有效命中')
+      : (lr.at ? `自动刷新 ${lr.at} · 最近诊断 ${JSON.stringify(lr.diagnosis || {})}` : '脱困/位移异常时自动联网刷新');
     const msrv = d.mcServer || {};
     const srvBtn = $('#btnMcServer');
     srvBtn.textContent = '本地服：' + (msrv.running ? '在线' : '未启动');
@@ -399,6 +411,14 @@
         action: running ? 'stop' : 'start',
         port: $('#mcPort').value.trim(),
       }, running ? '本地 MC 服已停止' : '本地 MC 服已启动');
+    };
+    $('#btnMcGuide').onclick = async () => {
+      S.busy = true; renderControl(S.state);
+      const r = await api('/api/mc/guides/refresh', { force: true });
+      S.busy = false;
+      if (r.ok === false) toast(r.error || '攻略刷新失败', 'err');
+      else toast(r.guideRefresh && r.guideRefresh.changed ? '攻略已刷新，策略下一轮生效' : '攻略已是最新', 'ok');
+      await refresh();
     };
     $('#btnAuto').onclick = async () => {
       const steps = parseInt($('#stepsInput').value);

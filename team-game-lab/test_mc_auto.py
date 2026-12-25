@@ -238,6 +238,55 @@ class McGuidePolicyTests(unittest.TestCase):
         p = mc_guide.load_policy()
         self.assertIn("repath", mc_guide.escape_order(p))
         self.assertGreaterEqual(mc_guide.max_ladder_cycles(p), 1)
+        self.assertTrue(p["escapeRepath"]["trueStop"])
+        self.assertTrue(p["escapeRepath"]["reuseGoal"])
+        self.assertTrue(p["pathfinderPatch"]["diagonalJumpReturn"])
+        self.assertGreaterEqual(p["movements"]["placeCost"], 4)
+        self.assertGreaterEqual(p["progressAnchor"]["threshold"], 5)
+
+    def test_hot_reload_by_mtime(self):
+        import json
+        import tempfile
+        import mc_guide
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "policy.json"
+            p.write_text(json.dumps({"rules": [{"name": "progressAnchor",
+                                                "config": {"threshold": 9}}]}), encoding="utf-8")
+            self.assertEqual(mc_guide.load_policy(p)["progressAnchor"]["threshold"], 9)
+            p.write_text(json.dumps({"rules": [{"name": "progressAnchor",
+                                                "config": {"threshold": 4}}]}), encoding="utf-8")
+            self.assertEqual(mc_guide.load_policy(p)["progressAnchor"]["threshold"], 4)
+
+    def test_guide_refresh_diagnose_and_merge(self):
+        import json
+        import tempfile
+        import mc_guide_refresh as gr
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "rounds.jsonl"
+            with p.open("a", encoding="utf-8") as f:
+                for i in range(6):
+                    f.write(json.dumps({"escapes": 4, "travel": 1.5, "rc": 0}) + "\n")
+            diag = gr.diagnose(p)
+            self.assertEqual(diag["symptoms"], ["high_escapes", "low_travel"])
+            self.assertTrue(diag["needsRefresh"])
+            qs = gr.choose_questions(diag)
+            self.assertGreaterEqual(len(qs), 3)
+            merged = gr._merge_policy(
+                {"rules": [{"name": "movements", "config": {"liquidCost": 4}}]},
+                {"rules": [{"name": "movements", "config": {"digCost": 4}},
+                           {"name": "escapeRepath", "config": {"trueStop": True}}]})
+            cfg = {r["name"]: r["config"] for r in merged["rules"]}
+            self.assertEqual(cfg["movements"], {"liquidCost": 4, "digCost": 4})
+            self.assertTrue(cfg["escapeRepath"]["trueStop"])
+
+    def test_pathfinder_patch_is_idempotent(self):
+        import mc_controller
+        self.assertFalse(mc_controller.ensure_pathfinder_patch(
+            {"pathfinderPatch": {"diagonalJumpReturn": False}}))
+        # 首次可能打补丁（True）或已是补丁态（False），重复调用必须幂等为 False
+        mc_controller.ensure_pathfinder_patch({"pathfinderPatch": {"diagonalJumpReturn": True}})
+        self.assertFalse(mc_controller.ensure_pathfinder_patch(
+            {"pathfinderPatch": {"diagonalJumpReturn": True}}))
 
 
 if __name__ == "__main__":

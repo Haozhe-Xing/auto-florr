@@ -52,8 +52,28 @@ let pf = null;
 let pfGoals = null;
 let pfMovements = null;
 let currentGoal = null;      // [x, y, z]
+let activeGoalObj = null;    // 同一个 Goal 对象：脱困重设时复用，避免 GoalChanged 拒绝
 let pathResets = 0;
 let pathfinderEnabled = false;
+
+// 攻略策略（autoplay-guides / mc_guide_refresh.py 自动刷新）热读取。
+// 文件变化后由 Python 侧发 policy 命令重载，或下一轮新进程自动读取。
+const POLICY_PATH = arg('policy', path.join(os.homedir(), '.dsh/team-game/app/guides/mc_guide_policy.json'));
+let guidePolicy = {};
+function loadGuidePolicy() {
+  try {
+    const raw = JSON.parse(fs.readFileSync(POLICY_PATH, 'utf8'));
+    const out = {};
+    for (const r of raw.rules || []) {
+      if (!r || !r.name || !r.config || typeof r.config !== 'object') continue;
+      out[r.name] = Object.assign(out[r.name] || {}, r.config);
+    }
+    guidePolicy = out;
+  } catch (e) { guidePolicy = {}; }
+  return guidePolicy;
+}
+loadGuidePolicy();
+
 try {
   const mod = require('mineflayer-pathfinder');
   pf = mod;
@@ -64,7 +84,7 @@ try {
   warn('pathfinder-unavailable', e);
 }
 bot.on('path_reset', () => { pathResets += 1; });
-bot.on('goal_reached', () => { currentGoal = null; });
+bot.on('goal_reached', () => { currentGoal = null; activeGoalObj = null; });
 
 // Mineflayer 4.x 的 blockAt() 不直接提供 solid/liquid，需查 minecraft-data 注册表。
 // bot.registry / bot.version 要等 login 后才有，必须运行时取，不能在模块加载时缓存。
@@ -87,49 +107,73 @@ function blockLiquid(b) {
 
 // 攻略三类出口：dry（干燥落脚点，最优先）> breath（可呼吸空间，中间目标）>
 // passage（可通行水道，兜底脱离局部死路）。均避开 9 格内敌对生物。
+// 攻略「目标被实心方块包围 / 能挖不等于能爬」：按策略多层向上搜索出口，
+// 避免 bot 落入地下坑后只扫当前 y 层导致 0 候选、连续原地卡死。
 function chooseExploreGoal(prefer) {
   if (!pf || !bot.entity || !getMcData()) return null;
   const Vec3 = bot.vec3 ? bot.vec3 : require('vec3');
   const p = bot.entity.position;
   const base = Math.floor(p.y);
+  const cfg = guidePolicy.escapeRepath || {};
+  const layers = Array.isArray(cfg.searchLayers) ? cfg.searchLayers : [0, 1, 2, 3, -1, -2];
+  const preferHigherY = cfg.preferHigherY !== false;
   const hostile = /(zombie|skeleton|creeper|spider|enderman|witch|drowned)/i;
   const mobs = Object.values(bot.entities || {}).filter((e) =>
     e && e.position && e !== bot.entity && hostile.test(e.name || e.type || ''));
-  const diag = { sampled: 0, nullBlock: 0, mob: 0, dry: 0, breath: 0, passage: 0 };
+  const diag = { sampled: 0, nullBlock: 0, mob: 0, dry: 0, breath: 0, passage: 0, dig: 0 };
   const candidates = [];
-  for (let dz = -20; dz <= 20; dz += 2) {
-    for (let dx = -20; dx <= 20; dx += 2) {
-      const dist = Math.hypot(dx, dz);
-      if (dist < 4 || dist > 20) continue;
-      const x = Math.floor(p.x) + dx;
-      const z = Math.floor(p.z) + dz;
-      let foot, head, ground;
-      try {
-        foot = bot.blockAt(new Vec3(x, base, z));
-        head = bot.blockAt(new Vec3(x, base + 1, z));
-        ground = bot.blockAt(new Vec3(x, base - 1, z));
-      } catch (e) { diag.nullBlock += 1; continue; }
-      diag.sampled += 1;
-      if (!foot || !head || !ground || !foot.name || !head.name || !ground.name) {
-        diag.nullBlock += 1; continue;
+  const digFallback = [];
+  for (const dy of layers) {
+    const y = base + dy;
+    for (let dz = -16; dz <= 16; dz += 2) {
+      for (let dx = -16; dx <= 16; dx += 2) {
+        const dist = Math.hypot(dx, dz);
+        if (dist < 4 || dist > 16) continue;
+        const x = Math.floor(p.x) + dx;
+        const z = Math.floor(p.z) + dz;
+        let foot, head, ground;
+        try {
+          foot = bot.blockAt(new Vec3(x, y, z));
+          head = bot.blockAt(new Vec3(x, y + 1, z));
+          ground = bot.blockAt(new Vec3(x, y - 1, z));
+        } catch (e) { diag.nullBlock += 1; continue; }
+        diag.sampled += 1;
+        if (!foot || !head || !ground || !foot.name || !head.name || !ground.name) {
+          diag.nullBlock += 1; continue;
+        }
+        if (blockLiquid(head) || blockSolid(head)) continue;   // 头位必须可呼吸
+        if (mobs.some((m) => Math.hypot(m.position.x - (p.x + dx),
+                                        m.position.z - (p.z + dz)) < 9)) { diag.mob += 1; continue; }
+        const dry = !blockLiquid(foot) && !blockSolid(foot) && !blockLiquid(ground) && blockSolid(ground);
+        const breath = dry || (!blockSolid(foot) && !blockLiquid(foot) && blockSolid(ground));
+        const passage = breath || !blockSolid(foot);
+        if (!passage) {
+          // 兜底：周围全实心时选最近的可呼吸空气格，交给 A* canDig 挖穿出来
+          if (dy >= -1 && dy <= 2 && dist <= 8) {
+            digFallback.push({ x, y, z, score: -dist - Math.abs(dy) * 2, tier: 'dig', dy });
+          }
+          continue;
+        }
+        if (dry) diag.dry += 1;
+        else if (breath) diag.breath += 1;
+        else diag.passage += 1;
+        let score = (dry ? 60 : breath ? 25 : 5) - Math.abs(dist - 12) * 0.8
+          + (preferHigherY ? dy * 8 : 0);
+        if (prefer && (prefer[0] || prefer[1])) {
+          const n = Math.hypot(prefer[0], prefer[1]) || 1;
+          score += 14 * (dx * prefer[0] + dz * prefer[1]) / (n * dist);
+        }
+        candidates.push({ x, y, z, score, tier: dry ? 'dry' : breath ? 'breath' : 'passage', dy });
       }
-      if (blockLiquid(head) || blockSolid(head)) continue;   // 头位必须可呼吸
-      if (mobs.some((m) => Math.hypot(m.position.x - (p.x + dx),
-                                      m.position.z - (p.z + dz)) < 9)) { diag.mob += 1; continue; }
-      const dry = !blockLiquid(foot) && !blockSolid(foot) && !blockLiquid(ground) && blockSolid(ground);
-      const breath = dry || (!blockSolid(foot) && !blockLiquid(foot) && blockSolid(ground));
-      const passage = breath || !blockSolid(foot);
-      if (!passage) continue;
-      if (dry) diag.dry += 1;
-      else if (breath) diag.breath += 1;
-      else diag.passage += 1;
-      let score = (dry ? 60 : breath ? 25 : 5) - Math.abs(dist - 12) * 0.8;
-      if (prefer && (prefer[0] || prefer[1])) {
-        const n = Math.hypot(prefer[0], prefer[1]) || 1;
-        score += 14 * (dx * prefer[0] + dz * prefer[1]) / (n * dist);
-      }
-      candidates.push({ x, y: base, z, score, tier: dry ? 'dry' : breath ? 'breath' : 'passage' });
     }
+    // 早停：当前层已有足够干燥落脚点就不必继续扫更高/更低层，避免每步上千次 blockAt
+    if (candidates.filter((c) => c.tier === 'dry').length >= 12) break;
+  }
+  if (!candidates.length && digFallback.length) {
+    diag.dig = digFallback.length;
+    digFallback.sort((a, b) => b.score - a.score);
+    warn('chooseExploreGoal.digFallback', JSON.stringify(diag));
+    return digFallback[0];
   }
   if (!candidates.length) {
     warn('chooseExploreGoal', JSON.stringify(diag));
@@ -155,22 +199,63 @@ async function ensureChunks() {
   return chunksReady;
 }
 
-function initPathfinder() {
-  if (!pf || !bot.pathfinder || pathfinderEnabled) return;
+// 背包里可用来垫 1×1 塔的整方块（排除矿石/贵重方块）
+function scaffoldItemIds() {
   try {
+    const allow = /(^|_)(dirt|coarse_dirt|podzol|cobblestone|stone|oak_planks|spruce_planks|birch_planks|sandstone|gravel|netherrack|deepslate)($|_)/i;
+    return (bot.inventory ? bot.inventory.items() : [])
+      .filter((it) => it && it.name && allow.test(it.name))
+      .map((it) => it.id);
+  } catch (e) { return []; }
+}
+
+function initPathfinder(force) {
+  if (!pf || !bot.pathfinder || (pathfinderEnabled && !force)) return;
+  try {
+    const m = guidePolicy.movements || {};
     pfMovements = new pf.Movements(bot);
-    pfMovements.canDig = true;           // 攻略：允许挖穿软方块/树叶，走出密林与口袋地形
-    pfMovements.allowParkour = false;    // 不跑酷跳崖
-    pfMovements.maxDropDown = 3;         // 限制安全下落高度
-    pfMovements.liquidCost = 4;          // 攻略数值：提高液体代价，优先干燥落脚点
-    pfMovements.allowSprinting = true;
+    pfMovements.canDig = m.canDig !== false;         // 允许挖穿软方块/树叶，走出密林与口袋地形
+    pfMovements.digCost = Number(m.digCost ?? 4);
+    pfMovements.placeCost = Number(m.placeCost ?? 12); // 抬高垫方块代价，避免下坡乱垫
+    pfMovements.allow1by1towers = m.allow1by1towers !== false;
+    pfMovements.dontMineUnderFallingBlock = m.dontMineUnderFallingBlock !== false;
+    pfMovements.allowParkour = m.allowParkour === true;
+    pfMovements.maxDropDown = Number(m.maxDropDown ?? 3);
+    pfMovements.liquidCost = Number(m.liquidCost ?? 4);
+    pfMovements.allowSprinting = m.allowSprinting !== false;
+    const scaffolds = scaffoldItemIds();
+    if (scaffolds.length) pfMovements.scafoldingBlocks = scaffolds;
     bot.pathfinder.setMovements(pfMovements);
-    bot.pathfinder.thinkTimeout = 8000;
+    bot.pathfinder.thinkTimeout = Number(m.thinkTimeout ?? 8000);
+    bot.pathfinder.tickTimeout = Number(m.tickTimeout ?? 40);
+    bot.pathfinder.searchRadius = Number(m.searchRadius ?? 192);
     pathfinderEnabled = true;
   } catch (e) {
     pf = null;
     pathfinderEnabled = false;
     warn('pathfinder-movements', e);
+  }
+}
+
+// 攻略：pathfinder.stop() 会真停（清 stopPathing/stateGoal/path/控制位），
+// 再 setGoal(null) 确保清干净；卡住时不能只喊 stop 等高通节点。
+function trueStopPathing() {
+  try { bot.pathfinder.stop(); } catch (e) { warn('trueStop.stop', e); }
+  try { bot.pathfinder.setGoal(null); } catch (e) { warn('trueStop.setGoal', e); }
+  for (const k of ['forward', 'back', 'left', 'right', 'jump', 'sneak', 'sprint']) {
+    try { bot.setControlState(k, false); } catch (e) { warn('trueStop.control', e); }
+  }
+}
+
+// 攻略：脱困重设必须用同一个 goal 对象，换对象会被 lib/goto.js 判 GoalChanged 拒绝
+function restartGoal() {
+  if (!activeGoalObj || !bot.pathfinder) return false;
+  try {
+    bot.pathfinder.setGoal(activeGoalObj, true);
+    return true;
+  } catch (e) {
+    warn('restartGoal', e);
+    return false;
   }
 }
 
@@ -180,24 +265,28 @@ function checkGoalReached() {
   if (Math.hypot(p.x - currentGoal[0], p.z - currentGoal[2]) < 2.5) {
     try { bot.pathfinder.stop(); } catch (e) { warn('goal.stop', e); }
     currentGoal = null;
+    activeGoalObj = null;
   }
 }
 
 function setExploreGoal(prefer, force) {
   if (!pf || !pfGoals.GoalNear || !pathfinderEnabled) return null;
   checkGoalReached();
-  if (currentGoal && !force) return currentGoal;
+  if (currentGoalExists() && !force) return currentGoal;
   const g = chooseExploreGoal(prefer);
   if (!g) return null;
   try {
-    bot.pathfinder.setGoal(new pfGoals.GoalNear(g.x, g.y, g.z, 2), true);
+    activeGoalObj = new pfGoals.GoalNear(g.x, g.y, g.z, 2);
+    bot.pathfinder.setGoal(activeGoalObj, true);
     currentGoal = [g.x, g.y, g.z];
   } catch (e) {
+    activeGoalObj = null;
     warn('setExploreGoal', e);
     return null;
   }
   return currentGoal;
 }
+function currentGoalExists() { return !!(currentGoal && activeGoalObj); }
 
 let readySent = false;
 let viewerPort = 38000 + (process.pid % 5000);
@@ -360,16 +449,36 @@ async function handle(msg) {
       break;
     }
     case 'repath': {
-      // 攻略脱困阶梯第 1 级：先真停旧路径，再重新规划，而不是立刻盲跳。
+      // 攻略脱困阶梯第 1 级：先真停旧路径（stop + setGoal(null) + 清控制位），
+      // 再用同一个 goal 对象重设，而不是立刻盲跳或换新目标导致 GoalChanged。
       await ensureChunks();
       initPathfinder();
-      if (pathfinderEnabled) {
+      const cfg = guidePolicy.escapeRepath || {};
+      const reuse = cfg.reuseGoal !== false;
+      let reused = false;
+      if (pathfinderEnabled && cfg.trueStop !== false) {
+        trueStopPathing();
+        if (reuse && activeGoalObj) reused = restartGoal();
+      } else if (pathfinderEnabled) {
         try { bot.pathfinder.stop(); } catch (e) { warn('repath.stop', e); }
-        currentGoal = null;
       }
-      const prefer = Array.isArray(msg.prefer) ? msg.prefer : null;
-      const g = pathfinderEnabled ? setExploreGoal(prefer, true) : null;
-      send({ type: 'repathResult', id, ok: !!g, goal: g, enabled: pathfinderEnabled });
+      const g = pathfinderEnabled && !reused
+        ? setExploreGoal(Array.isArray(msg.prefer) ? msg.prefer : null, true)
+        : currentGoal;
+      send({ type: 'repathResult', id, ok: !!g, goal: g,
+             enabled: pathfinderEnabled, reused, resets: pathResets });
+      break;
+    }
+    case 'policy': {
+      // 攻略自动刷新后热重载 Movements/脱困规则，不打断当前轮次
+      loadGuidePolicy();
+      if (pathfinderEnabled) {
+        const saved = activeGoalObj;
+        trueStopPathing();
+        initPathfinder(true);
+        if (saved) { activeGoalObj = saved; restartGoal(); }
+      }
+      send({ type: 'policyResult', id, ok: true, rules: Object.keys(guidePolicy) });
       break;
     }
     case 'control': {

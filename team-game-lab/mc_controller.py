@@ -10,6 +10,7 @@
 import json
 import math
 import os
+import re
 import select
 import shutil
 import struct
@@ -51,6 +52,40 @@ STUCK_EPS = float(_PROGRESS.get("eps", 0.35))
 PROGRESS_ANCHOR_EPS = 1.0       # 相对锚点净移动 ≥ 1 格才算实质进展
 MAX_LADDER_CYCLES = mc_guide.max_ladder_cycles()
 ESCAPE_ORDER = mc_guide.escape_order()
+
+
+PATCH_MARK = "AutoPlay patch PR#393"
+
+
+def ensure_pathfinder_patch(policy=None):
+    """按攻略对 mineflayer-pathfinder 2.4.5 打上游 PR #393 幂等补丁。
+
+    2.4.5 的 getMoveDiagonal 允许 y===1 的对角跳，会擦到抬高方块边角并反复
+    path_reset('stuck')；上游 master 已修但未发布，这里把 if (y === 1) return
+    补到 node_modules，重复调用不重复打补丁。
+    """
+    cfg = (policy or mc_guide.load_policy()).get("pathfinderPatch") or {}
+    if not cfg.get("diagonalJumpReturn", True):
+        return False
+    p = BRIDGE_DIR / "node_modules" / "mineflayer-pathfinder" / "lib" / "movements.js"
+    try:
+        s = p.read_text(encoding="utf-8")
+    except OSError:
+        return False
+    if PATCH_MARK in s or re.search(
+            r"const y = blockC\.physical \? 1 : 0[^\n]*\n\s*if \(y === 1\) return", s):
+        return False
+    old = "  const y = blockC.physical ? 1 : 0\n"
+    if old not in s:
+        return False
+    new = ("  const y = blockC.physical ? 1 : 0 // " + PATCH_MARK + "\n"
+           "  // 对角跳会擦到抬高方块边角，改用正交跳，避免 path_reset('stuck')\n"
+           "  if (y === 1) return\n")
+    try:
+        p.write_text(s.replace(old, new, 1), encoding="utf-8")
+    except OSError:
+        return False
+    return True
 
 
 def _node_path():
@@ -499,20 +534,23 @@ class Controller:
         self._pathfinder_available = bool(pf.get("enabled"))
         if self._last_pos is not None:
             self._travel += math.hypot(x - self._last_pos[0], z - self._last_pos[1])
+        policy = mc_guide.load_policy()
+        anchor_eps = mc_guide.anchor_eps(policy)
+        stuck_eps = float(policy["progressAnchor"].get("eps", STUCK_EPS))
         if self._anchor is None:
             self._anchor = (x, z)
             self._net_progress = 0.0
         else:
             net = math.hypot(x - self._anchor[0], z - self._anchor[1])
             self._net_progress = round(net, 2)
-            if net >= PROGRESS_ANCHOR_EPS:
-                # 真正离开锚点 ≥ 1 格：重置锚点与脱困阶梯
+            if net >= anchor_eps:
+                # 真正离开锚点 ≥ 攻略锚点距离：重置锚点与脱困阶梯
                 self._anchor = (x, z)
                 self._net_progress = 0.0
                 self._stuck_steps = 0
                 self._ladder_phase = 0
                 self._unreachable = False
-            elif self._last_pos is None or math.hypot(x - self._last_pos[0], z - self._last_pos[1]) < STUCK_EPS:
+            elif self._last_pos is None or math.hypot(x - self._last_pos[0], z - self._last_pos[1]) < stuck_eps:
                 self._stuck_steps += 1
             else:
                 # 有抖动但没离开锚点（绕圈/贴墙来回蹭）同样累积卡住计数
@@ -543,13 +581,17 @@ class Controller:
             for cmd in commands:
                 self._write(cmd)
 
-        if self._stuck_steps >= STUCK_THRESHOLD:
+        policy = mc_guide.load_policy()
+        threshold = int(policy["progressAnchor"].get("threshold", STUCK_THRESHOLD))
+        order = mc_guide.escape_order(policy)
+        max_cycles = mc_guide.max_ladder_cycles(policy)
+        if self._stuck_steps >= threshold:
             if self._pathfinder_available:
                 # 阶梯第 1 级：先真停旧路径并重规划，不立刻盲跳
                 rp = {"type": "repath", "source": "auto-escape", "step": "repath"}
                 self._write(rp)
                 commands.append(rp)
-            extra = escape_commands(self._ladder_phase)
+            extra = escape_commands(self._ladder_phase, order)
             for cmd in extra:
                 self._write(cmd)
             commands.extend(extra)
@@ -557,7 +599,7 @@ class Controller:
             self._escape_count += 1
             self._escape_phase += 1
             self._ladder_phase += 1
-            if self._ladder_phase >= MAX_LADDER_CYCLES * max(1, len(ESCAPE_ORDER)):
+            if self._ladder_phase >= max_cycles * max(1, len(order)):
                 # 攻略：阶梯用尽 → 如实标记 unreachable，换目标，不无限瞎跳
                 self._unreachable = True
                 self._anchor = self._last_pos
@@ -650,6 +692,7 @@ def start(host="127.0.0.1", port=25565, username="AutoPlayBot"):
     avail = available()
     if not avail.get("ok"):
         raise RuntimeError(avail.get("hint") or "Mineflayer 依赖不可用")
+    ensure_pathfinder_patch()
     stderr_file = tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace")
     env = os.environ.copy()
     # .app bundle 里的 mc_bridge.js 位于 Resources，依赖装在项目的 bridge 目录；
@@ -658,7 +701,7 @@ def start(host="127.0.0.1", port=25565, username="AutoPlayBot"):
         [str(BRIDGE_DIR / "node_modules"), env.get("NODE_PATH", "")]).rstrip(os.pathsep)
     proc = subprocess.Popen(
         [avail["node"], str(BRIDGE_JS), "--host", str(host), "--port", str(port),
-         "--username", str(username)],
+         "--username", str(username), "--policy", str(mc_guide.policy_path())],
         cwd=str(BRIDGE_DIR), env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
         stderr=stderr_file, text=False, bufsize=0, start_new_session=True)
     ctrl = Controller(proc, stderr_file)

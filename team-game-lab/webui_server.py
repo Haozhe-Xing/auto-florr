@@ -25,6 +25,8 @@ from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
 import console_app as core
+import mc_guide
+import mc_guide_refresh
 import mc_stats
 
 WEB_DIR = Path(__file__).resolve().parent / "web"
@@ -74,6 +76,9 @@ class Backend:
                          "escapes": 0, "travel": 0.0, "totalEscapes": 0,
                          "totalTravel": 0.0, "lastRound": None}
         self._mc_round_pending = False
+        self._guide_refreshing = False
+        self._guide_refresh_interval = int(
+            os.environ.get("AUTOPLAY_GUIDE_REFRESH_INTERVAL", "900") or 900)
         self._load_mc_stats()
         self.controller = "input"
         self.mc_host = "127.0.0.1"
@@ -119,6 +124,52 @@ class Backend:
         return {"ok": True, "stats": dict(self.mc_stats),
                 "file": str(MC_STATS_FILE),
                 "recent": mc_stats.recent(MC_STATS_FILE, limit)}
+
+    # ---------------------------------------------------------------- 攻略官自动刷新
+    def mc_guides_report(self):
+        """当前攻略知识库、可执行策略与最近一次自动刷新报告。"""
+        report = {}
+        try:
+            report = json.loads(mc_guide_refresh.REPORT_FILE.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            pass
+        policy = mc_guide.load_policy()
+        return {"ok": True, "titles": mc_guide.knowledge_titles(),
+                "policy": policy, "lastRefresh": report,
+                "autoIntervalSec": self._guide_refresh_interval,
+                "refreshing": self._guide_refreshing}
+
+    def mc_refresh_guides(self, force=True, questions=None):
+        """手动触发攻略刷新；强制模式忽略自动刷新冷却。"""
+        if self._guide_refreshing:
+            return {"ok": False, "error": "攻略刷新正在进行中"}
+        self._guide_refreshing = True
+        try:
+            if force:
+                r = mc_guide_refresh.refresh(questions=questions, rounds_file=MC_STATS_FILE)
+            else:
+                r = mc_guide_refresh.maybe_auto_refresh(
+                    rounds_file=MC_STATS_FILE, min_interval_sec=self._guide_refresh_interval)
+            if r and r.get("changed"):
+                diag = r.get("diagnosis") or {}
+                self.log(f"[攻略] 自动刷新完成 · 脱困均值 {diag.get('avgEscapes', '-')} / "
+                         f"位移均值 {diag.get('avgTravel', '-')} · 更新 "
+                         f"{len(r.get('ruleNames') or [])} 条策略（下一轮生效）", "ok")
+            else:
+                self.log("[攻略] 刷新检查完成 · 无需更新或暂无有效命中", "info")
+            return {"ok": True, "guideRefresh": r or {"changed": False, "reason": "无需刷新"}}
+        except Exception as e:
+            self.log(f"[攻略] 刷新失败：{str(e)[:160]}", "warn")
+            return {"ok": False, "error": str(e)[:200]}
+        finally:
+            self._guide_refreshing = False
+
+    def _mc_auto_guide_check(self):
+        """每轮结束后后台检查：脱困/位移异常且过冷却期时自动刷新攻略。"""
+        if self._guide_refreshing:
+            return
+        threading.Thread(target=self.mc_refresh_guides, kwargs={"force": False},
+                         daemon=True).start()
 
     # ---------------------------------------------------------------- 数据
     def reload_models(self):
@@ -767,6 +818,7 @@ class Backend:
                 if self._loop_kind == "mc" and self._mc_round_pending:
                     self._mc_round_pending = False
                     self._record_mc_round(val)
+                    self._mc_auto_guide_check()
                 if self._loop_kind == "mc" and self.mc_stats["rounds"]:
                     st = self.mc_stats
                     self.log(f"\n[完成] 第 {st['rounds']} 轮 · {st['parseOk']}/{st['steps']} 合法动作 · "
@@ -826,6 +878,7 @@ class Backend:
             "autoLoop": self.auto_loop,
             "mcLoop": self.mc_loop,
             "mcStats": dict(self.mc_stats),
+            "mcGuides": self.mc_guides_report(),
             "mcServer": dict(self.mc_server or {}),
             "controller": self.controller,
             "mcHost": self.mc_host, "mcPort": self.mc_port,
@@ -885,6 +938,8 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/mc/stats":
             limit = parse_int_strict(parse_qs(u.query).get("limit", ["20"])[0])
             return self._send(200, BACKEND.mc_stats_report(limit or 20))
+        if path == "/api/mc/guides":
+            return self._send(200, BACKEND.mc_guides_report())
         if path == "/api/state":
             qs = parse_qs(u.query)
             try:
@@ -937,6 +992,8 @@ class Handler(BaseHTTPRequestHandler):
             "/api/service/stop": lambda: BACKEND.stop_service(),
             "/api/mc/server": lambda: BACKEND.mc_server_action(
                 b.get("action", "status"), b.get("port")),
+            "/api/mc/guides/refresh": lambda: BACKEND.mc_refresh_guides(
+                force=b.get("force", True) is not False, questions=b.get("questions")),
             "/api/play": lambda: BACKEND.start_play(b),
             "/api/stop": lambda: BACKEND.stop_command(),
             "/api/shutdown": lambda: (BACKEND.request_shutdown(), {"ok": True})[1],

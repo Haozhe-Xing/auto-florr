@@ -13,10 +13,16 @@ USER_GUIDES_DIR = Path.home() / ".dsh/team-game/app/guides"
 BUNDLE_GUIDES_DIR = Path(__file__).resolve().parent / "guides"
 
 DEFAULTS = {
-    "progressAnchor": {"eps": 0.35, "threshold": 3, "basis": "net_progress"},
+    "progressAnchor": {"eps": 0.35, "threshold": 7, "anchorEps": 2.0, "basis": "net_progress"},
     "escapeLadder": {"first": "repath", "order": ["repath", "jump", "backoff"]},
+    "escapeRepath": {"trueStop": True, "reuseGoal": True, "clearControls": True},
+    "pathfinderPatch": {"diagonalJumpReturn": True, "upstreamPR": 393},
     "giveUpAfter": {"maxLadderCycles": 3, "onExhaust": "report_unreachable"},
-    "movements": {"liquidCost": 10, "allowWater": False, "priority": "dry_landing"},
+    "movements": {"liquidCost": 4, "allowWater": False, "priority": "dry_landing",
+                  "canDig": True, "digCost": 4, "placeCost": 12,
+                  "allow1by1towers": True, "dontMineUnderFallingBlock": True,
+                  "allowParkour": False, "maxDropDown": 3,
+                  "thinkTimeout": 8000, "tickTimeout": 40, "searchRadius": 192},
     "navigator": {"engine": "mineflayer-pathfinder", "goal": "GoalNear"},
 }
 
@@ -33,10 +39,20 @@ def policy_path():
     return USER_GUIDES_DIR / "mc_guide_policy.json"
 
 
+_CACHE = {"path": None, "mtime": None, "policy": None}
+
+
 def load_policy(path=None):
-    """把攻略策略 JSON 归并到默认配置上，返回规范化字典。"""
-    out = json.loads(json.dumps(DEFAULTS))
+    """把攻略策略 JSON 归并到默认配置上；按 mtime 缓存，文件刷新后自动生效。"""
     p = Path(path) if path else policy_path()
+    if path is None:
+        try:
+            mtime = p.stat().st_mtime
+        except OSError:
+            mtime = None
+        if _CACHE["policy"] is not None and _CACHE["path"] == str(p) and _CACHE["mtime"] == mtime:
+            return json.loads(json.dumps(_CACHE["policy"]))
+    out = json.loads(json.dumps(DEFAULTS))
     try:
         data = json.loads(p.read_text(encoding="utf-8"))
         for rule in data.get("rules") or []:
@@ -47,11 +63,32 @@ def load_policy(path=None):
                 out[name].update(cfg)
     except (OSError, ValueError, TypeError):
         pass
+    if path is None:
+        _CACHE.update({"path": str(p), "mtime": mtime, "policy": json.loads(json.dumps(out))})
     return out
 
 
 def progress_cfg(policy=None):
     return (policy or load_policy())["progressAnchor"]
+
+
+def anchor_eps(policy=None):
+    try:
+        return max(0.5, float((policy or load_policy())["progressAnchor"].get("anchorEps", 2.0)))
+    except (TypeError, ValueError):
+        return 2.0
+
+
+def movements_cfg(policy=None):
+    return (policy or load_policy())["movements"]
+
+
+def escape_repath_cfg(policy=None):
+    return (policy or load_policy())["escapeRepath"]
+
+
+def pathfinder_patch_cfg(policy=None):
+    return (policy or load_policy())["pathfinderPatch"]
 
 
 def escape_order(policy=None):
