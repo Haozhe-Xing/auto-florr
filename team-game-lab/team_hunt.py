@@ -103,6 +103,7 @@ def trial(capture, move, seconds, *, monitor=None, live=None):
             live.phase = 'Qwen 统筹两路画面'
             live.plans += 1
         plan = team_plan.strategy(frames, '所有游客在训练场攻击野怪升级，互见时合作',
+                                  previous=live.context.payload() if live else None,
                                   battle='live' if live else True)
         if live:
             live.guard()

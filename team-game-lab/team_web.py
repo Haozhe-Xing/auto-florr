@@ -10,6 +10,7 @@ import tempfile
 import uuid
 
 import ego_driver
+import game_context
 import qwen_planner as qwen
 import team_runtime
 
@@ -21,7 +22,8 @@ GOALS = dict(lights='用方向键移动蓝框，亮灯时按空格关灯',runner
 def plan(game, frames):
     if os.getenv('AUTOPLAY_QWEN') == '0':
         raise RuntimeError('多人模式需要 Qwen')
-    content = [dict(type='text',text=f'{game}，团队目标是{GOALS[game]}。各角色独立游戏，'
+    previous = json.dumps(game_context.previous(game),ensure_ascii=False)
+    content = [dict(type='text',text=f'{game}，只参考本游戏的往轮结果 {previous}。团队目标是{GOALS[game]}。各角色独立游戏，'
                     '逐一判断是否可继续游戏。画面不确定、已结束或异常时选 hold，正常时选 play。')]
     for k, frame in frames.items():
         image = base64.b64encode(Path(frame).read_bytes()).decode()

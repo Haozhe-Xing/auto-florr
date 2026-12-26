@@ -10,9 +10,11 @@ from pathlib import Path
 
 import ego_driver
 import florr_status
+import game_context
 from webgames import BUILTIN
 
 GAMES = {g["id"]: g for g in BUILTIN if g["id"] in ego_driver.LOCAL}
+GAMES = {'minecraft':dict(name='Minecraft',steps=3), **GAMES}
 LIMIT = 3
 TERMINAL = {"failed", "stopped"}
 
@@ -23,6 +25,7 @@ class BackgroundGames:
         self.cwd, self.env, self.delay = cwd, env, delay
         self.lock = threading.Condition()
         self.jobs = {}
+        self.mc_port = 25565
         self.closed = False
         self.watcher = self.latest = self.watch_thread = None
         self.watch_error = ''
@@ -149,24 +152,26 @@ class BackgroundGames:
                     self._stop(j)
                 return dict(ok=True)
             if not isinstance(key, str) or key not in GAMES:
-                return dict(ok=False, error="并行任务仅支持内置网页游戏")
+                return dict(ok=False, error="未支持的并行游戏")
             j = self.jobs.get(key)
             if action == "start":
                 if j and j["state"] not in TERMINAL:
                     return dict(ok=False, error="该游戏已在队列中")
                 if sum(x["state"] not in TERMINAL for x in self.jobs.values()) >= LIMIT:
                     return dict(ok=False, error=f"最多同时挂 {LIMIT} 款，请先停止一款")
-                if not ego_driver.available():
+                if key!="minecraft" and not ego_driver.available():
                     return dict(ok=False, error="找不到 Ego Lite")
                 roles = data.get("roles", 1)
                 if type(roles) is not int or not 1 <= roles <= 6:
                     return dict(ok=False, error="角色数应为 1–6")
-                steps = data.get("steps", GAMES[key]["steps"] if roles == 1 else 5)
+                steps = data.get("steps", GAMES[key]["steps"] if roles == 1 or key=="minecraft" else 5)
                 if type(steps) is not int or not 1 <= steps <= 100:
                     return dict(ok=False, error="步数需为 1–100 的整数")
                 j = dict(game=key, roles=roles, id=uuid.uuid4().hex, name=GAMES[key]["name"],
                          state="waiting", rounds=0, steps=steps, inputs=0, result=None,
                          started=time.time(), error="", _proc=None, _pause=False)
+                j["_context"] = game_context.GameContext(key)
+                j["_port"] = self.mc_port
                 j["_thread"] = threading.Thread(target=self._loop, args=(j,), daemon=True)
                 self.jobs[key] = j
                 j["_thread"].start()
@@ -187,6 +192,10 @@ class BackgroundGames:
             else:
                 return dict(ok=False, error="当前状态不可操作")
             return dict(ok=True)
+
+    def minecraft_active(self):
+        with self.lock:
+            return self.jobs.get('minecraft',{}).get('state','stopped') not in TERMINAL
 
     def _stop(self, job):
         if job["state"] in TERMINAL | {"stopping"}:
@@ -211,7 +220,10 @@ class BackgroundGames:
 
     def _loop(self, j):
         cmd = self.command + [j["game"], "--steps", str(j["steps"])]
-        if j["roles"] > 1:
+        if j['game']=='minecraft':
+            cmd = [self.command[0],str(Path(self.command[1]).with_name('team_mc.py')),
+                   '--roles',str(j['roles']),'--steps',str(j['steps']),'--port',str(j['_port'])]
+        elif j["roles"] > 1:
             cmd = [self.command[0], str(Path(self.command[1]).with_name('team_web.py')), j['game'],
                    '--roles', str(j['roles']), '--steps', str(j['steps'])]
         try:
@@ -220,7 +232,7 @@ class BackgroundGames:
                     self.lock.wait_for(lambda: not j["_pause"] or j["state"] == "stopping")
                     if j["state"] == "stopping":
                         break
-                    proc = subprocess.Popen(cmd, cwd=self.cwd, env=self.env,
+                    proc = subprocess.Popen(cmd, cwd=self.cwd, env=j["_context"].environment(self.env),
                         start_new_session=True, stdout=subprocess.PIPE,
                         stderr=subprocess.STDOUT, text=True)
                     j.update(_proc=proc, state="running")
@@ -238,6 +250,7 @@ class BackgroundGames:
                     score = json.loads(result)
                     if not isinstance(score, dict) or score.get("game") != j["game"]:
                         raise ValueError("回合结果不匹配")
+                    j["_context"].remember(score)
                     j["inputs"] += int(score.get("inputs", 0))
                     j.update(rounds=j["rounds"] + 1, result=score,
                              state="paused" if j["_pause"] else "waiting")

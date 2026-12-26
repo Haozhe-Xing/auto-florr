@@ -524,6 +524,8 @@ class Backend:
         pre = None
         mc_target = None
         if mode == "mc":
+            if self.background.minecraft_active():
+                return dict(ok=False,error='请先停止并行列表中的 Minecraft')
             if not self.model or self.model["drive"] == "none":
                 return {"ok": False, "error": "MC 后台玩需要带视觉的模型，请换一个视觉模型"}
             if self.model["kind"] == "ollama" and core.ollama_tags() is None:
@@ -797,11 +799,23 @@ class Backend:
             return {"ok": True}
         return {"ok": False, "error": "当前没有运行中的任务"}
 
+    def background_control(self, data):
+        if isinstance(data,dict) and data.get('game')=='minecraft' and data.get('action')=='start':
+            if self.mc_loop or self._loop_kind=='mc':
+                return dict(ok=False,error='主任务正在运行 Minecraft')
+            if self.mc_host not in ('127.0.0.1','localhost','::1'):
+                return dict(ok=False,error='并行 Minecraft 使用内置本地服，请先切回本地地址')
+            result=self.mc_server_action('start',self.mc_port)
+            if not result.get('ok'):
+                return result
+            self.background.mc_port=int(self.mc_port)
+        return self.background.control(data)
+
     def mc_server_action(self, action, port=None):
         """手动启停内置本地 MC 服务端；MC 后台玩进行中不允许直接关服。"""
         if action not in ("start", "stop", "status"):
             return {"ok": False, "error": "无效操作"}
-        if action == "stop" and (self.mc_loop or self._loop_kind == "mc"):
+        if action == "stop" and (self.mc_loop or self._loop_kind == "mc" or self.background.minecraft_active()):
             return {"ok": False, "error": "请先停止 MC 后台玩，再关闭本地服务端"}
         p = port if port is not None else self.mc_port
         args = ["--port", str(p)] if action != "stop" else []
@@ -1052,7 +1066,7 @@ class Handler(BaseHTTPRequestHandler):
                 b.get("action", "status"), b.get("port")),
             "/api/mc/guides/refresh": lambda: BACKEND.mc_refresh_guides(
                 force=b.get("force", True) is not False, questions=b.get("questions")),
-            "/api/background": lambda: BACKEND.background.control(b),
+            "/api/background": lambda: BACKEND.background_control(b),
             "/api/play": lambda: BACKEND.start_play(b),
             "/api/stop": lambda: BACKEND.stop_command(),
             "/api/shutdown": lambda: (BACKEND.request_shutdown(), {"ok": True})[1],

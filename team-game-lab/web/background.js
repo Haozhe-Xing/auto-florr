@@ -23,7 +23,7 @@ window.backgroundPanel = function(root) {
   const list = make('div','','bg-list');
   const error = make('div','','bg-error');
   error.setAttribute('role','alert');
-  root.append(top,list,error,make('small','展开游戏查看角色 · 多人共享 Qwen，每人独立 Lumine2'));
+  root.append(top,list,error,make('small','展开游戏查看角色 · 各游戏独立规划，同一游戏共享 Qwen，每人独立 Lumine2'));
   const rows = new Map();
   let busy = false;
   function create(game) {
@@ -150,13 +150,13 @@ window.backgroundPanel = function(root) {
           ['停止','stop',j.state==='stopping']] : [['挂机','start',active.length>=data.limit]],j?.id);
       if(row.details.hidden) continue;
       const detail=j ? j.rounds+' 局 · '+j.inputs+' 次输入 · 每局 '+j.steps+' 步' :
-        '单人本地策略 · 多人每局 5 步';
+        game.id==='minecraft' ? '本地服 · Mineflayer · 独立 Qwen 上下文 · 每局 3 步' : '单人本地策略 · 多人每局 5 步';
       row.details.replaceChildren(make('small',detail));
       if(j?.result) {
         const r=j.result;
         row.details.append(make('small','上局'+(r.scoreLabel||'得分')+' '+(r.score??'—')));
         for(const [k,w] of Object.entries(r.workers||{}))
-          row.details.append(make('small',k+' · Lumine2 '+w.port+' · '+(r.roles[k]==='play'?'参与':'等待')));
+          row.details.append(make('small',k+' · Lumine2 '+w.port+' · '+({play:'参与',hold:'等待',explore:'探索',follow:'跟随',survey:'观察'}[r.roles[k]]||'等待')));
       }
     }
   };

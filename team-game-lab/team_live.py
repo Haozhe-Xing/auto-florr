@@ -10,6 +10,7 @@ import time
 from pathlib import Path
 
 import florr_status
+import game_context
 import team_hunt
 import team_plan
 import team_runtime
@@ -52,6 +53,7 @@ class Live:
 
     def reset(self):
         self.stats = {k:dict(attacks=0,moves=0,calls=0) for k in self.roster}
+        self.context = game_context.GameContext('florr')
         self.baseline = {}
         self.plans = 0
         self.strategy = None
@@ -124,6 +126,7 @@ class Live:
                     monitor.deadline = None
                     self.phase = '核对双方状态'
                     report = team_hunt.trial(monitor.check,move,120,monitor=monitor,live=self)
+                    self.context.remember(dict(report,game='florr'))
                     self.guard()
                     self.phase = report.get('reason','Qwen 等待下一轮')
                     self.cancel.wait(10 if report['strategy']=='hold' else 1)
