@@ -55,6 +55,7 @@ class Live:
         self.stats = {k:dict(attacks=0,moves=0,calls=0) for k in self.roster}
         self.context = game_context.GameContext('florr')
         self.baseline = {}
+        self.feedback = {}
         self.plans = 0
         self.strategy = None
         self.started = None
@@ -72,6 +73,8 @@ class Live:
             states = dict(self.camera.states)
             players = {k:dict(self.stats[k], **telemetry(paths[k], states[k])) for k in self.roster}
             for k,player in players.items():
+                if k in self.feedback:
+                    player['dialog'] = self.feedback[k]
                 if 'xp' in player:
                     player['delta'] = player['xp']-self.baseline.setdefault(k,player['xp'])
                 else:
@@ -122,6 +125,7 @@ class Live:
                             self.stats[k]['moves'] += int(cmd!='wait')
 
                 monitor = florr_status.Monitor(capture,start)
+                self.feedback = monitor.feedback
                 while not self.cancel.is_set():
                     monitor.deadline = None
                     self.phase = '核对双方状态'

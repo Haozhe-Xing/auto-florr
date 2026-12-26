@@ -52,3 +52,25 @@ class StatusTests(unittest.TestCase):
         self.assertEqual(m.check()['B'],'playing')
         self.assertEqual(m.generation,1)
         self.start.assert_not_called()
+
+    @patch('florr_status.panel_bytes',return_value=b'same')
+    @patch('florr_status.read_disconnect')
+    @patch('florr_status.approve',return_value=True)
+    def test_idle_acknowledgement(self,approve,read,panel):
+        read.return_value = dict(title='连接已断开',reason='你太久没有操作。',button='确定')
+        m = self.monitor('offline','offline','lobby','lobby','playing','offline')
+        self.assertEqual(m.check()['B'],'playing')
+        self.assertIn('弹窗已关闭',m.feedback['B'])
+        with self.assertRaises(status.Stopped):
+            m.check()
+        self.assertEqual(self.start.call_args_list,[unittest.mock.call(['B'],reconnect=True),
+                                                    unittest.mock.call(['B'])])
+
+    @patch('florr_status.panel_bytes',side_effect=[b'a',b'a',b'b'])
+    @patch('florr_status.read_disconnect')
+    def test_refuse_other_disconnect_or_changed_panel(self,read,panel):
+        for reason in ('重复登录','你太久没有操作。'):
+            read.return_value = dict(title='连接已断开',reason=reason,button='确定')
+            with self.assertRaises(status.Stopped):
+                self.monitor('offline','offline').check()
+        self.start.assert_not_called()

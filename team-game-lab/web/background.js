@@ -111,6 +111,7 @@ window.backgroundPanel = function(root) {
     for(const [k,p] of Object.entries(f.players||{})){
       const card=make('div');
       card.append(make('strong',k+' · '+(statusNames[f.states[k]]||'待确认')));
+      if(p.dialog) card.append(make('small',p.dialog));
       for(const field of ['scene','hud']){
         if(!p[field]) continue;
         const img=make('img');
