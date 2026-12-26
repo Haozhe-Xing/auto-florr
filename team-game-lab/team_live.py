@@ -57,6 +57,8 @@ class Live:
         self.baseline = {}
         self.feedback = {}
         self.plans = 0
+        self.guide = {}
+        self.guide_sent = False
         self.strategy = None
         self.started = None
 
@@ -83,7 +85,8 @@ class Live:
             distance = round(math.hypot(*views['A']['delta'])) if views else None
         return dict(roles=len(self.roster),states=states,updated=int(time.time()),players=players,distance=distance,
                     hunting=self.running(),phase=self.phase,workers=self.workers,plans=self.plans,
-                    strategy=self.strategy,started=self.started)
+                    strategy=self.strategy,started=self.started,
+                    guide=self.guide.get('source') if self.guide_sent else None)
 
     def begin(self):
         if self.running():
@@ -97,6 +100,9 @@ class Live:
 
     def play(self):
         try:
+            self.phase = '读取 Florr 训练场攻略'
+            self.guide = team_plan.training_guide()
+            self.guard()
             with tempfile.TemporaryDirectory() as folder, team_runtime.session(self.roster) as workers:
                 self.workers = workers
                 def capture():

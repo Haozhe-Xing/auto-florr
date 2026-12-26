@@ -18,7 +18,10 @@ def observe(path, view):
     bars = cv2.connectedComponentsWithStats(mask)[2][1:]
     points = []
     for x, y, w, h, _ in bars:
-        if 56 <= w <= 63 and h == 4 and 160 < y < 835:
+        if 10 <= w <= 63 and 3 <= h <= 5 and 160 < y < 835:
+            # Health fills from the left. A damaged mob retains the dark bar to its right.
+            if w < 56 and not (image[y+h//2,x+w:x+56].max(axis=1) < 65).all():
+                continue
             point = (int(x)+30, int(y)-46)
             if all(math.dist(point, view[k]) > 32 for k in ('own','peer')):
                 points.append(point)
@@ -104,10 +107,11 @@ def trial(capture, move, seconds, *, monitor=None, live=None):
             live.plans += 1
         plan = team_plan.strategy(frames, '所有游客在训练场攻击野怪升级，互见时合作',
                                   previous=live.context.payload() if live else None,
-                                  battle='live' if live else True)
+                                  battle='live' if live else True, guide=live.guide if live else None)
         if live:
             live.guard()
             live.strategy = plan['strategy']
+            live.guide_sent = bool(live.guide)
         return plan
 
     plan = plan_for(capture())
@@ -116,7 +120,7 @@ def trial(capture, move, seconds, *, monitor=None, live=None):
     if plan['strategy'] == 'hold':
         return report
     end = time.monotonic() + seconds
-    if monitor:
+    if monitor and not live:
         monitor.deadline = end
     cached = {}
     slots = live.roster if live else ('A','B')
@@ -180,18 +184,23 @@ def trial(capture, move, seconds, *, monitor=None, live=None):
             cmd, expires = cached.get(k, (None,0))
             if cmd and time.monotonic() < expires and motion.approaching((cmd['dx'],cmd['dy']), goal):
                 actions[k] = cmd
-        if goals and all(actions[k] == 'wait' for k in goals):
+        pending = [k for k in goals if actions[k]=='wait']
+        # Do not stall the other role or skip attacks on repeated empty predictions.
+        if live:
+            pending = [k for k in pending if k not in cached or cached[k][0]
+                       or time.monotonic() >= cached[k][1]]
+        if pending and all(actions[k] == 'wait' for k in goals):
             def predict(k):
                 return suggest(k, frames[k], goals[k], report['calls'][k] % 2)
             if live:
                 live.phase += ' · Lumine2 推理中'
-            predictions = team_runtime.parallel(goals, predict)
+            predictions = team_runtime.parallel(pending, predict)
             for k, cmd in predictions.items():
                 if live:
                     live.stats[k]['calls'] += 1
                 report['calls'][k] += 1
                 report['inferences'] += 1
-                cached[k] = (cmd, time.monotonic()+8)
+                cached[k] = (cmd, time.monotonic()+(8 if cmd else 3))
             # Recheck both views before any movement. Invalid results never cross slots.
             continue
         if time.monotonic() >= end:

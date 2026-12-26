@@ -48,3 +48,20 @@ class MultiTests(unittest.TestCase):
         self.assertEqual(sample['players']['C']['delta'],10)
         self.assertEqual(sample['players']['A']['delta'],0)
         live.move.assert_not_called()
+
+    @patch('qwen_planner.send_plan')
+    @patch('guide_lookup.fetch')
+    def test_training_notes_only_in_live_plan(self, fetch, send):
+        fetch.return_value = 'Florr.io\nMovement Controls: mouse\nUnrelated advertisement'
+        guide = plan.training_guide()
+        self.assertEqual(guide['notes'], ['Movement Controls: mouse'])
+        send.return_value = dict(A='ready',B='ready',shared=True,strategy='hunt')
+        with tempfile.TemporaryDirectory() as tmp:
+            f = Path(tmp)/'frame'
+            f.write_bytes(b'\x89PNG\r\n\x1a\n')
+            for battle in ('live', True):
+                plan.strategy(dict(A=f,B=f),'打怪',battle=battle,guide=guide)
+                content = send.call_args.args[0]['messages'][-1]['content']
+                self.assertEqual('Movement Controls' in content[0]['text'], battle=='live')
+        fetch.return_value = None
+        self.assertEqual(plan.training_guide(), {})

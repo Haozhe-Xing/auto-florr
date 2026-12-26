@@ -109,12 +109,12 @@ const results = await Promise.allSettled(targets.map(async ([page,x,y,a])=>{
     if(data.attack) await page.keyboard.down('Space');
     if(a!=='wait'){
       await page.mouse.move(Math.round(x+a.dx),Math.round(y+a.dy),{label:'Lumine2 short move'});
-      if(data.attack) await page.evaluate(()=>new Promise(resolve=>setTimeout(()=>resolve(true),85)));
+      if(data.attack) await page.evaluate(()=>new Promise(resolve=>setTimeout(()=>resolve(true),360)));
       else await page.evaluate(()=>new Promise(resolve=>setTimeout(()=>resolve(true),110)));
     }
     if(data.attack) {
       await page.mouse.move(Math.round(x),Math.round(y),{label:'Stop'});
-      await page.evaluate(()=>new Promise(resolve=>setTimeout(()=>resolve(true),1450)));
+      await page.evaluate(()=>new Promise(resolve=>setTimeout(()=>resolve(true),800)));
     }
   } finally {
     try {
