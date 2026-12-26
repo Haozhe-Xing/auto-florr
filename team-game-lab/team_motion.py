@@ -15,7 +15,7 @@ def wait(reason, attempts=None):
                 reason=reason, attempts=attempts or [])
 
 
-def locate(frame):
+def locate(frame, *, candidates=False):
     """Measure two yellow avatars on the standard Florr training field."""
     import cv2
     img = cv2.imread(str(frame))
@@ -29,13 +29,14 @@ def locate(frame):
             in zip(stats[1:], centers[1:])
             if 0.86 < width / height < 1.16 and 26 < width / scale < 40
             and 540 < area / scale**2 < 1040 and .09*h < y < .88*h]
-    if len(dots) != 2:
+    if len(dots) < 2 or (not candidates and len(dots) != 2):
         return None
-    own, peer = sorted(dots, key=lambda p: math.dist(p, (w/2, h/2)))
+    own, *peers = sorted(dots, key=lambda p: math.dist(p, (w/2, h/2)))
     if math.dist(own, (w/2, h/2)) > 12*scale:
         return None
-    return dict(size=(w, h), own=own, peer=peer,
-                delta=(peer[0]-own[0], peer[1]-own[1]), scale=scale)
+    views = [dict(size=(w,h), own=own, peer=peer,
+                  delta=(peer[0]-own[0], peer[1]-own[1]), scale=scale) for peer in peers]
+    return views if candidates else views[0]
 
 
 def paired(views):

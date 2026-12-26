@@ -14,6 +14,7 @@ STATES = ('ready', 'blocked', 'uncertain')
 # Each assignment fixes the team objective, responsibilities and success criterion.
 # No free-form text from a remote model is ever used as an action instruction.
 STRATEGIES = {
+    'hunt': ('hunt', 'hunt', '结伴攻击训练场怪物'),
     'regroup': ('approach', 'approach', '双方进入会合范围'),
     'anchor_A': ('hold', 'approach', 'B 到达 A 身边'),
     'anchor_B': ('approach', 'hold', 'A 到达 B 身边'),
@@ -33,8 +34,18 @@ def obj(props):
     return dict(type='object', properties=props, required=list(props), additionalProperties=False)
 
 
-def validate(result, exchange=False):
-    allowed = {'hold', 'exchange'} if exchange else set(STRATEGIES) - {'exchange'}
+def choices_for(exchange, battle):
+    if exchange and battle:
+        raise ValueError('两种训练模式不能混用')
+    if exchange:
+        return ['exchange', 'hold']
+    if battle:
+        return ['hunt', 'hold']
+    return ['regroup', 'anchor_A', 'anchor_B', 'hold']
+
+
+def validate(result, exchange=False, *, battle=False):
+    allowed = choices_for(exchange, battle)
     if (not isinstance(result, dict) or set(result) != {'A', 'B', 'shared', 'strategy'}
             or type(result['shared']) is not bool or not isinstance(result['strategy'], str)
             or result['strategy'] not in allowed or any(result[k] not in STATES for k in SLOTS)):
@@ -45,12 +56,12 @@ def validate(result, exchange=False):
     return dict(strategy=strategy, roles=dict(A=a, B=b), success=success)
 
 
-def strategy(frames, goal, previous=None, exchange=False):
+def strategy(frames, goal, previous=None, exchange=False, *, battle=False):
     if os.getenv('AUTOPLAY_QWEN') == '0':
         raise RuntimeError('Qwen 已禁用')
     if set(frames) != set(SLOTS):
         raise ValueError('需要两路画面 A 和 B')
-    choices = ['exchange', 'hold'] if exchange else ['regroup', 'anchor_A', 'anchor_B', 'hold']
+    choices = choices_for(exchange, battle)
     status = dict(type='string', enum=list(STATES))
     schema = obj(dict(A=status, B=status, shared=dict(type='boolean'),
                       strategy=dict(type='string', enum=choices)))
@@ -64,13 +75,15 @@ def strategy(frames, goal, previous=None, exchange=False):
         content.extend([dict(type='text', text='视角 ' + key),
                         dict(type='image_url', image_url=dict(url=url))])
     prompt = PROMPT + ('仅本地协作训练室可选择 exchange 互读提示。' if exchange else '')
+    if battle:
+        prompt += '本轮只选 hunt 或 hold。双方就绪且同场互见时选择 hunt 结伴打怪，否则 hold。'
     body = dict(model=qwen.MODEL, temperature=0.1, stream=False, max_tokens=160,
                 enable_thinking=False, response_format=dict(type='json_schema',
                 json_schema=dict(name='pair_strategy', strict=True, schema=schema)),
                 messages=[dict(role='system', content=prompt), dict(role='user', content=content)])
     start = time.monotonic()
     result = qwen.send_plan(body)
-    assignment = validate(result, exchange)
+    assignment = validate(result, exchange, battle=battle)
     return dict(model=qwen.MODEL, seconds=round(time.monotonic()-start, 2),
                 status={k: result[k] for k in SLOTS}, **assignment)
 

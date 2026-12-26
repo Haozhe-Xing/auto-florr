@@ -57,7 +57,11 @@ for (const [k,s] of entries) {
     throw Error('unexpected game tab');
   await page.snapshot();
   const ready = await page.evaluate(() => location.origin === 'https://florr.io' &&
-    !!document.querySelector('canvas') && !document.querySelector('input[type=password],iframe') &&
+    !!document.querySelector('canvas') && !document.querySelector('input[type=password]') &&
+    !Array.from(document.querySelectorAll('iframe')).some(f => {
+      const rect = f.getBoundingClientRect();
+      return rect.width > 1 || rect.height > 1;
+    }) &&
     !document.activeElement?.matches('input,textarea,[contenteditable=true]'));
   if(!ready) throw Error('game page blocked');
   pages.push([k,page]);
@@ -73,12 +77,22 @@ const targets = await Promise.all(pages.map(async ([k,page])=>{
 }));
 const results = await Promise.allSettled(targets.map(async ([page,x,y,a])=>{
   try {
+    if(data.attack) await page.keyboard.down('Space');
     if(a!=='wait'){
       await page.mouse.move(Math.round(x+a.dx),Math.round(y+a.dy),{label:'Lumine2 short move'});
-      await page.evaluate(()=>new Promise(resolve=>setTimeout(()=>resolve(true),110)));
+      if(data.attack) await page.evaluate(()=>new Promise(resolve=>setTimeout(()=>resolve(true),230)));
+      else await page.evaluate(()=>new Promise(resolve=>setTimeout(()=>resolve(true),110)));
+    }
+    if(data.attack) {
+      await page.mouse.move(Math.round(x),Math.round(y),{label:'Stop'});
+      await page.evaluate(()=>new Promise(resolve=>setTimeout(()=>resolve(true),1450)));
     }
   } finally {
-    await page.mouse.move(Math.round(x),Math.round(y),{label:'Center pointer'});
+    try {
+      if(data.attack) await page.keyboard.up('Space');
+    } finally {
+      await page.mouse.move(Math.round(x),Math.round(y),{label:'Center pointer'});
+    }
   }
 }));
 if(results.some(r=>r.status==='rejected')) throw Error('movement interrupted');
@@ -107,7 +121,7 @@ def step(capture, move, goal, apply):
     return report
 
 
-def run(goal, apply):
+def run(goal, apply, *, hunt_seconds=0):
     with tempfile.TemporaryDirectory(prefix='team-ego-') as d:
         ids = ego("""
 if(entries.some(([,s])=>s.ownership!=='user')) throw Error('space busy');
@@ -129,9 +143,12 @@ console.log('PAIR_OK');
             return paths
 
         def move(actions, sizes):
-            ego(OPEN + MOVE, dict(ids=ids, actions=actions, sizes=sizes))
+            ego(OPEN + MOVE, dict(ids=ids, actions=actions, sizes=sizes, attack=bool(hunt_seconds)))
 
         try:
+            if hunt_seconds:
+                import team_hunt
+                return team_hunt.trial(capture, move, hunt_seconds)
             return step(capture, move, goal, apply)
         finally:
             ego("""
@@ -148,6 +165,9 @@ console.log('PAIR_OK');
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description='接管 Duo A/B 完成一次协作判断，保留两个标签页')
     parser.add_argument('--goal', default='Florr 训练场两名游客互相靠近会合。')
-    parser.add_argument('--move', action='store_true', help='通过位置复核后短暂移动一次')
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument('--hunt', type=int, choices=range(1,181), metavar='SECONDS',
+                       help='训练场结伴打怪测试，最多 180 秒')
+    modes.add_argument('--move', action='store_true', help='通过位置复核后短暂移动一次')
     args = parser.parse_args()
-    print(json.dumps(run(args.goal, args.move), ensure_ascii=False))
+    print(json.dumps(run(args.goal, args.move, hunt_seconds=args.hunt), ensure_ascii=False))
