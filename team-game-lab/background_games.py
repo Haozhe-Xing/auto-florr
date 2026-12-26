@@ -9,6 +9,7 @@ import uuid
 from pathlib import Path
 
 import ego_driver
+import florr_status
 from webgames import BUILTIN
 
 GAMES = {g["id"]: g for g in BUILTIN if g["id"] in ego_driver.LOCAL}
@@ -28,7 +29,7 @@ class BackgroundGames:
         with self.lock:
             jobs = [{k: v for k, v in j.items() if not k.startswith("_")}
                     for j in self.jobs.values()]
-            return dict(limit=LIMIT, jobs=jobs, games=[
+            return dict(limit=LIMIT, jobs=jobs, florr=florr_status.snapshot(), games=[
                 dict(id=k, name=g["name"], steps=g["steps"]) for k, g in GAMES.items()])
 
     def control(self, data):

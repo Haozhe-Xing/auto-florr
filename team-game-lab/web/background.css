@@ -19,3 +19,6 @@
 .bg-error:not(:empty){margin-top:6px}
 .bg-panel label{display:flex;align-items:center;justify-content:space-between;margin:10px 0 6px;font-size:12px;color:#c9dad7}
 .bg-panel select{font:inherit;background:#19282c;color:#a5f7d2;border:1px solid #354247;border-radius:7px;padding:4px 6px;max-width:72%}
+.bg-duo{border-left:3px solid #76dbaa;background:#1a312c;padding:8px 10px;margin:10px 0;border-radius:5px;color:#a5f7d2;font-size:12px}
+.bg-duo[data-alert=true]{border-color:#f6bb61;color:#ffda9e;background:#382d20}
+.bg-duo small{color:inherit;margin-top:2px}

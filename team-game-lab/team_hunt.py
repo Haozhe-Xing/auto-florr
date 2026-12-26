@@ -57,7 +57,7 @@ def match(frames):
     return matches[0] if len(matches) == 1 else None
 
 
-def trial(capture, move, seconds):
+def trial(capture, move, seconds, *, monitor=None):
     if not 1 <= seconds <= 180:
         raise ValueError('测试时长应为 1 到 180 秒')
     plan = team_plan.strategy(capture(), '两名游客在训练场一起攻击野怪升级', battle=True)
@@ -66,12 +66,24 @@ def trial(capture, move, seconds):
     if plan['strategy'] != 'hunt':
         return report
     end = time.monotonic() + seconds
+    if monitor:
+        monitor.deadline = end
     cached = {}
     report['calls'] = dict(A=0,B=0)
     previous = None
     misses = 0
     while time.monotonic() < end:
+        generation = monitor.generation if monitor else None
         frames = capture()
+        if monitor and generation != monitor.generation:
+            cached.clear()
+            previous = None
+            if not match(frames):
+                return dict(report, reason='画面已恢复，等待两名游客重新会合')
+            plan = team_plan.strategy(frames, '两名游客恢复后继续在训练场结伴打怪', battle=True)
+            if plan['strategy'] != 'hunt':
+                return dict(report, reason='恢复后 Qwen 选择等待')
+            continue
         views = match(frames)
         if not views and misses < 2:
             # A passing petal or a third player can obscure the pair briefly.

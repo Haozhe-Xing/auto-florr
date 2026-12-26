@@ -9,6 +9,7 @@ import ego_driver
 import team_motion
 import team_plan
 import team_runtime
+import florr_status
 
 
 def still_valid(before, current, actions):
@@ -77,6 +78,17 @@ for (const [k,s] of entries) {
   if(!ready) throw Error('game page blocked');
   pages.push([k,page]);
 }
+"""
+
+START = """
+for (const [k,page] of pages) {
+  if(!data.slots.includes(k)) continue;
+  const [w,h] = await page.evaluate(()=>[innerWidth,innerHeight]);
+  if(w!==1384 || h!==853) throw Error('viewport changed');
+  await page.mouse.click(692,463,{label:'游客开始'});
+  await page.mouse.move(692,427,{label:'停止移动'});
+}
+console.log('PAIR_OK');
 """
 
 MOVE = """
@@ -161,11 +173,28 @@ console.log('PAIR_OK');
         def move(actions, sizes):
             ego(OPEN + MOVE, dict(ids=ids, actions=actions, sizes=sizes, attack=bool(hunt_seconds)))
 
+        def start(slots):
+            ego(OPEN + START, dict(ids=ids, slots=slots))
+
+        monitor = florr_status.Monitor(capture, start if hunt_seconds else None)
         try:
             if hunt_seconds:
                 import team_hunt
-                return team_hunt.trial(capture, move, hunt_seconds)
-            return step(capture, move, goal, apply)
+                result = team_hunt.trial(monitor.check, move, hunt_seconds, monitor=monitor)
+            else:
+                result = step(monitor.check, move, goal, apply)
+            if monitor.attempted:
+                result['restarted'] = sorted(monitor.attempted)
+            reason = result.get('reason','本轮已结束')
+            if monitor.attempted:
+                reason = '/'.join(sorted(monitor.attempted))+' 已重进 · '+reason
+            florr_status.publish(monitor.states,reason)
+            return result
+        except florr_status.Stopped as exc:
+            return dict(reason=str(exc), states=monitor.states, restarted=sorted(monitor.attempted))
+        except Exception:
+            florr_status.publish(monitor.states,'任务异常停止，请检查页面和模型连接')
+            raise
         finally:
             ego("""
 for(const [,s] of entries){

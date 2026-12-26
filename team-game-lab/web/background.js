@@ -36,7 +36,11 @@ window.backgroundPanel = function (root) {
       '每角色独立页面和进程 · 每局 5 步 · 截图发送至 Qwen';
     last = '';
   };
-  root.append(top, label, help, row, list, error);
+  const duo = make('div', null, 'bg-duo');
+  duo.hidden = true;
+  duo.setAttribute('role','status');
+  const statusNames = {afk:'AFK Check',offline:'断线',lobby:'游客大厅',playing:'游戏中',unknown:'待确认'};
+  root.append(top, duo, label, help, row, list, error);
   let last = '', busy = false;
   root.addEventListener('click', async e => {
     const btn = e.target.closest('button');
@@ -58,7 +62,15 @@ window.backgroundPanel = function (root) {
     const key = JSON.stringify(data);
     if (last === key) return;
     last = key;
-    const {jobs, games, limit} = data;
+    const {jobs, games, limit, florr} = data;
+    duo.hidden = !florr;
+    if (florr) {
+      const stamp = new Date(florr.updated*1000).toLocaleTimeString('zh-CN',{hour12:false});
+      const states = ['A','B'].map(k => k+' · '+(statusNames[florr.states[k]] || '待确认'));
+      duo.dataset.alert = String(Object.values(florr.states).some(s => ['afk','offline'].includes(s)));
+      duo.replaceChildren(make('strong','Florr  '+states.join('  /  ')),
+        make('small',florr.message),make('small','上次检测 '+stamp));
+    }
     const active = jobs.filter(j => !terminal(j));
     count.textContent = active.length + ' / ' + limit;
     stopAll.disabled = !active.length;

@@ -44,6 +44,8 @@
     const total = jobs.filter(j => ['running','waiting','pausing'].includes(j.state)).length + Number(busy);
     const paused = jobs.filter(j => j.state === 'paused').length;
     el('summary').textContent = total + ' 运行' + (paused ? ' · ' + paused + ' 暂停' : '');
+    const afk = Object.entries(d.background.florr?.states || {}).filter(([,v])=>v==='afk');
+    if (afk.length) el('summary').textContent = 'AFK Check · '+afk.map(([k])=>k).join('/');
     el('indicator').dataset.tone = total ? 'active' : '';
     const local = d.mode === 'local';
     const game = (local ? d.localGames : d.webGames).find(g => g.id === (local ? d.selectedLocal : d.selectedWeb));
@@ -69,7 +71,9 @@
       render(d);
       el('tasks').inert = false;
     } catch {
-      el('indicator').dataset.tone = 'lost';
+      const afk = Object.entries(d.background.florr?.states || {}).filter(([,v])=>v==='afk');
+    if (afk.length) el('summary').textContent = 'AFK Check · '+afk.map(([k])=>k).join('/');
+    el('indicator').dataset.tone = 'lost';
       el('summary').textContent = '重连中';
       el('stamp').textContent = '连接中断 · 状态未更新';
       el('tasks').inert = el('stop').disabled = true;
