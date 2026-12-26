@@ -13,39 +13,14 @@ import mc_server
 
 
 class McAutoInstructionTests(unittest.TestCase):
-    def test_legend_matches_schematic(self):
-        s = core.MC_AUTO_INSTRUCTION
-        for token in ("黄色=bot", "蓝色=水", "灰色=石头", "绿色=草地",
-                      "棕色=泥土或树木", "红色=敌对生物", "紫色=其他实体",
-                      "白色小方块", "STUCK", "上方=前方(W)"):
-            self.assertIn(token, s)
-        self.assertIn("溺水", s)
-        self.assertIn("Space", s)
+    def test_default_is_open_ended(self):
+        self.assertIn("自主",core.MC_AUTO_INSTRUCTION)
+        self.assertNotIn("砍树",core.MC_AUTO_INSTRUCTION)
 
-
-class WoodProtocolTests(unittest.TestCase):
-    def test_harvest_records_inventory(self):
-        from unittest.mock import Mock
-        ctrl = Mock()
-        reply = {"type": "woodResult", "phase": "dig", "before": 0, "logs": 1}
-        ctrl._request.return_value = reply
-        self.assertEqual(mc_controller.Controller.harvest_wood(ctrl), [reply])
-        ctrl._request.assert_called_once_with({"type": "wood"}, timeout=24)
-
-    def test_disconnect_does_not_count_as_harvest(self):
-        from unittest.mock import Mock
-        ctrl = Mock()
-        ctrl._request.return_value = {"type": "error", "message": "offline"}
-        with self.assertRaisesRegex(RuntimeError, "offline"):
-            mc_controller.Controller.harvest_wood(ctrl)
-
-
-class McStuckEscapeTests(unittest.TestCase):
-    def _controller(self):
-        class _FakeProc:
-            def poll(self):
-                return None
-        return mc_controller.Controller(_FakeProc())
+    def test_no_policy_plugin(self):
+        src=Path(mc_controller.BRIDGE_JS).read_text()
+        for code in ("setGoal(", "harvestWood", "pathfinder", "idle-assist", "evade"):
+            self.assertNotIn(code,src)
 
     def test_to_local_aligns_facing_with_up(self):
         # yaw=0 朝 -Z：前方一格 (0,-1) → 局部前方 +1、右方 0
@@ -57,76 +32,6 @@ class McStuckEscapeTests(unittest.TestCase):
         r, f = mc_controller.to_local(0, 1, math.pi / 2)
         self.assertAlmostEqual(r, 1.0, places=6)
         self.assertAlmostEqual(f, 0.0, places=6)
-
-    def test_escape_ladder_repath_jump_backoff(self):
-        # 攻略阶梯：先重规划（不跳）→ 单次跳 → 后退转向，禁止连续瞎跳
-        plans = [mc_controller.escape_commands(i) for i in range(3)]
-        self.assertEqual([p[0]["step"] for p in plans], ["repath", "jump", "backoff"])
-        self.assertFalse(plans[0][1]["state"]["jump"])
-        self.assertTrue(plans[1][1]["state"]["jump"])
-        self.assertTrue(plans[2][1]["state"]["back"])
-        for cmds in plans:
-            self.assertEqual([c["type"] for c in cmds], ["look", "control"])
-            self.assertTrue(all(c.get("source") == "auto-escape" for c in cmds))
-
-    def test_note_state_uses_net_progress_anchor(self):
-        ctrl = self._controller()
-        # 第一帧锚定基准位置，之后每帧相同位置计一次未取得净进展
-        for _ in range(mc_controller.STUCK_THRESHOLD + 1):
-            st = ctrl._note_state({"pos": {"x": 10.0, "y": 64.0, "z": 20.0}})
-        self.assertEqual(st["stuckSteps"], mc_controller.STUCK_THRESHOLD)
-        self.assertEqual(st["escapeCount"], 0)
-        self.assertAlmostEqual(st["travel"], 0.0)
-        # 原地来回抖动：帧间位移累加，但净进展仍为 0 → 照样判卡（攻略核心）
-        st = ctrl._note_state({"pos": {"x": 10.3, "y": 64.0, "z": 20.0}})
-        self.assertEqual(st["stuckSteps"], mc_controller.STUCK_THRESHOLD + 1)
-        self.assertAlmostEqual(st["travel"], 0.3)
-        self.assertAlmostEqual(st["netProgress"], 0.3)
-        st = ctrl._note_state({"pos": {"x": 12.0, "y": 64.0, "z": 20.0}})
-        self.assertEqual(st["stuckSteps"], 0)
-        self.assertAlmostEqual(st["travel"], 2.0)
-
-    def test_apply_injects_escape_when_stuck(self):
-        ctrl = self._controller()
-        sent = []
-        ctrl._write = lambda obj: sent.append(obj)
-        for _ in range(mc_controller.STUCK_THRESHOLD + 1):
-            ctrl._note_state({"pos": {"x": 10.0, "y": 64.0, "z": 20.0}})
-        cmds = ctrl.apply({"keys_33ms": ["w"]})
-        self.assertGreaterEqual(len(cmds), 3)
-        self.assertTrue(any(c.get("source") == "auto-escape" for c in cmds))
-        self.assertEqual(ctrl._escape_count, 1)
-        self.assertEqual(ctrl._stuck_steps, 0)
-        self.assertEqual(len(sent), len(cmds))
-
-    def test_apply_prefers_pathfinder_explore_and_repath(self):
-        ctrl = self._controller()
-        sent = []
-        ctrl._write = lambda obj: sent.append(obj)
-        ctrl._note_state({"pos": {"x": 10.0, "y": 64.0, "z": 20.0},
-                          "pathfinder": {"enabled": True}})
-        cmds = ctrl.apply({"keys_33ms": ["w"]})
-        self.assertEqual(cmds[0]["type"], "explore")
-        self.assertNotIn("control", [c["type"] for c in cmds])
-        for _ in range(mc_controller.STUCK_THRESHOLD + 1):
-            ctrl._note_state({"pos": {"x": 10.0, "y": 64.0, "z": 20.0},
-                              "pathfinder": {"enabled": True}})
-        cmds = ctrl.apply({"keys_33ms": ["w"]})
-        self.assertIn("repath", [c["type"] for c in cmds])
-        self.assertIn("explore", [c["type"] for c in cmds])
-        self.assertEqual(ctrl._escape_count, 1)
-
-    def test_ladder_exhaustion_marks_unreachable(self):
-        ctrl = self._controller()
-        ctrl._write = lambda obj: None
-        ctrl._note_state({"pos": {"x": 10.0, "y": 64.0, "z": 20.0}})
-        needed = mc_controller.MAX_LADDER_CYCLES * len(mc_controller.ESCAPE_ORDER)
-        for _ in range(needed):
-            for _ in range(mc_controller.STUCK_THRESHOLD + 1):
-                ctrl._note_state({"pos": {"x": 10.0, "y": 64.0, "z": 20.0}})
-            ctrl.apply({"keys_33ms": ["w"]})
-        self.assertTrue(ctrl._unreachable)
-        self.assertEqual(ctrl._ladder_phase, 0)
 
     def test_draw_schematic_writes_png_with_wall_marker(self):
         import tempfile
@@ -170,7 +75,7 @@ class McAutoCommandTests(unittest.TestCase):
         shown = core.cmd_display(cmd)
         self.assertIn("--controller mineflayer", shown)
         self.assertIn("--instruction", shown)
-        self.assertIn("keys_33ms", shown)
+        self.assertIn(core.MC_AUTO_INSTRUCTION, shown)
 
 
 class McServerModuleTests(unittest.TestCase):
@@ -295,16 +200,6 @@ class McGuidePolicyTests(unittest.TestCase):
             cfg = {r["name"]: r["config"] for r in merged["rules"]}
             self.assertEqual(cfg["movements"], {"liquidCost": 4, "digCost": 4})
             self.assertTrue(cfg["escapeRepath"]["trueStop"])
-
-    def test_pathfinder_patch_is_idempotent(self):
-        import mc_controller
-        self.assertFalse(mc_controller.ensure_pathfinder_patch(
-            {"pathfinderPatch": {"diagonalJumpReturn": False}}))
-        # 首次可能打补丁（True）或已是补丁态（False），重复调用必须幂等为 False
-        mc_controller.ensure_pathfinder_patch({"pathfinderPatch": {"diagonalJumpReturn": True}})
-        self.assertFalse(mc_controller.ensure_pathfinder_patch(
-            {"pathfinderPatch": {"diagonalJumpReturn": True}}))
-
 
 if __name__ == "__main__":
     unittest.main()

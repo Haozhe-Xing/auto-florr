@@ -14,8 +14,8 @@
     <div class="brand">
       <div class="brand-mark"><span class="play">▶</span></div>
       <div class="brand-text">
-        <h1>AutoPlay<span class="ver">v2</span></h1>
-        <p>自动玩游戏 · 让模型替你操作</p>
+        <h1>AutoPlay</h1>
+        <p>游戏控制台</p>
       </div>
     </div>
     <div class="topbar-right">
@@ -37,6 +37,19 @@
 
       <!-- 状态大卡 -->
       <div class="card hero" id="heroCard">
+        <svg class="scene" viewBox="0 0 360 110" aria-hidden="true">
+          <defs>
+            <linearGradient id="sun" x2="0" y2="1"><stop stop-color="#e4ff9f"/><stop offset="1" stop-color="#65ddb4"/></linearGradient>
+            <pattern id="lines" width="5" height="7" patternUnits="userSpaceOnUse"><rect width="5" height="1.4" fill="#142725"/></pattern>
+            <pattern id="stars" width="76" height="45" patternUnits="userSpaceOnUse"><path stroke="#97d8c6" d="M9 10h4m-2-2v4m39 20h2"/></pattern>
+          </defs>
+          <rect width="360" height="110" fill="url(#stars)"/>
+          <circle cx="217" cy="62" r="41" fill="url(#sun)"/><circle cx="217" cy="62" r="41" fill="url(#lines)"/>
+          <path fill="#335c58" d="M0 96h55V78h24V67h12V55h14V43h18V32h16v12h12v11h10v9h16v10h18v10h38V72h17V60h14V50h13V40h13V29h19v14h18v7h16v14h17v46H0Z"/>
+          <path fill="#224541" d="M0 89h34V69h19V57h15V44h17v18h21v8h15v12h25v8h42v7h42V87h23V77h23V65h14V54h17V42h21V28h32v82H0Z"/>
+          <path fill="#102822" d="M0 98h78V86h36v7h14v9h67v4h58v-6h19V88h24V74h38V59h26v51H0Z"/>
+          <path stroke="#c5ff87" stroke-width="2" d="M155 23h9m-4-4v9m113-10h5m-2-3v6"/>
+        </svg>
         <div class="hero-main">
           <div class="hero-status">
             <div class="status-orb" id="statusOrb"><span></span></div>
@@ -74,7 +87,7 @@
               <svg viewBox="0 0 24 24"><path d="M4 6h16v12H4zM8 10h.01M12 10h.01"/></svg>本地游戏
             </button>
             <button class="tab" data-mode="web" id="tabWeb">
-              <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a15 15 0 0 1 0 18M12 3a15 15 0 0 0 0 18"/></svg>游戏网页
+              <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a15 15 0 0 1 0 18M12 3a15 15 0 0 0 0 18"/></svg>网页游戏
             </button>
           </div>
           <div class="section-actions">
@@ -92,12 +105,12 @@
             <svg viewBox="0 0 24 24"><path d="M12 2a10 10 0 1 0 10 10A10 10 0 0 0 12 2zm0 4a6 6 0 1 1-6 6 6 6 0 0 1 6-6zm0 3v6l4 2"/></svg>
           </div>
           <div class="auto-banner-text">
-            <strong>后台自动玩</strong>
-            <span>AI 在后台持续轮转网页游戏，不占用键鼠和桌面，可随时停止</span>
+            <strong>自动轮换</strong>
+            <span>循环运行 6 款内置小游戏，随时可停止</span>
           </div>
           <button class="btn btn-auto" id="btnAuto">
             <svg viewBox="0 0 24 24" class="btn-ico"><path d="M5 3l14 9-14 9z"/></svg>
-            <span id="btnAutoText">开始后台玩</span>
+            <span id="btnAutoText">开始轮换</span>
           </button>
         </div>
         <div class="mc-banner" id="mcBanner">
@@ -156,6 +169,15 @@
 
     <!-- 右：日志 -->
     <aside class="log-col">
+      <section class="card results" id="webResult" aria-live="polite">
+        <div class="result-head"><strong>上局表现</strong><span id="resultGame">等待首局</span></div>
+        <div class="numbers">
+          <div><small>观察步数</small><b id="statSteps">—</b></div>
+          <div><small>发送输入</small><b id="statInputs">—</b></div>
+          <div><small id="statLabel">得分</small><b id="statScore">—</b></div>
+        </div>
+        <div id="statEnd">完成网页游戏后显示结果</div>
+      </section>
       <div class="card log-card">
         <div class="log-head">
           <div class="log-title"><span class="live-dot" id="liveDot"></span>运行日志</div>
@@ -169,10 +191,10 @@
             <p>运行日志会在这里实时显示</p>
             <div class="guide">
               <div class="guide-step"><span class="guide-num">1</span><div><b>选游戏</b><small>点左侧卡片选中目标游戏</small></div></div>
-              <div class="guide-step"><span class="guide-num">2</span><div><b>选模型</b><small>本地游戏需带视觉的模型</small></div></div>
-              <div class="guide-step"><span class="guide-num">3</span><div><b>开始自动玩</b><small>默认只观察，不动键鼠</small></div></div>
+              <div class="guide-step"><span class="guide-num">2</span><div><b>设置步数</b><small>每局可执行 1 至 100 步</small></div></div>
+              <div class="guide-step"><span class="guide-num">3</span><div><b>开始自动玩</b><small>在这里查看运行进度</small></div></div>
             </div>
-            <div class="guide-note"><span class="lock">●</span> 安全默认：不移动鼠标、不按键、不启动游戏</div>
+            <div class="guide-note"><span class="lock">●</span> 网页模式只操作浏览器页面</div>
           </div>
         </div>
         <div class="log-foot">

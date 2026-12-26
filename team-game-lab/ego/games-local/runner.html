@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="zh"><head><meta charset="utf-8"><title>Lane Runner — 换道躲障</title>
+<style>
+  body{margin:0;background:#0b1020;color:#dbe4ff;font:16px/1.5 -apple-system,sans-serif;display:flex;flex-direction:column;align-items:center;justify-content:center;height:100vh}
+  #hud{font-size:22px;margin-bottom:10px;letter-spacing:1px}
+  canvas{background:#111a33;border-radius:10px;display:block}
+  #tip{color:#8b95b5;font-size:13px;margin-top:10px}
+</style></head>
+<body>
+  <div id="hud">DIST <span id="dist">0</span></div>
+  <canvas id="c" width="640" height="360"></canvas>
+  <div id="tip">上下方向键换道，避开红色障碍。撞上即结束，DIST 越高越好。</div>
+<script>
+  const c = document.getElementById('c'), x = c.getContext('2d');
+  const LANES = 5, LH = c.height / LANES;
+  let lane = 2, dist = 0, obs = [], dead = false, t = 0;
+  function spawn() {
+    const used = new Set(obs.map(o => o.lane));
+    const free = [...Array(LANES).keys()].filter(l => !used.has(l));
+    if (free.length <= 1) return;
+    obs.push({ lane: free[Math.floor(Math.random() * free.length)], x: c.width + 40 });
+  }
+  addEventListener('keydown', (e) => {
+    if (dead) return;
+    if (e.key === 'ArrowUp' && lane > 0) lane--;
+    else if (e.key === 'ArrowDown' && lane < LANES - 1) lane++;
+    else return;
+    e.preventDefault();
+  });
+  function loop() {
+    if (dead) return;
+    t++;
+    if (t % 42 === 0) spawn();
+    const speed = 4.6;
+    obs.forEach(o => o.x -= speed);
+    obs = obs.filter(o => o.x > -50);
+    const px = 90, py = lane * LH + LH / 2;
+    for (const o of obs) {
+      if (Math.abs(o.x - px) < 26 && o.lane === lane) {
+        dead = true;
+        document.getElementById('dist').textContent = dist;
+        x.fillStyle = 'rgba(0,0,0,.65)'; x.fillRect(0, 0, c.width, c.height);
+        x.fillStyle = '#ff6b6b'; x.font = 'bold 40px sans-serif'; x.textAlign = 'center';
+        x.fillText('CRASH', c.width / 2, c.height / 2);
+        return;
+      }
+    }
+    dist += 1;
+    document.getElementById('dist').textContent = dist;
+    x.clearRect(0, 0, c.width, c.height);
+    for (let i = 1; i < LANES; i++) { x.strokeStyle = '#22305a'; x.beginPath(); x.moveTo(0, i * LH); x.lineTo(c.width, i * LH); x.stroke(); }
+    x.fillStyle = '#4cc9f0'; x.fillRect(px - 12, py - 12, 24, 24);
+    x.fillStyle = '#ff5d73';
+    for (const o of obs) x.fillRect(o.x - 14, o.lane * LH + LH / 2 - 14, 28, 28);
+    requestAnimationFrame(loop);
+  }
+  loop();
+</script>
+</body></html>

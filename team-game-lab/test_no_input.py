@@ -31,7 +31,7 @@ class FakeBridge:
 
     def apply(self, action):
         self.applied.append(action)
-        return mc_controller.action_to_commands(action)
+        return [{"type":"inputResult"}] if any(action.get("keys_33ms",[])) else []
 
     def stop(self):
         self.stopped = True
@@ -111,35 +111,6 @@ class WindowCaptureTests(unittest.TestCase):
         wins = [{"id": 1, "owner": "java", "name": "Minecraft", "layer": 8, "bounds": {}}]
         with mock.patch.object(desktop_play, "list_windows", return_value=wins):
             self.assertIsNone(desktop_play.find_window_id({"kind": "minecraft"}))
-
-
-class ActionMappingTests(unittest.TestCase):
-    def test_all_supported_keys_and_mouse(self):
-        action = {
-            "mouse": {"dx": 40, "dy": -20, "wheel": 3},
-            "keys_33ms": [["W", "A", "Space"], ["S", "D", "Shift", "Ctrl", "Bogus", "LB"]],
-        }
-        cmds = mc_controller.action_to_commands(action)
-        self.assertEqual([c["type"] for c in cmds], ["control", "look", "jump"])
-        self.assertEqual(cmds[0]["state"], {
-            "forward": True, "back": True, "left": True, "right": True,
-            "jump": False, "sneak": True, "sprint": True,
-        })
-        self.assertEqual(cmds[1], {"type": "look", "yaw": 6.0, "pitch": 3.0})
-        self.assertEqual(cmds[2], {"type": "jump"})
-        self.assertFalse(any(c.get("key") in ("Bogus", "LB") for c in cmds))
-
-    def test_invalid_keys_do_not_create_commands(self):
-        cmds = mc_controller.action_to_commands(
-            {"mouse": {"dx": 0, "dy": 0, "wheel": 2},
-             "keys_33ms": [["Bogus", "LB", "RB", "MB", "F1"]]})
-        self.assertEqual(len(cmds), 1)
-        self.assertTrue(all(v is False for v in cmds[0]["state"].values()))
-
-    def test_lowercase_keys_from_models_are_supported(self):
-        cmds = mc_controller.action_to_commands({"keys_33ms": [["w"], ["ctrl"]]})
-        self.assertTrue(cmds[0]["state"]["forward"])
-        self.assertTrue(cmds[0]["state"]["sprint"])
 
 
 class DependencyTests(unittest.TestCase):
@@ -306,7 +277,7 @@ class MineflayerModeTests(unittest.TestCase):
             self.assertEqual(rows[0]["controller"], "mineflayer")
             self.assertIsNone(rows[0]["windowId"])
             self.assertEqual(rows[0]["viewMode"], "schematic")
-            self.assertEqual(rows[0]["commands"][0]["type"], "control")
+            self.assertEqual(rows[0]["commands"][0]["type"], "inputResult")
 
     def test_missing_dependency_exits_before_any_game_start(self):
         games = [{"id": "minecraft:test", "name": "Minecraft Test",

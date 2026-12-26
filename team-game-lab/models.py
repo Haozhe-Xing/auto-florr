@@ -352,7 +352,7 @@ def _parse_json(raw):
     return best if _action_score(best) > 0 else None   # 普通文本/无动作字段一律拒绝
 
 
-def decide_mlx(frames, instruction, history=None, max_tokens=96, mode="Adaptive Thinking", timeout=240):
+def decide_mlx(frames, instruction, history=None, max_tokens=96, mode="Adaptive Thinking", timeout=240, temperature=0.0):
     fs = [str(f) for f in frames]
     # act_server.infer 协议：history[i] 与第 i 帧配对（user[image_i] → assistant[history_i]），
     # 最后一帧留给模型生成动作，故必须 len(history) == len(frames) - 1。
@@ -363,6 +363,7 @@ def decide_mlx(frames, instruction, history=None, max_tokens=96, mode="Adaptive 
     payload = {"frames": fs, "instruction": instruction,
                "history": hist, "maxTokens": max_tokens, "mode": mode}
     t0 = time.time()
+    if temperature: payload["temperature"] = temperature
     d = http_json(ACT, payload, timeout=timeout)
     # 轻量补齐：不改原生 action 语义，仅保证执行层读取的字段一定存在
     action = d.get("action")
@@ -426,11 +427,11 @@ def decide_ollama(model, frames, instruction, history=None, max_tokens=256, time
             "sec": round(time.time() - t0, 2)}
 
 
-def decide(model, frames, instruction, history=None, max_tokens=96, mode="Adaptive Thinking"):
+def decide(model, frames, instruction, history=None, max_tokens=96, mode="Adaptive Thinking", temperature=0.0):
     if model is None:
         raise ValueError("没有可用模型")
     if model["kind"] == "mlx":
-        return decide_mlx(frames, instruction, history, max_tokens, mode)
+        return decide_mlx(frames, instruction, history, max_tokens, mode, temperature=temperature)
     if model["kind"] == "ollama" and model.get("vision"):
         return decide_ollama(model, frames, instruction, history, max_tokens=max(max_tokens, 256))
     raise ValueError(f"{model['name']} 不能看图，无法参与游戏决策")

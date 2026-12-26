@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="zh"><head><meta charset="utf-8"><title>Target Pop — 限时点击</title>
+<style>
+  body{margin:0;background:#0a0f14;color:#e6f1ff;font:16px/1.5 -apple-system,sans-serif;display:flex;flex-direction:column;align-items:center;justify-content:center;height:100vh}
+  #hud{font-size:22px;margin-bottom:10px;letter-spacing:1px}
+  canvas{border-radius:10px;display:block;background:#0f1720;cursor:crosshair}
+  #tip{color:#7d8b9a;font-size:13px;margin-top:10px}
+</style></head>
+<body>
+  <div id="hud">TIME <span id="time">20</span> &nbsp; SCORE <span id="score">0</span></div>
+  <canvas id="c" width="640" height="360"></canvas>
+  <div id="tip">点击画面上的青色圆点得分；20 秒内尽量多命中。</div>
+<script>
+  const c = document.getElementById('c'), x = c.getContext('2d');
+  let targets = [], score = 0, timeLeft = 20, over = false;
+  const spawn = () => targets.push({ x: 60 + Math.random() * (c.width - 120), y: 60 + Math.random() * (c.height - 120), r: 26 });
+  for (let i = 0; i < 3; i++) spawn();
+  c.addEventListener('click', (e) => {
+    if (over) return;
+    const r = c.getBoundingClientRect();
+    const mx = (e.clientX - r.left) * c.width / r.width, my = (e.clientY - r.top) * c.height / r.height;
+    for (let i = targets.length - 1; i >= 0; i--) {
+      const t = targets[i];
+      if ((mx - t.x) ** 2 + (my - t.y) ** 2 <= t.r * t.r) {
+        targets.splice(i, 1); score++;
+        document.getElementById('score').textContent = score;
+        spawn();
+        return;
+      }
+    }
+  });
+  function draw() {
+    x.clearRect(0, 0, c.width, c.height);
+    x.fillStyle = '#22d3ee';
+    for (const t of targets) { x.beginPath(); x.arc(t.x, t.y, t.r, 0, Math.PI * 2); x.fill(); }
+    if (over) {
+      x.fillStyle = 'rgba(0,0,0,.7)'; x.fillRect(0, 0, c.width, c.height);
+      x.fillStyle = '#fff'; x.font = 'bold 38px sans-serif'; x.textAlign = 'center';
+      x.fillText('TIME UP — ' + score, c.width / 2, c.height / 2);
+    }
+  }
+  setInterval(() => {
+    if (over) return;
+    timeLeft--;
+    document.getElementById('time').textContent = Math.max(0, timeLeft);
+    if (timeLeft <= 0) { over = true; draw(); }
+  }, 1000);
+  (function loop() { draw(); if (!over) requestAnimationFrame(loop); })();
+</script>
+</body></html>

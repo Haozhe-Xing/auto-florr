@@ -5,16 +5,25 @@ import qwen_planner as q
 import desktop_play as dp
 
 class FeedbackTests(unittest.TestCase):
-    def test_planning_requires_opt_in(self):
-        with patch.dict(q.os.environ, {}, clear=True), patch.object(q, "ask") as ask:
-            planner = q.Planner({"id":"mc","name":"Minecraft"},{"id":"mlx:lumine2"},"wood")
-            self.assertEqual(planner.update("frame"), "wood")
-            ask.assert_not_called()
+    def test_inventory_evidence(self):
+        self.assertIsNone(q.inventory_delta(None,[["a",50]]))
+        self.assertEqual(q.inventory_delta([["a",50]],[["a",20],["a",30]]),{})
+        self.assertEqual(q.inventory_delta([["a",50]],[["a",49],["b",1]]),{"a":-1,"b":1})
 
-    def test_pickup_overrides_stale_dig(self):
-        task=q.align_task("继续寻找树干并挖掘","当前阶段必须是：拾取附近掉落原木。")
-        self.assertIn("自动拾取",task)
-        self.assertNotIn("挖掘",task)
+    def test_repeat_is_not_new_version(self):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as td, patch.object(q,"CACHE",Path(td)):
+            planner=q.Planner({"id":"g","name":"G"},{"id":"mlx:lumine2"},"play","agent-v1")
+            planner.profile={"game":"G","system":"rules"}
+            planner.task="original"
+            planner.version=7
+            with patch.object(q,"ask",return_value={"task":"original"}):
+                planner._refresh("frame","{}")
+            self.assertEqual(planner.version,7)
+            with patch.object(q,"ask",side_effect=[{"task":"original"},{"task":"new"}]):
+                planner._refresh("frame",'{"recent":[{"idle":true},{"idle":true}]}')
+            self.assertEqual((planner.version,planner.task),(8,"new"))
 
     def test_bad_key_retry(self):
         with patch.object(q,"_request_json",side_effect=[{"":"Minecraft"},{"game":"Minecraft","query":"wood","same":False}]) as ask:
@@ -30,18 +39,18 @@ class FeedbackTests(unittest.TestCase):
             self.assertIn("pickup",planner.update("frame","logs=42",sync=True))
             self.assertIn("logs=42",ask.call_args.args[0])
 
-    def test_wood_action_forwarded(self):
+    def test_no_injected_input(self):
         ctrl=Mock()
-        ctrl._request.return_value={"type":"woodResult","phase":"look","source":"lumine2"}
-        action={"mouse":{"dx":15}}
-        mc.Controller.harvest_wood(ctrl,action)
-        ctrl._request.assert_called_once_with({"type":"wood","action":action},timeout=24)
+        ctrl._request.return_value={"type":"inputResult","idle":True}
+        self.assertEqual(mc.Controller.apply(ctrl,{}),[])
+        ctrl._request.assert_called_once_with({"type":"input","action":{"keys_33ms":[],"mouse":{}}},timeout=12)
 
-    def test_failure_not_counted(self):
+    def test_unchanged_slices(self):
         ctrl=Mock()
-        ctrl._request.return_value={"type":"woodResult","phase":"failed","reason":"offline"}
-        with self.assertRaisesRegex(RuntimeError,"offline"):
-            mc.Controller.harvest_wood(ctrl,{})
+        ctrl._request.return_value={"type":"inputResult","idle":False}
+        a={"mouse":{"dx":3},"keys_33ms":[["W"],[],["LB"]]}
+        mc.Controller.apply(ctrl,a)
+        self.assertEqual(ctrl._request.call_args.args[0]["action"],a)
 
     def test_noop_is_not_key(self):
         row=dp._base_row(0,"frame",{},{"keys_33ms":[[]]*6})

@@ -19,6 +19,7 @@
 mineflayer 链路完全不碰屏幕与桌面。
 """
 import argparse
+import hashlib
 import ctypes
 import ctypes.util
 import json
@@ -475,33 +476,22 @@ def run_input(game, model, a, window_id, out, log, instruction, run_id):
     return 0
 
 
-_FALLBACK_MODEL = None
 
 
 def decide_with_retry(model, frames, instruction, history, max_tokens=96,
                       attempts=3, sleep=time.sleep, instant=False):
-    """推理瞬断重试 + MLX 不可用时自动降级到 Ollama 视觉模型，避免中断后台续跑。"""
-    global _FALLBACK_MODEL
-    use = _FALLBACK_MODEL or model
+    """只重试当前模型，不切换决策来源。"""
+    use = model
     last_err = None
     for i in range(max(1, attempts)):
         try:
             return models.decide(use, frames, instruction, history, max_tokens=max_tokens,
-                                 **({"mode":"Instant"} if instant and use.get("id")=="mlx:lumine2" else {}))
+                                 **({"mode":"Instant","temperature":1.0} if instant and use.get("id")=="mlx:lumine2" else {}))
         except Exception as e:
             last_err = e
             print(f"[warn] 推理异常（{i + 1}/{attempts}）: {str(e)[:120]}", flush=True)
             if i + 1 < attempts:
                 sleep(0.6 * (i + 1))
-    if use is model and str(model.get("kind")) == "mlx":
-        fb = models.get("ollama:gemma4:latest")
-        if not fb:
-            fb = next((m for m in models.list_models()
-                       if m.get("kind") == "ollama" and m.get("vision")), None)
-        if fb:
-            print(f"[warn] MLX 连续失败，自动降级到 {fb['id']}", flush=True)
-            _FALLBACK_MODEL = fb
-            return models.decide(fb, frames, instruction, history, max_tokens=max_tokens)
     raise last_err
 
 
@@ -524,88 +514,59 @@ def run_mineflayer(game, model, a, out, log, instruction, run_id):
         print("[warn] 当前视觉：状态示意图（不是真实画面）", flush=True)
 
     bridge = None
-    planner = Planner(game, model, instruction, "mineflayer-first-person" if avail.get("offscreenReady") else "mineflayer")
-    history = []
+    planner = Planner(game,model,instruction,"agent-v1.2:"+str(a.mc_host)+":"+str(a.mc_port))
     rows = []
     commands_sent = 0
     try:
         bridge = mc_controller.start(a.mc_host, a.mc_port, a.mc_username)
-        wood = (a.mc_host in ("127.0.0.1", "localhost", "::1") and
-                "当前目标是砍树收集木头。" in instruction)
-        if wood: bridge.wood_mode = True
-        def dispatch(action):
-            return bridge.harvest_wood(action) if wood else bridge.apply(action)
-        print(f"[local] {game['name']} · 模型 {model['name']} · {a.steps} 步 · "
-              f"Mineflayer 协议控制（零桌面占用）", flush=True)
+        print(f"[自主] {game['name']} · {model['name']} · {a.steps} 步 · 仅执行模型输入",flush=True)
         for i in range(a.steps):
             view = bridge.render_view(out / f"frame-{i:02d}.png")
-            try:
-                feedback = ""
-                if view.get("mode") == "schematic":
-                    feedback = "俯视示意图，黄为自身，上为前，白点只表示头部高度障碍，棕色可为泥土或木头。"
-                if wood and rows:
-                    feedback += "上一步采集结果，logs是背包原木数：" + json.dumps(rows[-1]["commands"])[:400]
-                state = view.get("wood")
-                objective = ""
-                if wood and state:
-                    if state.get("fleeing"):
-                        objective = "优先远离敌对生物，安全后恢复采集"
-                    elif state["drop"]:
-                        objective = "拾取附近掉落原木"
-                    elif state["aim"].endswith("_log"):
-                        objective = "准星已对准原木，持续左键挖掘"
-                    elif state["nearest"] is not None:
-                        objective = "附近已确认有原木，靠近并对准树干"
-                    else:
-                        objective = "在当前搜索范围外继续寻找树木"
-                    feedback += f" 生命值{state.get('health')}，实时背包原木{state['logs']}，准星{state['aim']}，最近原木相对世界坐标{state['nearest']}。当前阶段必须是：{objective}。"
-                plan = planner.update(view["path"], feedback, sync=wood)
-                qtask = plan.rpartition("当前任务：")[2] if plan != instruction else None
-                if objective:
-                    plan += "\n当前只执行：" + objective + "。立即操作，挖掘长按LB，前进按W。"
-                    print("[执行目标] "+objective, flush=True)
-                r = decide_with_retry(model, [view["path"]], plan, history, max_tokens=96, instant=wood)
-            except Exception as e:
-                print(f"[error] 第 {i} 步推理连续失败: {str(e)[:200]}", flush=True)
-                return 1
-            action = r.get("action")
-            row = _base_row(i, view["path"], r, action)
-            row["windowId"] = None
-            row["controller"] = "mineflayer"
-            row["viewMode"] = view.get("mode")
-            row["viewReason"] = view.get("reason")
-            row["objective"] = objective
-            row["woodState"] = state
-            row["qwenTask"] = qtask
-            if action:
-                commands = dispatch(action)
-                commands_sent += len(commands)
-                row["commands"] = commands
-                escaped = any(c.get("source") == "auto-escape" for c in commands)
-                print(f"step {i} {r.get('sec')}s view={view.get('mode')} "
-                      f"thought={str(action.get('thought'))[:50]!r} commands={len(commands)}"
-                      f"{' escape=1' if escaped else ''}", flush=True)
-            else:
-                # 无动作也要发一帧全 False 的 control state，否则上一步按下的键会一直残留。
-                commands = [] if wood else dispatch({"keys_33ms": []})
-                commands_sent += len(commands)
-                row["commands"] = commands
-                print(f"step {i} {r.get('sec')}s 无可执行动作: {row['error']} "
-                      f"commands={len(commands)}", flush=True)
-            row["executor"] = (commands[0].get("source") if commands else "none") if wood else "bridge.apply"
+            state = view.get("state") or {}
+            observation = {k:state[k] for k in ("health","food","pos","cursor","selected","inventory","travel") if k in state}
+            frame_id = hashlib.sha256(Path(view["path"]).read_bytes()).hexdigest()[:16]
+            observation["sameFrame"] = frame_id == rows[-1]["frameId"] if rows else None
+            observation["view"] = "第一人称区块渲染" if view["mode"]=="offscreen" else "俯视状态示意图"
+            observation["orientation"] = [state.get("yaw"),state.get("pitch")]
+            observation["recentDistinctFrames"] = len({x["frameId"] for x in rows[-4:]} | {frame_id})
+            observation["recent"] = [{"input":x["modelKeys"],"mouse":x.get("mouse"),"idle":not x["commands"],"effect":[c.get("applied",[])[:2] for c in x["commands"]],"cursor":x["observation"].get("cursor"),"position":x["observation"].get("pos"),"task":x["taskVersion"]} for x in rows[-4:]]
+            planner.update(view["path"],json.dumps(observation,ensure_ascii=False))
+            version,plan = planner.snapshot
+            if planner.enabled and not version:
+                print("[Qwen] 等待初始任务，本帧不执行任何操作",flush=True)
+                time.sleep(5)
+                continue
+            frames, history = [view["path"]], []
+            if rows and planner.enabled:
+                prev=rows[-1]
+                if (prev["taskVersion"]==version and prev["commands"] and not prev["ignored"]
+                        and prev["frameId"]!=frame_id and prev["parseOk"] and prev["raw"]):
+                    frames.insert(0,prev["shot"])
+                    history.append(prev["raw"])
+            r = decide_with_retry(model,frames,plan,history,max_tokens=96,instant=True)
+            action=r.get("action")
+            row=_base_row(i,view["path"],r,action)
+            row.update(frameId=frame_id,contextFrames=len(frames),controller="mineflayer",windowId=None,viewMode=view["mode"],viewReason=view.get("reason"),
+                       taskVersion=version,qwenTask=plan.rpartition("当前目标：")[2].split("\n你直接操控")[0],observation=observation,
+                       modelKeys=row.get("modelKeys",[]),keys_33ms=(action or {}).get("keys_33ms",[]))
+            commands=bridge.apply(action or {"keys_33ms":[]})
+            row["commands"]=commands
+            row["ignored"]=getattr(bridge,"last_input",{}).get("ignored",[])
+            row["executor"]=model["id"] if commands else "idle"
+            commands_sent+=len(commands)
+            print(f"[动作] step={i} v{version} {row['executor']} keys={row['modelKeys']} mouse={row.get('mouse')} ignored={row['ignored']}",flush=True)
             rows.append(row)
-            history.append(str(action or ""))
-            _log_row(log, row)
+            _log_row(log,row)
 
         summary = _base_summary(run_id, game, model, a, rows)
         summary["dryRun"] = False
         summary["control"] = False       # 没有系统级键鼠接管
         summary["controller"] = "mineflayer"
         summary["commandsSent"] = commands_sent
-        summary["assistedSteps"] = sum(str(x.get("executor")).endswith("-assist") for x in rows)
-        summary["modelSteps"] = sum(x.get("executor") == "lumine2" for x in rows)
-        if wood:
-            print(f"[执行统计] 模型直接执行 {summary['modelSteps']} 步，辅助 {summary['assistedSteps']} 步，解析成功 {summary['parseOk']} 步", flush=True)
+        summary["modelSteps"]=commands_sent
+        summary["idleSteps"]=len(rows)-commands_sent
+        summary["steps"]=len(rows)
+        print(f"[执行统计] 模型操作 {commands_sent} 步，空动作 {len(rows)-commands_sent} 步",flush=True)
         summary["viewModes"] = sorted({x.get("viewMode") for x in rows if x.get("viewMode")})
         summary["escapes"] = getattr(bridge, "_escape_count", 0)
         summary["travel"] = round(getattr(bridge, "_travel", 0.0), 2)
@@ -616,7 +577,7 @@ def run_mineflayer(game, model, a, out, log, instruction, run_id):
         print(f"[error] Mineflayer 链路失败: {str(e)[:300]}", flush=True)
         return 1
     finally:
-        if len(rows) < a.steps:
+        if sys.exc_info()[0] is not None or "summary" not in locals():
             partial = _base_summary(run_id,game,model,a,rows)
             partial.update(steps=len(rows), plannedSteps=a.steps, commandsSent=commands_sent,
                            travel=round(getattr(bridge,"_travel",0.0),2), incomplete=True)

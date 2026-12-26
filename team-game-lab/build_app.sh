@@ -28,7 +28,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </dict></plist>
 PLIST
 
-for f in console_app.py autoplay.py static_server.py models.py localgames.py webgames.py qwen_planner.py desktop_play.py mc_controller.py mc_server.py mc_stats.py mc_guide.py mc_guide_refresh.py guide_lookup.py mc_bridge.js webui_server.py mac_launcher.swift; do
+cp -R "$(dirname "$SRC")/ego" "$APP/Contents/Resources/"
+for f in ego_driver.py console_app.py autoplay.py static_server.py models.py localgames.py webgames.py qwen_planner.py desktop_play.py mc_controller.py mc_server.py mc_stats.py mc_guide.py mc_guide_refresh.py guide_lookup.py mc_bridge.js webui_server.py mac_launcher.swift; do
   cp "$(dirname "$SRC")/$f" "$APP/Contents/Resources/$f"
 done
 mkdir -p "$APP/Contents/Resources/web" "$APP/Contents/Resources/guides" "$APP/Contents/Resources/guides/cache"

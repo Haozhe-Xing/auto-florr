@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>星港 · 拖拽停靠</title>
+<style>
+*{box-sizing:border-box}
+body{background:#0d1418;color:#ecf6f3;font:16px system-ui;min-height:100vh;margin:0;display:grid;place-items:center}
+main{width:min(92vw,720px)}header{display:flex;align-items:center;justify-content:space-between}
+h1{font-size:22px}b{font:700 24px monospace;color:#bcf88b}
+#sky{height:min(60vh,440px);position:relative;background:radial-gradient(#456357 1px,transparent 1.5px) 0 0/28px 28px,#162227;border:1px solid #334447;border-radius:22px}
+#ship,#port{position:absolute;transform:translate(-50%,-50%);display:grid;place-items:center;border-radius:50%}
+#port{width:78px;height:78px;border:2px dashed #c1f98a;color:#c1f98a;background:#bcff7722;font-size:26px}
+#ship{width:48px;height:48px;background:#8debd7;box-shadow:0 0 28px #72eacc55;color:#1c4149;cursor:grab;touch-action:none;user-select:none;font-size:22px}
+#ship:active{cursor:grabbing}p{color:#aac0bd;text-align:center}
+</style>
+<main>
+<header><h1>星港</h1><span>成功停靠　<b id="score">0</b> / 8</span></header>
+<div id="sky"><div id="port" aria-label="停靠点">＋</div><div id="ship" aria-label="飞船">◆</div></div>
+<p id="msg">将飞船拖进绿色圆圈，完成 8 次停靠。</p>
+</main>
+<script>
+const sky=document.querySelector('#sky'), ship=document.querySelector('#ship');
+const port=document.querySelector('#port'), score=document.querySelector('#score');
+let hits=0, moves=0;
+function layout(){
+  const reverse=hits%2;
+  ship.style.left=reverse?'82%':'18%';
+  port.style.left=reverse?'18%':'82%';
+  for(const el of [ship,port]) el.style.top=(20+Math.random()*60)+'%';
+}
+ship.onpointerdown=e=>{
+  if(hits===8)return;
+  moves=0;
+  ship.setPointerCapture(e.pointerId);
+};
+ship.onpointermove=e=>{
+  if(!ship.hasPointerCapture(e.pointerId))return;
+  const b=sky.getBoundingClientRect();
+  ship.style.left=(e.clientX-b.left)+'px';
+  ship.style.top=(e.clientY-b.top)+'px';
+  moves++;
+};
+ship.onpointerup=e=>{
+  if(!ship.hasPointerCapture(e.pointerId))return;
+  const b=port.getBoundingClientRect();
+  if(moves>=3 && Math.hypot(e.clientX-b.left-b.width/2,e.clientY-b.top-b.height/2)<39){
+    score.textContent=++hits;
+  }
+  if(hits===8)document.querySelector('#msg').textContent='全部停靠完成';
+  else layout();
+};
+ship.onpointercancel=layout;
+layout();
+</script>
+</html>

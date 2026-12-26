@@ -110,6 +110,17 @@
   }
 
   function iconHtml(it, isLocal) {
+    const icons = {
+      lights:'M9 18h6m-5 3h4M8 15c0-3-3-3-3-7a7 7 0 0 1 14 0c0 4-3 4-3 7Z',
+      mine:'M12 2v4m0 12v4M2 12h4m12 0h4M5 5l3 3m8 8 3 3m0-14-3 3M8 16l-3 3M6 12a6 6 0 1 0 12 0 6 6 0 0 0-12 0',
+      target:'M3 12a9 9 0 1 0 18 0 9 9 0 0 0-18 0M8 12a4 4 0 1 0 8 0 4 4 0 0 0-8 0M12 12l8-8',
+      runner:'M2 9h6M3 14h3m4-10 10 8-10 8 2-8Z',
+      coord:'M12 2v6m0 8v6M2 12h6m8 0h6M4 12a8 8 0 1 0 16 0 8 8 0 0 0-16 0',
+      dock:'M12 2 19 12 12 22 5 12ZM12 8 15 12 12 16 9 12Z',
+      fps:'M12 2 3 7v10l9 5 9-5V7ZM3 7l9 5 9-5m-9 5v10',
+      g2048:'M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z'
+    };
+    if (!isLocal && Object.hasOwn(icons,it.id)) return `<svg viewBox="0 0 24 24"><path d="${icons[it.id]}"/></svg>`;
     if (isLocal && it.icon) return `<img src="/api/icon?path=${encodeURIComponent(it.icon)}" alt="">`;
     return esc(it.icon) || (isLocal ? '🎮' : '🌐');
   }
@@ -123,6 +134,9 @@
       : `${items.length} 个游戏网页` + (selected ? ' · 已选中' : ' · 点卡片选择');
 
     const grid = $('#gameGrid');
+    const key = JSON.stringify([items, selected, isLocal]);
+    if (S.gridKey === key) return;
+    S.gridKey = key;
     if (!items.length) {
       grid.innerHTML = `<div class="empty-hint">${isLocal
         ? '未检测到已安装的游戏，点右上「添加」手动选一个应用。'
@@ -131,12 +145,12 @@
     }
     grid.innerHTML = items.map(it => {
       const sel = it.id === selected;
-      const sub = isLocal ? (it.source || it.kind || '') : (it.url || it.source || '');
-      return `<div class="game-card${sel ? ' selected' : ''}" data-id="${esc(it.id)}">
+      const sub = isLocal ? (it.source || it.kind || '') : (it.custom ? it.url : it.note);
+      return `<button type="button" aria-pressed="${sel}" class="game-card${sel ? ' selected' : ''}" data-id="${esc(it.id)}">
         <div class="game-icon">${iconHtml(it, isLocal)}</div>
         <div class="game-meta"><div class="game-name">${esc(it.name)}</div><div class="game-sub">${esc(sub)}</div></div>
-        <span class="game-tag">● 已选中</span>
-      </div>`;
+        <span class="game-tag" aria-hidden="true">✓</span>
+      </button>`;
     }).join('');
     $$('.game-card').forEach(el => el.addEventListener('click', () => selectGame(el.dataset.id)));
   }
@@ -146,32 +160,39 @@
     $('#tabWeb').classList.toggle('active', d.mode === 'web' || d.mode === 'auto');
     $('#modeRow').hidden = d.mode !== 'local';
     // 后台自动玩 banner：auto 模式进行中时高亮，按钮变"停止后台玩"
-    const autoOn = !!d.autoLoop;
+    const web = d.mode !== 'local';
+    document.body.classList.toggle('web-mode', web);
+    $('#webResult').hidden = !web;
+    const result = d.webResult;
+    if (result) {
+      $('#resultGame').textContent = result.name;
+      $('#statSteps').textContent = result.steps;
+      $('#statInputs').textContent = result.inputs ?? '—';
+      $('#statScore').textContent = result.score ?? '—';
+      $('#statLabel').textContent = result.scoreLabel || '得分';
+      const method = {keyboard:'键盘',keys:'键盘',pointer:'点击',drag:'拖拽',typing:'文本'}[result.channel] || '通用';
+      $('#statEnd').textContent = method + ' · ' + (result.stopped === 'steps' ? '达到设定步数' : result.stopped);
+    }
+    const autoOn = !!d.autoLoop && !d.mcLoop;
+    $('#autoBanner').hidden = !web && !autoOn;
+    $('#mcBanner').hidden = web && !d.mcLoop;
     $('#autoBanner').classList.toggle('active', autoOn);
-    $('#btnAutoText').textContent = autoOn ? '停止后台玩' : '开始后台玩';
-    $('#btnAuto').disabled = S.busy;
+    $('#btnAutoText').textContent = autoOn ? '停止轮换' : '开始轮换';
+    $('#btnAuto').disabled = S.busy || !!d.mcLoop || (d.running && !autoOn);
     // Minecraft 后台玩 banner：mcLoop 进行中时高亮，按钮变「停止 MC 后台玩」
     const mcOn = !!d.mcLoop;
     $('#mcBanner').classList.toggle('active', mcOn);
     $('#btnMcAutoText').textContent = mcOn ? '停止 MC 后台玩' : '开始 MC 后台玩';
-    $('#btnMcAuto').disabled = S.busy;
+    $('#btnMcAuto').disabled = S.busy || autoOn || (d.running && !mcOn);
     const ms = d.mcStats || {};
     const st = $('#mcStats');
     st.hidden = !ms.rounds;
     st.textContent = ms.rounds
-      ? `已跑 ${ms.rounds} 轮 · 上轮 ${ms.parseOk}/${ms.steps} 合法 · 脱困 ${ms.escapes || 0} 次(累计 ${ms.totalEscapes || 0}) · 位移 ${Number(ms.travel || 0).toFixed(1)} 格(累计 ${Number(ms.totalTravel || 0).toFixed(1)})` : '';
-    const mg = d.mcGuides || {};
-    const gBtn = $('#btnMcGuide');
-    const gEl = $('#mcGuideStatus');
-    gBtn.disabled = S.busy || !!mg.refreshing;
-    gBtn.textContent = mg.refreshing ? '刷新中…' : '刷新攻略';
-    const lr = mg.lastRefresh || {};
-    const ruleCount = (mg.policy && mg.policy.rules ? Object.keys(mg.policy.rules).length : 0);
-    gEl.textContent = mg.refreshing ? '攻略：自动刷新中…'
-      : `攻略：${ruleCount} 条策略` + (lr.at ? ` · 上次 ${String(lr.at).slice(11, 16)}` : ' · 自动待命');
-    gEl.title = lr.ok === false
-      ? (lr.reason || '上次刷新无有效命中')
-      : (lr.at ? `自动刷新 ${lr.at} · 最近诊断 ${JSON.stringify(lr.diagnosis || {})}` : '脱困/位移异常时自动联网刷新');
+      ? `已跑 ${ms.rounds} 轮 · 上轮 ${ms.parseOk}/${ms.steps} 解析成功 · ${ms.commandsSent || 0} 步实际输入 · 位移 ${Number(ms.travel || 0).toFixed(1)} 格(累计 ${Number(ms.totalTravel || 0).toFixed(1)})` : '';
+    $('#btnMcGuide').disabled = S.busy;
+    $('#btnMcGuide').title = '请求 Qwen 在下一轮重新搜索攻略';
+    $('#mcGuideStatus').textContent = 'Qwen 自主规划 · 无动作辅助';
+    $('#mcGuideStatus').title = 'Lumine2 根据画面选择操作，Mineflayer 仅转发输入';
     const msrv = d.mcServer || {};
     const srvBtn = $('#btnMcServer');
     srvBtn.textContent = '本地服：' + (msrv.running ? '在线' : '未启动');
@@ -190,11 +211,18 @@
     $('#controlWrap').classList.toggle('disabled', mine);
     $('#controlCheck').disabled = mine;
     $('#controlCheck').checked = !!d.allowControl && !mine;
-    $('#mcHost').value = d.mcHost || '127.0.0.1';
-    $('#mcPort').value = d.mcPort || '25565';
+    if (document.activeElement !== $('#mcHost')) $('#mcHost').value = d.mcHost || '127.0.0.1';
+    if (document.activeElement !== $('#mcPort')) $('#mcPort').value = d.mcPort || '25565';
 
     const scope = $('#scopeHint');
-    if (mine) {
+    if (web) {
+      const selected = d.webGames.find(g => g.id === d.selectedWeb);
+      scope.className = 'safety-hint';
+      scope.textContent = selected?.engine === 'fps' ? '独立 Hybrid 引擎 · 需安装 3D 运行环境'
+        : (selected?.custom || selected?.source === '在线') ?
+          '通用模式会将游戏画面和页面文字发给本地模型。请只使用可信的游戏页面。'
+        : '本地策略 · 只读取游戏画面和页面状态，无需模型推理';
+    } else if (mine) {
       const off = !(d.mcProbe && d.mcProbe.offscreenReady);
       scope.textContent = '免占用模式：不截屏、不动键鼠、不启动客户端、不占桌面。'
         + (off ? ' 当前视觉为状态示意图（不是真实画面）。' : '');
@@ -211,7 +239,7 @@
     rs.className = 'run-state tone-' + (d.runStatus.tone || 'muted');
     $('#runText').textContent = d.runStatus.text || '待机';
     const anyRunning = !!d.running || !!d.autoLoop || !!d.mcLoop;
-    $('#btnPlay').disabled = !!d.running || S.busy;
+    $('#btnPlay').disabled = anyRunning || S.busy;
     $('#btnStop').disabled = !anyRunning;
     $('#liveDot').classList.toggle('live', anyRunning);
   }
@@ -417,12 +445,12 @@
       const r = await api('/api/mc/guides/refresh', { force: true });
       S.busy = false;
       if (r.ok === false) toast(r.error || '攻略刷新失败', 'err');
-      else toast(r.guideRefresh && r.guideRefresh.changed ? '攻略已刷新，策略下一轮生效' : '攻略已是最新', 'ok');
+      else toast(r.guideRefresh && r.guideRefresh.changed ? '已请求 Qwen 下一轮重新搜索攻略' : '攻略已是最新', 'ok');
       await refresh();
     };
     $('#btnAuto').onclick = async () => {
       const steps = parseInt($('#stepsInput').value);
-      const isOn = !!S.state.autoLoop;
+      const isOn = !!S.state.autoLoop && !S.state.mcLoop;
       if (isOn) {
         await act('/api/stop', {}, '已停止后台自动玩');
       } else {
@@ -458,7 +486,7 @@
     };
 
     // 关闭窗口时通知后端优雅退出
-    window.addEventListener('pagehide', () => { navigator.sendBeacon('/api/shutdown', '{}'); });
+    // The native shell owns shutdown. Reloading a browser tab must not stop a running game.
   }
 
   bind();

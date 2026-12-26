@@ -15,9 +15,11 @@ GUI 只调一个入口（用户不需要关心游戏分类）：
 """
 
 import argparse
+import ego_driver
 import json
 import os
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -29,7 +31,7 @@ ROOT = Path.home() / ".dsh" / "team-game"
 V2 = ROOT / "v2"
 HYBRID = ROOT / "hybrid"
 STATIC_PORT = 8899
-STATIC_ROOT = V2 / "games-local"
+STATIC_ROOT = ego_driver.ASSETS / "games-local"
 RUN_LOG = ROOT / "app/runs/autoplay.log"
 ROTATION = ROOT / "app/.rotation.json"
 
@@ -126,18 +128,18 @@ def ensure_static_server():
 
 def play_v2(game, steps, mode, custom_url=None):
     url = custom_url or game["url"]
-    cfg = {"url": url, "name": game["id"], "mode": mode, "steps": steps, "maxMs": 300000}
-    (V2 / "run.json").write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
-    print(f"[play] {game['name']} · {mode} · {steps} 步", flush=True)
-    print(f"[play] {url}", flush=True)
-    p = subprocess.run([EGO, "nodejs"], cwd=str(V2), input=(V2 / "run.mjs").read_text(encoding="utf-8"),
-                       text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=ENV)
-    for line in (p.stdout or "").splitlines():
-        line = line.strip()
-        if any(k in line for k in ('"score"', '"steps"', '"stopped"', '"channel"', '"genre"', '"error"', '"validRate"', '"avgStepMs"')):
-            print(line, flush=True)
-    print(f"[done] 退出码 {p.returncode}", flush=True)
-    return p.returncode
+    if (not ego_driver.is_bundled(game["id"], url, mode) and
+            url.startswith("http://127.0.0.1:8899/") and not ensure_static_server()):
+        return 1
+    print(f"[play] {game['name']} · Ego Lite · {steps} 步", flush=True)
+    # SIGTERM from the stop button should still run the task-space cleanup.
+    def stop_round(signum, frame):
+        raise SystemExit(128 + signum)
+    previous = signal.signal(signal.SIGTERM, stop_round)
+    try:
+        return ego_driver.run(game["id"], url, steps, mode, ENV)
+    finally:
+        signal.signal(signal.SIGTERM, previous)
 
 
 def play_fps(game, steps, seed):
@@ -174,7 +176,7 @@ def pick_next_game(v2_only=False):
     """
     pool = [g for g in GAMES if not g.get("custom")]
     if v2_only:
-        pool = [g for g in pool if g.get("engine") == "v2"]
+        pool = [g for g in pool if g["id"] in ego_driver.LOCAL]
     idx, rounds = 0, 0
     if ROTATION.exists():
         try:
@@ -213,7 +215,6 @@ def main():
         print(f"[round] 第 {rounds} 回合", flush=True)
         if game["engine"] == "fps":
             return play_fps(game, steps, a.seed)
-        ensure_static_server()
         return play_v2(game, steps, a.mode)
 
     if a.action == "play":
@@ -226,7 +227,6 @@ def main():
             return 2
         steps = a.steps or game["steps"]
         if game["engine"] == "v2":
-            ensure_static_server()
             return play_v2(game, steps, a.mode, a.url or game.get("url"))
         elif game["engine"] == "fps":
             return play_fps(game, steps, a.seed)
