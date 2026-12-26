@@ -23,6 +23,7 @@ import ctypes
 import ctypes.util
 import json
 import re
+import signal
 import subprocess
 import sys
 import time
@@ -36,6 +37,7 @@ import localgames  # noqa: E402
 import models  # noqa: E402
 import mc_controller  # noqa: E402
 import mc_guide  # noqa: E402
+import mc_tasks  # noqa: E402
 
 SHOT_W, SHOT_H = 1280, 720
 RUNS = ROOT / "app" / "runs"
@@ -513,7 +515,7 @@ def _has_input(action):
     return any(action.get("keys_33ms") or []) or any(mouse.get(k) for k in ("dx", "dy", "wheel"))
 
 
-def _mc_dispatch(bridge, policy, action, age_ms, limit_ms):
+def _mc_dispatch(bridge, policy, action, age_ms, limit_ms, *, collect=None):
     if policy == "observe":
         return [], "observe"
     if policy == "model":
@@ -521,7 +523,11 @@ def _mc_dispatch(bridge, policy, action, age_ms, limit_ms):
             return bridge.pause(), "stale"
         if not _has_input(action):
             return bridge.pause(), "idle"
+        if collect:
+            return bridge.apply_model(action, collect=collect), "model"
         return bridge.apply_model(action), "model"
+    if policy != "explore" or collect:
+        raise ValueError("未知控制方式或采集任务误入探索模式")
     # 探索模式由 A* 负责移动，不能将其位移归因给视觉模型。
     if not action:
         return bridge.pause(), "parseError"
@@ -543,14 +549,25 @@ def run_mineflayer(game, model, a, out, log, instruction, run_id):
     history = []
     pairs = []
     rc, failure = 0, None
+    mission = None
+    previous_goal = None
+    planned = getattr(a, "mc_planner", "off") == "qwen"
     try:
+        if planned:
+            if policy != "model" or model["id"] != "mlx:lumine2" or model["kind"] != "mlx":
+                raise ValueError("千问规划只支持 Lumine 2 模型直控，不能在观察或探索时启用")
+            mission = mc_tasks.Mission(a, RUNS.parent / "missions", run_id)
         avail = mc_controller.available()
         if not avail.get("ok"):
             rc = 2
             raise RuntimeError(f"Mineflayer 依赖不可用：{avail.get('hint')}")
         bridge = mc_controller.start(a.mc_host, a.mc_port, a.mc_username)
         print(f"[local] {game['name']} · 模型 {model['name']} · {a.steps} 步", flush=True)
+        if mission:
+            mission.sync(bridge, bridge.snapshot())
         for i in range(a.steps):
+            if mission and not mission.active:
+                break
             start = time.monotonic()
             row = {"step": i, "controller": "mineflayer", "policy": policy,
                    "windowId": None, "requestedModel": model["id"], "actualModel": active["id"],
@@ -569,6 +586,19 @@ def run_mineflayer(game, model, a, out, log, instruction, run_id):
                 if policy == "model" and kind not in ("offscreen", "voxel"):
                     row.update(commands=bridge.pause(), decision="blocked")
                     raise RuntimeError("模型直控需要第一人称画面，已停止。可改为只观察。")
+                if mission:
+                    # A pickup may have arrived while rendering. Never ask for
+                    # another dig against an already completed objective.
+                    if not mission.refresh(bridge, view["state"]):
+                        row.update(decision="goalChanged", mission=mission.summary())
+                        continue
+                    instruction = mission.prompt
+                    goal_key = (mission.calls, instruction)
+                    if previous_goal != goal_key:
+                        pairs.clear()
+                        previous_goal = goal_key
+                    row.update(missionId=mission.id, planVersion=mission.calls,
+                               goalId=mission.current["milestone"], instruction=instruction)
                 prompt = mc_guide.view_instruction(instruction, kind, active["kind"])
                 frames, past = [shot], history
                 if active["kind"] == "mlx":
@@ -592,10 +622,21 @@ def run_mineflayer(game, model, a, out, log, instruction, run_id):
                 row.update(_base_row(i, shot, r, action))
                 row.update({k: r[k] for k in ("frameCount", "historyCount", "historyReset",
                                                 "inferenceMode", "actualModel") if k in r})
+                if mission and (not mission.refresh(bridge, bridge.snapshot())
+                                or previous_goal != (mission.calls, mission.prompt)):
+                    row.update(decision="goalChanged", mission=mission.summary())
+                    pairs.clear()
+                    continue
                 age = (time.monotonic() - start) * 1000
                 row.update(actionAgeMs=round(age), nonEmpty=_has_input(action))
-                commands, decision = _mc_dispatch(bridge, policy, action, age, limit)
+                commands, decision = _mc_dispatch(bridge, policy, action, age, limit,
+                                                  collect=mission.collect if mission else None)
                 row.update(commands=commands, decision=decision)
+                if mission:
+                    if decision == "stale":
+                        raise RuntimeError("采集动作已过期，已暂停控制。请检查 Lumine 2 推理时延")
+                    mission.after_action(bridge, commands)
+                    row.update(mission=mission.summary())
                 if active["kind"] == "ollama":
                     history = (history + [str(action or "")])[-2:]
                 # 只有直控成功的连续原生动作才可与原画面配对。绝不回填模型猜测或 A* 动作。
@@ -618,6 +659,14 @@ def run_mineflayer(game, model, a, out, log, instruction, run_id):
                 row["elapsedMs"] = round((time.monotonic() - start) * 1000)
                 rows.append(row)
                 _log_row(log, row)
+        if mission:
+            if mission.active:
+                bridge.pause()
+                mission.finish("paused", "本段步数已用完，进度已保存，可手动续跑")
+            if mission.status != "completed":
+                rc, failure = 3, mission.reason
+    except mc_tasks.Cancelled:
+        rc, failure = 130, "用户已停止任务"
     except Exception as exc:
         rc = rc or 1
         failure = str(exc)[:300]
@@ -629,11 +678,20 @@ def run_mineflayer(game, model, a, out, log, instruction, run_id):
             except Exception as exc:
                 rc = rc or 1
                 failure = failure or f"关闭 Mineflayer 失败 {exc}"
+        if mission and mission.active:
+            try:
+                mission.finish("cancelled" if rc == 130 else "failed", failure or "任务异常结束")
+                if mission.status == "paused":
+                    rc = 3
+            except OSError:
+                print("[error] 无法保存任务记录", flush=True)
 
     if not rc and policy == "model" and rows and all(row.get("decision") == "stale" for row in rows):
         rc, failure = 1, "所有模型动作均过期，未执行。请用观察模式检查延迟。"
         print(f"[error] {failure}", flush=True)
     summary = _base_summary(run_id, game, model, a, rows)
+    if mission:
+        summary["mission"] = mission.summary()
     ages = sorted(r["actionAgeMs"] for r in rows if "actionAgeMs" in r)
     summary.update(steps=len(rows), requestedSteps=a.steps, dryRun=policy == "observe",
                    control=False, controller="mineflayer", policy=policy, error=failure,
@@ -677,9 +735,23 @@ def main():
     ap.add_argument("--mc-mlx-frames", type=int, choices=range(1, 5), default=1,
                     help="直控时可选的连续 MLX 帧数，默认兼容单帧服务")
     ap.add_argument("--mc-max-age-ms", type=int, default=1000, help="超过此时限丢弃模型动作")
+    ap.add_argument("--mc-planner", choices=("off", "qwen"), default="off")
+    ap.add_argument("--mc-goal", choices=("defeat_ender_dragon", "collect_oak"),
+                    default="defeat_ender_dragon")
+    ap.add_argument("--mc-goal-count", type=int, default=3, help="凑齐的橡木原木总量，1–64")
+    ap.add_argument("--mc-resume-id", help="显式续跑上次已暂停的任务")
+    ap.add_argument("--mc-no-research", action="store_true", help="禁用千问的官方攻略与版本查询")
     a = ap.parse_args()
     if a.mc_max_age_ms < 1:
         ap.error("--mc-max-age-ms 必须为正整数")
+    if a.mc_resume_id and a.mc_planner != "qwen":
+        ap.error("仅千问规划可以续跑子目标")
+    if a.mc_planner == "qwen":
+        if (a.controller != "mineflayer" or not a.target.startswith("minecraft:")
+                or a.mc_policy != "model" or a.dry_run or a.steps < 1):
+            ap.error("千问规划仅支持 Minecraft 的 Mineflayer 模型直控，步数需大于零")
+        if a.instruction:
+            ap.error("千问规划使用 --mc-goal，不接受手动动作指令")
 
     if a.controller == "mineflayer" and a.target.startswith("minecraft:"):
         # 本地服与协议 bot 不需要 .minecraft 或任何已安装的桌面客户端。
@@ -704,6 +776,14 @@ def main():
     log = out / "steps.jsonl"
 
     if a.controller == "mineflayer":
+        if a.mc_planner == "qwen":
+            def cancel(signum, frame):
+                signal.signal(signal.SIGTERM, signal.SIG_IGN)
+                signal.signal(signal.SIGINT, signal.SIG_IGN)
+                raise mc_tasks.Cancelled()
+
+            signal.signal(signal.SIGTERM, cancel)
+            signal.signal(signal.SIGINT, cancel)
         return run_mineflayer(game, model, a, out, log, instruction, run_id)
 
     # input 链路：只读取窗口元数据；不 open、不 raise、不切前台

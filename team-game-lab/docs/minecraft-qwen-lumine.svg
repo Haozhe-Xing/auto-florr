@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1200" height="1100" viewBox="0 0 1200 1100" role="img" aria-labelledby="fig-title fig-desc" stroke-linejoin="round" stroke-linecap="round">
-<title id="fig-title">Minecraft 通关规划与双模型控制架构（设计方案）</title>
-<desc id="fig-desc">千问 Qwen3.8-Flash-Next 把击败末影龙拆成采集木材、制作工具、准备补给、探索下界、寻找要塞和进入末地等阶段。当前子目标是砍树并凑齐三块橡木原木。Lumine 2 自主根据画面寻找树木、砍树和拾取，Mineflayer 执行并回传状态。背包从一块增到三块，全程使用同一子目标。达标或受阻后再交给千问。金色虚线框为待开发模块。</desc>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1200" height="1224" viewBox="0 0 1200 1224" role="img" aria-labelledby="fig-title fig-desc" stroke-linejoin="round" stroke-linecap="round">
+<title id="fig-title">Minecraft 通关规划、官方资料查询与双模型控制架构</title>
+<desc id="fig-desc">千问 Qwen3.8-Flash-Next 把击败末影龙拆成采集木材、制作工具、准备补给、探索下界、寻找要塞和进入末地等阶段。当前子目标是砍树并凑齐三块橡木原木。Lumine 2 自主根据画面寻找树木、砍树和拾取，Mineflayer 执行并回传状态。背包从一块增到三块，全程使用同一子目标。达标或受阻后再交给千问。千问在规划时可检索官方攻略，区分当前版本的更新说明和最新正式版。</desc>
 <style>
 text {font-family:"Helvetica Neue",Arial,"PingFang SC","Microsoft YaHei","Noto Sans CJK SC",sans-serif}
 .panel,.math {font-family:Georgia,"Times New Roman",serif;font-style:italic}
@@ -499,7 +499,7 @@ text {font-family:"Helvetica Neue",Arial,"PingFang SC","Microsoft YaHei","Noto S
 <path d="M-13 -29 L14 -29 L6 -19 L14 -10 H-13Z" stroke="#975218" stroke-width="1.9" fill="#FFBF59" />
 </g>
 </defs>
-<rect x="0" y="0" width="1200" height="1100" rx="0" fill="white" stroke="none" stroke-width="1.4"/>
+<rect x="0" y="0" width="1200" height="1224" rx="0" fill="white" stroke="none" stroke-width="1.4"/>
 <g id="campaign">
 <text x="31" y="45" font-size="29" font-weight="600" fill="#172F44" text-anchor="start" class="panel">(a)</text>
 <text x="84" y="45" font-size="26" font-weight="600" fill="#172F44" text-anchor="start" data-width="224">千问制定通关计划</text>
@@ -537,9 +537,31 @@ text {font-family:"Helvetica Neue",Arial,"PingFang SC","Microsoft YaHei","Noto S
 <path d="M371 36 L1168 36" stroke="#A6BDC9" stroke-width="1.15" fill="none"/>
 <rect x="833" y="15" width="350" height="50" rx="0" fill="white" stroke="none" stroke-width="1.4"/>
 <rect x="850" y="24" width="37" height="23" rx="4" fill="#EAF6F3" stroke="#508E87" stroke-width="1.7"/>
-<text x="898" y="43" font-size="18.5" font-weight="600" fill="#354F65" text-anchor="start">已有模块</text>
+<text x="898" y="43" font-size="18.5" font-weight="600" fill="#354F65" text-anchor="start">动作执行</text>
 <rect x="1018" y="24" width="37" height="23" rx="4" stroke="#BF7730" stroke-width="1.9" stroke-dasharray="7 5" fill="#FFF8EA"/>
-<text x="1067" y="43" font-size="18.5" font-weight="600" fill="#975218" text-anchor="start">计划新增</text>
+<text x="1067" y="43" font-size="18.5" font-weight="600" fill="#975218" text-anchor="start">规划与验收</text>
+<g id="research">
+<rect x="81" y="76" width="1038" height="75" rx="10" stroke="#BF7730" stroke-width="1.9" stroke-dasharray="7 5" fill="#FFF8EA"/>
+<g transform="translate(127 111)">
+<path d="M0 -10 Q-12 -20 -25 -16 V16 Q-11 12 0 20 Q11 12 25 16 V-16 Q12 -20 0 -10Z" stroke="#975218" stroke-width="2.25" fill="#FFFEF9" />
+<path d="M0 -10 V20 M-18 -8 L-7 -5 M-18 -1 L-7 2 M7 -5 L18 -8 M7 2 L18 -1" stroke="#975218" stroke-width="1.7" fill="none" />
+</g>
+<text x="173" y="106" font-size="21" font-weight="600" fill="#975218" text-anchor="start">主动检索近期官方攻略</text>
+<text x="173" y="134" font-size="18" font-weight="400" fill="#354F65" text-anchor="start" data-width="373">按任务查找攻略，核对主题与发布日期</text>
+<path d="M580 90 L580 136" stroke="#E3C18B" stroke-width="1.4" fill="none"/>
+<g transform="translate(635 114)">
+<circle cx="0" cy="0" r="20" fill="#FEFFFB" stroke="#975218" stroke-width="2"/>
+<ellipse cx="0" cy="0" rx="9" ry="20" fill="none" stroke="#975218" stroke-width="1.8"/>
+<path d="M-20 0 H20 M-16 -11 Q0 -7 16 -11 M-16 11 Q0 7 16 11" stroke="#975218" stroke-width="1.6" fill="none" />
+</g>
+<text x="678" y="106" font-size="21" font-weight="600" fill="#975218" text-anchor="start">核对游戏版本与更新</text>
+<text x="678" y="134" font-size="18" font-weight="400" fill="#354F65" text-anchor="start" data-width="405">区分本局版本的规则和最新正式版的变化</text>
+<path d="M425 202 V157" stroke="#975218" stroke-width="2.4" fill="none" marker-end="url(#planArrow)"/>
+<text x="405" y="183" font-size="18" font-weight="600" fill="#975218" text-anchor="end">查询主题</text>
+<path d="M591 151 V195" stroke="#975218" stroke-width="2.4" fill="none" marker-end="url(#planArrow)"/>
+<text x="610" y="183" font-size="18" font-weight="600" fill="#975218" text-anchor="start">返回摘要与出处</text>
+</g>
+<g id="decision-and-control" transform="translate(0 124)">
 <g id="task-planning">
 <use xlink:href="#flag" transform="translate(133 123) scale(1.1)"/>
 <text x="133" y="195" font-size="21.5" font-weight="600" fill="#172F44" text-anchor="middle" data-width="205">通关 Minecraft</text>
@@ -613,7 +635,8 @@ text {font-family:"Helvetica Neue",Arial,"PingFang SC","Microsoft YaHei","Noto S
 <text x="733" y="617" font-size="18.5" font-weight="400" fill="#354F65" text-anchor="start">与已执行的动作历史</text>
 </g>
 </g>
-<g id="episode">
+</g>
+<g id="episode" transform="translate(0 124)">
 <text x="31" y="890" font-size="29" font-weight="600" fill="#172F44" text-anchor="start" class="panel">(c)</text>
 <text x="84" y="890" font-size="26" font-weight="600" fill="#172F44" text-anchor="start" data-width="280">一项子目标，多次动作</text>
 <path d="M374 881 L1168 881" stroke="#A6BDC9" stroke-width="1.15" fill="none"/>

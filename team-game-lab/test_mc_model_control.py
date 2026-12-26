@@ -1,6 +1,8 @@
 """模拟 bridge，覆盖独占直控、请求回执与空地图。"""
+import os
 import shutil
 import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -23,6 +25,57 @@ class ModelControlTests(unittest.TestCase):
         self.assertEqual(result["keys"], [["w", "space"], [], ["rb", "mb"], ["lb"], [], ["a"]])
         self.assertEqual(result["result"]["issues"], ["MB"])
         self.assertEqual(self.ctrl._request.call_count, 1)
+
+    def test_snapshot_is_read_only_and_view_reuses_state(self):
+        state = {"blocks": [{"name": "oak_log"}], "inventory": {"oak_log": 2},
+                 "alive": True, "pos": {"x": 1, "z": 2}}
+        response = {"ok": True, "data": state}
+        self.ctrl._request.side_effect = [response, {"ok": True, "mode": "voxel"}, response]
+        self.assertEqual(self.ctrl.snapshot()["inventory"], {"oak_log": 2})
+        self.assertEqual(self.ctrl._stuck_steps, 99)
+        self.assertNotIn("stuckSteps", state)
+        self.assertIsNone(self.ctrl._last_pos)
+        self.ctrl._request.assert_called_once_with({"type": "state", "readOnly": True}, timeout=12)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "frame.png"
+            path.touch()
+            view = self.ctrl.render_view(path)
+        self.assertIs(view["state"], state)
+        self.assertEqual(self.ctrl._last_pos, (1, 2))
+        self.assertEqual(self.ctrl._request.call_count, 3)
+
+    def test_collect_rejects_slots_clicks_and_bad_targets(self):
+        goal = {"item": "oak_log", "target": 3}
+        for action in ({"keys_33ms": [["RB"]]}, {"keys_33ms": [["W", "LB"]] * 6},
+                       {"keys_33ms": [["LB"]]}, {"keys_33ms": [["1"]]},
+                       {"keys_33ms": [["one"]]}, {"mouse": {"wheel": 1, "dx": 4}}):
+            with self.assertRaises(ValueError):
+                self.ctrl.apply_model(action, collect=goal)
+        for bad in (dict(goal, item="stone"), dict(goal, target=True), dict(goal, target=65),
+                    dict(goal, target=0), dict(goal, command="go"), {}):
+            with self.assertRaises(ValueError):
+                self.ctrl.apply_model({"keys_33ms": [["W"]]}, collect=bad)
+        self.assertTrue(all(c.args[0] == {"type": "pause"}
+                            for c in self.ctrl._request.call_args_list))
+
+    def test_collect_preserves_only_host_constraints(self):
+        goal = {"item": "oak_log", "target": 3}
+        for action in ({"keys_33ms": [["LB"]] * 6}, {"keys_33ms": [["W", "Space"]]},
+                       {"mouse": {"dx": 4}}):
+            command, = self.ctrl.apply_model(dict(action, collect={"item": "stone"}), collect=goal)
+            self.assertEqual(command["collect"], goal)
+            self.assertEqual(command["type"], "model")
+
+    def test_planner_key_not_inherited_by_bridge(self):
+        with mock.patch.dict(os.environ, {"AUTOPLAY_QWEN_API_KEY": "mock-value"}), \
+                mock.patch.object(mc_controller, "available", return_value={"ok": True, "node": "node"}), \
+                mock.patch.object(mc_controller, "ensure_pathfinder_patch"), \
+                mock.patch.object(mc_controller.Controller, "_read_line", return_value={"type": "ready"}), \
+                mock.patch.object(subprocess, "Popen") as launch:
+            controller = mc_controller.start()
+            controller.stop()
+            self.assertNotIn("AUTOPLAY_QWEN_API_KEY", launch.call_args.kwargs["env"])
+            self.assertEqual(os.environ["AUTOPLAY_QWEN_API_KEY"], "mock-value")
 
     def test_empty_or_malformed_pauses(self):
         command, = self.ctrl.apply_model({"keys_33ms": [[], []]})

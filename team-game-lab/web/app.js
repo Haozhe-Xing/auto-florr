@@ -141,6 +141,68 @@
     $$('.game-card').forEach(el => el.addEventListener('click', () => selectGame(el.dataset.id)));
   }
 
+  function renderPlanner(d) {
+    const active = d.mcLoop && d.mcPlanner === 'qwen';
+    const canPlan = $('#mcPolicy').value === 'model' && d.model && d.model.id === 'mlx:lumine2';
+    const toggle = $('#mcPlanner'), goal = $('#mcGoal'), count = $('#mcGoalCount');
+    const research = $('#mcResearch');
+    const mission = d.mcMission;
+    $('#mcPlannerBox').hidden = !canPlan && !active;
+    $('#modelSelect').disabled = !!active;
+    if (d.mcLoop) toggle.checked = !!active;
+    else if (!canPlan) toggle.checked = false;
+    if (mission && (active || (!S.restoredMission && mission.status === 'paused'))) {
+      goal.value = mission.goal;
+      count.value = mission.goalCount;
+      research.checked = mission.researchEnabled !== false;
+      S.restoredMission = true;
+    }
+    toggle.disabled = goal.disabled = count.disabled = research.disabled = S.busy || !!d.mcLoop;
+    $('#mcGoals').hidden = !toggle.checked;
+    $('#mcResearchField').hidden = !toggle.checked;
+    $('#mcResearchNote').hidden = !toggle.checked || !research.checked;
+    $('#btnMcGuide').hidden = $('#mcGuideStatus').hidden = toggle.checked;
+    $('#mcCountField').hidden = goal.value !== 'collect_oak';
+    const paused = mission && mission.status === 'paused';
+    $('#mcPausedHint').hidden = !paused || !!d.mcLoop || !!canPlan;
+    $('#mcPlanHint').textContent = !toggle.checked
+      ? (paused ? '上次任务已暂停，开启千问规划后可手动继续。'
+        : '千问负责总目标和阶段计划，Lumine 2 根据画面连续操作。')
+      : goal.value === 'collect_oak'
+        ? '按背包总量验收。达到步数上限时保存进度，可手动继续。'
+        : '千问制定通关路线，当前可执行木材采集。遇到尚未支持的阶段会停止并说明原因。';
+    if (toggle.checked && !d.mcLoop) $('#btnMcAutoText').textContent = paused ? '开始新任务' : '开始千问规划';
+    $('#mcMission').hidden = !mission || !toggle.checked;
+    if (!mission || !toggle.checked) return;
+    const label = {planning: '规划中', running: '执行中', completed: '已完成', paused: '已暂停',
+      blocked: '受阻', failed: '失败', cancelled: '已停止'}[mission.status] || '';
+    const measured = Number.isInteger(mission.progress) && mission.target > 0;
+    $('#mcMissionPhase').textContent = [active ? '' : '上次任务', mission.phase, label].filter(Boolean).join(' · ');
+    $('#mcMissionProgress').textContent = [
+      measured ? mission.progress + ' / ' + mission.target : '',
+      '规划 ' + (mission.plannerCalls || 0) + ' 次', '动作请求 ' + (mission.steps || 0) + ' 步'
+    ].filter(Boolean).join(' · ');
+    const bar = $('#mcProgress');
+    bar.hidden = !measured;
+    if (measured) { bar.max = mission.target; bar.value = mission.progress; }
+    $('#mcInstruction').textContent = mission.instruction || '';
+    $('#mcResearchStatus').hidden = !mission.research;
+    $('#mcResearchStatus').textContent = mission.research || '';
+    $('#mcMissionReason').hidden = !mission.reason;
+    $('#mcMissionReason').textContent = mission.reason || '';
+    const plan = Array.isArray(mission.plan) ? mission.plan : [];
+    $('#mcPlanDetails').hidden = !plan.length;
+    $('#mcPlanSummary').textContent = ['阶段计划', mission.next ? '下一步 ' + mission.next : '',
+      mission.plannerModel].filter(Boolean).join(' · ');
+    $('#mcPlan').innerHTML = plan.map(item =>
+      '<li' + (item === mission.phase ? ' aria-current="step"' : '') + '>' + esc(item) + '</li>').join('');
+    const resume = $('#btnMcResume');
+    resume.hidden = !paused || !!d.mcLoop;
+    resume.disabled = !!d.running || S.busy || !!d.autoLoop;
+    resume.textContent = '继续上次任务 · ' + (mission.goal === 'collect_oak'
+      ? '凑齐 ' + mission.goalCount + ' 块橡木原木' : '通关');
+  }
+
   function renderControl(d) {
     $('#tabLocal').classList.toggle('active', d.mode === 'local');
     $('#tabWeb').classList.toggle('active', d.mode === 'web' || d.mode === 'auto');
@@ -167,6 +229,10 @@
       observe: '只记录画面、模型输出与延迟。不会移动、挖掘或切换模型。',
       model: '关闭 A*。模型可在游戏内移动、挖掘和放置，超时或缺少第一人称画面时停下。'
     }[control.value];
+    renderPlanner(d);
+    if ($('#mcPlanner').checked) {
+      $('#mcPolicyHint').textContent = 'Lumine 2 独占控制，Mineflayer 在游戏内执行。达到步数上限后暂停。';
+    }
     const ms = d.mcStats || {};
     const details = $('#mcLastModel');
     details.hidden = !ms.policy;
@@ -178,7 +244,7 @@
       '过期 ' + (ms.stale || 0), ms.ageP95Ms == null ? '' : '动作延迟 P95 ' + ms.ageP95Ms + ' ms',
       ms.error || ''].filter(Boolean).join(' · ');
     const st = $('#mcStats');
-    st.hidden = !ms.rounds;
+    st.hidden = !ms.rounds || $('#mcPlanner').checked;
     st.textContent = ms.rounds
       ? `已跑 ${ms.rounds} 轮 · 上轮 ${ms.parseOk}/${ms.steps} 合法 · 脱困 ${ms.escapes || 0} 次(累计 ${ms.totalEscapes || 0}) · 位移 ${Number(ms.travel || 0).toFixed(1)} 格(累计 ${Number(ms.totalTravel || 0).toFixed(1)})` : '';
     const mg = d.mcGuides || {};
@@ -405,25 +471,50 @@
     };
     $('#btnStop').onclick = async () => act('/api/stop', {}, '已停止');
     $('#mcPolicy').onchange = () => renderControl(S.state);
-    $('#btnMcAuto').onclick = async () => {
+    $('#mcPlanner').onchange = $('#mcGoal').onchange = $('#mcResearch').onchange = () => renderControl(S.state);
+    $('#btnMcAuto').onclick = () => startMinecraft(false);
+    $('#btnMcResume').onclick = () => startMinecraft(true);
+    async function startMinecraft(resume) {
       const steps = parseInt($('#stepsInput').value, 10);
       if (S.state.mcLoop) {
-        await act('/api/stop', {}, '已停止 MC 后台玩');
+        if (!resume) await act('/api/stop', {}, '已停止 MC 后台玩');
         return;
       }
       if (!(steps >= 1 && steps <= 100)) { toast('步数需为 1-100 的整数', 'err'); return; }
-      S.busy = true; renderControl(S.state);
-      const r = await api('/api/play', {
+      const body = {
         mode: 'mc', steps, mcPolicy: $('#mcPolicy').value,
         mcMlxFrames: $('#mcMlxFrames').hidden ? 1 : Number($('#mcMlxFrames').value),
         mcHost: $('#mcHost').value.trim(),
         mcPort: $('#mcPort').value.trim(),
-      });
+      };
+      if (resume) {
+        const previous = S.state.mcMission;
+        if (!previous || previous.status !== 'paused' || !previous.missionId) return;
+        if (body.mcHost !== previous.host || Number(body.mcPort) !== Number(previous.port)) {
+          toast('请切回上次任务所用的 Minecraft 服务器再继续', 'err');
+          return;
+        }
+        body.mcResumeId = previous.missionId;
+        $('#mcGoal').value = previous.goal;
+        $('#mcGoalCount').value = previous.goalCount;
+      }
+      if ($('#mcPlanner').checked) {
+        body.mcPlanner = 'qwen';
+        body.mcResearch = $('#mcResearch').checked;
+        body.mcGoal = $('#mcGoal').value;
+        body.mcGoalCount = resume || body.mcGoal === 'collect_oak' ? Number($('#mcGoalCount').value) : 3;
+        if (!Number.isInteger(body.mcGoalCount) || body.mcGoalCount < 1 || body.mcGoalCount > 64) {
+          toast('橡木原木目标数量需为 1 到 64 的整数', 'err');
+          return;
+        }
+      }
+      S.busy = true; renderControl(S.state);
+      const r = await api('/api/play', body);
       S.busy = false;
       if (r.ok === false) toast(r.error, 'err');
-      else toast('MC 后台玩已启动，零键鼠零桌面', 'ok');
+      else toast(r.msg || 'MC 后台玩已启动，零键鼠零桌面', 'ok');
       await refresh();
-    };
+    }
     $('#btnMcServer').onclick = async () => {
       const running = !!(S.state && S.state.mcServer && S.state.mcServer.running);
       if (running && !(S.state.mcServer.managed)) {

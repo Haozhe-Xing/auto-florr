@@ -292,6 +292,8 @@ function currentGoalExists() { return !!(currentGoal && activeGoalObj); }
 let readySent = false;
 let renderer;
 let botDead = false;   // bot 断开后 fail-fast：后续命令一律立即返回 error，不再等超时
+let deaths = 0;
+let awaitingRespawn = false;
 
 function markBotDead(tag, e) {
   if (botDead) return;
@@ -306,6 +308,12 @@ function markReady() {
   send({ type: 'ready' });
 }
 bot.once('login', markReady);
+bot.on('death', () => {
+  deaths++;
+  awaitingRespawn = true;
+  if (modelBusy) pauseControl();
+});
+bot.on('spawn', () => { awaitingRespawn = false; });
 bot.once('spawn', () => {
   markReady();
   // 攻略：导航前确保目标区域区块已加载，避免选不到干燥落脚点。
@@ -351,8 +359,40 @@ async function renderHeadless(outPath) {
   }
 }
 
+// {} 仅表示成功读取的空背包。数据缺失或尚未就绪时返回 null，不把手持物再加一遍。
+function inventoryCounts() {
+  try {
+    const items = bot.inventory?.items();
+    if (!Array.isArray(items)) return null;
+    const counts = Object.create(null);
+    for (const item of items) {
+      if (typeof item?.name !== 'string' || !item.name ||
+          !Number.isSafeInteger(item.count) || item.count <= 0) return null;
+      counts[item.name] = (counts[item.name] || 0) + item.count;
+      if (!Number.isSafeInteger(counts[item.name])) return null;
+    }
+    return counts;
+  } catch (_) { return null; }
+}
+
+function aliveStatus() {
+  if (awaitingRespawn || bot.isAlive === false) return false;
+  return Number.isFinite(bot.health) ? bot.health > 0 : null;
+}
+
+function crosshairState() {
+  try {
+    const block = targetBlock();
+    if (block === null) return { crosshair: null, crosshairReady: true };
+    const { x, y, z } = block.position;
+    if (block.name && [x, y, z].every(Number.isInteger)) {
+      return { crosshair: { name: block.name, position: { x, y, z } }, crosshairReady: true };
+    }
+  } catch (_) { /* 未加载射线接口时仍可供原探索流程读取方块。 */ }
+  return { crosshair: null, crosshairReady: false };
+}
+
 function worldState() {
-  checkGoalReached();
   const p = bot.entity ? bot.entity.position : { x: 0, y: 0, z: 0 };
   const base = Math.floor(p.y);
   const Vec3 = bot.vec3 ? bot.vec3 : require('vec3');
@@ -378,8 +418,15 @@ function worldState() {
   }
   return {
     pos: { x: p.x, y: p.y, z: p.z },
-    health: bot.health === undefined ? 0 : bot.health,
-    food: bot.food === undefined ? 0 : bot.food,
+    health: Number.isFinite(bot.health) ? bot.health : null,
+    food: Number.isFinite(bot.food) ? bot.food : null,
+    alive: aliveStatus(), deaths,
+    inventory: inventoryCounts(),
+    heldItem: bot.heldItem?.name || null,
+    dimension: bot.game?.dimension ?? null,
+    gameVersion: bot.version ?? null,
+    worldName: bot.game?.levelName || bot.game?.worldName || null,
+    ...crosshairState(),
     yaw: bot.entity ? bot.entity.yaw : 0,
     pitch: bot.entity ? bot.entity.pitch : 0,
     blocks, entities,
@@ -397,6 +444,8 @@ function clampPitch(v) { return Math.max(-1.55, Math.min(1.55, v)); }
 // 只有显式选择模型直控才走这条分支；自由探索仍由 A* 负责。
 const motion = { w: 'forward', s: 'back', a: 'left', d: 'right', space: 'jump',
                  shift: 'sneak', ctrl: 'sprint' };
+const collectLogs = new Set(['oak_log', 'birch_log', 'spruce_log', 'jungle_log', 'acacia_log',
+                             'dark_oak_log', 'mangrove_log', 'cherry_log', 'pale_oak_log']);
 const slots = ['one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine'];
 const faces = [[0,-1,0], [0,1,0], [0,0,-1], [0,0,1], [-1,0,0], [1,0,0]];
 let generation = 0;
@@ -420,10 +469,11 @@ function pauseControl() {
 function targetBlock() {
   // Mineflayer 的某些版本在 yaw 或 pitch 为零时 blockAtCursor 会漏判。
   const { position, eyeHeight, yaw, pitch } = bot.entity;
+  if (!Number.isFinite(yaw) || !Number.isFinite(pitch)) throw Error('无效的机器人视角');
   const Vec3 = require('vec3');
   const dir = new Vec3(-Math.sin(yaw) * Math.cos(pitch), Math.sin(pitch),
                        -Math.cos(yaw) * Math.cos(pitch));
-  return bot.world.raycast(position.offset(0, eyeHeight, 0), dir, 4.5);
+  return bot.world.raycast(position.offset(0, eyeHeight || 1.62, 0), dir, 4.5);
 }
 
 function rightClick(issues) {
@@ -445,52 +495,92 @@ function rightClick(issues) {
     { forceLook: 'ignore', swingArm: 'right' }).catch(e => issues.push('RB: ' + errText(e)));
 }
 
-async function digOne(first, issues) {
+function collectSatisfied(collect) {
+  if (aliveStatus() !== true) throw Error('原木采集暂停：角色死亡或生命值不可读');
+  const counts = inventoryCounts();
+  if (counts === null) throw Error('原木采集暂停：背包不可读');
+  return (counts[collect.item] || 0) >= collect.target;
+}
+
+async function digOne(first, issues, collect) {
   const b = targetBlock();
   // 仅对准同一原木或普通石头，且不破坏脚下支撑。禁止对朝向之外的方块盲挖。
   if (!first || !b || !first.position.equals(b.position) || first.name !== b.name ||
+      (collect && b.name !== collect.item) ||
       !/^(?:stone|[a-z_]+_log)$/.test(b.name) || !bot.canDigBlock(b) ||
       b.position.y < Math.floor(bot.entity.position.y) || !(bot.digTime(b) <= 5000)) {
     issues.push('LB: 目标移动、不可达、非原木/石头或超出挖掘限制');
     return;
   }
-  let timer;
+  // 延迟拾取可能在本次挖掘中途才同步到背包，及时取消尚未完成的挖掘。
+  let timer, interrupted = false;
+  const inventory = collect && bot.inventory;
+  function onInventoryUpdate() {
+    try {
+      if (!collectSatisfied(collect)) return;
+    } catch (_) { /* 背包读数丢失同样要停止，外层会复查并报错。 */ }
+    interrupted = true;
+    if (bot.targetDigBlock) bot.stopDigging();
+  }
   try {
+    inventory?.on?.('updateSlot', onInventoryUpdate);
     await Promise.race([
       bot.dig(b, 'ignore'),
       new Promise((_, reject) => { timer = setTimeout(() => reject(Error('挖掘超时')), 5200); }),
     ]);
     return b.name;
+  } catch (e) {
+    if (!interrupted || !collectSatisfied(collect)) throw e;
+    issues.push('采集目标已达成，取消挖掘');
+    return null;
   } finally {
     clearTimeout(timer);
+    inventory?.off?.('updateSlot', onInventoryUpdate);
     if (bot.targetDigBlock) bot.stopDigging();
   }
 }
 
 async function modelAction(msg) {
-  const { keys, dx, dy, wheel } = msg;
+  const { keys, dx, dy, wheel, collect } = msg;
   if (!Array.isArray(keys) || keys.length > 6 ||
       keys.some(s => !Array.isArray(s) || s.length > 16 || s.some(k => typeof k !== 'string' || k.length > 24)) ||
       ![dx,dy,wheel].every(Number.isInteger) || Math.abs(dx) > 150 || Math.abs(dy) > 150 || Math.abs(wheel) > 10) {
     throw Error('无效直控动作');
   }
+  const held = keys.length === 6 && keys.every(s => s.length === 1 && s[0] === 'lb');
+  if (collect !== undefined) {
+    if (!collect || !collectLogs.has(collect.item) || Object.keys(collect).length !== 2 ||
+        !Number.isInteger(collect.target) || collect.target < 1 || collect.target > 64) {
+      throw Error('无效原木采集目标');
+    }
+    if (wheel || (!held && keys.some(s => s.some(k => !Object.hasOwn(motion, k))))) {
+      throw Error('原木采集仅允许转向、移动或连续六片左键挖掘');
+    }
+  }
   const turn = generation;
+  let slices = 0;
   function check() {
     if (turn !== generation || botDead || shuttingDown) throw Error('直控已取消');
     if (!localBlocksReady()) throw Error('world_not_ready');
+    return collect && collectSatisfied(collect);
   }
-  check();
+  const reached = () => ({ slices, targetReached: true, issues: ['采集目标已达成，取消剩余动作'] });
+  if (check()) return reached();
   const issues = [];
   // Mineflayer 的 yaw 向左为正、pitch 向上为正，默认灵敏度每像素 0.15 度。
   const scale = 0.15 * Math.PI / 180;
   if (dx || dy) await bot.look(bot.entity.yaw - dx * scale, clampPitch(bot.entity.pitch - dy * scale), true);
-  check();
+  if (check()) return reached();
   if (wheel) bot.setQuickBarSlot(((bot.quickBarSlot - wheel) % 9 + 9) % 9);
-  const held = keys.length === 6 && keys.every(s => s.length === 1 && s[0] === 'lb');
-  const first = held ? targetBlock() : null;
+  const hit = held ? targetBlock() : null;
+  // 固定首次命中的方块，避免等待期间可变对象被世界更新覆盖。
+  const first = hit && { name: hit.name, position: hit.position.offset(0, 0, 0) };
+  if (collect && held && first?.name !== collect.item) {
+    return { slices: 0, issues: ['LB: 准星未命中指定树种，跳过挖掘'] };
+  }
   let previous = [], placing = null;
   for (const chunk of keys) {
-    check();
+    if (check()) return reached();
     for (const [k, v] of Object.entries(motion)) bot.setControlState(v, chunk.includes(k));
     if (previous.includes('rb') && !chunk.includes('rb') && bot.usingHeldItem) bot.deactivateItem();
     for (const key of new Set(chunk)) {
@@ -503,14 +593,15 @@ async function modelAction(msg) {
     }
     previous = chunk;
     await delay(33);
+    slices++;
   }
-  check();
+  if (check()) return reached();
   bot.clearControlStates();
   if (bot.usingHeldItem) bot.deactivateItem();
   if (placing) await placing;
-  const dug = held ? await digOne(first, issues) : null;
-  check();
-  return { slices: keys.length, dug, issues: [...new Set(issues)] };
+  const dug = held ? await digOne(first, issues, collect) : null;
+  const targetReached = check();
+  return { slices, dug, issues: [...new Set(issues)], targetReached };
 }
 
 async function handle(msg) {
@@ -528,9 +619,10 @@ async function handle(msg) {
     return;
   }
   if (['explore', 'repath', 'state', 'render'].includes(msg.type)) {
+    const readOnly = msg.type === 'state' && msg.readOnly;
     if (!localBlocksReady()) {
       // 进入未加载区块时先撤销旧动作，等待期间不沿旧路径盲走。
-      pauseControl();
+      if (!readOnly) pauseControl();
       turn = generation;
       const ready = await ensureChunks();
       if (generation !== turn || shuttingDown) {
@@ -542,7 +634,7 @@ async function handle(msg) {
         return;
       }
     }
-    initPathfinder();
+    if (!readOnly) initPathfinder();
   }
   switch (msg.type) {
     case 'pause':
@@ -665,6 +757,7 @@ async function handle(msg) {
       break;
     }
     case 'state':
+      if (!msg.readOnly) checkGoalReached();
       send({ type: 'stateResult', id, ok: true, data: worldState() });
       break;
     case 'stop':

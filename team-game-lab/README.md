@@ -9,19 +9,39 @@
 
 ## Lumine 2 与 Minecraft
 
-图 1 展示当前控制方式。图 2 说明[千问将怎样把通关计划分给 Lumine 2](docs/minecraft-qwen-lumine.md)。
+图 1 展示当前控制方式。图 2 说明[千问怎样查询资料并向 Lumine 2 分派子目标](docs/minecraft-qwen-lumine.md)。
 
 [![AutoPlay 架构与 Minecraft 控制流程。机器人视图和指令进入 Lumine 2，当前模式决定是否通过 Mineflayer 执行动作。](docs/autoplay-architecture.svg)](docs/autoplay-architecture.svg)
 
 **图 1　AutoPlay 的 Minecraft 控制流程。**（a）定位 Minecraft 在仓库中的入口。（b）视图按从上到下的顺序尝试，只有离屏 3D 和体素简图可以用于模型直控。（c）`o` 表示一帧画面，`a` 表示两帧间已执行的动作。右侧色块表示按住按键，示例中机器人前进时在第 3、4 个切片同时按下空格键。
 
-### 千问制定通关计划，Lumine 2 执行子目标（规划中）
+### 千问制定通关计划，Lumine 2 执行子目标
 
-**Qwen3.8-Flash-Next 尚未接入。** 计划在图 1（b）的「指令」入口增加一层全局规划。玩家输入「通关 Minecraft」，千问根据背包、装备、所在维度和已完成阶段规划路线。AutoPlay 保存完整计划，每次只把一个有完成条件的子目标交给 Lumine 2。
+**Qwen3.8-Flash-Next** 在图 1（b）的「指令」入口提供全局规划。玩家选择「通关 · 击败末影龙」后，千问根据游戏版本、库存、周围的原木和已完成阶段制定路线，也可以主动查询官方攻略。AutoPlay 保存计划，每次向 Lumine 2 下发一个有明确完成条件的子目标。
 
-[![千问规划从采集木材到击败末影龙的路线。Lumine 2 自主完成当前的木材采集任务，Mineflayer 执行。背包从 1 块增至 3 块时本地报告达标。](docs/minecraft-qwen-lumine.svg)](docs/minecraft-qwen-lumine.svg)
+[![千问核对官方攻略和版本更新，规划从采集木材到击败末影龙的路线。Lumine 2 连续控制，Mineflayer 执行。背包从 1 块增至 3 块时本地报告达标。](docs/minecraft-qwen-lumine.svg)](docs/minecraft-qwen-lumine.svg)
 
-**图 2　一个子目标可以包含多轮动作。** 千问决定先凑齐 3 块橡木原木。Lumine 2 自主选择要走向哪棵树、何时转向、挖掘和拾取。Mineflayer 执行动作并回传背包状态。只有整个子目标完成、持续受阻或环境发生重大变化时，才需要千问重新决策。[查看阶段拆解、记忆恢复与测试用例](docs/minecraft-qwen-lumine.md)。
+**图 2　一个子目标可以包含多轮动作。** 千问决定先凑齐 3 块橡木原木。Lumine 2 自主选择要走向哪棵树、何时转向、挖掘和拾取。Mineflayer 回传背包变化。通关模式下，达标或持续受阻才需要再做规划。[查看资料来源、任务格式与验收计划](docs/minecraft-qwen-lumine.md)
+
+### 启用千问规划
+
+首版已用模拟千问和 Lumine 2 服务验证采集流程。**实际可执行的子目标限于按背包总量收集指定原木。** 选择通关目标可以规划整条路线，遇到缺少的合成、导航和战斗能力时会保存计划并显示「受阻」。真实模型尚未实测。
+
+1. 准备下文的 Lumine 2 本地服务、Mineflayer 依赖和测试存档。为千问准备兼容 `/v1/chat/completions` 的服务。使用远端服务时需 HTTPS，服务会接收任务进度和游戏状态摘要。
+2. 在启动 AutoPlay 的终端设置环境变量。将示例地址换成实际服务地址，模型标识须与服务返回的 `model` 一致。需要鉴权时通过环境变量 `AUTOPLAY_QWEN_API_KEY` 提供密钥。Finder 启动的应用可能读不到终端变量，可在同一终端运行解压后的 `./AutoPlay.app/Contents/MacOS/launcher`。
+3. 选择 **Lumine 2 → Minecraft 后台玩 → 模型直控 → 千问规划**，选择「凑齐橡木原木」或「通关 · 击败末影龙」。千问规划默认关闭。启用后默认勾选「自动查攻略和版本更新」，可独立关闭。
+
+从 `team-game-lab` 目录使用命令行也可以启动。以下命令会向测试服发送游戏动作。
+
+```bash
+export AUTOPLAY_QWEN_BASE_URL=http://127.0.0.1:8000/v1
+export AUTOPLAY_QWEN_MODEL=Qwen/Qwen3.8-Flash-Next
+python3 desktop_play.py --target minecraft:default --controller mineflayer \
+  --model mlx:lumine2 --mc-policy model --mc-planner qwen \
+  --mc-goal collect_oak --mc-goal-count 3 --steps 50
+```
+
+通关规划使用 `--mc-goal defeat_ender_dragon`，省略 `--mc-goal-count`。用 `--mc-no-research` 可关闭千问的联网资料查询。它不影响与千问服务的连接。每段步数用完后保存进度，点「继续上次任务」或在相同命令后加 `--mc-resume-id <missionId>` 续跑。任务记录保存在 `~/.dsh/team-game/app/missions/`。
 
 ### 当前运行方式
 
@@ -37,7 +57,7 @@
 
 **连续画面**　默认一帧配零条历史。选中直控与 MLX 后可以改为 2–4 帧。仅保留连续执行成功、没有报告问题的原生动作，N 帧对应 N−1 条历史。格式不匹配时清空历史，以当前单帧重试一次。切换视图或模型时清空上下文。MLX 不再收到示意图专用的 JSON 输出要求。
 
-**直控边界**　默认丢弃从开始渲染到返回决策超过 1,000 ms 的动作。可用 `--mc-max-age-ms` 调整。它是过期保护，和 200 ms 的目标控制周期是两项独立指标。支持移动、转向、数字键与滚轮切栏。右键支持使用手持物品或定向放置。短按左键挥手，连续六片只按左键才尝试挖掘准星下可达的原木或普通石头，禁止挖脚下支撑。挖掘超时约 5 秒。不支持的输入记在回执的 `issues` 中。该控制方式尚未实现自动配方合成或按库存验收任务。
+**直控边界**　默认丢弃从开始渲染到返回决策超过 1,000 ms 的动作。可用 `--mc-max-age-ms` 调整。它是过期保护，和 200 ms 的目标控制周期是两项独立指标。支持移动、转向、数字键与滚轮切栏。右键支持使用手持物品或定向放置。短按左键挥手，连续六片只按左键才尝试挖掘准星下可达的原木或普通石头，禁止挖脚下支撑。挖掘超时约 5 秒。不支持的输入记在回执的 `issues` 中。启用千问规划后，采集仅允许移动、转向和定向挖掘指定原木，并按背包数量验收。尚未实现自动合成。
 
 **日志**　打开 `~/.dsh/team-game/app/runs/<runId>/steps.jsonl`，核对 `requestedModel`、`actualModel`、`viewMode`、`viewReason`、`frameCount`、`historyCount`、`decision`、`actionAgeMs` 及 `commands`。`ageP95Ms` 是从开始渲染到决策返回的第 95 百分位耗时。`commandsSent` 包括暂停，`modelActions` 单列已下发的直控动作数，均不能代替游戏任务成功率。
 
@@ -45,8 +65,8 @@
 
 ```bash
 python3 -m unittest discover
-node --test test_mc_render.js
-NODE_PATH="$HOME/.dsh/team-game/minecraft/mineflayer-bridge/node_modules" MC_TEST_CHROME=1 node --test test_mc_render.js
+node --test test_mc_render.js test_mc_model_control.js
+NODE_PATH="$HOME/.dsh/team-game/minecraft/mineflayer-bridge/node_modules" MC_TEST_CHROME=1 node --test test_mc_render.js test_mc_model_control.js
 ./build_app.sh --build-only
 ```
 

@@ -28,13 +28,24 @@ from urllib.parse import parse_qs, unquote, urlparse
 import console_app as core
 import mc_guide
 import mc_guide_refresh
+import mc_planner
 import mc_stats
+import mc_tasks
 
 WEB_DIR = Path(__file__).resolve().parent / "web"
 PORT = 8791
 MAX_LOGS = 2000
 SHUTDOWN_DELAY = 3.0
 MC_STATS_FILE = core.APP_DIR / "mc-rounds.jsonl"
+MISSION_STATUS = {
+    "planning": ("规划中", "warn"), "running": ("执行中", "ok"),
+    "paused": ("已暂停", "warn"), "blocked": ("受阻", "warn"),
+    "failed": ("失败", "bad"), "completed": ("已完成", "good"),
+    "cancelled": ("已停止", "muted"),
+}
+MISSION_FIELDS = ("missionId", "goal", "goalCount", "host", "port", "status", "phase", "instruction",
+                  "progress", "target", "reason", "plan", "plannerCalls", "steps", "next",
+                  "plannerModel", "plannerMs", "item", "completed", "research", "researchEnabled")
 
 
 def now_ts():
@@ -75,6 +86,9 @@ class Backend:
         self._mc_model = None
         self._mc_policy = "explore"
         self._mc_frames = 1
+        self._mc_planner = "off"
+        paused = mc_tasks.latest_paused(core.APP_DIR / "missions")
+        self.mc_mission = {k: paused[k] for k in MISSION_FIELDS if k in paused} if paused else None
         self.mc_stats = {"rounds": 0, "steps": 0, "parseOk": 0, "commandsSent": 0,
                          "escapes": 0, "travel": 0.0, "totalEscapes": 0,
                          "totalTravel": 0.0, "lastRound": None}
@@ -193,6 +207,8 @@ class Backend:
             self.selected_web = self.web_items[0] if self.web_items else None
 
     def set_model(self, mid):
+        if self.mc_loop and self._mc_planner == "qwen":
+            return {"ok": False, "error": "请先停止千问规划任务再切换视觉模型"}
         m = next((x for x in self.models if x["id"] == mid), None)
         if not m:
             return {"ok": False, "error": "未找到该模型"}
@@ -525,6 +541,16 @@ class Backend:
         mode = payload.get("mode", self.mode)
         policy = payload.get("mcPolicy", "explore")
         frames = parse_int_strict(payload.get("mcMlxFrames", 1))
+        planner = payload.get("mcPlanner", "off")
+        goal = payload.get("mcGoal", "defeat_ender_dragon")
+        count = payload.get("mcGoalCount", 3)
+        resume_id = payload.get("mcResumeId")
+        previous = self.mc_mission if resume_id is not None and self.mc_mission else {}
+        research = payload.get("mcResearch", previous.get("researchEnabled", True))
+        if planner != "off" and mode != "mc":
+            return {"ok": False, "error": "千问规划只适用于 Minecraft 后台玩"}
+        if planner == "off" and any(k in payload for k in ("mcResumeId", "mcGoal", "mcGoalCount", "mcResearch")):
+            return {"ok": False, "error": "使用任务选项前请开启千问规划"}
         if mode == "mc" and (frames is None or not 1 <= frames <= 4):
             return {"ok": False, "error": "MLX 历史窗口需为 1 到 4 帧"}
         if mode == "mc" and policy not in ("explore", "observe", "model"):
@@ -546,11 +572,19 @@ class Backend:
         pre = None
         mc_target = None
         if mode == "mc":
-            if not self.model or self.model["drive"] == "none":
+            mc_model = self.model
+            try:
+                core.mc_planner_args((mc_model or {}).get("id"), policy, planner, goal, count,
+                                     resume_id, research)
+                if planner == "qwen":
+                    mc_planner.load_config()
+            except ValueError as exc:
+                return {"ok": False, "error": str(exc)}
+            if not mc_model or mc_model["drive"] == "none":
                 return {"ok": False, "error": "请先选择视觉模型。Lumine 2 的 MLX 权重需放在 ~/.dsh/team-game/lumine2，随后重新检测。"}
-            if self.model["kind"] == "mlx" and self.model.get("ready") is False:
-                return {"ok": False, "error": self.model.get("note") or "缺少完整 MLX 权重"}
-            if self.model["kind"] == "ollama" and core.ollama_tags() is None:
+            if mc_model["kind"] == "mlx" and mc_model.get("ready") is False:
+                return {"ok": False, "error": mc_model.get("note") or "缺少完整 MLX 权重"}
+            if mc_model["kind"] == "ollama" and core.ollama_tags() is None:
                 return {"ok": False, "error": "Ollama 未运行，请先启动 Ollama，或改用 MLX 模型"}
             mc_port = parse_int_strict(port_raw, allow_str=True)
             if mc_port is None or not 1 <= mc_port <= 65535:
@@ -558,6 +592,11 @@ class Backend:
             mc_host = str(host_raw or "127.0.0.1").strip() or "127.0.0.1"
             if not core.valid_mc_host(mc_host):
                 return {"ok": False, "error": "MC 服地址只允许字母、数字、点、连字符和冒号（IPv6）"}
+            if resume_id is not None:
+                if (previous.get("status") != "paused" or previous.get("missionId") != resume_id
+                        or previous.get("goal") != goal or previous.get("goalCount") != count
+                        or previous.get("host") != mc_host or str(previous.get("port")) != str(mc_port)):
+                    return {"ok": False, "error": "只能在相同服务器、总目标和数量下继续上一次暂停的任务"}
             pre = core.run_json(core.MC_CONTROLLER, "probe", timeout=15)
             if not pre or not pre.get("ok"):
                 hint = (pre or {}).get("hint") or \
@@ -600,6 +639,8 @@ class Backend:
         with self.proc_lock:
             if generation != self._generation:
                 return {"ok": False, "error": "启动已取消"}
+            if planner == "qwen" and self.model != mc_model:
+                return {"ok": False, "error": "视觉模型已变更，请重新开始任务"}
             self._generation += 1
             generation = self._generation
             self.mode = "local" if mode == "mc" else mode
@@ -608,6 +649,13 @@ class Backend:
             self.mc_loop = mode == "mc"
             self._loop_kind = "mc" if mode == "mc" else ("web" if mode == "auto" else None)
             self._mc_policy, self._mc_frames = policy, frames
+            self._mc_planner = planner
+            self._mc_round_pending = False
+            if planner == "qwen":
+                self.mc_mission = dict(previous,
+                                       missionId=resume_id, goal=goal, goalCount=count,
+                                       host=mc_host, port=mc_port, status="planning", reason="",
+                                       researchEnabled=research, research="")
             self.steps = steps
 
         if mode == "mc":
@@ -621,6 +669,9 @@ class Backend:
                 self.mc_loop = False
                 self._loop_kind = None
                 err = (sr or {}).get("error") or "本地 MC 服务端启动失败"
+                if planner == "qwen":
+                    self.mc_mission = dict(self.mc_mission, status="paused" if resume_id else "failed",
+                                           reason=err)
                 self.log(f"[MC 服] ✗ {err}", "err")
                 self.set_run("MC 服未就绪", "bad")
                 return {"ok": False, "error": err}
@@ -629,17 +680,19 @@ class Backend:
                                  else "已启动本地 26.1 离线服务端"), "ok")
             self.mc_probe = pre
             self._mc_target = mc_target
-            self._mc_model = self.model["id"]
+            self._mc_model = mc_model["id"]
             self.mc_host = mc_host
             self.mc_port = str(mc_port)
             if not pre.get("offscreenReady"):
                 self.log("[视觉] 优先用第一人称体素简图，失败时才用状态图。实际画面类型见每步日志。", "warn")
             self.log("[安全] 不截屏、不动键鼠、不启动客户端、不占用户桌面", "warn")
             cmd = core.build_mc_auto_cmd(core.PY, core.DESKTOP_PLAY, mc_target, steps,
-                                         self.model["id"], host=mc_host, port=mc_port,
-                                         policy=policy, frames=frames)
+                                         self._mc_model, host=mc_host, port=mc_port,
+                                         policy=policy, frames=frames, planner=planner,
+                                         goal=goal, goal_count=count, resume_id=resume_id,
+                                         research=research)
             self.log(f"[命令] {core.cmd_display(cmd)}", "info")
-            if self.model["kind"] == "mlx":
+            if mc_model["kind"] == "mlx":
                 h = core.service_health()
                 if not (h and h.get("loaded")):
                     with self.proc_lock:
@@ -650,7 +703,10 @@ class Backend:
                     self.set_run("正在启动模型…", "warn")
                     self.start_service()
                     return {"ok": True, "msg": "正在启动模型，就绪后自动继续"}
-            self.set_run("MC 后台玩中…", "ok")
+            with self.proc_lock:
+                if generation != self._generation:
+                    return {"ok": False, "error": "启动已取消"}
+                self.set_run("MC 后台玩中…", "ok")
         elif mode == "auto":
             # 后台自动玩：自动轮转零依赖网页游戏，不占键鼠/桌面，也不需要视觉模型。
             self.log(f"\n=== 后台自动玩 · 每回合 {steps} 步 · 自动轮转网页游戏 ===", "cmd")
@@ -715,9 +771,17 @@ class Backend:
             with self.proc_lock:
                 if generation != self._generation or self.proc is not None:
                     return
+                env = core.ENV
+                if (self.mc_loop and self._mc_planner == "qwen"
+                        and cmd[:2] == [str(core.PY), str(core.DESKTOP_PLAY)]
+                        and core.cmd_has(cmd, "--mc-planner", "qwen")):
+                    env = dict(core.ENV)
+                    for k in ("AUTOPLAY_QWEN_BASE_URL", "AUTOPLAY_QWEN_MODEL", "AUTOPLAY_QWEN_API_KEY"):
+                        if k in os.environ:
+                            env[k] = os.environ[k]
                 p = subprocess.Popen(cmd, shell=isinstance(cmd, str), cwd=cwd, stdout=subprocess.PIPE,
                                      stderr=subprocess.STDOUT, text=True, bufsize=1,
-                                     env=core.ENV, start_new_session=True)
+                                     env=env, start_new_session=True)
                 self.proc = p
             cmd_lock = core.APP_DIR / ".command-pgid"
             try:
@@ -792,15 +856,17 @@ class Backend:
         with self.proc_lock:
             self._generation += 1
             was_auto = self.auto_loop or self.mc_loop or bool(self._pending_play) or self._start_lock.locked()
+            if self.mc_loop and self._mc_planner == "qwen":
+                self.mc_mission = dict(self.mc_mission, status="cancelled", reason="用户已停止任务")
             self._pending_play = None
             self.auto_loop = self.mc_loop = False
             self._loop_kind = None
             self._mc_round_pending = False
             p = self.proc
+            # 进程已退出但 rc 仍在队列中时，也不能把用户的停止覆盖成成功。
+            self._stopping = p is not None
         if p and p.poll() is None:
             try:
-                with self.proc_lock:
-                    self._stopping = True
                 os.killpg(os.getpgid(p.pid), signal.SIGTERM)
                 self.log("[停止] 正在停止当前任务…", "warn")
                 self.set_run("正在停止…", "warn")
@@ -833,6 +899,48 @@ class Backend:
                  "ok" if action == "start" else "warn")
         return {"ok": True, "mcServer": self.mc_server}
 
+    def _mission_update(self, update):
+        if not isinstance(update, dict):
+            return False
+        ident, status = update.get("missionId"), update.get("status")
+        if (not isinstance(ident, str) or not re.fullmatch(r"[0-9a-f]{32}", ident)
+                or not isinstance(status, str) or status not in MISSION_STATUS):
+            return False
+        with self.proc_lock:
+            if not self.mc_loop or self._mc_planner != "qwen":
+                return False
+            prior = self.mc_mission
+            if prior.get("missionId") not in (None, ident) or any(
+                    update.get(k, prior[k]) != prior[k] for k in ("goal", "goalCount", "host", "port")):
+                return False
+            # 仅展示子进程的公开摘要。服务器、原始目标和数量取自本轮已校验参数。
+            self.mc_mission = {**prior, **{k: update[k] for k in MISSION_FIELDS if k in update}}
+            if status in ("running", "planning"):
+                label, tone = MISSION_STATUS[status]
+                self.set_run(f"千问规划 · {label}", tone)
+            return True
+
+    def _finish_mission(self, rc):
+        """需有任务终态与退出码相互印证，达到步数上限只暂停。调用方持有 proc_lock。"""
+        mission = self.mc_mission
+        status = mission["status"]
+        expected_rc = {"completed": 0, "paused": 3, "blocked": 3, "cancelled": 130,
+                       "failed": 1}
+        bad_count = (status == "completed" and mission["goal"] == "collect_oak" and
+                     (type(mission.get("progress")) is not int or mission["progress"] < mission["goalCount"]))
+        if bad_count or (status != "failed" and (not self._mc_round_pending or expected_rc.get(status) != rc)):
+            status = "failed"
+            self.mc_mission = dict(self.mc_mission, status=status, reason="进程未返回有效的任务结果")
+        if self._mc_round_pending:
+            self._record_mc_round(rc)
+        self._mc_round_pending = False
+        self.mc_loop = self.auto_loop = False
+        self._loop_kind = None
+        label, tone = MISSION_STATUS[status]
+        self.set_run(f"千问规划 · {label}", tone)
+        tag = "ok" if status == "completed" else "err" if status == "failed" else "warn"
+        self.log(f"[千问规划] {label} {self.mc_mission.get('reason') or ''}".rstrip(), tag)
+
     def _pump(self):
         while True:
             try:
@@ -840,10 +948,22 @@ class Backend:
             except queue.Empty:
                 continue
             if kind == "out":
-                self.log(val, core.App._classify(val))
+                if self._mc_planner == "qwen" and str(val).startswith("MISSION "):
+                    try:
+                        self._mission_update(json.loads(val[8:]))
+                    except ValueError:
+                        self.log("[千问规划] 进度记录格式错误", "warn")
+                    continue
+                if not (self._mc_planner == "qwen" and str(val).startswith("SUMMARY ")):
+                    self.log(val, core.App._classify(val))
                 if self._loop_kind == "mc" and str(val).startswith("SUMMARY "):
                     try:
                         s = json.loads(str(val).split("SUMMARY ", 1)[1])
+                        if not isinstance(s, dict):
+                            continue
+                        if self._mc_planner == "qwen" and not self._mission_update(s.get("mission")):
+                            self.log("[千问规划] 缺少有效的任务结果", "warn")
+                            continue
                         st = self.mc_stats
                         self.mc_stats = {
                             "rounds": st["rounds"] + 1,
@@ -866,6 +986,12 @@ class Backend:
                     was_stopping = self._stopping
                     self._stopping = False
                     self.proc = None
+                    finished_mission = self.mc_loop and self._mc_planner == "qwen" and not was_stopping
+                    if finished_mission:
+                        self._finish_mission(val)
+                if finished_mission:
+                    self.health = self._compute_health()
+                    continue
                 if was_stopping:
                     # 用户主动停止：不是失败，也不触发续跑、不写红色「上次失败」
                     self.log(f"[停止] 已停止（进程退出码 {val}）", "warn")
@@ -923,6 +1049,10 @@ class Backend:
                 else:
                     self.auto_loop = self.mc_loop = False
                     self._loop_kind = None
+                    if mode == "mc" and self._mc_planner == "qwen":
+                        self.mc_mission = dict(self.mc_mission,
+                                               status="paused" if self.mc_mission.get("missionId") else "failed",
+                                               reason="Lumine 2 启动失败")
                     self.set_run("模型未就绪", "bad")
                     self.log("[模型] 启动失败，未开始任务", "err")
 
@@ -944,6 +1074,8 @@ class Backend:
             "mcLoop": self.mc_loop,
             "mcPolicy": self._mc_policy,
             "mcMlxFrames": self._mc_frames,
+            "mcPlanner": self._mc_planner,
+            "mcMission": self.mc_mission,
             "mcStats": dict(self.mc_stats),
             "mcGuides": self.mc_guides_report(),
             "mcServer": dict(self.mc_server or {}),

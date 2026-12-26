@@ -40,6 +40,9 @@ REQUEST_TIMEOUT = 60.0
 LOOK_SCALE = math.radians(0.15)
 
 CONTROL_KEYS = ("forward", "back", "left", "right", "jump", "sneak", "sprint")
+COLLECT_LOGS = frozenset(("oak_log", "birch_log", "spruce_log", "jungle_log", "acacia_log",
+                          "dark_oak_log", "mangrove_log", "cherry_log", "pale_oak_log"))
+COLLECT_MOTION = frozenset(("w", "a", "s", "d", "space", "shift", "ctrl"))
 
 # 攻略驱动（autoplay-guides / mc_guide_policy.json）：
 # 判卡看「相对锚点的净进展」而非帧间位移之和，避免原地来回抖动被误算为探索；
@@ -572,7 +575,7 @@ class Controller:
         self._anchor = None
         return self._control_request({"type": "pause"})
 
-    def apply_model(self, action):
+    def apply_model(self, action, *, collect=None):
         """独占式直控。保留 33 ms 切片顺序，等待本次动作释放后再推进。"""
         if not action:
             return self.pause()
@@ -598,12 +601,23 @@ class Controller:
                 if type(v) not in (int, float) or not -limit <= v <= limit or int(v) != v:
                     raise ValueError(f"无效鼠标参数 {field}")
                 delta[field] = int(v)
+            cmd = {"type": "model", "keys": chunks, **delta}
+            if collect is not None:
+                # 约束来自宿主的当前子目标，绝不能从视觉模型的动作里取。
+                if (not isinstance(collect, dict) or set(collect) != {"item", "target"}
+                        or not isinstance(collect["item"], str) or collect["item"] not in COLLECT_LOGS
+                        or type(collect["target"]) is not int or not 1 <= collect["target"] <= 64):
+                    raise ValueError("无效原木采集目标")
+                dig = chunks == [["lb"]] * 6
+                if delta["wheel"] or (not dig and any(k not in COLLECT_MOTION for s in chunks for k in s)):
+                    raise ValueError("原木采集仅允许转向、移动或连续六片左键挖掘")
+                cmd["collect"] = dict(collect)
         except ValueError:
             self.pause()
             raise
         if not any(chunks) and not any(delta.values()):
             return self.pause()
-        return self._control_request({"type": "model", "keys": chunks, **delta})
+        return self._control_request(cmd)
 
     def apply(self, action):
         """按攻略驱动移动：A* 寻路优先，卡住走 repath→jump→backoff 三级阶梯。"""
@@ -647,6 +661,17 @@ class Controller:
                 self._ladder_phase = 0
         return commands
 
+    def _read_state(self, *, read_only):
+        st = self._request({"type": "state", "readOnly": read_only}, timeout=12)
+        state = st.get("data")
+        if not st.get("ok") or not isinstance(state, dict) or not state.get("blocks"):
+            raise RuntimeError(st.get("reason") or "world_not_ready: 方块采样为空")
+        return state
+
+    def snapshot(self):
+        """只读复查目标和背包，不计入探索的位移或卡住步数。"""
+        return self._read_state(read_only=True)
+
     def render_view(self, path):
         """渲染失败时只在实际采样成功后生成状态图，禁止空地图驱动机器人。"""
         try:
@@ -655,15 +680,13 @@ class Controller:
             raise
         except Exception as exc:
             res = {"reason": str(exc)[:200]}
-        st = self._request({"type": "state"}, timeout=12)
-        state = st.get("data")
-        if not st.get("ok") or not isinstance(state, dict) or not state.get("blocks"):
-            raise RuntimeError(st.get("reason") or "world_not_ready: 方块采样为空")
+        state = self._read_state(read_only=False)
         self._note_state(state)
         if res.get("ok") and Path(res.get("path") or path).exists():
-            return {"mode": res.get("mode", "offscreen"), "path": str(path), "reason": res.get("reason")}
+            return {"mode": res.get("mode", "offscreen"), "path": str(path),
+                    "state": state, "reason": res.get("reason")}
         _draw_schematic(state, path)
-        return {"mode": "schematic", "path": str(path),
+        return {"mode": "schematic", "path": str(path), "state": state,
                 "reason": res.get("reason") or "bridge 未返回离屏画面"}
 
     def poll(self):
@@ -724,6 +747,7 @@ def start(host="127.0.0.1", port=25565, username="AutoPlayBot"):
     ensure_pathfinder_patch()
     stderr_file = tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace")
     env = os.environ.copy()
+    env.pop("AUTOPLAY_QWEN_API_KEY", None)
     # .app bundle 里的 mc_bridge.js 位于 Resources，依赖装在项目的 bridge 目录；
     # 用 NODE_PATH 指向它，保证 bundle 启动也能 require 到 mineflayer。
     env["NODE_PATH"] = os.pathsep.join(

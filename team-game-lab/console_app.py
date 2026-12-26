@@ -70,6 +70,8 @@ ENV = os.environ.copy()
 # （表现为静态服务 404、推理服务 500）。子进程一律不带它。
 ENV.pop("PYTHONPATH", None)
 ENV.pop("PYTHONSTARTUP", None)
+# 仅规划任务的 Python 进程需要千问凭据。模型服务、探测脚本与其他游戏不继承。
+ENV.pop("AUTOPLAY_QWEN_API_KEY", None)
 _path = [str(Path(NODE).parent), str(Path(EGO).parent), str(Path(CLICLICK).parent), ENV.get("PATH", "")]
 ENV["PATH"] = os.pathsep.join(dict.fromkeys(_path))
 
@@ -344,7 +346,7 @@ class SingleInstance:
             subprocess.run(["osascript", "-e",
                             f'tell application "System Events" to set frontmost of '
                             f'(first process whose unix id is {pid}) to true'],
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3)
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3, env=ENV)
         except Exception:
             pass
 
@@ -453,17 +455,44 @@ def build_auto_cmd(py, script, steps):
     return [str(py), str(script), "auto", "--steps", str(steps), "--v2-only"]
 
 
+def mc_planner_args(model_id, policy, planner, goal, goal_count, resume_id, research=True):
+    """规划服务地址和凭据由子进程自行读取，不能经 argv 或界面日志转发。"""
+    if planner == "off" and resume_id is None:
+        return []
+    if planner != "qwen":
+        raise ValueError("请选择千问规划后再继续任务")
+    if policy != "model" or model_id != "mlx:lumine2":
+        raise ValueError("千问规划需要选择 Lumine 2 和模型直控")
+    if goal not in ("defeat_ender_dragon", "collect_oak"):
+        raise ValueError("未知的 Minecraft 总目标")
+    if type(goal_count) is not int or not 1 <= goal_count <= 64:
+        raise ValueError("橡木原木目标数量需为 1 到 64 的整数")
+    if type(research) is not bool:
+        raise ValueError("自动查攻略和版本更新必须为布尔值")
+    args = ["--mc-planner", planner, "--mc-goal", goal, "--mc-goal-count", str(goal_count)]
+    if not research:
+        args.append("--mc-no-research")
+    if resume_id is not None:
+        if not isinstance(resume_id, str) or not re.fullmatch(r"[0-9a-f]{32}", resume_id):
+            raise ValueError("无效的 Minecraft 任务编号")
+        args.extend(["--mc-resume-id", resume_id])
+    return args
+
+
 def build_mc_auto_cmd(py, script, target, steps, model_id, host="127.0.0.1",
-                      port=25565, instruction=MC_AUTO_INSTRUCTION, policy="explore", frames=1):
+                      port=25565, instruction=MC_AUTO_INSTRUCTION, policy="explore", frames=1,
+                      *, planner="off", goal="defeat_ender_dragon", goal_count=3, resume_id=None,
+                      research=True):
     """Minecraft 后台协议控制命令：零键鼠、零桌面、不经 shell，内置修正后的图例提示词。"""
     if policy not in ("explore", "model", "observe"):
         raise ValueError("未知 MC 控制方式")
     if type(frames) is not int or not 1 <= frames <= 4:
         raise ValueError("MLX 历史窗口必须为 1 到 4 帧")
+    plan = mc_planner_args(model_id, policy, planner, goal, goal_count, resume_id, research)
     return [str(py), str(script), "--mc-policy", policy, "--mc-mlx-frames", str(frames),
             "--target", str(target), "--steps", str(steps), "--model", str(model_id),
             "--controller", "mineflayer", "--mc-host", str(host), "--mc-port", str(port),
-            "--mc-username", "AutoPlayBot", "--instruction", str(instruction)]
+            "--mc-username", "AutoPlayBot"] + (plan or ["--instruction", str(instruction)])
 
 
 def cmd_display(cmd):
@@ -579,7 +608,7 @@ class App:
                     self._orphan_log(f"[清理] 跳过：pid={pid} 的进程组已变更（记录 pgid={pgid}）\n")
                     return
                 out = subprocess.run(["ps", "-p", str(pid), "-o", "command="],
-                                     capture_output=True, text=True, timeout=3).stdout or ""
+                                     capture_output=True, text=True, timeout=3, env=ENV).stdout or ""
                 if not any(tok in out for tok in (str(ROOT),) + KNOWN_SCRIPTS):
                     self._orphan_log(f"[清理] 跳过：pid={pid} 命令行不属于本项目（{out.strip()[:120]}）\n")
                     return
@@ -1465,7 +1494,7 @@ class App:
 
     def open_report(self, path):
         if path.exists():
-            subprocess.run(["open", str(path)])
+            subprocess.run(["open", str(path)], env=ENV)
         else:
             messagebox.showwarning("报告", f"文件不存在: {path}")
 
