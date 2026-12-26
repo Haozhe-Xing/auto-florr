@@ -1,164 +1,63 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="zh-CN">
 <head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>AutoPlay 浮窗</title>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AutoPlay · 后台任务</title>
+<link rel="stylesheet" href="/background.css">
 <style>
-  *{box-sizing:border-box;margin:0;padding:0}
-  html,body{height:100%;overflow:hidden;background:transparent;color:#eef2f9;
-    font-family:-apple-system,"PingFang SC","Helvetica Neue",sans-serif;font-size:13px;-webkit-font-smoothing:antialiased}
-  body{padding:12px;-webkit-user-select:none;user-select:none;-webkit-user-drag:none;cursor:default}
-  ::selection{background:transparent}
-  .fw{position:relative;height:100%;border-radius:16px;overflow:hidden;
-    background:linear-gradient(160deg,#161b25,#10141c);border:1px solid #2b3446;
-    box-shadow:0 14px 40px rgba(0,0,0,.5),inset 0 1px 0 rgba(255,255,255,.05);
-    display:flex;flex-direction:column}
-  .fw::before{content:"";position:absolute;inset:0;pointer-events:none;
-    background:radial-gradient(160px 90px at 12% -10%,rgba(109,140,255,.22),transparent 60%)}
-  .fw-head{display:flex;align-items:center;justify-content:space-between;gap:8px;
-    padding:12px 14px 10px;position:relative;cursor:grab;user-select:none}
-  .fw-head.dragging{cursor:grabbing}
-  .fw-drag{flex:1;display:flex;align-items:center;gap:7px;font-size:10.5px;color:#6c7891}
-  .fw-drag b{color:#aab5cc;font-size:11px;font-weight:650;letter-spacing:.3px}
-  .fw-x{width:26px;height:26px;border-radius:8px;background:#1b2130;border:1px solid #272f40;
-    color:#aab5cc;cursor:pointer;display:grid;place-items:center;font-size:15px;line-height:1}
-  .fw-x:hover{color:#fff;border-color:#3b4560}
-  .fw-body{position:relative;padding:2px 16px 12px;flex:1;display:flex;flex-direction:column;gap:11px}
-  .fw-status{display:flex;align-items:center;gap:11px}
-  .fw-orb{width:34px;height:34px;border-radius:50%;flex:0 0 34px;display:grid;place-items:center;
-    background:#202737;border:1px solid #2b3446}
-  .fw-orb span{width:12px;height:12px;border-radius:50%;background:#fbbf24}
-  .fw.tone-good .fw-orb span{background:#34d399;box-shadow:0 0 12px rgba(52,211,153,.85);animation:pulse 1.8s ease-in-out infinite}
-  .fw.tone-bad .fw-orb span{background:#fb7185;box-shadow:0 0 12px rgba(251,113,133,.8)}
-  .fw.tone-warn .fw-orb span{background:#fbbf24}
-  @keyframes pulse{0%,100%{opacity:1;transform:scale(1)}50%{opacity:.55;transform:scale(.82)}}
-  .fw-title{font-size:15px;font-weight:700;line-height:1.25}
-  .fw-sub{font-size:11px;color:#8b97b0;margin-top:2px}
-  .fw-grid{display:flex;gap:8px}
-  .fw-cell{flex:1;background:rgba(255,255,255,.035);border:1px solid #232b3b;border-radius:10px;padding:8px 10px}
-  .fw-cell label{display:block;font-size:9.5px;color:#6c7891;margin-bottom:3px}
-  .fw-cell div{font-size:12px;color:#dbe3f2;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-  .fw-log{margin-top:auto;background:rgba(0,0,0,.22);border-radius:9px;padding:8px 10px;
-    font-size:10.5px;color:#9aa6bd;line-height:1.5;max-height:52px;overflow:hidden}
-  .fw-log .ts{color:#5f6b84;margin-right:6px}
-  .fw-actions{display:flex;gap:8px;padding:0 16px 14px;position:relative}
-  .fw-btn{flex:1;padding:9px;border-radius:10px;border:1px solid #272f40;background:#1b2130;
-    color:#c6d0e4;font-size:11.5px;font-weight:600;cursor:pointer;transition:.18s}
-  .fw-btn:hover:not(:disabled){border-color:#3b4560;color:#fff}
-  .fw-btn.stop{background:linear-gradient(135deg,#fb7185,#e05268);border-color:transparent;color:#fff}
-  .fw-btn.stop:disabled{background:#1b2130;border-color:#272f40;color:#5b667e;cursor:default}
-  .fw-btn.home{background:rgba(109,140,255,.14);border-color:#3a4666;color:#a9bcff}
+*{box-sizing:border-box}
+html,body{height:100%;margin:0;overflow:hidden;color:#ecf4f0;font:13px -apple-system,"PingFang SC",sans-serif;-webkit-user-select:none;user-select:none}
+body{padding:5px}
+main{border:1px solid #354448;border-radius:17px;background:#131b1f;height:100%;overflow:hidden;display:flex;flex-direction:column}
+header,footer,.primary{display:flex;align-items:center;gap:6px}
+header{padding:11px 12px 11px 15px;cursor:grab;background:linear-gradient(110deg,#20382f,#172329);border-bottom:1px solid #2b393d}
+header:active{cursor:grabbing}
+header strong{font-size:14px}
+#indicator{height:8px;width:8px;border-radius:50%;background:#809394}
+#indicator[data-tone=active]{background:#7ef4b3;box-shadow:0 0 0 4px #76d6a51f}
+#indicator[data-tone=lost]{background:#ff9887}
+#summary{font-size:11px;color:#a0cbb9;margin-right:auto}
+button{padding:5px 8px;font-size:12px;font-family:inherit;color:#c6d7d9;border:1px solid #37454a;background:#212d31;border-radius:8px;cursor:pointer}
+button:hover{border-color:#7dd9ad}
+button:disabled{opacity:.45;cursor:default}
+#pin[aria-pressed=true]{color:#8de7bc;background:#1c392e;border-color:#305c4a}
+#close{font-size:17px;line-height:16px}
+section{flex:1;overflow-y:auto}
+article{margin:0 14px 12px;padding:12px;background:#1b262a;border-radius:11px}
+.primary strong{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#stop{color:#ffc1b6}
+#info,#log{font-size:12px;line-height:1.5;color:#a2b6ba;overflow-wrap:anywhere;margin-top:5px}
+#log{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;color:#c1d0cf}
+footer{padding:10px 14px;border-top:1px solid #2c383c;justify-content:space-between;color:#9cafb3;font-size:11px}
+.bg-panel{padding:11px 14px}
+.bg-item{padding-top:7px;margin-top:7px}
+.bg-games{margin-top:8px}
+.bg-panel small{margin-top:3px}
+.bg-item small{font-variant-numeric:tabular-nums}
+body.mini :is(section,footer){display:none}
+body.mini header{height:100%}
 </style>
 </head>
 <body>
-<div class="fw tone-muted" id="fwRoot">
-  <div class="fw-head" id="fwHead">
-    <div class="fw-drag"><b>◆ AutoPlay</b><span>后台浮窗 · 拖动移动</span></div>
-    <button class="fw-x" id="fwClose" title="关闭浮窗">×</button>
-  </div>
-  <div class="fw-body">
-    <div class="fw-status">
-      <div class="fw-orb"><span></span></div>
-      <div><div class="fw-title" id="fwTitle">检测中…</div><div class="fw-sub" id="fwSub">正在检查模型与通道</div></div>
-    </div>
-    <div class="fw-grid">
-      <div class="fw-cell"><label>游戏</label><div id="fwGame">—</div></div>
-      <div class="fw-cell"><label>步数</label><div id="fwSteps">—</div></div>
-    </div>
-    <div class="fw-log" id="fwLog">等待运行日志…</div>
-  </div>
-  <div class="fw-actions">
-    <button class="fw-btn home" id="fwHome">回主界面</button>
-    <button class="fw-btn stop" id="fwStop" disabled>停止</button>
-  </div>
-</div>
-<script>
-(function(){
-  'use strict';
-  var $ = function(s){return document.querySelector(s)};
-  var native = function(action, extra){
-    if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.autofloat) {
-      var body = {action: action};
-      if (extra) for (var k in extra) body[k] = extra[k];
-      window.webkit.messageHandlers.autofloat.postMessage(body);
-    }
-  };
-  function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')}
-
-  // 拖动：拖动期间把全局鼠标位置同步给原生层（原生用 NSEvent.mouseLocation 绝对定位窗口），
-  // 不再用 clientX 相对增量——窗口跟着鼠标移动会让 clientX 震荡、回弹。
-  var head = $('#fwHead'), dragging = false;
-  function endDrag(){
-    if (!dragging) return;
-    dragging = false; head.classList.remove('dragging');
-    native('dragEnd');
-  }
-  head.addEventListener('mousedown', function(e){
-    if (e.target && e.target.closest && e.target.closest('#fwClose')) return;
-    dragging = true;
-    head.classList.add('dragging');
-    native('dragStart');
-    e.preventDefault();
-  });
-  window.addEventListener('mousemove', function(){ if (dragging) native('dragMove'); });
-  window.addEventListener('mouseup', endDrag);
-  window.addEventListener('blur', endDrag);
-  document.addEventListener('selectstart', function(e){ e.preventDefault(); });
-  document.addEventListener('dragstart', function(e){ e.preventDefault(); });
-
-  $('#fwClose').onclick = function(){ native('close'); };
-  $('#fwHome').onclick = function(){ native('focusMain'); };
-  $('#fwStop').onclick = async function(){
-    try { await fetch('/api/stop', {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'}); } catch(e){}
-  };
-
-  function toneClass(t){
-    t = String(t || 'muted');
-    return t === 'ok' ? 'good' : (t === 'good' || t === 'warn' || t === 'bad') ? t : 'muted';
-  }
-
-  function render(d){
-    var h = d.health || {};
-    var rs = d.runStatus || {};
-    var root = $('#fwRoot');
-    var busy = !!(d.running || d.autoLoop);
-    if (busy){
-      // 运行中优先展示任务状态：不再停留在健康态「运行正常」
-      root.className = 'fw tone-' + (d.autoLoop ? (rs.tone === 'bad' ? 'bad' : 'good') : toneClass(rs.tone));
-      $('#fwTitle').textContent = rs.text || (d.autoLoop ? '后台自动玩中…' : '正在运行…');
-      $('#fwSub').textContent = d.autoLoop ? '后台自动玩 · 不占用键鼠和桌面' : '运行中 · 可随时停止';
-    } else {
-      root.className = 'fw tone-' + toneClass(h.tone);
-      $('#fwTitle').textContent = h.title || '—';
-      $('#fwSub').textContent = h.sub || '';
-    }
-    var isLocal = d.mode === 'local';
-    var items = isLocal ? d.localGames : d.webGames;
-    var sid = isLocal ? d.selectedLocal : d.selectedWeb;
-    var game = (items||[]).find(function(x){return x.id===sid});
-    $('#fwGame').textContent = game ? game.name : '未选择';
-    $('#fwSteps').textContent = d.steps != null ? d.steps + ' 步' : '—';
-    var lines = (d.logs || []).filter(function(x){ return x && String(x.text || '').trim(); });
-    var tail = lines.slice(-2);
-    var log = $('#fwLog');
-    if (tail.length){
-      log.textContent = '';
-      tail.forEach(function(ln, i){
-        if (i) log.appendChild(document.createElement('br'));
-        var ts = document.createElement('span'); ts.className='ts'; ts.textContent='['+(ln.ts||'')+'] ';
-        log.appendChild(ts); log.appendChild(document.createTextNode(String(ln.text || '').trim()));
-      });
-      log.scrollTop = log.scrollHeight;
-    } else { log.textContent = '等待运行日志…'; }
-    $('#fwStop').disabled = !busy;
-  }
-  async function poll(){
-    try { var r = await fetch('/api/state?since=0'); var d = await r.json(); if (d.ok) render(d); } catch(e){}
-    setTimeout(poll, 800);
-  }
-  poll();
-})();
-</script>
+<main>
+<header id="head">
+  <i id="indicator"></i><strong>AutoPlay</strong><span id="summary">连接中</span>
+  <button id="pin" aria-pressed="true">置顶</button>
+  <button id="mini" aria-expanded="true">收起</button>
+  <button id="close" title="只关闭浮窗，任务继续运行" aria-label="关闭浮窗">×</button>
+</header>
+<section>
+  <div class="bg-panel" id="tasks"></div>
+  <article>
+    <div class="primary"><strong id="primary">主任务</strong><button id="stop" disabled>停止主任务</button></div>
+    <div id="info">正在连接本地服务</div>
+    <div id="log"></div>
+  </article>
+</section>
+<footer><span id="stamp">关闭浮窗不停止任务</span><button id="home">回主界面 ↗</button></footer>
+</main>
+<script src="/background.js"></script>
+<script src="/float.js"></script>
 </body>
 </html>

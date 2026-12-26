@@ -27,6 +27,10 @@ class FloatBridge: NSObject, WKScriptMessageHandler {
         guard let body = message.body as? [String: Any],
               let action = body["action"] as? String else { return }
         switch action {
+        case "pin":
+            owner?.pinFloat(body["on"] as? Bool ?? true)
+        case "compact":
+            owner?.compactFloat(body["on"] as? Bool ?? false)
         case "close":
             owner?.closeFloat()
         case "move":
@@ -96,11 +100,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             fw.makeKeyAndOrderFront(nil)
             return
         }
-        let rect = NSRect(x: 80, y: 80, width: 320, height: 360)
+        let rect = NSRect(x: 80, y: 80, width: 364, height: 590)
         let fw = NSWindow(contentRect: rect,
                           styleMask: [.borderless],
                           backing: .buffered, defer: false)
         fw.level = .floating
+        fw.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         fw.isMovableByWindowBackground = false
         fw.backgroundColor = .clear
         fw.isOpaque = false
@@ -122,6 +127,20 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         fw.makeKeyAndOrderFront(nil)
         floatWindow = fw
         notifyMainFloat(true)
+    }
+
+    func pinFloat(_ pinned: Bool) {
+        floatWindow?.level = pinned ? .floating : .normal
+    }
+
+    func compactFloat(_ compact: Bool) {
+        guard let fw = floatWindow else { return }
+        let screen = fw.screen?.visibleFrame ?? NSScreen.main?.visibleFrame ?? fw.frame
+        var frame = fw.frame
+        let top = frame.maxY
+        frame.size.height = min(compact ? 64 : 590, screen.height)
+        frame.origin.y = max(screen.minY, min(screen.maxY, top) - frame.height)
+        fw.setFrame(frame, display: true)
     }
 
     func closeFloat() {
@@ -167,12 +186,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     func focusMain() {
         // 主窗可能被关过（浮窗还在时应用不退出），先确保窗口可重新显示
         if mainWindow.isMiniaturized { mainWindow.deminiaturize(nil) }
-        // 浮窗 level=.floating 会恒盖在主窗之上：点「回主界面」时让浮窗退出置顶并退到主窗后，
-        // 主窗才真正可见可操作；再次点顶栏浮窗按钮会把浮窗重新置顶。
-        if let fw = floatWindow {
-            fw.level = .normal
-            fw.orderBack(nil)
-        }
+        // 尊重浮窗独立的置顶开关。
         mainWindow.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
         mainWebView.evaluateJavaScript(

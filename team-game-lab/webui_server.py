@@ -27,6 +27,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 import console_app as core
 import ego_driver
+from background_games import BackgroundGames
 import mc_guide
 import mc_guide_refresh
 import mc_stats
@@ -67,6 +68,7 @@ class Backend:
         self.models = []
         self.model = None
         self.local_items = []
+        self.background = BackgroundGames(core.PY, core.AUTOPLAY, core.APP_DIR, core.ENV)
         self.web_options = []
         self.web_items = []
         self.selected_local = None
@@ -756,6 +758,8 @@ class Backend:
                     break
                 time.sleep(0.1)
             self._kill_proc(signal.SIGKILL)
+        if hasattr(self, "background"):
+            self.background.shutdown()
         # A preview or a second process must never stop a shared server.
         if self._started_mc_pid:
             core.run_json(core.MC_SERVER, "stop", "--expected-pid",
@@ -920,6 +924,7 @@ class Backend:
             "localGames": self.local_items,
             "webGames": self.web_items,
             "webResult": self.web_result,
+            "background": self.background.snapshot(),
             "selectedLocal": self.selected_local["id"] if self.selected_local else None,
             "selectedWeb": self.selected_web["id"] if self.selected_web else None,
             "mode": self.mode,
@@ -1024,6 +1029,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = urlparse(self.path).path
+        if path == "/api/background":
+            origin = self.headers.get("Origin")
+            if (self.headers.get_content_type() != "application/json" or
+                    (origin and origin not in (f"http://127.0.0.1:{PORT}", f"http://localhost:{PORT}"))):
+                return self._send(403, {"ok": False, "error": "只接受本地界面请求"})
         b = self._json_body()
         routes = {
             "/api/model": lambda: BACKEND.set_model(b.get("id")),
@@ -1042,6 +1052,7 @@ class Handler(BaseHTTPRequestHandler):
                 b.get("action", "status"), b.get("port")),
             "/api/mc/guides/refresh": lambda: BACKEND.mc_refresh_guides(
                 force=b.get("force", True) is not False, questions=b.get("questions")),
+            "/api/background": lambda: BACKEND.background.control(b),
             "/api/play": lambda: BACKEND.start_play(b),
             "/api/stop": lambda: BACKEND.stop_command(),
             "/api/shutdown": lambda: (BACKEND.request_shutdown(), {"ok": True})[1],

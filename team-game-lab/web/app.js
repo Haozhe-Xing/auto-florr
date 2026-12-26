@@ -333,7 +333,9 @@
     S.floatMode = null; syncFloatBtn();
   }
 
+  const renderBackground = window.backgroundPanel($('#backgroundPanel'));
   function render(d) {
+    renderBackground(d.background);
     S.state = d;
     renderHealth(d);
     renderModel(d);
