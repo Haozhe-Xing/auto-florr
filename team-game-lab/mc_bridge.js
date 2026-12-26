@@ -30,7 +30,7 @@ function fail(id, reason) {
   send({ type: id === undefined ? 'error' : 'renderResult', id, ok: false,
          reason: String(reason && reason.message ? reason.message : reason).slice(0, 300) });
 }
-function errText(e) { return String(e && e.message ? e.message : e).slice(0, 300); }
+function errText(e) { return String(e && e.message ? e.message : e).split('\n')[0].slice(0, 300); }
 // 统一错误出口：只写 stderr，绝不污染 stdout 的 JSON 行协议
 function warn(tag, e) {
   console.error('[bridge] ' + tag + ': ' + errText(e));
@@ -43,147 +43,12 @@ function warnSend(tag, e) {
 
 const bot = mineflayer.createBot({ host, port, username });
 
-// 按攻略接入 mineflayer-pathfinder：A* 寻路 + 高液体代价 + 禁跑酷 + 安全下落。
-// 不装/装不上时降级为传统按键控制，绝不拖垮主链路。
-let pf = null;
-let pfGoals = null;
-let pfMovements = null;
-let currentGoal = null;      // [x, y, z]
-let activeGoalObj = null;    // 同一个 Goal 对象：脱困重设时复用，避免 GoalChanged 拒绝
-let pathResets = 0;
-let pathfinderEnabled = false;
-
-// 攻略策略（autoplay-guides / mc_guide_refresh.py 自动刷新）热读取。
-// 文件变化后由 Python 侧发 policy 命令重载，或下一轮新进程自动读取。
-const POLICY_PATH = arg('policy', path.join(os.homedir(), '.dsh/team-game/app/guides/mc_guide_policy.json'));
-let guidePolicy = {};
-function loadGuidePolicy() {
-  try {
-    const raw = JSON.parse(fs.readFileSync(POLICY_PATH, 'utf8'));
-    const out = {};
-    for (const r of raw.rules || []) {
-      if (!r || !r.name || !r.config || typeof r.config !== 'object') continue;
-      out[r.name] = Object.assign(out[r.name] || {}, r.config);
-    }
-    guidePolicy = out;
-  } catch (e) { guidePolicy = {}; }
-  return guidePolicy;
-}
-loadGuidePolicy();
-
-try {
-  const mod = require('mineflayer-pathfinder');
-  pf = mod;
-  pfGoals = mod.goals || {};
-  bot.loadPlugin(mod.pathfinder);
-} catch (e) {
-  pf = null;
-  warn('pathfinder-unavailable', e);
-}
-bot.on('path_reset', () => { pathResets += 1; });
-bot.on('goal_reached', () => { currentGoal = null; activeGoalObj = null; });
-
-// Mineflayer 4.x 的 blockAt() 不直接提供 solid/liquid，需查 minecraft-data 注册表。
-// bot.registry / bot.version 要等 login 后才有，必须运行时取，不能在模块加载时缓存。
 function getMcData() {
   if (bot.registry && bot.registry.blocksByName) return bot.registry;
   try { return require('minecraft-data')(bot.version); } catch (e) { return null; }
 }
-function blockSolid(b) {
-  if (!b) return false;
-  if (typeof b.solid === 'boolean') return b.solid;
-  // 26.1 registry 用 boundingBox / shapes 描述碰撞体，没有 solid 布尔字段
-  const info = getMcData()?.blocksByName?.[b.name];
-  return !!(info && (info.boundingBox === 'block' || (info.shapes && info.shapes.length)));
-}
-function blockLiquid(b) {
-  if (!b) return false;
-  if (typeof b.liquid === 'boolean') return b.liquid;
-  return /(^|_)(water|lava|bubble_column)($|_)/i.test(b.name || '');
-}
 
-// 攻略三类出口：dry（干燥落脚点，最优先）> breath（可呼吸空间，中间目标）>
-// passage（可通行水道，兜底脱离局部死路）。均避开 9 格内敌对生物。
-// 攻略「目标被实心方块包围 / 能挖不等于能爬」：按策略多层向上搜索出口，
-// 避免 bot 落入地下坑后只扫当前 y 层导致 0 候选、连续原地卡死。
-function chooseExploreGoal(prefer) {
-  if (!pf || !bot.entity || !getMcData()) return null;
-  const Vec3 = bot.vec3 ? bot.vec3 : require('vec3');
-  const p = bot.entity.position;
-  const base = Math.floor(p.y);
-  const cfg = guidePolicy.escapeRepath || {};
-  const layers = Array.isArray(cfg.searchLayers) ? cfg.searchLayers : [0, 1, 2, 3, -1, -2];
-  const preferHigherY = cfg.preferHigherY !== false;
-  const hostile = /(zombie|skeleton|creeper|spider|enderman|witch|drowned)/i;
-  const mobs = Object.values(bot.entities || {}).filter((e) =>
-    e && e.position && e !== bot.entity && hostile.test(e.name || e.type || ''));
-  const diag = { sampled: 0, nullBlock: 0, mob: 0, dry: 0, breath: 0, passage: 0, dig: 0 };
-  const candidates = [];
-  const digFallback = [];
-  for (const dy of layers) {
-    const y = base + dy;
-    for (let dz = -16; dz <= 16; dz += 2) {
-      for (let dx = -16; dx <= 16; dx += 2) {
-        const dist = Math.hypot(dx, dz);
-        if (dist < 4 || dist > 16) continue;
-        const x = Math.floor(p.x) + dx;
-        const z = Math.floor(p.z) + dz;
-        let foot, head, ground;
-        try {
-          foot = bot.blockAt(new Vec3(x, y, z));
-          head = bot.blockAt(new Vec3(x, y + 1, z));
-          ground = bot.blockAt(new Vec3(x, y - 1, z));
-        } catch (e) { diag.nullBlock += 1; continue; }
-        diag.sampled += 1;
-        if (!foot || !head || !ground || !foot.name || !head.name || !ground.name) {
-          diag.nullBlock += 1; continue;
-        }
-        if (blockLiquid(head) || blockSolid(head)) continue;   // 头位必须可呼吸
-        if (mobs.some((m) => Math.hypot(m.position.x - (p.x + dx),
-                                        m.position.z - (p.z + dz)) < 9)) { diag.mob += 1; continue; }
-        const dry = !blockLiquid(foot) && !blockSolid(foot) && !blockLiquid(ground) && blockSolid(ground);
-        const breath = dry || (!blockSolid(foot) && !blockLiquid(foot) && blockSolid(ground));
-        const passage = breath || !blockSolid(foot);
-        if (!passage) {
-          // 兜底：周围全实心时选最近的可呼吸空气格，交给 A* canDig 挖穿出来
-          if (dy >= -1 && dy <= 2 && dist <= 8) {
-            digFallback.push({ x, y, z, score: -dist - Math.abs(dy) * 2, tier: 'dig', dy });
-          }
-          continue;
-        }
-        if (dry) diag.dry += 1;
-        else if (breath) diag.breath += 1;
-        else diag.passage += 1;
-        let score = (dry ? 60 : breath ? 25 : 5) - Math.abs(dist - 12) * 0.8
-          + (preferHigherY ? dy * 8 : 0);
-        if (prefer && (prefer[0] || prefer[1])) {
-          const n = Math.hypot(prefer[0], prefer[1]) || 1;
-          score += 14 * (dx * prefer[0] + dz * prefer[1]) / (n * dist);
-        }
-        candidates.push({ x, y, z, score, tier: dry ? 'dry' : breath ? 'breath' : 'passage', dy });
-      }
-    }
-    // 早停：当前层已有足够干燥落脚点就不必继续扫更高/更低层，避免每步上千次 blockAt
-    if (candidates.filter((c) => c.tier === 'dry').length >= 12) break;
-  }
-  if (!candidates.length && digFallback.length) {
-    diag.dig = digFallback.length;
-    digFallback.sort((a, b) => b.score - a.score);
-    warn('chooseExploreGoal.digFallback', JSON.stringify(diag));
-    return digFallback[0];
-  }
-  if (!candidates.length) {
-    warn('chooseExploreGoal', JSON.stringify(diag));
-    return null;
-  }
-  candidates.sort((a, b) => b.score - a.score);
-  return candidates[Math.min(2, candidates.length - 1)];
-}
-
-// 以机器人所在区块的实际方块读数为准。空气是有效读数，未知位置不能当空气。
-// 限时等待，不依赖完整的 5×5 区块范围（低视距服务器可能永远无法满足）。
 let spawned = false;
-const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 function localBlocksReady() {
   if (!spawned || !bot.entity || botDead || shuttingDown) return false;
   try {
@@ -200,95 +65,6 @@ async function ensureChunks() {
   return true;
 }
 
-// 背包里可用来垫 1×1 塔的整方块（排除矿石/贵重方块）
-function scaffoldItemIds() {
-  try {
-    const allow = /(^|_)(dirt|coarse_dirt|podzol|cobblestone|stone|oak_planks|spruce_planks|birch_planks|sandstone|gravel|netherrack|deepslate)($|_)/i;
-    return (bot.inventory ? bot.inventory.items() : [])
-      .filter((it) => it && it.name && allow.test(it.name))
-      .map((it) => it.id);
-  } catch (e) { return []; }
-}
-
-function initPathfinder(force) {
-  if (!pf || !bot.pathfinder || (pathfinderEnabled && !force)) return;
-  try {
-    const m = guidePolicy.movements || {};
-    pfMovements = new pf.Movements(bot);
-    pfMovements.canDig = m.canDig !== false;         // 允许挖穿软方块/树叶，走出密林与口袋地形
-    pfMovements.digCost = Number(m.digCost ?? 4);
-    pfMovements.placeCost = Number(m.placeCost ?? 12); // 抬高垫方块代价，避免下坡乱垫
-    pfMovements.allow1by1towers = m.allow1by1towers !== false;
-    pfMovements.dontMineUnderFallingBlock = m.dontMineUnderFallingBlock !== false;
-    pfMovements.allowParkour = m.allowParkour === true;
-    pfMovements.maxDropDown = Number(m.maxDropDown ?? 3);
-    pfMovements.liquidCost = Number(m.liquidCost ?? 4);
-    pfMovements.allowSprinting = m.allowSprinting !== false;
-    const scaffolds = scaffoldItemIds();
-    if (scaffolds.length) pfMovements.scafoldingBlocks = scaffolds;
-    bot.pathfinder.setMovements(pfMovements);
-    bot.pathfinder.thinkTimeout = Number(m.thinkTimeout ?? 8000);
-    bot.pathfinder.tickTimeout = Number(m.tickTimeout ?? 40);
-    bot.pathfinder.searchRadius = Number(m.searchRadius ?? 192);
-    pathfinderEnabled = true;
-  } catch (e) {
-    pf = null;
-    pathfinderEnabled = false;
-    warn('pathfinder-movements', e);
-  }
-}
-
-// 攻略：pathfinder.stop() 会真停（清 stopPathing/stateGoal/path/控制位），
-// 再 setGoal(null) 确保清干净；卡住时不能只喊 stop 等高通节点。
-function trueStopPathing() {
-  try { bot.pathfinder?.stop(); } catch (e) { warn('trueStop.stop', e); }
-  try { bot.pathfinder?.setGoal(null); } catch (e) { warn('trueStop.setGoal', e); }
-  for (const k of ['forward', 'back', 'left', 'right', 'jump', 'sneak', 'sprint']) {
-    try { bot.setControlState(k, false); } catch (e) { warn('trueStop.control', e); }
-  }
-}
-
-// 攻略：脱困重设必须用同一个 goal 对象，换对象会被 lib/goto.js 判 GoalChanged 拒绝
-function restartGoal() {
-  if (!activeGoalObj || !bot.pathfinder) return false;
-  try {
-    bot.pathfinder.setGoal(activeGoalObj, true);
-    return true;
-  } catch (e) {
-    warn('restartGoal', e);
-    return false;
-  }
-}
-
-function checkGoalReached() {
-  if (!currentGoal || !bot.entity) return;
-  const p = bot.entity.position;
-  if (Math.hypot(p.x - currentGoal[0], p.z - currentGoal[2]) < 2.5) {
-    try { bot.pathfinder.stop(); } catch (e) { warn('goal.stop', e); }
-    currentGoal = null;
-    activeGoalObj = null;
-  }
-}
-
-function setExploreGoal(prefer, force) {
-  if (!pf || !pfGoals.GoalNear || !pathfinderEnabled) return null;
-  checkGoalReached();
-  if (currentGoalExists() && !force) return currentGoal;
-  const g = chooseExploreGoal(prefer);
-  if (!g) return null;
-  try {
-    activeGoalObj = new pfGoals.GoalNear(g.x, g.y, g.z, 2);
-    bot.pathfinder.setGoal(activeGoalObj, true);
-    currentGoal = [g.x, g.y, g.z];
-  } catch (e) {
-    activeGoalObj = null;
-    warn('setExploreGoal', e);
-    return null;
-  }
-  return currentGoal;
-}
-function currentGoalExists() { return !!(currentGoal && activeGoalObj); }
-
 let readySent = false;
 let renderer;
 let botDead = false;   // bot 断开后 fail-fast：后续命令一律立即返回 error，不再等超时
@@ -302,25 +78,21 @@ function markBotDead(tag, e) {
   send({ type: 'error', message: 'Mineflayer bot 已断开' + (e ? '：' + errText(e) : '') });
 }
 
-function markReady() {
-  if (readySent) return;
-  readySent = true;
-  send({ type: 'ready' });
-}
-bot.once('login', markReady);
+// 等待出生后再报告就绪，确保坐标和背包已初始化。
+bot.on('spawn', () => {
+  spawned = true;
+  awaitingRespawn = false;
+  if (!readySent) {
+    readySent = true;
+    send({ type: 'ready' });
+  }
+});
 bot.on('death', () => {
   deaths++;
   awaitingRespawn = true;
   if (modelBusy) pauseControl();
 });
-bot.on('spawn', () => { awaitingRespawn = false; });
-bot.once('spawn', () => {
-  markReady();
-  // 攻略：导航前确保目标区域区块已加载，避免选不到干燥落脚点。
-  spawned = true;
-  ensureChunks().then(ready => { if (ready) initPathfinder(); });
-});
-bot.on('end', () => markBotDead('bot-end'));
+bot.on('end', () => { if (!shuttingDown) markBotDead('bot-end', '连接已结束'); });
 bot.on('error', (e) => markBotDead('bot-error', e));
 
 let renderDisabled = null;   // 环境性失败：永久缓存原因，避免每步重复等待 Chrome 超时
@@ -346,7 +118,19 @@ function noteRenderFailure(reason) {
   if (renderFailures >= RENDER_MAX_FAILURES) renderDisabled = reason;
 }
 
+// 保留已安装的 26.1 本机材质渲染器；其他版本或缺依赖时走内置渲染链路。
+const voxelPath = path.resolve('voxel/voxel.js');
+function hasLocalRenderer() {
+  return bot.version === '26.1' && fs.existsSync(voxelPath) &&
+    fs.existsSync(path.join(os.homedir(), '.minecraft/versions/26.1/26.1.jar')) &&
+    ['pngjs', 'adm-zip'].every(dep => fs.existsSync(path.resolve('voxel/node_modules', dep)));
+}
+
 async function renderHeadless(outPath) {
+  if (hasLocalRenderer()) {
+    await require(voxelPath)(bot, outPath);
+    return;
+  }
   if (renderDisabled) throw new Error(renderDisabled);
   if (!renderer) renderer = new BotRenderer(bot, CHROME);
   try {
@@ -388,8 +172,74 @@ function crosshairState() {
     if (block.name && [x, y, z].every(Number.isInteger)) {
       return { crosshair: { name: block.name, position: { x, y, z } }, crosshairReady: true };
     }
-  } catch (_) { /* 未加载射线接口时仍可供原探索流程读取方块。 */ }
+  } catch (_) { /* 未加载射线接口时仍可读取方块。 */ }
   return { crosshair: null, crosshairReady: false };
+}
+
+// The only source of input is the current model packet.
+const mapping = {w:'forward',s:'back',a:'left',d:'right',space:'jump',
+  shift:'sneak',lshift:'sneak',rshift:'sneak',ctrl:'sprint',lctrl:'sprint',rctrl:'sprint'};
+const delay = ms => new Promise(resolve=>setTimeout(resolve,ms));
+async function execute(a, check = () => {}) {
+  const mouse=a.mouse||{}, dx=Number(mouse.dx)||0, dy=Number(mouse.dy)||0;
+  const applied=[], ignored=new Set();
+  const slices=Array.isArray(a.keys_33ms)?a.keys_33ms.slice(0,6):[];
+  let left=false,right=false,digging=false;
+  function releaseLeft(){
+    if(digging && bot.targetDigBlock) bot.stopDigging();
+    digging=false;
+  }
+  try {
+    if(dx||dy) {
+      await bot.look(bot.entity.yaw-dx*Math.PI/1200,clampPitch(bot.entity.pitch-dy*Math.PI/1200),true);
+      applied.push({look:[dx,dy]});
+    }
+    check();
+    if(mouse.wheel) {
+      bot.setQuickBarSlot(((bot.quickBarSlot-Math.trunc(mouse.wheel))%9+9)%9);
+      applied.push({wheel:mouse.wheel});
+    }
+    for(const [i,slice] of slices.entries()){
+      check();
+      const keys=new Set((Array.isArray(slice)?slice:[slice]).map(k=>String(k).toLowerCase()));
+      const states=new Set();
+      for(const k of keys){
+        if(Object.hasOwn(mapping,k)) states.add(mapping[k]);
+        else if(/^(one|two|three|four|five|six|seven|eight|nine)$/.test(k)){
+          bot.setQuickBarSlot('one two three four five six seven eight nine'.split(' ').indexOf(k));
+          applied.push({i,slot:k});
+        } else if(k!=='lb' && k!=='rb') ignored.add(k);
+      }
+      for(const name of new Set(Object.values(mapping))) bot.setControlState(name,states.has(name));
+      if(states.size) applied.push({i,held:[...states]});
+      if(keys.has('lb')&&!left){
+        const entity=bot.entityAtCursor(3);
+        const block=bot.blockAtCursor(4.5);
+        if(entity) {bot.attack(entity);applied.push({i,lb:'attack'});}
+        else if(block && bot.canDigBlock(block)){
+          digging=true;
+          bot.dig(block,'ignore').catch(e=>{if(digging) ignored.add(errText(e));});
+          applied.push({i,lb:'press',block:block.name});
+        } else { bot.swingArm(); applied.push({i,lb:'swing'}); }
+      }
+      if(left&&!keys.has('lb')) releaseLeft();
+      if(keys.has('rb')&&!right){
+        const b=bot.blockAtCursor(4.5);
+        if(b) await bot.activateBlock(b);
+        else bot.activateItem();
+        applied.push({i,rb:b?.name||'use'});
+      }
+      if(right&&!keys.has('rb')) bot.deactivateItem();
+      left=keys.has('lb'); right=keys.has('rb');
+      await delay(33);
+    }
+    check();
+  } finally {
+    bot.clearControlStates();
+    releaseLeft();
+    if(right) bot.deactivateItem();
+  }
+  return {applied,ignored:[...ignored],idle:!applied.length};
 }
 
 function worldState() {
@@ -416,32 +266,28 @@ function worldState() {
     entities.push({ name: e.name || e.displayName || e.type || 'entity',
                     x: Math.round(dx), y: Math.round(e.position.y - base), z: Math.round(dz) });
   }
+  const aim = crosshairState();
+  const heldItem = bot.heldItem?.name || null;
   return {
     pos: { x: p.x, y: p.y, z: p.z },
     health: Number.isFinite(bot.health) ? bot.health : null,
     food: Number.isFinite(bot.food) ? bot.food : null,
     alive: aliveStatus(), deaths,
     inventory: inventoryCounts(),
-    heldItem: bot.heldItem?.name || null,
+    heldItem, selected: heldItem,
     dimension: bot.game?.dimension ?? null,
     gameVersion: bot.version ?? null,
     worldName: bot.game?.levelName || bot.game?.worldName || null,
-    ...crosshairState(),
+    ...aim, cursor: aim.crosshair?.name || null,
     yaw: bot.entity ? bot.entity.yaw : 0,
     pitch: bot.entity ? bot.entity.pitch : 0,
     blocks, entities,
-    pathfinder: {
-      enabled: pathfinderEnabled,
-      navigating: !!currentGoal,
-      goal: currentGoal,
-      resets: pathResets,
-    },
   };
 }
 
 function clampPitch(v) { return Math.max(-1.55, Math.min(1.55, v)); }
 
-// 只有显式选择模型直控才走这条分支；自由探索仍由 A* 负责。
+// 带采集约束的直控与普通输入单独处理。
 const motion = { w: 'forward', s: 'back', a: 'left', d: 'right', space: 'jump',
                  shift: 'sneak', ctrl: 'sprint' };
 const collectLogs = new Set(['oak_log', 'birch_log', 'spruce_log', 'jungle_log', 'acacia_log',
@@ -453,15 +299,7 @@ let modelBusy = false;
 
 function pauseControl() {
   generation++;
-  // pathfinder.stop() + setGoal(null) 会强制把位置移回方块中心。仅在有路线时使用，
-  // 否则直控的短步会被每次收尾抵消。
-  if (currentGoal || activeGoalObj || bot.pathfinder?.goal || bot.pathfinder?.isMoving?.()) {
-    trueStopPathing();
-  } else {
-    bot.clearControlStates?.();
-  }
-  currentGoal = null;
-  activeGoalObj = null;
+  bot.clearControlStates();
   if (bot.targetDigBlock) bot.stopDigging();
   if (bot.usingHeldItem) bot.deactivateItem();
 }
@@ -606,7 +444,7 @@ async function modelAction(msg) {
 
 async function handle(msg) {
   const id = msg.id;
-  // bot 已断开：control/look/jump/chat/state/render 立即回 error，不再空等到超时。
+  // bot 已断开时立即回 error，不再空等到超时。
   // stop 仍允许，保证退出时能正常回收进程。
   if (botDead && msg.type !== 'stop') {
     send({ type: 'error', id, message: 'Mineflayer bot 已断开，无法执行命令' });
@@ -618,7 +456,7 @@ async function handle(msg) {
     send({ type: 'error', id, message: '直控动作尚未结束' });
     return;
   }
-  if (['explore', 'repath', 'state', 'render'].includes(msg.type)) {
+  if (msg.type === 'state' || msg.type === 'render') {
     const readOnly = msg.type === 'state' && msg.readOnly;
     if (!localBlocksReady()) {
       // 进入未加载区块时先撤销旧动作，等待期间不沿旧路径盲走。
@@ -634,9 +472,22 @@ async function handle(msg) {
         return;
       }
     }
-    if (!readOnly) initPathfinder();
   }
   switch (msg.type) {
+    case 'input': {
+      modelBusy = true;
+      try {
+        const result = await execute(msg.action || {}, () => {
+          if (turn !== generation || botDead || shuttingDown) throw Error('输入已取消');
+        });
+        send({ type: 'inputResult', id, ...result });
+      } catch (e) {
+        send({ type: 'error', id, message: errText(e) });
+      } finally {
+        modelBusy = false;
+      }
+      break;
+    }
     case 'pause':
       pauseControl();
       send({ type: 'pauseResult', id, ok: true });
@@ -655,87 +506,6 @@ async function handle(msg) {
       }
       break;
     }
-    case 'explore': {
-      // 攻略：由 A* 寻路器主导移动，模型只给方向偏好；避免持续按 W 顶墙。
-      const prefer = Array.isArray(msg.prefer) ? msg.prefer : null;
-      const force = !!msg.force;
-      const g = pathfinderEnabled ? setExploreGoal(prefer, force) : null;
-      send({ type: 'exploreResult', id, ok: !!g,
-             goal: g, enabled: pathfinderEnabled, resets: pathResets });
-      break;
-    }
-    case 'repath': {
-      // 攻略脱困阶梯第 1 级：先真停旧路径（stop + setGoal(null) + 清控制位），
-      // 再用同一个 goal 对象重设，而不是立刻盲跳或换新目标导致 GoalChanged。
-      const cfg = guidePolicy.escapeRepath || {};
-      const reuse = cfg.reuseGoal !== false;
-      let reused = false;
-      if (pathfinderEnabled && cfg.trueStop !== false) {
-        trueStopPathing();
-        if (reuse && activeGoalObj) reused = restartGoal();
-      } else if (pathfinderEnabled) {
-        try { bot.pathfinder.stop(); } catch (e) { warn('repath.stop', e); }
-      }
-      const g = pathfinderEnabled && !reused
-        ? setExploreGoal(Array.isArray(msg.prefer) ? msg.prefer : null, true)
-        : currentGoal;
-      send({ type: 'repathResult', id, ok: !!g, goal: g,
-             enabled: pathfinderEnabled, reused, resets: pathResets });
-      break;
-    }
-    case 'policy': {
-      // 攻略自动刷新后热重载 Movements/脱困规则，不打断当前轮次
-      loadGuidePolicy();
-      if (pathfinderEnabled) {
-        const saved = activeGoalObj;
-        trueStopPathing();
-        initPathfinder(true);
-        if (saved) { activeGoalObj = saved; restartGoal(); }
-      }
-      send({ type: 'policyResult', id, ok: true, rules: Object.keys(guidePolicy) });
-      break;
-    }
-    case 'control': {
-      const state = msg.state && typeof msg.state === 'object' ? msg.state : {};
-      // A* 导航期间不把模型的 WASD 长按直接覆盖到物理控制位，避免顶墙打断寻路；
-      // jump/sneak/sprint 仍保留给脱困阶梯与模型微调。
-      const keys = pathfinderEnabled && currentGoal
-        ? ['jump', 'sneak', 'sprint']
-        : ['forward', 'back', 'left', 'right', 'jump', 'sneak', 'sprint'];
-      for (const key of keys) {
-        try { bot.setControlState(key, !!state[key]); }
-        catch (e) { warn('control.' + key, e); }
-      }
-      break;
-    }
-    case 'look': {
-      // Python 已转为 Mineflayer 的弧度和符号，直接加到当前朝向。
-      const yaw = Number(msg.yaw) || 0;
-      const pitch = Number(msg.pitch) || 0;
-      if (bot.entity) {
-        try {
-          await bot.look(bot.entity.yaw + yaw, clampPitch(bot.entity.pitch + pitch), true);
-        } catch (e) { warn('look', e); }
-      }
-      break;
-    }
-    case 'jump': {
-      try {
-        bot.setControlState('jump', true);
-        setTimeout(() => {
-          if (turn !== generation) return;
-          try { bot.setControlState('jump', false); }
-          catch (e) { warn('jump.reset', e); }
-        }, 60);
-      } catch (e) { warn('jump', e); }
-      break;
-    }
-    case 'chat':
-      if (msg.text) {
-        try { bot.chat(String(msg.text).slice(0, 200)); }
-        catch (e) { warn('chat', e); }
-      }
-      break;
     case 'render': {
       try {
         await renderHeadless(String(msg.path));
@@ -757,7 +527,6 @@ async function handle(msg) {
       break;
     }
     case 'state':
-      if (!msg.readOnly) checkGoalReached();
       send({ type: 'stateResult', id, ok: true, data: worldState() });
       break;
     case 'stop':

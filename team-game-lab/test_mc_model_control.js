@@ -20,7 +20,6 @@ const bot = Object.assign(new EventEmitter(), {
   heldItem: { name: 'dirt' }, registry: { blocksByName: { dirt: {} } },
   world: { raycast: () => block },
   blockAt: () => ({ name: 'air' }),
-  pathfinder: { goal: {}, stop() { logs.push('stop'); }, setGoal(g) { this.goal = g; } },
   setControlState(k, v) { if (v) logs.push(k); keys[k] = v; },
   clearControlStates() { for (const k in keys) keys[k] = false; },
   look(yaw, pitch) { Object.assign(this.entity, { yaw, pitch }); },
@@ -39,13 +38,15 @@ const context = vm.createContext({
     if (name === 'mineflayer') return { createBot: () => bot };
     if (name === 'vec3') return Vec3;
     if (name === 'readline') return { createInterface: () => new EventEmitter() };
-    if (name === 'fs') return { readFileSync: () => '{}' };
-    if (name === 'prismarine-viewer' || name === 'mineflayer-pathfinder') throw Error('optional');
+    if (name === 'fs') return { existsSync: () => false };
     return require(name);
   },
 });
 vm.runInContext(fs.readFileSync(path.join(__dirname, 'mc_bridge.js'), 'utf8'), context);
+bot.emit('login');
+assert.equal(replies.length, 0);
 bot.emit('spawn');
+assert.equal(replies.at(-1).type, 'ready');
 const action = (keys, mouse = {}) => context.handle({ type: 'model', keys, dx: 0, dy: 0, wheel: 0, ...mouse });
 
 async function snapshot() {
@@ -74,6 +75,8 @@ async function exerciseCollection(hold) {
   assert.equal(state.gameVersion, bot.version);
   assert.equal(state.worldName, 'sample');
   assert.equal(state.dimension, 'overworld');
+  assert.equal(state.selected, state.heldItem);
+  assert.equal(state.cursor, 'oak_log');
   assert.deepEqual(state.crosshair, { name: 'oak_log', position: { x: 1, y: 64, z: -2 } });
   bot.world.raycast = () => null;
   assert.equal((await snapshot()).crosshairReady, true);
@@ -152,8 +155,7 @@ async function exerciseCollection(hold) {
 
 async function exercise() {
   await action([['w'], ['a'], ['lb'], ['rb'], ['two'], ['mb']], { dx: 1, dy: 1 });
-  assert.equal(bot.pathfinder.goal, null);
-  assert.deepEqual(logs, ['stop', 'forward', 'left', 'swing', 'place:1']);
+  assert.deepEqual(logs, ['forward', 'left', 'swing', 'place:1']);
   assert.equal(Object.values(keys).some(Boolean), false);
   assert.equal(bot.quickBarSlot, 1);
   assert.ok(bot.entity.yaw < 0 && bot.entity.pitch < 0);
@@ -171,6 +173,21 @@ async function exercise() {
   assert.ok(!logs.includes('right'));
   assert.ok(!keys.forward);
   assert.match(replies.at(-1).reason, /已取消/);
+  const input = keys => context.handle({ type: 'input', action: { keys_33ms: keys } });
+  await input([]);
+  assert.equal(replies.at(-1).idle, true);
+  await input([['W'], [], ['MB']]);
+  assert.equal(replies.at(-1).type, 'inputResult');
+  assert.deepEqual(replies.at(-1).applied, [{ i: 0, held: ['forward'] }]);
+  assert.deepEqual(replies.at(-1).ignored, ['mb']);
+  const interrupted = input([['W'], ['D']]);
+  await action([['d']]);
+  assert.equal(replies.at(-1).type, 'error');
+  await context.handle({ type: 'pause' });
+  await interrupted;
+  assert.match(replies.at(-1).message, /输入已取消/);
+  assert.ok(!logs.includes('right'));
+  assert.ok(!keys.forward);
   await exerciseCollection(hold);
   // 挖掘中途停止必须主动调用 stopDigging，不能等下一个模型动作才松开。
   let started, abort;
@@ -198,13 +215,11 @@ async function exercise() {
   assert.equal(replies.at(-1).dug, null);
   assert.equal(bot.targetDigBlock, null);
   assert.equal(bot.inventory.listenerCount('updateSlot'), 0);
-  bot.pathfinder.goal = {};
   bot.blockAt = () => null;
   let now = 0;
   context.Date = { now: () => (now += 9000) };
-  await context.handle({ type: 'explore' });
+  await context.handle({ type: 'state', readOnly: true });
   assert.match(replies.at(-1).message, /world_not_ready/);
-  assert.equal(bot.pathfinder.goal, null);
 }
 // 单独一个未决 Promise 不会阻止 Node 以成功状态退出。
 const deadline = setTimeout(() => { throw Error('模拟挖掘未开始或无法取消'); }, 8000);

@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="zh"><head><meta charset="utf-8"><title>Mine Field 5x5 — 扫雷</title>
+<style>
+  body{margin:0;background:#0f1115;color:#e8e6e3;font:16px/1.5 -apple-system,sans-serif;display:flex;flex-direction:column;align-items:center;justify-content:center;height:100vh}
+  #hud{font-size:22px;margin-bottom:14px;letter-spacing:1px}
+  #grid{display:grid;grid-template-columns:repeat(5,74px);grid-template-rows:repeat(5,74px);gap:6px}
+  .c{background:#2b2f3a;border-radius:6px;display:flex;align-items:center;justify-content:center;font-size:26px;font-weight:700;cursor:pointer;user-select:none;color:#e8e6e3}
+  .c.open{background:#1b1e26;cursor:default}
+  .c.mine{background:#4a1d1d;color:#ff6b6b}
+  .n1{color:#5aa9e6}.n2{color:#6dd47e}.n3{color:#e6b85a}.n4{color:#d17be6}
+  #msg{height:26px;margin-top:14px;font-weight:700;color:#ff8f8f}
+  #tip{color:#8b949e;font-size:13px;margin-top:6px}
+</style></head>
+<body>
+  <div id="hud">SAFE <span id="safe">0</span>/20 &nbsp; MINES <span id="mines">5</span></div>
+  <div id="grid"></div>
+  <div id="msg"></div>
+  <div id="tip">点击格子翻开；数字表示周围 8 格里的雷数。踩到雷就结束。目标：翻开全部 20 个安全格。</div>
+<script>
+  const N = 5, MINES = 5, g = document.getElementById('grid');
+  let mine = new Set(), open = new Set(), dead = false, cells = [];
+  function build() {
+    mine = new Set();
+    while (mine.size < MINES) mine.add(Math.floor(Math.random() * 25));
+    g.innerHTML = ''; cells = [];
+    for (let i = 0; i < 25; i++) {
+      const d = document.createElement('div');
+      d.className = 'c'; d.dataset.i = i;
+      d.addEventListener('click', () => reveal(i));
+      g.appendChild(d); cells.push(d);
+    }
+    open = new Set(); dead = false;
+    document.getElementById('safe').textContent = 0;
+    document.getElementById('msg').textContent = '';
+  }
+  const near = (i) => {
+    const r = Math.floor(i / N), c = i % N; let n = 0;
+    for (let dr = -1; dr <= 1; dr++) for (let dc = -1; dc <= 1; dc++) {
+      if (!dr && !dc) continue;
+      const rr = r + dr, cc = c + dc;
+      if (rr < 0 || rr >= N || cc < 0 || cc >= N) continue;
+      if (mine.has(rr * N + cc)) n++;
+    }
+    return n;
+  };
+  function reveal(i) {
+    if (dead || open.has(i)) return;
+    if (mine.has(i)) {
+      dead = true; cell_show(i, '✸', 'mine');
+      document.getElementById('msg').textContent = 'BOOM — 踩到雷了';
+      return;
+    }
+    open.add(i);
+    cell_show(i, near(i) || '', 'n' + Math.min(4, near(i)));
+    document.getElementById('safe').textContent = open.size;
+    if (open.size === 20) document.getElementById('msg').textContent = 'CLEAR — 全部安全格已翻开';
+  }
+  function cell_show(i, t, cls) {
+    const d = cells[i];
+    d.classList.add('open'); if (cls) d.classList.add(cls);
+    d.textContent = t;
+  }
+  build();
+</script>
+</body></html>

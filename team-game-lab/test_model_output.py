@@ -149,6 +149,22 @@ class DecideTests(unittest.TestCase):
         self.assertEqual(r["extra"], 1)                          # 原生字段保留
         self.assertEqual(r["attempts"], 1)
 
+    def test_mlx_history_clipped_to_frames(self):
+        """单帧滚动调用不得把累积历史发给 act_server（否则 500 history/frames mismatch）。"""
+        seen = []
+
+        def fake(url, payload=None, timeout=8):
+            seen.append(payload)
+            return {"action": {"thought": "x", "mouse": {"dx": 0, "dy": 0}}}
+
+        with mock.patch.object(models, "http_json", side_effect=fake):
+            models.decide_mlx(["f0"], "go", ["a0", "a1"])
+            models.decide_mlx(["f0", "f1"], "go", ["a0", "a1"])
+            models.decide_mlx(["f0"], "go", [])
+        self.assertEqual(seen[0]["history"], [])          # 1 帧 → 0 条历史
+        self.assertEqual(seen[1]["history"], ["a0"])      # 2 帧 → 最多 1 条历史
+        self.assertEqual(seen[2]["history"], [])
+
     def test_text_model_refused(self):
         text_model = {"name": "text-only", "kind": "ollama", "vision": False}
         with self.assertRaises(ValueError):

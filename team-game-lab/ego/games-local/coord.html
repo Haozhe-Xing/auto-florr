@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh"><head><meta charset="utf-8"><title>Coord Probe — 坐标诊断</title>
+<style>
+  body{margin:0;background:#0a0f14;color:#e6f1ff;font:16px/1.5 -apple-system,sans-serif;display:flex;flex-direction:column;align-items:center;justify-content:center;height:100vh}
+  #hud{font-size:18px;margin-bottom:10px}
+  canvas{background:#0f1720;border-radius:10px}
+</style></head>
+<body>
+  <div id="hud">HITS <span id="hits">0</span>/<span id="clicks">0</span> &nbsp; DOTS 160,90 480,90 320,270</div>
+  <canvas id="c" width="640" height="360"></canvas>
+  <div id="last">LAST dx=0 dy=0</div>
+<script>
+  const c = document.getElementById('c'), x = c.getContext('2d');
+  const DOTS = [[160, 90], [480, 90], [320, 270]];
+  let hits = 0, clicks = 0;
+  function draw() {
+    x.clearRect(0, 0, 640, 360);
+    x.fillStyle = '#22d3ee';
+    for (const [dx, dy] of DOTS) { x.beginPath(); x.arc(dx, dy, 26, 0, Math.PI * 2); x.fill(); }
+  }
+  c.addEventListener('click', (e) => {
+    const r = c.getBoundingClientRect();
+    const mx = (e.clientX - r.left) * c.width / r.width;
+    const my = (e.clientY - r.top) * c.height / r.height;
+    let best = null;
+    for (const [dx, dy] of DOTS) {
+      const d = Math.hypot(mx - dx, my - dy);
+      if (!best || d < best.d) best = { d, dx, dy };
+    }
+    clicks++;
+    if (best.d <= 26) hits++;
+    document.getElementById('hits').textContent = hits;
+    document.getElementById('clicks').textContent = clicks;
+    document.getElementById('last').textContent = `LAST dx=${Math.round(mx - best.dx)} dy=${Math.round(my - best.dy)} dist=${Math.round(best.d)}`;
+  });
+  draw();
+</script>
+</body></html>

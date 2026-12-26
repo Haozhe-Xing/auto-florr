@@ -59,11 +59,11 @@ class PipelineTests(unittest.TestCase):
         modes = iter(views or ["offscreen"] * steps)
         bridge.render_view.side_effect = lambda p: {"mode": next(modes), "path": str(p)}
         bridge.apply_model.return_value = [{"type": "model", "result": {"ok": True}}]
-        bridge.apply.return_value = [{"type": "explore"}]
         bridge.pause.return_value = [{"type": "pause"}]
         args = SimpleNamespace(mc_host="127.0.0.1", mc_port=0, mc_username="mock", steps=steps,
                                mc_policy=policy, mc_mlx_frames=frames, dry_run=dry, mc_max_age_ms=10000)
         with tempfile.TemporaryDirectory() as td, contextlib.redirect_stdout(stream), \
+                mock.patch.object(play, "Planner", side_effect=AssertionError("显式策略不能调用图像规划")), \
                 mock.patch.object(play.mc_controller, "available", return_value={"ok": True}), \
                 mock.patch.object(play.mc_controller, "start", return_value=bridge):
             log = Path(td) / "steps.jsonl"
@@ -77,8 +77,39 @@ class PipelineTests(unittest.TestCase):
     def counts(self):
         return [(len(req["frames"]), len(req["history"])) for req in self.server.requests]
 
+    def test_default_legacy_feedback_and_paired_history(self):
+        stream = io.StringIO()
+        bridge = mock.Mock(_travel=0.0, _escape_count=0, last_input={"ignored": []})
+        def render(path):
+            path.write_bytes(path.name.encode())
+            return {"mode": "offscreen", "path": str(path),
+                    "state": {"inventory": {"oak_log": 1}, "cursor": "oak_log"}}
+        bridge.render_view.side_effect = render
+        bridge.apply.return_value = [{"type": "inputResult", "applied": ["forward"]}]
+        args = SimpleNamespace(mc_host="127.0.0.1", mc_port=0, mc_username="mock", steps=2)
+        planner = mock.Mock(enabled=True, snapshot=(1, "当前目标：采集木材"))
+        with tempfile.TemporaryDirectory() as td, contextlib.redirect_stdout(stream), \
+                mock.patch.object(play, "Planner", return_value=planner), \
+                mock.patch.object(play.mc_controller, "available", return_value={"ok": True}), \
+                mock.patch.object(play.mc_controller, "start", return_value=bridge):
+            rc = play.run_mineflayer({"name": "MC", "id": "mc"}, MODEL, args, Path(td),
+                                      Path(td) / "steps.jsonl", "go", "test")
+        self.assertEqual(rc, 0, stream.getvalue())
+        self.assertEqual(self.counts(), [(1, 0), (2, 1)])
+        self.assertEqual(self.server.requests[-1]["history"], [RAW])
+        self.assertEqual(self.server.requests[-1]["mode"], "Instant")
+        self.assertEqual(self.server.requests[-1]["temperature"], 1.0)
+        feedback = json.loads(planner.update.call_args.args[1])
+        self.assertEqual(feedback["inventory"], [["oak_log", 1]])
+        self.assertEqual(feedback["recent"][-1]["effect"], [["forward"]])
+        self.assertEqual(bridge.apply.call_count, 2)
+        bridge.apply_model.assert_not_called()
+        self.assertEqual(stream.getvalue().count("SUMMARY "), 1)
+        summary = json.loads(stream.getvalue().split("SUMMARY ")[1].splitlines()[0])
+        self.assertEqual((summary["policy"], summary["modelSteps"]), ("legacy", 2))
+
     def test_20_single_frames_never_send_accumulated_history(self):
-        self.assertEqual(self.run_bot(steps=20, policy="explore"), 0)
+        self.assertEqual(self.run_bot(steps=20), 0)
         self.assertEqual(self.counts(), [(1, 0)] * 20)
         self.assertEqual(self.summary["actualModels"], ["mlx:lumine2"])
         self.assertTrue(all(r["mode"] == "Instant" and "示意图" not in r["instruction"]
@@ -104,7 +135,7 @@ class PipelineTests(unittest.TestCase):
 
     def test_protocol_error_fails_without_blind_retry(self):
         self.server.capacity = 0
-        self.assertEqual(self.run_bot(policy="explore"), 1)
+        self.assertEqual(self.run_bot(), 1)
         self.assertEqual(len(self.server.requests), 1)
         self.assertIn("history/frames mismatch", self.summary["error"])
         self.assertEqual(self.summary["steps"], 1)
@@ -132,15 +163,15 @@ class PipelineTests(unittest.TestCase):
         bridge.apply_model.assert_not_called()
         bridge.apply.assert_not_called()
 
-    def test_fallback_not_shared_between_runs(self):
-        other = {"kind": "ollama", "vision": True, "id": "ollama:test"}
+    def test_failed_request_does_not_switch_models(self):
         with mock.patch.object(models, "decide", side_effect=[
-                OSError("down"), {"provider": "ollama"}, {"provider": "mlx"}]) as decide, \
-                mock.patch.object(models, "get", return_value=other):
-            a = play.decide_with_retry(MODEL, ["a", "b"], "go", [RAW], attempts=1)
+                OSError("down"), {"provider": "mlx"}]) as decide, \
+                mock.patch.object(models, "get") as get:
+            with self.assertRaisesRegex(OSError, "down"):
+                play.decide_with_retry(MODEL, ["a", "b"], "go", [RAW], attempts=1)
             b = play.decide_with_retry(MODEL, ["c"], "go", [], attempts=1)
-        self.assertEqual(a["fallbackReason"], "down")
-        self.assertEqual(decide.call_args_list[1].args[1:4], (["b"], "go", []))
+        get.assert_not_called()
+        self.assertEqual(decide.call_args_list[1].args, (MODEL, ["c"], "go", []))
         self.assertEqual(b["actualModel"], MODEL["id"])
 
     def test_mlx_one_frame_drops_unpaired_history(self):

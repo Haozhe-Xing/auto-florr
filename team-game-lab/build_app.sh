@@ -28,7 +28,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </dict></plist>
 PLIST
 
-for f in console_app.py autoplay.py static_server.py models.py localgames.py webgames.py desktop_play.py mc_controller.py mc_server.py mc_stats.py mc_planner.py mc_tasks.py mc_research.py mc_guide.py mc_guide_refresh.py guide_lookup.py mc_bridge.js mc_voxel.js mc_render.js lumine_mlx.py webui_server.py mac_launcher.swift; do
+cp -R "$(dirname "$SRC")/ego" "$APP/Contents/Resources/"
+for f in ego_driver.py console_app.py autoplay.py static_server.py models.py localgames.py webgames.py qwen_planner.py desktop_play.py mc_controller.py mc_server.py mc_stats.py mc_planner.py mc_tasks.py mc_research.py mc_guide.py mc_guide_refresh.py guide_lookup.py mc_bridge.js mc_voxel.js mc_render.js lumine_mlx.py webui_server.py mac_launcher.swift; do
   cp "$(dirname "$SRC")/$f" "$APP/Contents/Resources/$f"
 done
 mkdir -p "$APP/Contents/Resources/web" "$APP/Contents/Resources/guides" "$APP/Contents/Resources/guides/cache"
@@ -50,8 +51,7 @@ cat > "$APP/Contents/MacOS/launcher" <<'LAUNCH'
 #!/bin/bash
 # Finder 启动时 PATH 很干净，这里显式补全所有工具链路径。
 export PATH="$HOME/.workbuddy/binaries/python/versions/3.13.12/bin:$HOME/.workbuddy/binaries/node/platforms/darwin-arm64/versions/22.23.4-6/bin:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
-PY="$HOME/.workbuddy/binaries/python/versions/3.13.12/bin/python3"
-[ -x "$PY" ] || PY="$(command -v python3)"
+PY="${AUTOPLAY_PYTHON:-$(command -v python3)}"
 mkdir -p "$HOME/.dsh/team-game/app"
 APPRES="$(cd "$(dirname "$0")/../Resources" && pwd)"
 NATIVE="$(cd "$(dirname "$0")" && pwd)/AutoPlayNative"
@@ -74,7 +74,7 @@ fi
 
 # 单实例守卫：清理旧 bundle 残留壳，避免 LaunchServices 把旧进程误判为已运行实例。
 # 放在服务就绪之后：若当前实例仍在但服务曾掉线，上面已把它拉起，这里只避免重复开壳。
-SELF_BUNDLE="/Applications/AutoPlay.app"
+SELF_BUNDLE="$(cd "$APPRES/../.." && pwd)"
 ALREADY=0
 for pid in $(pgrep -f "AutoPlayNative" 2>/dev/null || true); do
   [ "$pid" = "$$" ] && continue
@@ -136,7 +136,7 @@ sips -s format icns "$APP/Contents/Resources/AppIcon.png" --out "$APP/Contents/R
   || { echo "WARN: icns 生成失败，使用 PNG 作为图标"; cp "$APP/Contents/Resources/AppIcon.png" "$APP/Contents/Resources/AppIcon.icns"; }
 rm -f "$APP/Contents/Resources/AppIcon.png"
 
-if [ "${1:-}" = "--build-only" ]; then
+if [ "${AUTOPLAY_INSTALL:-1}" = 0 ] || [ "${1:-}" = "--build-only" ]; then
   echo "BUILT: $APP"
   exit 0
 fi

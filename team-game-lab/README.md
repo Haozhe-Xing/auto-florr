@@ -1,8 +1,25 @@
 # AutoPlay — 自动玩游戏
 
+## 网页游戏与 Ego Lite
+
+在「网页游戏」选好卡片和步数，点「开始自动玩」运行一局。右侧分别显示观察步数、实际输入次数和游戏指标。跑酷在安全时等待下一帧，所以输入数可能小于步数。扫雷踩雷属于游戏结束，退出码只表示驱动是否正常完成。
+
+- 本地轮换包括灭灯、扫雷、精准点击、跑酷、坐标归位、星港。默认使用 `ego/local.mjs` 读取可见棋盘、画布像素或计分板，通过 Ego Lite 实际发送按键、点击和拖拽。每局建立独立的回环服务与浏览器任务，无需模型网关。
+- 自定义网页和在线 2048 使用 `ego/run.mjs` 探测输入方式并请求本机 3000 端口的视觉模型。只添加可信的游戏页。模型会收到页面文本及画面，浏览器可能保留登录状态与存档。运行记录位于 `~/.dsh/team-game/v2/runs`。3D 射击仍依赖独立的 Hybrid 环境。
+- 从本目录执行 `python3 autoplay.py play dock --steps 8` 可检查拖拽。在 `PATH` 或 `~/.local/bin` 中安装 ego-browser。测试版本为 0.6.5.39。
+- 运行 `python3 -m unittest discover`、`node test_geometry.mjs` 和 `node test_inputs.cjs` 检查回归。Python 环境需要 tkinter。
+
+## 本地模式与构建
+
+「图像规划」沿用原来的 Qwen 规划器（`qwen_planner.py`）。在这个模式和本地游戏窗口中，Lumine 2 默认会把游戏画面发给 `~/.dsh/profiles/desktop/cordis.patch.yml` 中配置的 describe-image 服务，并可能使用 Bing 检索攻略。设置 `AUTOPLAY_QWEN=0` 可关闭这个规划器。单窗口录制见 [VanillaCapture](vanilla-capture/README.md)。
+
+「只观察」和「模型直控」不调用上述图像规划器。「模型直控」下可单独开启本文的千问通关规划器（`mc_planner.py`）。这个规划器接收游戏状态摘要，使用独立的服务地址和资料查询设置。
+
+- 在 macOS 上用 `AUTOPLAY_INSTALL=0 bash build_app.sh` 从当前源码构建，输出到 `~/.dsh/team-game/app/AutoPlay.app`。也可用 `./build_app.sh --build-only`。不指定这两项时会同时安装到 /Applications。启动器默认从 PATH 查找 Python，可通过 `AUTOPLAY_PYTHON` 指定解释器。
+
 > 接手入口：先看 [HANDOFF.md](HANDOFF.md)（历史运行记录及原环境说明），最新接入与验证见下文。
 
-一个 macOS 桌面应用：**选模型 → 选游戏对象 → 开始（默认只观察）→ 看结果**。
+AutoPlay 是一款 macOS 桌面应用。**选模型 → 选游戏对象和控制方式 → 开始 → 看结果**。
 
 游戏类型（棋盘 / 网页 / 3D 射击 / 本地 3D）属于内部性能细分，界面上不出现引擎名与分类，
 只体现在"用哪条链路把这一局跑完"。
@@ -29,7 +46,7 @@
 
 1. 准备下文的 Lumine 2 本地服务、Mineflayer 依赖和测试存档。为千问准备兼容 `/v1/chat/completions` 的服务。使用远端服务时需 HTTPS，服务会接收任务进度和游戏状态摘要。
 2. 在启动 AutoPlay 的终端设置环境变量。将示例地址换成实际服务地址，模型标识须与服务返回的 `model` 一致。需要鉴权时通过环境变量 `AUTOPLAY_QWEN_API_KEY` 提供密钥。Finder 启动的应用可能读不到终端变量，可在同一终端运行解压后的 `./AutoPlay.app/Contents/MacOS/launcher`。
-3. 选择 **Lumine 2 → Minecraft 后台玩 → 模型直控 → 千问规划**，选择「凑齐橡木原木」或「通关 · 击败末影龙」。千问规划默认关闭。启用后默认勾选「自动查攻略和版本更新」，可独立关闭。
+3. 选择 **本地游戏 → Lumine 2 → Minecraft 后台玩 → 模型直控 → 千问规划**，选择「凑齐橡木原木」或「通关 · 击败末影龙」。千问规划默认关闭。启用后默认勾选「自动查攻略和版本更新」，可独立关闭。
 
 从 `team-game-lab` 目录使用命令行也可以启动。以下命令会向测试服发送游戏动作。
 
@@ -49,13 +66,13 @@ python3 desktop_play.py --target minecraft:default --controller mineflayer \
 
 | 模式 | 谁在控制 | 超时与模型故障 |
 |---|---|---|
-| A* 探索 `explore` | 延续原有导航、脱困和自动续跑。A* 负责移动，模型仅微调视角。 | 过期时忽略模型建议。临时错误有限重试，可在本轮切换到 Ollama，日志记录实际模型。 |
+| 图像规划 `legacy` | 沿用原有模型规划与输入转发。命令行省略 `--mc-policy` 时使用，界面中可自动续跑。 | 失败后有限重试，保留原模型。 |
 | 只观察 `observe` | 单轮记录画面和模型输出。`--dry-run` 也走此路径。bot 会登录服务器，不发送移动、视角或交互指令。 | 不自动切换模型。 |
-| 模型直控 `model` | 单轮运行。清空 A* 目标，按顺序执行每个约 33 毫秒的按键切片，执行后释放按键。 | 空动作、过期或无有效画面时停下。只有状态图时拒绝直控，不自动换模型。 |
+| 模型直控 `model` | 单轮运行。按顺序执行每个约 33 毫秒的按键切片，执行后释放按键。 | 空动作、过期或无有效画面时停下。只有状态图时拒绝直控，不自动换模型。 |
 
 **本地模型服务**　使用原有 `~/.dsh/team-game/lumine2/workflow.py serve --port 8909`。缺少该脚本时，AutoPlay 可用随包的 `lumine_mlx.py` 加载同一目录中已配置的 MLX Lumine 2 权重。兼容入口要求标准 `qwen3_5` 配置、分词器、图像处理配置和完整的权重分片，使用 `mlx-vlm==0.8.2` 与 Pillow。默认优先用 `~/modelscope-env/bin/python`，也可通过 `AUTOPLAY_MLX_PY` 指定解释器路径。适配器只在本机提供 Instant 推理，不负责下载模型或实现官方 SASH 缓存。
 
-**连续画面**　默认一帧配零条历史。选中直控与 MLX 后可以改为 2–4 帧。仅保留连续执行成功、没有报告问题的原生动作，N 帧对应 N−1 条历史。格式不匹配时清空历史，以当前单帧重试一次。切换视图或模型时清空上下文。MLX 不再收到示意图专用的 JSON 输出要求。
+**模型直控的连续画面**　默认一帧配零条历史。选中直控与 MLX 后可以改为 2–4 帧。仅保留连续执行成功、没有报告问题的原生动作，N 帧对应 N−1 条历史。格式不匹配时清空历史，以当前单帧重试一次。切换视图或模型时清空上下文。MLX 不再收到示意图专用的 JSON 输出要求。
 
 **直控边界**　默认丢弃从开始渲染到返回决策超过 1,000 ms 的动作。可用 `--mc-max-age-ms` 调整。它是过期保护，和 200 ms 的目标控制周期是两项独立指标。支持移动、转向、数字键与滚轮切栏。右键支持使用手持物品或定向放置。短按左键挥手，连续六片只按左键才尝试挖掘准星下可达的原木或普通石头，禁止挖脚下支撑。挖掘超时约 5 秒。不支持的输入记在回执的 `issues` 中。启用千问规划后，采集仅允许移动、转向和定向挖掘指定原木，并按背包数量验收。尚未实现自动合成。
 
@@ -92,12 +109,11 @@ python3 desktop_play.py --target minecraft:default --controller mineflayer --mod
   - `localgames.py` — 本地游戏检测（.app / Minecraft / Steam / 手动添加）
   - `webgames.py` — 网页游戏库（内置 + 用户添加网址，持久化）
   - `desktop_play.py` — 本地游戏视觉驱动（窗口抓帧 → 模型决策 → 可选键鼠执行 / Mineflayer 协议控制）
-  - `mc_controller.py` — Minecraft 协议控制器（离屏视角、动作映射、相对朝向状态示意图、卡住检测与自动脱困、bridge 生命周期）
-  - `mc_server.py` — 内置本地 26.1 离线服务端管理（复用已运行服、只回收自己启动的进程组）
-  - `mc_stats.py` — 每轮完成自动落盘 JSONL、累计脱困次数/位移与重启恢复
-  - `mc_guide.py` — 按 mtime 热读取攻略官产出的 `guides/mc_guide_policy.json`，驱动净进展判据、脱困阶梯与 Movements 参数（缺失时回退默认）
-  - `mc_guide_refresh.py` + `guide_lookup.py` — 攻略官自动刷新闭环：按最近轮次统计诊断症状 → 联网查具体子问题 → 抽取高相关要点入库 → 合并生成策略 → 下一轮自动生效
-  - `mc_bridge.js` — Mineflayer bridge（stdin JSON 命令 → bot API，stdout 只输出 JSON 行；按攻略策略接入 mineflayer-pathfinder A* 寻路、真停与复用 goal 脱困）
+  - `mc_controller.py` 负责机器人连接、视图获取、输入转发和直控约束。
+  - `mc_server.py` 管理本地 26.1 离线服务端，复用已运行的服务，只回收应用启动的进程。
+  - `mc_stats.py` 保存每轮统计，`mc_guide.py` 根据渲染方式调整视觉提示。
+  - `mc_bridge.js` 通过 Mineflayer 执行输入和读取状态，`mc_render.js` 与 `mc_voxel.js` 提供第一人称画面。
+  - `mc_tasks.py` 维护通关计划与背包验收，`mc_research.py` 按版本查询和缓存官方资料。
   - `autoplay.py` — 网页游戏引擎（v2 探测 / 3D 射击确定性瞄准）
   - `static_server.py` — 本地网页多线程静态服务
   - `build_app.sh` — 重新构建 `.app`（改完运行 `./build_app.sh`，再复制到 /Applications）
@@ -123,52 +139,32 @@ python3 desktop_play.py --target minecraft:default --controller mineflayer --mod
   游戏网页仍可正常自动玩。
   网页分区在浏览器通道正常时，即使选纯文本模型也显示「运行正常」：网页游戏不依赖当前模型，
   但四项子状态里的推理模型仍如实显示「不能看图」。
-- **五项子状态**：推理模型、浏览器通道 `:3000`、本地驱动、游戏服务 `:8899`、MC 本地服 `:25565`（按需自动启动，非阻塞项）。
+- **分区状态**：网页区检查 Ego Lite、内置资源和网页模型网关。本地区检查推理模型、本地驱动和 MC 服务。
 - **使用的模型**：下拉列出本机全部可用模型，并标注来源、参数量、体积和能否看图：
   - `MLX 本地` — 原生动作协议，可直接驱动游戏；
   - `Ollama` — 带视觉的给结构化意图（宿主转成动作），纯文本的会明确提示"不能看图"。
 - **游戏对象**：两个分区。
   - `本地游戏` — 自动扫描已安装游戏（按 Info.plist 分类 / 发行商标识 / 名称线索 / Minecraft 版本 /
     Steam 库），提取真实图标显示；「添加应用…」可手动指定任意 `.app` 或目录。
-  - `游戏网页` — 内置 7 个（灭灯、扫雷、精准点击、跑酷、坐标归位、3D 射击、2048），
+  - `游戏网页` — 提供 8 个入口（灭灯、扫雷、精准点击、跑酷、坐标归位、星港、3D 射击、2048），
     「添加网址…」可加任意网页游戏并持久保存。
-- **🟢 后台自动玩**（控制区顶部绿色 banner 的「开始后台玩」）：真正零占用的自动挂机路径。
+- **🟢 后台自动玩**（控制区的「开始轮换」）：真正零占用的自动挂机路径。
   点一次后，后端用 `autoplay.py auto --v2-only` 在 ego-browser 独立浏览器进程里**持续轮转网页游戏**
-  （灭灯/扫雷/精准点击/跑酷/坐标，排除需 8909 推理服务的 3D 射击），一回合结束后自动开下一回合，
-  直到点「停止后台玩」。全程不占用键鼠、不弹前台、不截用户桌面；也不需要视觉模型。
+  （灭灯/扫雷/精准点击/跑酷/坐标/星港），一回合结束后自动开下一回合，
+  直到点「停止轮换」。全程不占用键鼠、不弹前台、不截用户桌面；也不需要视觉模型。
   这是默认推荐路径——应用启动即选中「游戏网页」标签。
 - **🟣 Minecraft 后台玩**（控制区蓝色 banner 的「开始 MC 后台玩」）：把此前需要手工敲命令的整条
   MC 后台链路做进软件，一键启动、自动续跑、一键停止：
   - 自动确保本地 `server-26.1` 离线服务端在线（`online-mode=false`，已在线则复用；由软件启动的服在
     关窗退出时回收，外部自建服不受影响）；也可点「本地服：在线/未启动」单独启停。
-  - 内置与状态示意图真实图例一致的提示词：示意图按 bot 朝向旋转（上方=W 前进、右方=D、左方=A、下方=S），
-    图例为黄色=bot / 绿色=草地 / 棕色=泥土或树木 / 蓝色=水 / 灰色=石头 / 红色=敌对生物 / 紫色=其他实体 /
-    深色=空气 / 格子右上角白块=齐头障碍；避开水域与怪物、被水包围时跳跃上浮，避免模型在示意图里脑补草地并溺水。
-  - **攻略驱动的导航与脱困**（由 `autoplay-guides` 查攻略专家产出策略，见 `guides/`）：
-    `mc_bridge.js` 接入 `mineflayer-pathfinder`（A* 寻路、`liquidCost=4` / `digCost=4` / `placeCost=12`、
-    `allow1by1towers`、禁跑酷、安全下落 ≤3、`thinkTimeout=8000`），在已加载区块里优先挑选「干燥落脚点」
-    并远离敌对生物，由寻路器主导移动，模型只做视角微调；按上游 PR #393 给 2.4.5 的
-    `getMoveDiagonal` 幂等补上 `if (y === 1) return`（禁止会撞角的对角跳，消除反复 `path_reset('stuck')`）；
-    `repath` 先 `stop() + setGoal(null) + 清控制位` 真停，再用**同一个 goal 对象**重设，避免换对象触发 `GoalChanged`。
-    Python 侧按**相对锚点净进展**判卡（锚点 2 格 / 7 步，而非帧间位移之和，避免正常绕障被误判卡住），
-    卡住时走 `repath → jump → backoff` 三级阶梯，阶梯用尽标记 `unreachable` 并换目标，不无限瞎跳。
-    `NET / STUCK / LADDER / UNREACH / ESCAPES / TRAVEL` 实时写进示意图与提示词。
-    **攻略自动刷新**：每轮结束检查最近 8 轮统计，若脱困均值 ≥2.2 或位移均值 <4.0 且距上次刷新 ≥15 分钟，
-    后台自动联网查具体攻略、按主题词门禁抽取要点、更新 `guides/*.md` 与 `mc_guide_policy.json`；
-    banner 上可点「刷新攻略」立即手动触发，策略在下一轮自动生效。只统计探索模式的移动结果，避免观察模式触发刷新。
-    A* 寻路依赖 `mineflayer-pathfinder@2.4.5`（装在 `~/.dsh/team-game/minecraft/mineflayer-bridge`，
-    2.4.5 对角跳补丁由 `mc_controller.ensure_pathfinder_patch()` 启动时幂等应用；缺失时降级为传统按键控制）：
-    `npm install mineflayer-pathfinder@2.4.5 --no-audit --no-fund`。
-  - **每轮跑完自动统计**：`SUMMARY` 与完成日志均带当轮 `escapes` / `travel` 与累计值；每轮自动追加一行到
-    `~/.dsh/team-game/app/mc-rounds.jsonl`（含时间、轮次、合法动作、命令数、脱困、位移、退出码），
-    服务重启后自动恢复累计，不丢历史。
-  - 通过 `desktop_play.py --controller mineflayer` 以协议 bot 控制，每 `步数` 步为一回合，仅 A* 探索在 3 秒后自动续跑，
-    banner 上实时显示已跑轮次、合法动作数、当轮与累计脱困次数/位移；**不截屏、不动键鼠、不启动/激活任何 MC 客户端窗口**。
+  - 图像规划模式兼容原有攻略刷新和输入转发。观察与直控每次运行一段。千问通关任务可以在步数用完后手动续跑。
+  - 游戏画面来自机器人视角。三种后台模式均不使用系统键鼠、不启动客户端窗口。
+  - 每轮统计保存在 `~/.dsh/team-game/app/mc-rounds.jsonl`，通关任务进度保存在 `~/.dsh/team-game/app/missions/`。
   - 需要带视觉的模型（Ollama 视觉模型或 MLX 模型）；运行时优先尝试离屏 3D，其次体素视图，最后才使用状态图。
   - 对应 API：`POST /api/play {"mode":"mc","steps":20,...}`、`POST /api/mc/server {"action":"start|stop"}`、
     `GET /api/mc/stats?limit=20`（累计统计 + 最近轮次明细）、
-    `GET /api/mc/guides`（知识库标题 / 可执行策略 / 最近刷新诊断）、
-    `POST /api/mc/guides/refresh {"force":true}`（手动触发攻略刷新）；
+    `GET /api/mc/guides`（图像规划器状态）、
+    `POST /api/mc/guides/refresh {"force":true}`（请求图像规划器刷新资料）；
     `/api/state` 新增 `mcLoop`、`mcStats`、`mcGuides`、`mcServer` 字段。
 - **▶ 开始自动玩**：手动跑当前标签选中的一款（默认只观察截图 + 模型判读 + 写日志，不移动鼠标、不按键、
   不启动游戏）。勾选「允许接管键鼠」后才会真实操作，并在日志用黄色标出。本地游戏若未开窗口，
@@ -190,7 +186,7 @@ python3 desktop_play.py --target minecraft:default --controller mineflayer --mod
 | 对象 | 链路 | 是否用所选模型 |
 |---|---|---|
 | 本地游戏（NTE / Minecraft / 手动添加 / Steam） | `desktop_play.py`：截图 → 所选模型决策 → （授权后）cliclick 执行 | 是 |
-| 网页游戏（内置 + 自定义） | `autoplay.py`：v2 运行时探测 / 3D 射击确定性像素瞄准 | 否（零 token） |
+| 网页游戏 | `autoplay.py`：本地策略 / 通用模型 / Hybrid | 在线及自定义页面需要网页模型 |
 
 网页游戏走浏览器内部事件，不占用物理鼠标键盘；本地游戏默认链路需要视觉模型 + 系统级键鼠，
 Minecraft 额外提供零物理键鼠、零桌面占用的协议链路。
@@ -232,7 +228,7 @@ GUI 接入（本地游戏分区的「运行方式」选 `Minecraft 免占用（�
 
 1. 本机运行一个原版 Java 版 Minecraft 服务器（默认 `127.0.0.1:25565`，可用 `--mc-host/--mc-port/--mc-username` 覆盖）。
    应用可复用本地服，或从已配置的 `~/.dsh/team-game/minecraft/server-26.1/server.jar` 启动。仓库和应用包均不附带游戏服务端。
-2. 在 `~/.dsh/team-game/minecraft/mineflayer-bridge/` 使用 Node.js 22 和 `npm install mineflayer mineflayer-pathfinder@2.4.5`。体素视图无需 Chrome。
+2. 在 `~/.dsh/team-game/minecraft/mineflayer-bridge/` 使用 Node.js 22 和 `npm install mineflayer`。体素视图无需 Chrome。
 3. 如需离屏 3D，在该目录运行 `npm install --ignore-scripts prismarine-viewer@1.33.0 puppeteer-core@26.3.0`，并使用本机 Google Chrome。
    此渲染器不使用原生 canvas。仅当 viewer 支持该协议版本时启用，测试用的 1.21.4 在支持列表中，26.1 不在其中。
 4. `desktop_play.py` 默认**不回退全屏截图**：无窗口 ID 或窗口抓帧失败时跳过该步并记 `frameError`；
@@ -244,7 +240,7 @@ GUI 接入（本地游戏分区的「运行方式」选 `Minecraft 免占用（�
 
 ## 安全默认值
 
-1. **不接管键鼠**：`desktop_play.py` 默认 `observe`，不调用 cliclick、不 `open` 游戏；
+1. **不接管键鼠**：`desktop_play.py` 的本地窗口控制默认只观察，不调用 cliclick、不 `open` 游戏；
    必须显式 `--allow-control` 才真实操作，`--launch` 也只在接管模式下由界面传入。
 2. **不启动全屏游戏**：未授权时不会拉起 Minecraft 之类的全屏程序，避免抢走当前桌面。
 3. **不占物理输入**：网页游戏通过浏览器内部事件驱动，不会移动你的光标。
@@ -289,5 +285,5 @@ GUI 接入（本地游戏分区的「运行方式」选 `Minecraft 免占用（�
 
 - 本地游戏能否真的被玩起来，取决于所选视觉模型的能力与游戏本身（联网 3D 游戏需要先完成登录/新手引导）。
   当前可验证的是"能判读画面并给出合法动作"，效果强弱属于模型能力问题。
-- 网页类游戏依赖网关 :3000 与 ego-browser；3D 射击不依赖模型服务。
+- 自定义网页依赖网关 :3000 与 ego-browser；3D 射击不依赖模型服务。
 - 自定义网址能否玩通，取决于站点是否为单页、按键/点击可操作（iframe、需登录的站点不支持）。

@@ -10,7 +10,6 @@
 import json
 import math
 import os
-import re
 import select
 import shutil
 import struct
@@ -20,8 +19,6 @@ import tempfile
 import time
 import zlib
 from pathlib import Path
-
-import mc_guide
 
 ROOT = Path.home() / ".dsh" / "team-game"
 BRIDGE_DIR = ROOT / "minecraft" / "mineflayer-bridge"
@@ -36,57 +33,9 @@ NODE_CANDIDATES = (
 READY_TIMEOUT = 30.0
 REQUEST_TIMEOUT = 60.0
 
-# 与 JS 直控共用 MC 默认灵敏度。Mineflayer 的 yaw 向左为正，pitch 向上为正。
-LOOK_SCALE = math.radians(0.15)
-
-CONTROL_KEYS = ("forward", "back", "left", "right", "jump", "sneak", "sprint")
 COLLECT_LOGS = frozenset(("oak_log", "birch_log", "spruce_log", "jungle_log", "acacia_log",
                           "dark_oak_log", "mangrove_log", "cherry_log", "pale_oak_log"))
 COLLECT_MOTION = frozenset(("w", "a", "s", "d", "space", "shift", "ctrl"))
-
-# 攻略驱动（autoplay-guides / mc_guide_policy.json）：
-# 判卡看「相对锚点的净进展」而非帧间位移之和，避免原地来回抖动被误算为探索；
-# 脱困采用 repath → jump → backoff 三级阶梯，用尽则报 unreachable 并换目标，不无限瞎跳。
-_PROGRESS = mc_guide.progress_cfg()
-STUCK_THRESHOLD = int(_PROGRESS.get("threshold", 3))
-STUCK_EPS = float(_PROGRESS.get("eps", 0.35))
-PROGRESS_ANCHOR_EPS = 1.0       # 相对锚点净移动 ≥ 1 格才算实质进展
-MAX_LADDER_CYCLES = mc_guide.max_ladder_cycles()
-ESCAPE_ORDER = mc_guide.escape_order()
-
-
-PATCH_MARK = "AutoPlay patch PR#393"
-
-
-def ensure_pathfinder_patch(policy=None):
-    """按攻略对 mineflayer-pathfinder 2.4.5 打上游 PR #393 幂等补丁。
-
-    2.4.5 的 getMoveDiagonal 允许 y===1 的对角跳，会擦到抬高方块边角并反复
-    path_reset('stuck')；上游 master 已修但未发布，这里把 if (y === 1) return
-    补到 node_modules，重复调用不重复打补丁。
-    """
-    cfg = (policy or mc_guide.load_policy()).get("pathfinderPatch") or {}
-    if not cfg.get("diagonalJumpReturn", True):
-        return False
-    p = BRIDGE_DIR / "node_modules" / "mineflayer-pathfinder" / "lib" / "movements.js"
-    try:
-        s = p.read_text(encoding="utf-8")
-    except OSError:
-        return False
-    if PATCH_MARK in s or re.search(
-            r"const y = blockC\.physical \? 1 : 0[^\n]*\n\s*if \(y === 1\) return", s):
-        return False
-    old = "  const y = blockC.physical ? 1 : 0\n"
-    if old not in s:
-        return False
-    new = ("  const y = blockC.physical ? 1 : 0 // " + PATCH_MARK + "\n"
-           "  // 对角跳会擦到抬高方块边角，改用正交跳，避免 path_reset('stuck')\n"
-           "  if (y === 1) return\n")
-    try:
-        p.write_text(s.replace(old, new, 1), encoding="utf-8")
-    except OSError:
-        return False
-    return True
 
 
 def _node_path():
@@ -100,7 +49,12 @@ def _node_path():
 
 
 def _offscreen_ready():
-    """检测浏览器渲染的依赖。实际可用性还取决于连接后的游戏版本。"""
+    """检测本机材质渲染器或浏览器渲染的依赖。实际可用性还取决于连接后的游戏版本。"""
+    voxel = BRIDGE_DIR / "voxel"
+    if ((voxel / "voxel.js").is_file()
+            and (Path.home() / ".minecraft/versions/26.1/26.1.jar").is_file()
+            and all((voxel / "node_modules" / dep).is_dir() for dep in ("pngjs", "adm-zip"))):
+        return True
     modules = BRIDGE_DIR / "node_modules"
     return (CHROME.is_file() and (modules / "prismarine-viewer").is_dir()
             and (modules / "puppeteer-core").is_dir())
@@ -143,77 +97,6 @@ def available():
                  "优先尝试第一人称体素视图（无实体、HUD 或原始材质），失败时回退状态示意图"),
     })
     return base
-
-
-def action_to_commands(action):
-    """纯函数：把 models.py 现有 action schema 映射为 bridge 命令列表。
-
-    不要求模型输出新字段；非法键、滚轮与 LB/RB/MB 静默忽略（不伪造动作）。
-    方向键每次都发完整 control state，避免上一次的按键残留。
-    """
-    if not isinstance(action, dict):
-        return []
-    state = {k: False for k in CONTROL_KEYS}
-    jump_once = False
-    chunks = action.get("keys_33ms") or []
-    if isinstance(chunks, (str, dict)):
-        chunks = [chunks]
-    for chunk in chunks:
-        keys = chunk if isinstance(chunk, (list, tuple)) else [chunk]
-        for raw in keys:
-            k = str(raw).strip().lower()
-            if k == "w":
-                state["forward"] = True
-            elif k == "s":
-                state["back"] = True
-            elif k == "a":
-                state["left"] = True
-            elif k == "d":
-                state["right"] = True
-            elif k == "space":
-                jump_once = True
-            elif k == "shift":
-                state["sneak"] = True
-            elif k in ("ctrl", "control"):
-                state["sprint"] = True
-            # wheel / LB / RB / MB / 其它键：此协议控制器不支持，静默忽略
-
-    commands = [{"type": "control", "state": state}]
-    mouse = action.get("mouse")
-    if isinstance(mouse, dict):
-        try:
-            dx = float(mouse.get("dx") or 0)
-            dy = float(mouse.get("dy") or 0)
-        except (TypeError, ValueError):
-            dx = dy = 0.0
-        if dx or dy:
-            commands.append({"type": "look",
-                             "yaw": round(-dx * LOOK_SCALE, 4),
-                             "pitch": round(-dy * LOOK_SCALE, 4)})
-    if jump_once:
-        commands.append({"type": "jump"})
-    return commands
-
-
-def escape_commands(phase, order=None):
-    """攻略三级脱困阶梯：repath（先重规划、不跳）→ jump（单次跳）→ backoff（后退转向）。
-
-    纯函数，方便单测钉住阶梯顺序与「禁止连续盲跳」。
-    """
-    order = list(order or ESCAPE_ORDER)
-    step = order[int(phase) % len(order)] if order else "repath"
-    plans = {
-        "repath": (0.9, {"forward": True, "right": True}),
-        "jump": (1.57, {"forward": True, "jump": True}),
-        "backoff": (2.6, {"back": True, "left": True}),
-    }
-    yaw, pressed = plans.get(step, plans["repath"])
-    state = {k: False for k in CONTROL_KEYS}
-    state.update(pressed)
-    return [
-        {"type": "look", "yaw": yaw, "pitch": 0, "source": "auto-escape", "step": step},
-        {"type": "control", "state": state, "source": "auto-escape", "step": step},
-    ]
 
 
 # ---------------------------------------------------------------- 状态示意图（纯标准库）
@@ -368,8 +251,6 @@ def _draw_schematic(state, path):
         rect(gx0 + (rx + radius) * cell + 9, gy0 + (radius - ry) * cell + 9, 10, 10, color)
 
     pos = state.get("pos") or {}
-    stuck = int(num(state.get("stuckSteps")))
-    escapes = int(num(state.get("escapeCount")))
     travel = num(state.get("travel"))
     text("BOT STATE MAP - NOT A REAL SCREENSHOT", 24, 22, (255, 190, 120), 2)
     text("VIEW ROTATED TO BOT FACING - FWD IS UP", 24, 45, (150, 220, 170), 1)
@@ -383,13 +264,7 @@ def _draw_schematic(state, path):
     text("YELLOW=BOT GREEN=GRASS BROWN=DIRT WOOD", px, 194, (200, 208, 220), 1)
     text("BLUE=WATER GRAY=STONE RED=HOSTILE", px, 216, (200, 208, 220), 1)
     text("PURPLE=OTHER DARK=AIR WHITE=WALL", px, 238, (160, 168, 180), 1)
-    text(f"STUCK={stuck} ESCAPES={escapes} TRAVEL={travel:.1f}", px, 258,
-         (255, 140, 120) if stuck >= STUCK_THRESHOLD - 1 else (200, 208, 220), 1)
-    text(f"NET={num(state.get('netProgress')):.1f} LADDER={int(num(state.get('ladderPhase')))} "
-         f"UNREACH={1 if state.get('unreachable') else 0}", px, 278,
-         (255, 140, 120) if state.get("unreachable") else (190, 200, 215), 1)
-    text("GUIDE: A* DRY LAND - NO BLIND JUMP", px, 298, (150, 220, 170), 1)
-    text("WHITE MARK = BLOCK AHEAD JUMP OR TURN", px, 318, (190, 200, 215), 1)
+    text(f"TRAVEL={travel:.1f}", px, 258)
     hp = max(0.0, min(1.0, num(state.get("health")) / 20.0))
     rect(px, 346, 300, 22, (60, 64, 72))
     rect(px, 346, int(300 * hp), 22, (90, 200, 110))
@@ -413,14 +288,6 @@ def _draw_schematic(state, path):
 class Controller:
     # 类级默认值：兼容绕过 __init__ 的单元测试构造
     _last_pos = None
-    _anchor = None
-    _stuck_steps = 0
-    _escape_count = 0
-    _escape_phase = 0
-    _ladder_phase = 0
-    _unreachable = False
-    _net_progress = 0.0
-    _pathfinder_available = False
     _travel = 0.0
 
     def __init__(self, proc, stderr_file=None):
@@ -429,14 +296,6 @@ class Controller:
         self._id = 0
         self._buf = ""       # 跨 select 累积的半行（bridge 可能分多次写一行 JSON）
         self._last_pos = None
-        self._anchor = None
-        self._stuck_steps = 0
-        self._escape_count = 0
-        self._escape_phase = 0
-        self._ladder_phase = 0
-        self._unreachable = False
-        self._net_progress = 0.0
-        self._pathfinder_available = False
         self._travel = 0.0
 
     def _fd(self):
@@ -521,7 +380,7 @@ class Controller:
                 return msg
 
     def _note_state(self, state):
-        """攻略判据：相对锚点的净进展，而非帧间位移之和（避免来回抖动被算成探索）。"""
+        """仅在新画面记录一次水平移动距离。"""
         if not isinstance(state, dict):
             return state
         pos = state.get("pos") or {}
@@ -529,38 +388,10 @@ class Controller:
             x, z = float(pos.get("x")), float(pos.get("z"))
         except (TypeError, ValueError):
             return state
-        pf = state.get("pathfinder") or {}
-        self._pathfinder_available = bool(pf.get("enabled"))
         if self._last_pos is not None:
             self._travel += math.hypot(x - self._last_pos[0], z - self._last_pos[1])
-        policy = mc_guide.load_policy()
-        anchor_eps = mc_guide.anchor_eps(policy)
-        stuck_eps = float(policy["progressAnchor"].get("eps", STUCK_EPS))
-        if self._anchor is None:
-            self._anchor = (x, z)
-            self._net_progress = 0.0
-        else:
-            net = math.hypot(x - self._anchor[0], z - self._anchor[1])
-            self._net_progress = round(net, 2)
-            if net >= anchor_eps:
-                # 真正离开锚点 ≥ 攻略锚点距离：重置锚点与脱困阶梯
-                self._anchor = (x, z)
-                self._net_progress = 0.0
-                self._stuck_steps = 0
-                self._ladder_phase = 0
-                self._unreachable = False
-            elif self._last_pos is None or math.hypot(x - self._last_pos[0], z - self._last_pos[1]) < stuck_eps:
-                self._stuck_steps += 1
-            else:
-                # 有抖动但没离开锚点（绕圈/贴墙来回蹭）同样累积卡住计数
-                self._stuck_steps += 1
-        self._last_pos = (x, z)
-        state["stuckSteps"] = self._stuck_steps
-        state["escapeCount"] = self._escape_count
+        self._last_pos = x, z
         state["travel"] = round(self._travel, 2)
-        state["netProgress"] = self._net_progress
-        state["ladderPhase"] = self._ladder_phase
-        state["unreachable"] = self._unreachable
         return state
 
     def _control_request(self, command):
@@ -570,9 +401,7 @@ class Controller:
         return [dict(command, result=result)]
 
     def pause(self):
-        """撤销 A* 目标和正在进行的动作，不触发探索或脱困。"""
-        self._stuck_steps = self._ladder_phase = 0
-        self._anchor = None
+        """取消尚未结束的按键、使用物品及挖掘。"""
         return self._control_request({"type": "pause"})
 
     def apply_model(self, action, *, collect=None):
@@ -620,46 +449,13 @@ class Controller:
         return self._control_request(cmd)
 
     def apply(self, action):
-        """按攻略驱动移动：A* 寻路优先，卡住走 repath→jump→backoff 三级阶梯。"""
-        commands = []
-        if self._pathfinder_available:
-            # 攻略：由 A* 寻路器主导移动，模型只做视角微调，不再直接按 W 顶墙。
-            exp = {"type": "explore", "source": "guide-pathfinder"}
-            self._write(exp)
-            commands.append(exp)
-            for cmd in action_to_commands(action):
-                if cmd.get("type") == "look":
-                    self._write(cmd)
-                    commands.append(cmd)
-        else:
-            commands = action_to_commands(action)
-            for cmd in commands:
-                self._write(cmd)
-
-        policy = mc_guide.load_policy()
-        threshold = int(policy["progressAnchor"].get("threshold", STUCK_THRESHOLD))
-        order = mc_guide.escape_order(policy)
-        max_cycles = mc_guide.max_ladder_cycles(policy)
-        if self._stuck_steps >= threshold:
-            if self._pathfinder_available:
-                # 阶梯第 1 级：先真停旧路径并重规划，不立刻盲跳
-                rp = {"type": "repath", "source": "auto-escape", "step": "repath"}
-                self._write(rp)
-                commands.append(rp)
-            extra = escape_commands(self._ladder_phase, order)
-            for cmd in extra:
-                self._write(cmd)
-            commands.extend(extra)
-            self._stuck_steps = 0
-            self._escape_count += 1
-            self._escape_phase += 1
-            self._ladder_phase += 1
-            if self._ladder_phase >= max_cycles * max(1, len(order)):
-                # 攻略：阶梯用尽 → 如实标记 unreachable，换目标，不无限瞎跳
-                self._unreachable = True
-                self._anchor = self._last_pos
-                self._ladder_phase = 0
-        return commands
+        reply = self._request({"type":"input","action":{
+            "keys_33ms":action.get("keys_33ms") or [],
+            "mouse":action.get("mouse") or {}}},timeout=12)
+        if reply.get("type") != "inputResult":
+            raise RuntimeError(reply.get("message","input acknowledgement missing"))
+        self.last_input = reply
+        return [] if reply["idle"] else [reply]
 
     def _read_state(self, *, read_only):
         st = self._request({"type": "state", "readOnly": read_only}, timeout=12)
@@ -669,7 +465,7 @@ class Controller:
         return state
 
     def snapshot(self):
-        """只读复查目标和背包，不计入探索的位移或卡住步数。"""
+        """只读复查目标和背包，不累计位移。"""
         return self._read_state(read_only=True)
 
     def render_view(self, path):
@@ -744,7 +540,6 @@ def start(host="127.0.0.1", port=25565, username="AutoPlayBot"):
     avail = available()
     if not avail.get("ok"):
         raise RuntimeError(avail.get("hint") or "Mineflayer 依赖不可用")
-    ensure_pathfinder_patch()
     stderr_file = tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace")
     env = os.environ.copy()
     env.pop("AUTOPLAY_QWEN_API_KEY", None)
@@ -754,7 +549,7 @@ def start(host="127.0.0.1", port=25565, username="AutoPlayBot"):
         [str(BRIDGE_DIR / "node_modules"), env.get("NODE_PATH", "")]).rstrip(os.pathsep)
     proc = subprocess.Popen(
         [avail["node"], str(BRIDGE_JS), "--host", str(host), "--port", str(port),
-         "--username", str(username), "--policy", str(mc_guide.policy_path())],
+         "--username", str(username)],
         cwd=str(BRIDGE_DIR), env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
         stderr=stderr_file, text=False, bufsize=0, start_new_session=True)
     ctrl = Controller(proc, stderr_file)

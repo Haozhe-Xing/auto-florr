@@ -12,7 +12,7 @@ dsh（DeepSeek Harness）的「nuro-sama 式电脑自主控制」能力。**本�
 
 [![auto-florr 整体架构。上方比较两个运行入口，中间展示 Minecraft 的三种控制模式，下方展示 Lumine 2 的连续画面和按键时序。](team-game-lab/docs/autoplay-architecture.svg)](team-game-lab/docs/autoplay-architecture.svg)
 
-**图 1　从游戏画面到控制指令。**（a）展示各类游戏的输入和执行方式。（b）沿绿色箭头可以看到，只有 A* 探索和模型直控会通过 Mineflayer 向游戏发送动作。（c）以三帧画面为例，展示 Lumine 2 怎样接收历史动作并输出下一段按键序列。
+**图 1　从游戏画面到控制指令。**（a）展示各类游戏的输入和执行方式。（b）沿绿色箭头可以看到，只有图像规划和模型直控会通过 Mineflayer 向游戏发送动作。（c）以三帧画面为例，展示 Lumine 2 怎样接收历史动作并输出下一段按键序列。
 
 ### Minecraft 通关规划与执行
 

@@ -40,6 +40,7 @@ def record(path, stats, ts, rc):
         "parseOk": stats["parseOk"], "commandsSent": stats["commandsSent"],
         "escapes": stats["escapes"], "travel": stats["travel"], "rc": rc,
     }
+    row.update({key: stats[key] for key in MODEL_METRICS if key in stats})
     stats["totalEscapes"] = int(stats.get("totalEscapes", 0)) + int(row["escapes"])
     stats["totalTravel"] = round(float(stats.get("totalTravel", 0.0)) + float(row["travel"]), 2)
     try:

@@ -26,8 +26,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
 import console_app as core
-import mc_guide
-import mc_guide_refresh
+import ego_driver
 import mc_planner
 import mc_stats
 import mc_tasks
@@ -84,7 +83,7 @@ class Backend:
         self._loop_kind = None   # "web" | "mc"，决定续跑命令构造
         self._mc_target = "minecraft:default"
         self._mc_model = None
-        self._mc_policy = "explore"
+        self._mc_policy = "legacy"
         self._mc_frames = 1
         self._mc_planner = "off"
         paused = mc_tasks.latest_paused(core.APP_DIR / "missions")
@@ -93,17 +92,16 @@ class Backend:
                          "escapes": 0, "travel": 0.0, "totalEscapes": 0,
                          "totalTravel": 0.0, "lastRound": None}
         self._mc_round_pending = False
-        self._guide_refreshing = False
-        self._guide_refresh_interval = int(
-            os.environ.get("AUTOPLAY_GUIDE_REFRESH_INTERVAL", "900") or 900)
         self._load_mc_stats()
         self.controller = "input"
         self.mc_host = "127.0.0.1"
         self.mc_port = "25565"
+        self._started_mc_pid = None
         self.steps = 3
         self._steps_custom = False     # 用户手动设过步数后，选游戏不再静默覆盖
         self.allow_control = False
 
+        self.web_result = None
         self.logs = []                 # [{id, ts, tag, text}]
         self._log_seq = 0
         self.log_lock = threading.Lock()
@@ -122,6 +120,7 @@ class Backend:
 
         self.reload_models()
         self.reload_games()
+        self.steps = int((self.selected_web or {}).get("steps") or 3)
         self.mc_probe = core.run_json(core.MC_CONTROLLER, "probe", timeout=15)
         self.mc_server = core.run_json(core.MC_SERVER, "status", timeout=10) or {
             "ok": True, "running": False, "managed": False, "port": 25565,
@@ -145,53 +144,17 @@ class Backend:
                 "file": str(MC_STATS_FILE),
                 "recent": mc_stats.recent(MC_STATS_FILE, limit)}
 
-    # ---------------------------------------------------------------- 攻略官自动刷新
+    # ---------------------------------------------------------------- 图像规划模式的攻略刷新
     def mc_guides_report(self):
-        """当前攻略知识库、可执行策略与最近一次自动刷新报告。"""
-        report = {}
-        try:
-            report = json.loads(mc_guide_refresh.REPORT_FILE.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            pass
-        policy = mc_guide.load_policy()
-        return {"ok": True, "titles": mc_guide.knowledge_titles(),
-                "policy": policy, "lastRefresh": report,
-                "autoIntervalSec": self._guide_refresh_interval,
-                "refreshing": self._guide_refreshing}
+        enabled = (self.model or {}).get("id") == "mlx:lumine2" and os.getenv("AUTOPLAY_QWEN") != "0"
+        return {"mode": "qwen", "refreshing": False, "enabled": enabled}
 
     def mc_refresh_guides(self, force=True, questions=None):
-        """手动触发攻略刷新；强制模式忽略自动刷新冷却。"""
-        if self._guide_refreshing:
-            return {"ok": False, "error": "攻略刷新正在进行中"}
-        self._guide_refreshing = True
-        try:
-            if force:
-                r = mc_guide_refresh.refresh(questions=questions, rounds_file=MC_STATS_FILE)
-            else:
-                r = mc_guide_refresh.maybe_auto_refresh(
-                    rounds_file=MC_STATS_FILE, min_interval_sec=self._guide_refresh_interval)
-            if r and r.get("changed"):
-                diag = r.get("diagnosis") or {}
-                self.log(f"[攻略] 自动刷新完成 · 脱困均值 {diag.get('avgEscapes', '-')} / "
-                         f"位移均值 {diag.get('avgTravel', '-')} · 更新 "
-                         f"{len(r.get('ruleNames') or [])} 条策略（下一轮生效）", "ok")
-            else:
-                self.log("[攻略] 刷新检查完成 · 无需更新或暂无有效命中", "info")
-            return {"ok": True, "guideRefresh": r or {"changed": False, "reason": "无需刷新"}}
-        except Exception as e:
-            self.log(f"[攻略] 刷新失败：{str(e)[:160]}", "warn")
-            return {"ok": False, "error": str(e)[:200]}
-        finally:
-            self._guide_refreshing = False
+        d = core.APP_DIR / "guides/qwen"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "refresh.request").touch()
+        return {"ok": True, "guideRefresh": {"changed": True}}
 
-    def _mc_auto_guide_check(self):
-        """每轮结束后后台检查：脱困/位移异常且过冷却期时自动刷新攻略。"""
-        if self._guide_refreshing:
-            return
-        threading.Thread(target=self.mc_refresh_guides, kwargs={"force": False},
-                         daemon=True).start()
-
-    # ---------------------------------------------------------------- 数据
     def reload_models(self):
         self.models = core.run_json(core.MODELS, "list") or []
         cur = core.run_json(core.MODELS, "current") or {}
@@ -232,6 +195,7 @@ class Backend:
         # 保留用户手设的步数；未手设时沿用该游戏默认步数
         if not self._steps_custom:
             self.steps = int(it.get("steps") or self.steps)
+        self.q.put(("refresh", None))
         self.log(f"[选择] {'本地游戏' if mode == 'local' else '网页游戏'}：{it['name']}", "info")
         return {"ok": True}
 
@@ -239,6 +203,10 @@ class Backend:
         if mode not in ("local", "web", "auto"):
             return {"ok": False, "error": "无效模式"}
         self.mode = mode
+        if not self._steps_custom:
+            item = self.selected_local if mode == "local" else self.selected_web
+            self.steps = int((item or {}).get("steps") or 3)
+        self.q.put(("refresh", None))
         return {"ok": True}
 
     def set_steps(self, steps):
@@ -357,7 +325,8 @@ class Backend:
             mc_port = 25565
         ok = {
             "infer": model_ok,
-            "browser": core.port_open(3000),
+            "browser": ego_driver.available(),
+            "gateway": core.port_open(3000),
             "engine": core.DESKTOP_PLAY.exists() and core.AUTOPLAY.exists()
                       and Path(core.NODE).exists() and (protocol or Path(core.CLICLICK).exists()),
             "static": core.static_ok(),
@@ -377,7 +346,8 @@ class Backend:
         else:
             texts = {"infer": "在线" if ok["infer"] else
                      ("Ollama 无此模型" if ollama_online else "Ollama 未运行")}
-        texts["browser"] = "已连接 · 3000" if ok["browser"] else "未连接"
+        texts["browser"] = "已安装" if ok["browser"] else "未找到"
+        texts["gateway"] = "端口可达" if ok["gateway"] else "未连接"
         texts["engine"] = "就绪" if ok["engine"] else "缺少依赖"
         texts["static"] = "在线 · 8899" if ok["static"] else "按需自动启动"
         texts["mc"] = f"在线 · {mc_port}" if ok["mc"] else "按需自动启动"
@@ -396,26 +366,47 @@ class Backend:
             h_infer = "模型已就绪"
         hints = {
             "infer": h_infer,
-            "browser": "游戏网页需要它，请检查浏览器通道" if not ok["browser"] else "游戏网页通道正常",
+            "browser": "网页专用输入" if ok["browser"] else "请安装 ego-browser",
+            "gateway": "自定义网页与在线游戏使用",
             "engine": ("检查 Node 与 Mineflayer 依赖" if protocol else "检查 node / cliclick 等依赖")
                       if not ok["engine"] else "本地驱动就绪",
             "static": "打开内置游戏网页时会自动启动" if not ok["static"] else "内置游戏网页可玩",
             "mc": "MC 后台玩时自动拉起本地 26.1 离线服务端" if not ok["mc"] else "协议 bot 可直连本地服务端",
         }
-        labels = {"infer": "推理模型", "browser": "浏览器通道", "engine": "本地驱动",
+        labels = {"infer": "推理模型", "browser": "Ego Lite", "gateway": "网页模型网关", "engine": "本地驱动",
                   "static": "游戏服务", "mc": "MC 本地服"}
         optional = {"static", "mc"}
         checks = []
-        for key in ("infer", "browser", "engine", "static", "mc"):
+        web = self.mode in ("web", "auto")
+        game = self.selected_web or {}
+        needs_gateway = self.mode == "web" and game.get("id") not in ego_driver.LOCAL and game.get("engine") != "fps"
+        if web:
+            ok["static"] = all((ego_driver.ASSETS / "games-local" / (key + ".html")).is_file()
+                               for key in ego_driver.LOCAL)
+            texts["static"] = "6 款内置" if ok["static"] else "游戏文件缺失"
+            labels["static"] = "本地资源"
+            hints["static"] = "每局使用独立端口"
+        if not needs_gateway:
+            optional.add("gateway")
+            texts["gateway"] = "本局无需模型"
+        keys = ("browser", "static", "gateway") if web else ("infer", "engine", "mc")
+        for key in keys:
             checks.append({
                 "key": key, "label": labels[key], "ok": bool(ok[key]),
                 "optional": key in optional, "text": texts[key], "hint": hints[key],
             })
 
-        if self.mode == "web" and not ok["browser"]:
-            title, tone, sub = "游戏网页不可用 · 通道未连接", "bad", "请检查浏览器通道后重试；本地游戏不受影响"
-        elif self.mode == "web" and ok["browser"] and (blind or not m):
-            title, tone, sub = "运行正常", "good", "网页游戏不依赖当前模型；浏览器通道已连接，可以开始自动玩"
+        if web:
+            if not ok["browser"]:
+                title, tone, sub = "未找到 Ego Lite", "bad", "请安装 ego-browser 后重新检测"
+            elif needs_gateway and not ok["gateway"]:
+                title, tone, sub = "网页网关未连接", "warn", "请检查本机 3000 端口，或选择内置小游戏"
+            elif needs_gateway:
+                title, tone, sub = "通用网页模式", "good", "使用浏览器画面和本地模型判断操作"
+            elif self.mode != "auto" and game.get("engine") == "fps":
+                title, tone, sub = "3D 射击", "muted", "使用独立 Hybrid 引擎，需要本机安装对应运行环境"
+            else:
+                title, tone, sub = "网页游戏就绪", "good", "Ego Lite 在独立页面中操作，不接管桌面键鼠"
         elif not m:
             title, tone, sub = "未选择模型", "warn", "请在模型下拉框中选择一个可用模型"
         elif blind:
@@ -539,7 +530,8 @@ class Backend:
         if self._pending_play:
             return {"ok": False, "error": "模型还在启动，请等待或停止当前任务"}
         mode = payload.get("mode", self.mode)
-        policy = payload.get("mcPolicy", "explore")
+        controller = payload.get("controller", self.controller)
+        policy = payload.get("mcPolicy", "legacy")
         frames = parse_int_strict(payload.get("mcMlxFrames", 1))
         planner = payload.get("mcPlanner", "off")
         goal = payload.get("mcGoal", "defeat_ender_dragon")
@@ -551,10 +543,11 @@ class Backend:
             return {"ok": False, "error": "千问规划只适用于 Minecraft 后台玩"}
         if planner == "off" and any(k in payload for k in ("mcResumeId", "mcGoal", "mcGoalCount", "mcResearch")):
             return {"ok": False, "error": "使用任务选项前请开启千问规划"}
-        if mode == "mc" and (frames is None or not 1 <= frames <= 4):
-            return {"ok": False, "error": "MLX 历史窗口需为 1 到 4 帧"}
-        if mode == "mc" and policy not in ("explore", "observe", "model"):
-            return {"ok": False, "error": "无效的 MC 控制方式"}
+        if mode == "mc" or (mode == "local" and controller == "mineflayer"):
+            try:
+                core.mc_control_args(policy, frames)
+            except ValueError as exc:
+                return {"ok": False, "error": str(exc)}
         if mode not in ("local", "web", "auto", "mc"):
             return {"ok": False, "error": "无效模式（可选 web / local / auto / mc）"}
         steps = parse_int_strict(payload.get("steps", self.steps))
@@ -563,7 +556,6 @@ class Backend:
         if not 1 <= steps <= 100:
             return {"ok": False, "error": "步数需在 1-100 之间"}
 
-        controller = payload.get("controller", self.controller)
         host_raw = payload.get("mcHost", self.mc_host)
         port_raw = payload.get("mcPort", self.mc_port)
         allow_raw = payload.get("allowControl", self.allow_control)
@@ -635,6 +627,12 @@ class Backend:
             if not web_it:
                 return {"ok": False, "error": "先选一个网页游戏"}
 
+        if mode in ("web", "auto") and (web_it or {}).get("engine") != "fps":
+            if not ego_driver.available():
+                return {"ok": False, "error": "未找到 Ego Lite，请安装 ego-browser"}
+            if mode == "web" and web_it["id"] not in ego_driver.LOCAL and not core.port_open(3000):
+                return {"ok": False, "error": "网页模型网关未连接，请检查本机 3000 端口"}
+
         # ── 第二段：校验通过，提交状态并启动 ──
         with self.proc_lock:
             if generation != self._generation:
@@ -644,8 +642,8 @@ class Backend:
             self._generation += 1
             generation = self._generation
             self.mode = "local" if mode == "mc" else mode
-            # 只有显式后台自动玩 / MC 后台玩才开启续跑；手动点任何一次都关闭，避免误续跑。
-            self.auto_loop = mode == "auto" or (mode == "mc" and policy == "explore")
+            # 网页轮换与原有 MC 图像规划自动续跑。观察、直控和千问任务每次只跑一轮。
+            self.auto_loop = mode == "auto" or (mode == "mc" and policy == "legacy")
             self.mc_loop = mode == "mc"
             self._loop_kind = "mc" if mode == "mc" else ("web" if mode == "auto" else None)
             self._mc_policy, self._mc_frames = policy, frames
@@ -662,6 +660,8 @@ class Backend:
             # 自动确保本地 26.1 离线服务端在线（已在线则复用，不重复起 java）。
             self.log(f"\n=== Minecraft 后台玩 · 每回合 {steps} 步 · 协议控制（零键鼠 / 零桌面） ===", "cmd")
             sr = core.run_json(core.MC_SERVER, "start", "--port", str(mc_port), timeout=75)
+            if sr:
+                self._remember_mc_start(sr)
             if generation != self._generation:
                 return {"ok": False, "error": "启动已取消"}
             if not sr or not sr.get("ok"):
@@ -725,7 +725,8 @@ class Backend:
                     self.log("[安全] 免占用模式忽略接管键鼠", "warn")
                     self.allow_control = False
                 cmd = core.build_local_cmd(core.PY, core.DESKTOP_PLAY, local_it["id"], steps, self.model["id"],
-                                           controller="mineflayer", host=mc_host, port=mc_port)
+                                           controller="mineflayer", host=mc_host, port=mc_port,
+                                           policy=policy, frames=frames)
                 self.log("[安全] 免占用模式：不截屏、不动键鼠、不启动客户端、不占桌面", "warn")
                 self.set_run("正在连接 MC 服…", "warn")
             else:
@@ -753,7 +754,6 @@ class Backend:
         else:
             self.log(f"\n=== 网页游戏：{web_it['name']} · {steps} 步 ===", "cmd")
             cmd = core.build_web_cmd(core.PY, core.AUTOPLAY, web_it["id"], steps)
-            self.log(f"[命令] {core.cmd_display(cmd)}", "info")
             self.set_run("正在自动玩…", "warn")
 
         self._run_bg(cmd, str(core.APP_DIR), generation)
@@ -824,6 +824,12 @@ class Backend:
 
     def _kill_proc(self, sig):
         with self.proc_lock:
+            if sig == signal.SIGTERM:
+                # 关闭会话时一并撤销仍在等模型、服务端或下一轮的任务。
+                self._generation += 1
+                self.auto_loop = self.mc_loop = False
+                self._loop_kind = None
+                self._pending_play = None
             p = self.proc
         if p and p.poll() is None:
             try:
@@ -835,11 +841,6 @@ class Backend:
 
     def shutdown_cleanup(self):
         """服务退出前终止正在跑的任务进程组，避免关窗后子进程（autoplay.py / ego-browser / mc_bridge）成为孤儿。"""
-        with self.proc_lock:
-            self._generation += 1
-            self.auto_loop = self.mc_loop = False
-            self._loop_kind = None
-            self._pending_play = None
         if self._kill_proc(signal.SIGTERM):
             for _ in range(12):
                 with self.proc_lock:
@@ -848,8 +849,15 @@ class Backend:
                     break
                 time.sleep(0.1)
             self._kill_proc(signal.SIGKILL)
-        # 只回收由本软件拉起的 MC 服务端；用户自建服不动
-        core.run_json(core.MC_SERVER, "stop", timeout=15)
+        # A preview or a second process must never stop a shared server.
+        if self._started_mc_pid:
+            core.run_json(core.MC_SERVER, "stop", "--expected-pid",
+                          str(self._started_mc_pid), timeout=15)
+            self._started_mc_pid = None
+
+    def _remember_mc_start(self, result):
+        if result.get("ok") and result.get("reused") is False:
+            self._started_mc_pid = (result.get("status") or {}).get("pid")
 
     def stop_command(self):
         # 停止后台自动玩 / MC 后台玩：先关续跑标志（即使在回合间隙也算成功），再杀当前进程
@@ -893,7 +901,11 @@ class Backend:
         r = core.run_json(core.MC_SERVER, action, *args, timeout=75)
         if not r or not r.get("ok"):
             return {"ok": False, "error": (r or {}).get("error") or "MC 服务端操作失败"}
-        self.mc_server = core.run_json(core.MC_SERVER, "status", timeout=10) or r.get("status") or self.mc_server
+        if action == "start":
+            self._remember_mc_start(r)
+        elif action == "stop":
+            self._started_mc_pid = None
+        self.mc_server = core.run_json(core.MC_SERVER, "status", "--port", str(p), timeout=10) or r.get("status") or self.mc_server
         self.health = self._compute_health()
         self.log(f"[MC 服] {'已启动' if action == 'start' else '已停止'} · 端口 {p}",
                  "ok" if action == "start" else "warn")
@@ -948,6 +960,16 @@ class Backend:
             except queue.Empty:
                 continue
             if kind == "out":
+                if str(val).startswith(ego_driver.PREFIX):
+                    try:
+                        result = json.loads(val[len(ego_driver.PREFIX):])
+                        name = next((g["name"] for g in self.web_items if g["id"] == result["game"]), "自定义")
+                        self.web_result = dict(result, name=name)
+                        self.log(f"[网页] {name} · {result['steps']} 步 · {result['stopped']}", "ok")
+                        continue
+                    except (KeyError, TypeError, ValueError):
+                        self.log("[网页] 无法解析本轮结果", "warn")
+                        continue
                 if self._mc_planner == "qwen" and str(val).startswith("MISSION "):
                     try:
                         self._mission_update(json.loads(val[8:]))
@@ -998,15 +1020,13 @@ class Backend:
                     self.set_run("已停止", "muted")
                     self.health = self._compute_health()
                     continue
-                if self._loop_kind == "mc" and self._mc_round_pending:
+                has_summary = self._loop_kind == "mc" and self._mc_round_pending
+                if has_summary:
                     self._mc_round_pending = False
                     self._record_mc_round(val)
-                    if self._mc_policy == "explore" and ok:
-                        self._mc_auto_guide_check()
-                if self._loop_kind == "mc" and self.mc_stats["rounds"]:
                     st = self.mc_stats
-                    self.log(f"\n[完成] 第 {st['rounds']} 轮 · {st['parseOk']}/{st['steps']} 合法动作 · "
-                             f"{st['commandsSent']} 条命令 · 脱困 {st['escapes']} 次(累计 {st['totalEscapes']}) · "
+                    self.log(f"\n[完成] 第 {st['rounds']} 轮 · {st['parseOk']}/{st['steps']} 解析成功 · "
+                             f"{st['commandsSent']} 步实际输入 · "
                              f"位移 {st['travel']:.1f} 格(累计 {st['totalTravel']:.1f}) · 退出码 {val}",
                              "ok" if ok else "err")
                 else:
@@ -1026,7 +1046,7 @@ class Backend:
                         self.auto_loop = False
                         self.mc_loop = False
                         self._loop_kind = None
-                    self.set_run(f"上次{'成功' if ok else '失败'} · {now_ts()}", "good" if ok else "bad")
+                    self.set_run(f"上次{'运行结束' if ok else '运行失败'} · {now_ts()}", "good" if ok else "bad")
                 self.health = self._compute_health()
             elif kind == "refresh":
                 self.health = self._compute_health()
@@ -1067,6 +1087,7 @@ class Backend:
             "modelLabel": core.App._model_label(self.model) if self.model else "没有可用模型 · 请先添加模型",
             "localGames": self.local_items,
             "webGames": self.web_items,
+            "webResult": self.web_result,
             "selectedLocal": self.selected_local["id"] if self.selected_local else None,
             "selectedWeb": self.selected_web["id"] if self.selected_web else None,
             "mode": self.mode,

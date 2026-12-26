@@ -57,6 +57,59 @@ class PlannerWebTests(unittest.TestCase):
         self.pump(("out", "MISSION " + json.dumps(event)),
                   ("out", "SUMMARY " + json.dumps({"mission": event})), ("rc", rc))
 
+    def test_only_legacy_mc_loops_and_other_policies_remain_explicit(self):
+        self.assertFalse(self.ui.start_play(dict(mode="mc", mcPolicy="explore"))["ok"])
+        with patch.object(web.mc_planner, "load_config") as config:
+            for policy in (None, "legacy", "observe", "model"):
+                with self.subTest(policy=policy):
+                    payload = {"mode": "mc"}
+                    if policy:
+                        payload["mcPolicy"] = policy
+                    self.assertTrue(self.ui.start_play(payload)["ok"])
+                    cmd = self.ui._run_bg.call_args.args[0]
+                    self.assertEqual(cmd[cmd.index("--mc-policy") + 1], policy or "legacy")
+                    self.assertNotIn("--mc-planner", cmd)
+                    self.assertEqual(self.ui.auto_loop, policy in (None, "legacy"))
+                    self.assertTrue(self.ui.stop_command()["ok"])
+            config.assert_not_called()
+
+    def test_manual_mineflayer_respects_explicit_policy(self):
+        self.ui.selected_local = dict(id="minecraft:test", kind="minecraft", name="MC")
+        payload = dict(mode="local", controller="mineflayer", mcPolicy="model", mcMlxFrames=3)
+        self.assertTrue(self.ui.start_play(payload)["ok"])
+        cmd = self.ui._run_bg.call_args.args[0]
+        self.assertEqual(cmd[cmd.index("--mc-policy") + 1], "model")
+        self.assertEqual(cmd[cmd.index("--mc-mlx-frames") + 1], "3")
+        self.assertFalse(self.ui.auto_loop)
+        self.assertFalse(self.ui.start_play(dict(payload, mcPolicy="explore"))["ok"])
+
+    def test_ego_results_and_paused_mission_coexist(self):
+        self.assertTrue(self.ui.start_play(PLAN)["ok"])
+        self.complete("paused", 3)
+        self.ui.selected_web = dict(id="dock", name="星港")
+        self.ui.web_items = [self.ui.selected_web]
+        with patch.object(web.ego_driver, "available", return_value=True):
+            self.assertTrue(self.ui.start_play({"mode": "web"})["ok"])
+        result = dict(game="dock", steps=8, inputs=6, score=6, stopped="steps")
+        self.pump(("out", web.ego_driver.PREFIX + json.dumps(result)), ("rc", 0))
+        state = self.ui.state()
+        self.assertEqual(state["webResult"], dict(result, name="星港"))
+        self.assertEqual(state["mcMission"]["status"], "paused")
+        self.assertFalse(state["autoLoop"])
+
+    def test_cancel_during_server_start_preserves_session_cleanup(self):
+        def start(script, verb, *args, **kwargs):
+            if verb == "start":
+                self.assertTrue(self.ui.stop_command()["ok"])
+                return dict(ok=True, reused=False, status={"pid": 22})
+            return {"ok": True}
+        self.run_json.side_effect = start
+        self.assertFalse(self.ui.start_play(PLAN)["ok"])
+        self.ui._run_bg.assert_not_called()
+        self.assertEqual(self.ui.mc_mission["status"], "cancelled")
+        self.ui.shutdown_cleanup()
+        self.run_json.assert_called_with(core.MC_SERVER, "stop", "--expected-pid", "22", timeout=15)
+
     def test_args_are_validated_before_start(self):
         for invalid in (dict(mcPlanner="unknown"), dict(mcPolicy="observe"), dict(mode="web"),
                         dict(mcGoalCount=True), dict(mcGoalCount=0), dict(mcGoalCount=65),

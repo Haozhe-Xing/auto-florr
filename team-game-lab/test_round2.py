@@ -78,7 +78,7 @@ class FakeBridge:
 
     def apply(self, action):
         self.applied.append(action)
-        return mc_controller.action_to_commands(action)
+        return [{"type":"inputResult"}] if any(action.get("keys_33ms",[])) else []
 
     def pause(self):
         return self.apply({"keys_33ms": []})
@@ -257,10 +257,7 @@ class MineflayerActionTests(unittest.TestCase):
             rows = [json.loads(x) for x in log.read_text().splitlines()]
         self.assertEqual(fake.applied[0], {"keys_33ms": [["W"]]})
         self.assertEqual(fake.applied[1], {"keys_33ms": []})
-        reset = mc_controller.action_to_commands({"keys_33ms": []})
-        self.assertEqual(len(reset), 1)
-        self.assertTrue(all(v is False for v in reset[0]["state"].values()))
-        self.assertEqual(rows[1]["commands"], reset)
+        self.assertEqual(rows[1]["commands"],[])
         self.assertTrue(fake.stopped)
 
 

@@ -432,12 +432,21 @@ def valid_mc_host(host):
     return bool(_MC_HOST_RE.fullmatch(str(host or "").strip()))
 
 
+def mc_control_args(policy, frames):
+    if policy not in ("legacy", "model", "observe"):
+        raise ValueError("未知 MC 控制方式")
+    if type(frames) is not int or not 1 <= frames <= 4:
+        raise ValueError("MLX 历史窗口必须为 1 到 4 帧")
+    return ["--mc-policy", policy, "--mc-mlx-frames", str(frames)]
+
+
 def build_local_cmd(py, script, target, steps, model_id, controller="input",
-                    host=None, port=None, allow_control=False):
+                    host=None, port=None, allow_control=False, *, policy="legacy", frames=1):
     """本地游戏命令：argv list，不经 shell。mineflayer 永远不带接管键鼠参数。"""
     cmd = [str(py), str(script), "--target", str(target),
            "--steps", str(steps), "--model", str(model_id)]
     if controller == "mineflayer":
+        cmd += mc_control_args(policy, frames)
         cmd += ["--controller", "mineflayer", "--mc-host", str(host),
                 "--mc-port", str(port)]
     elif allow_control:
@@ -480,16 +489,13 @@ def mc_planner_args(model_id, policy, planner, goal, goal_count, resume_id, rese
 
 
 def build_mc_auto_cmd(py, script, target, steps, model_id, host="127.0.0.1",
-                      port=25565, instruction=MC_AUTO_INSTRUCTION, policy="explore", frames=1,
+                      port=25565, instruction=MC_AUTO_INSTRUCTION, policy="legacy", frames=1,
                       *, planner="off", goal="defeat_ender_dragon", goal_count=3, resume_id=None,
                       research=True):
-    """Minecraft 后台协议控制命令：零键鼠、零桌面、不经 shell，内置修正后的图例提示词。"""
-    if policy not in ("explore", "model", "observe"):
-        raise ValueError("未知 MC 控制方式")
-    if type(frames) is not int or not 1 <= frames <= 4:
-        raise ValueError("MLX 历史窗口必须为 1 到 4 帧")
+    """Minecraft 后台协议控制命令，默认沿用图像规划，显式直控可选千问任务。"""
+    control = mc_control_args(policy, frames)
     plan = mc_planner_args(model_id, policy, planner, goal, goal_count, resume_id, research)
-    return [str(py), str(script), "--mc-policy", policy, "--mc-mlx-frames", str(frames),
+    return [str(py), str(script), *control,
             "--target", str(target), "--steps", str(steps), "--model", str(model_id),
             "--controller", "mineflayer", "--mc-host", str(host), "--mc-port", str(port),
             "--mc-username", "AutoPlayBot"] + (plan or ["--instruction", str(instruction)])
@@ -1176,7 +1182,7 @@ class App:
                 names = [x.get("name") for x in (tags or [])]
                 model_ok = m["name"] in names
             state = {
-                "infer": h, "browser": port_open(3000), "static": static_ok(),
+                "infer": h, "browser": os.access(EGO, os.X_OK), "static": static_ok(),
                 "engine": DESKTOP_PLAY.exists() and AUTOPLAY.exists()
                           and Path(NODE).exists() and Path(CLICLICK).exists(),
                 "model_ok": model_ok, "ollama": tags is not None,
@@ -1217,7 +1223,7 @@ class App:
         else:
             texts = {"infer": ("在线" if ok["infer"] else
                                ("Ollama 无此模型" if ollama_online else "Ollama 未运行"))}
-        texts["browser"] = "已连接 · 3000" if ok["browser"] else "未连接"
+        texts["browser"] = "Ego Lite 已安装" if ok["browser"] else "未连接"
         texts["engine"] = "就绪" if ok["engine"] else "缺少依赖"
         texts["static"] = "在线 · 8899" if ok["static"] else "按需自动启动"
 

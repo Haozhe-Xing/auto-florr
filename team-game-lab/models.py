@@ -358,14 +358,16 @@ class MlxProtocolError(ValueError):
     """请求内容不兼容，原样重试或自动换模型都会掩盖原因。"""
 
 
-def decide_mlx(frames, instruction, history=None, max_tokens=96, mode="Adaptive Thinking", timeout=240):
+def decide_mlx(frames, instruction, history=None, max_tokens=96, mode="Adaptive Thinking", timeout=240, temperature=0.0):
     # /act 中一条历史对应相邻两帧之间的一次实际操作。单帧不能附带之前的动作。
     paths = [str(f) for f in frames]
-    past = list(history or []) if len(paths) > 1 else []
+    past = list(history or [])[:max(0, len(paths) - 1)]
     if len(paths) > 1 and len(past) != len(paths) - 1:
         raise MlxProtocolError("MLX 多帧请求必须包含 N 帧和 N-1 条历史动作")
     payload = {"frames": paths, "instruction": instruction, "history": past,
                "maxTokens": max_tokens, "mode": mode}
+    if temperature:
+        payload["temperature"] = temperature
     t0 = time.monotonic()
     reset = False
     try:
@@ -454,11 +456,11 @@ def decide_ollama(model, frames, instruction, history=None, max_tokens=256, time
             "sec": round(time.time() - t0, 2)}
 
 
-def decide(model, frames, instruction, history=None, max_tokens=96, mode="Adaptive Thinking", timeout=240):
+def decide(model, frames, instruction, history=None, max_tokens=96, mode="Adaptive Thinking", temperature=0.0, timeout=240):
     if model is None:
         raise ValueError("没有可用模型")
     if model["kind"] == "mlx":
-        return decide_mlx(frames, instruction, history, max_tokens, mode, timeout=timeout)
+        return decide_mlx(frames, instruction, history, max_tokens, mode, timeout=timeout, temperature=temperature)
     if model["kind"] == "ollama" and model.get("vision"):
         return decide_ollama(model, frames, instruction, history, max_tokens=max(max_tokens, 256), timeout=timeout)
     raise ValueError(f"{model['name']} 不能看图，无法参与游戏决策")

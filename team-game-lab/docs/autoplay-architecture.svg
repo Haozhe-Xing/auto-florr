@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1200" height="1008" viewBox="0 0 1200 1008" role="img" aria-labelledby="fig-title fig-desc" stroke-linejoin="round" stroke-linecap="round">
 <title id="fig-title">auto-florr 系统架构与 AutoPlay 的 Minecraft 控制流程</title>
-<desc id="fig-desc">florr.io 守护进程与 AutoPlay 是两个独立入口。AutoPlay 可以驱动网页游戏、本地窗口和 Minecraft。Minecraft 通过 Mineflayer 连接 Java 服务器，优先渲染离屏画面，其次使用体素简图和状态图。Lumine 2 根据画面与任务提出动作。只观察时不发送动作，A* 探索和模型直控互斥。状态示意图不能用于直控。MLX 直控最多使用四帧，连续 N 帧匹配 N−1 条已执行动作，输出鼠标变化和六个约 33 毫秒的按键切片。</desc>
+<desc id="fig-desc">florr.io 守护进程与 AutoPlay 是两个独立入口。AutoPlay 可以驱动网页游戏、本地窗口和 Minecraft。Minecraft 通过 Mineflayer 连接 Java 服务器，优先渲染离屏画面，其次使用体素简图和状态图。Lumine 2 根据画面与任务提出动作。只观察时不发送动作，图像规划和模型直控互斥。状态示意图不能用于直控。MLX 直控最多使用四帧，连续 N 帧匹配 N−1 条已执行动作，输出鼠标变化和六个约 33 毫秒的按键切片。</desc>
 <style>
 text {font-family:"Helvetica Neue",Arial,"PingFang SC","Microsoft YaHei","Noto Sans CJK SC",sans-serif}
 .panel,.math {font-family:Georgia,"Times New Roman",serif;font-style:italic}
@@ -623,12 +623,12 @@ text {font-family:"Helvetica Neue",Arial,"PingFang SC","Microsoft YaHei","Noto S
 <text x="1023.5" y="437" font-size="18.5" font-weight="400" fill="#172F44" text-anchor="middle" data-width="211">记录结果，不发动作</text>
 <rect x="911" y="466" width="225" height="74" rx="9" fill="#F0F6FE" stroke="#A0BADB" stroke-width="1.55"/>
 <use xlink:href="#route" transform="translate(939 491) scale(0.72)"/>
-<text x="967" y="499" font-size="21.5" font-weight="600" fill="#225BA0" text-anchor="start" data-width="165">A* 探索</text>
-<text x="1023.5" y="524" font-size="18.5" font-weight="400" fill="#172F44" text-anchor="middle" data-width="211">寻路移动，模型转向</text>
+<text x="967" y="499" font-size="21.5" font-weight="600" fill="#225BA0" text-anchor="start" data-width="165">图像规划</text>
+<text x="1023.5" y="524" font-size="18.5" font-weight="400" fill="#172F44" text-anchor="middle" data-width="211">按画面规划并续跑</text>
 <rect x="911" y="552" width="225" height="74" rx="9" fill="#EAF7F2" stroke="#8DC8BA" stroke-width="1.55"/>
 <use xlink:href="#focus" transform="translate(939 577) scale(0.72)"/>
 <text x="967" y="585" font-size="21.5" font-weight="600" fill="#00796B" text-anchor="start" data-width="165">模型直控</text>
-<text x="1023.5" y="610" font-size="18.5" font-weight="400" fill="#172F44" text-anchor="middle" data-width="211">停用 A*，执行切片</text>
+<text x="1023.5" y="610" font-size="18.5" font-weight="400" fill="#172F44" text-anchor="middle" data-width="211">按时序执行动作切片</text>
 <path d="M1137 503 H1150 Q1164 503 1164 517 V667 Q1164 684 1147 684" stroke="#00796B" stroke-width="2.7" fill="none" />
 <path d="M1137 589 L1164 589" stroke="#00796B" stroke-width="2.7" fill="none"/>
 <circle cx="1164" cy="589" r="4.25" fill="#00796B" stroke="none" stroke-width="1.5"/>

@@ -13,8 +13,6 @@ import mc_controller
 class ModelControlTests(unittest.TestCase):
     def setUp(self):
         self.ctrl = mc_controller.Controller(mock.Mock())
-        self.ctrl._pathfinder_available = True
-        self.ctrl._stuck_steps = 99
         self.ctrl._request = mock.Mock(return_value={"ok": True, "issues": ["MB"]})
 
     def test_direct_preserves_slices_and_feedback(self):
@@ -32,8 +30,8 @@ class ModelControlTests(unittest.TestCase):
         response = {"ok": True, "data": state}
         self.ctrl._request.side_effect = [response, {"ok": True, "mode": "voxel"}, response]
         self.assertEqual(self.ctrl.snapshot()["inventory"], {"oak_log": 2})
-        self.assertEqual(self.ctrl._stuck_steps, 99)
-        self.assertNotIn("stuckSteps", state)
+        self.assertEqual(self.ctrl._travel, 0)
+        self.assertNotIn("travel", state)
         self.assertIsNone(self.ctrl._last_pos)
         self.ctrl._request.assert_called_once_with({"type": "state", "readOnly": True}, timeout=12)
         with tempfile.TemporaryDirectory() as tmp:
@@ -43,6 +41,20 @@ class ModelControlTests(unittest.TestCase):
         self.assertIs(view["state"], state)
         self.assertEqual(self.ctrl._last_pos, (1, 2))
         self.assertEqual(self.ctrl._request.call_count, 3)
+
+    def test_plain_input_and_controlled_actions_are_separate(self):
+        ack = {"type": "inputResult", "idle": False, "applied": [{"i": 0, "held": ["forward"]}],
+               "ignored": ["mb"]}
+        self.ctrl._request.side_effect = [ack, {"ok": True}, {"ok": True}]
+        action = {"keys_33ms": [["W"], [], ["MB"]], "mouse": {"dy": 4}}
+        self.assertEqual(self.ctrl.apply(action), [ack])
+        self.assertEqual(self.ctrl.last_input, ack)
+        self.ctrl.apply_model({"keys_33ms": [["W"]]}, collect={"item": "oak_log", "target": 3})
+        self.ctrl.pause()
+        sent = [call.args[0] for call in self.ctrl._request.call_args_list]
+        self.assertEqual(sent[0], {"type": "input", "action": action})
+        self.assertEqual(sent[1]["type"], "model")
+        self.assertEqual(sent[2], {"type": "pause"})
 
     def test_collect_rejects_slots_clicks_and_bad_targets(self):
         goal = {"item": "oak_log", "target": 3}
@@ -69,7 +81,6 @@ class ModelControlTests(unittest.TestCase):
     def test_planner_key_not_inherited_by_bridge(self):
         with mock.patch.dict(os.environ, {"AUTOPLAY_QWEN_API_KEY": "mock-value"}), \
                 mock.patch.object(mc_controller, "available", return_value={"ok": True, "node": "node"}), \
-                mock.patch.object(mc_controller, "ensure_pathfinder_patch"), \
                 mock.patch.object(mc_controller.Controller, "_read_line", return_value={"type": "ready"}), \
                 mock.patch.object(subprocess, "Popen") as launch:
             controller = mc_controller.start()

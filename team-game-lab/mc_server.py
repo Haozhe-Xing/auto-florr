@@ -146,10 +146,10 @@ def start(port=DEFAULT_PORT, wait=60.0):
     return {"ok": False, "error": f"等待服务端就绪超时（{wait}s），详见 {LOG_FILE}"}
 
 
-def stop():
+def stop(expected_pid=None):
     """仅停止由本模块启动的服务端；外部服不动。"""
     pid = managed_pid()
-    if not pid:
+    if not pid or (expected_pid is not None and pid != expected_pid):
         return {"ok": True, "stopped": False, "error": None}
     try:
         os.killpg(os.getpgid(pid), signal.SIGTERM)
@@ -181,7 +181,10 @@ def _main():
     if cmd == "start":
         r = start(port)
     elif cmd == "stop":
-        r = stop()
+        expected = None
+        if "--expected-pid" in sys.argv:
+            expected = int(sys.argv[sys.argv.index("--expected-pid") + 1])
+        r = stop(expected)
     else:
         r = status(port)
     print(json.dumps(r, ensure_ascii=False))

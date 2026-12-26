@@ -281,7 +281,7 @@ class CampaignTests(unittest.TestCase):
         self.assertFalse(self.plans or self.inputs)
 
     def test_reject_dry_run_and_wrong_mode(self):
-        for options in [dict(dry_run=True), dict(mc_policy="explore"), dict(mc_policy="observe")]:
+        for options in [dict(dry_run=True), dict(mc_policy="legacy"), dict(mc_policy="observe")]:
             self.assertEqual(self.segment(**options), 1)
         self.assertFalse(self.plans or self.inputs)
 
