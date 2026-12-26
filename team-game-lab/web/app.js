@@ -154,8 +154,29 @@
     const mcOn = !!d.mcLoop;
     $('#mcBanner').classList.toggle('active', mcOn);
     $('#btnMcAutoText').textContent = mcOn ? '停止 MC 后台玩' : '开始 MC 后台玩';
-    $('#btnMcAuto').disabled = S.busy;
+    $('#btnMcAuto').disabled = S.busy && !mcOn;
+    const control = $('#mcPolicy');
+    if (mcOn && d.mcPolicy) control.value = d.mcPolicy;
+    control.disabled = S.busy || mcOn;
+    const frames = $('#mcMlxFrames');
+    frames.hidden = control.value !== 'model' || !d.model || d.model.kind !== 'mlx';
+    frames.disabled = control.disabled;
+    if (mcOn && d.mcMlxFrames) frames.value = String(d.mcMlxFrames);
+    $('#mcPolicyHint').textContent = {
+      explore: 'A* 负责移动，模型调整视角。持续探索，自动续跑。',
+      observe: '只记录画面、模型输出与延迟。不会移动、挖掘或切换模型。',
+      model: '关闭 A*。模型可在游戏内移动、挖掘和放置，超时或缺少第一人称画面时停下。'
+    }[control.value];
     const ms = d.mcStats || {};
+    const details = $('#mcLastModel');
+    details.hidden = !ms.policy;
+    const views = {voxel: '体素简图', offscreen: '离屏 3D', schematic: '状态图'};
+    const actual = (ms.actualModels || []).join(' → ') || '未执行';
+    const rendered = (ms.viewModes || []).map(v => views[v] || v).join(' / ') || '未出图';
+    details.textContent = [actual, rendered, '非空动作 ' + (ms.nonEmpty || 0),
+      ms.policy === 'model' ? '直控执行 ' + (ms.modelActions || 0) : '',
+      '过期 ' + (ms.stale || 0), ms.ageP95Ms == null ? '' : '动作延迟 P95 ' + ms.ageP95Ms + ' ms',
+      ms.error || ''].filter(Boolean).join(' · ');
     const st = $('#mcStats');
     st.hidden = !ms.rounds;
     st.textContent = ms.rounds
@@ -197,7 +218,7 @@
     if (mine) {
       const off = !(d.mcProbe && d.mcProbe.offscreenReady);
       scope.textContent = '免占用模式：不截屏、不动键鼠、不启动客户端、不占桌面。'
-        + (off ? ' 当前视觉为状态示意图（不是真实画面）。' : '');
+        + (off ? ' 优先尝试体素简图，失败后改用状态图。' : '');
       scope.className = 'safety-hint warn';
     } else if (d.allowControl) {
       scope.textContent = '已允许接管键鼠：开始后会移动鼠标、按键并启动游戏。';
@@ -211,7 +232,7 @@
     rs.className = 'run-state tone-' + (d.runStatus.tone || 'muted');
     $('#runText').textContent = d.runStatus.text || '待机';
     const anyRunning = !!d.running || !!d.autoLoop || !!d.mcLoop;
-    $('#btnPlay').disabled = !!d.running || S.busy;
+    $('#btnPlay').disabled = anyRunning || S.busy;
     $('#btnStop').disabled = !anyRunning;
     $('#liveDot').classList.toggle('live', anyRunning);
   }
@@ -383,6 +404,7 @@
       await refresh();
     };
     $('#btnStop').onclick = async () => act('/api/stop', {}, '已停止');
+    $('#mcPolicy').onchange = () => renderControl(S.state);
     $('#btnMcAuto').onclick = async () => {
       const steps = parseInt($('#stepsInput').value, 10);
       if (S.state.mcLoop) {
@@ -392,7 +414,8 @@
       if (!(steps >= 1 && steps <= 100)) { toast('步数需为 1-100 的整数', 'err'); return; }
       S.busy = true; renderControl(S.state);
       const r = await api('/api/play', {
-        mode: 'mc', steps,
+        mode: 'mc', steps, mcPolicy: $('#mcPolicy').value,
+        mcMlxFrames: $('#mcMlxFrames').hidden ? 1 : Number($('#mcMlxFrames').value),
         mcHost: $('#mcHost').value.trim(),
         mcPort: $('#mcPort').value.trim(),
       });

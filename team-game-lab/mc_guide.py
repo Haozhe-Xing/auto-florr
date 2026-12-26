@@ -122,3 +122,38 @@ def knowledge_titles():
         except OSError:
             continue
     return out
+
+
+# 后台玩 MC 的默认提示词：与 mc_controller._draw_schematic 的相对视角图严格一致。
+# 示意图已按 bot 朝向旋转（上方=前方 W），并带 STUCK 位移反馈，避免模型把世界坐标
+# 当成相对方向、一直按 W 顶墙或在水里"脑补草地"。
+MC_AUTO_INSTRUCTION = (
+    "你在《我的世界》生存模式控制一个 bot。图片是 bot 周围的状态示意图（非真实 3D 画面），"
+    "已按 bot 朝向旋转：上方=前方(W)，下方=后退(S)，左方=左移(A)，右方=右移(D)，"
+    "顶部白条指示正前方。左上角是坐标/生命/饥饿，图例：黄色=bot、绿色=草地、"
+    "棕色=泥土或树木、蓝色=水、灰色=石头、红色=敌对生物、紫色=其他实体、深色=空气或未探明、"
+    "格子右上角的白色小方块=齐头障碍(墙或树干，需跳跃或绕行)。"
+    "优先移动到绿色/棕色/灰色陆地，远离蓝色水域(长时间泡水会溺水)和红色怪物；"
+    "若四周全是水，用 Space 跳跃上浮"
+    "并配合 W/A/S/D 游向岸边。注意右上角的统计：NET=相对锚点净进展、STUCK=未取得净进展的步数、"
+    "LADDER=脱困阶梯、UNREACH=1 表示当前方向不可达。"
+    "按攻略：判卡看净进展而非原地来回抖动；卡住时先转向/重规划路径，再单次跳跃，最后后退转向，"
+    "绝不连续原地瞎跳或一直按 W 顶墙；阶梯用尽就换开阔方向，优先干燥落脚点，避开水域与红色怪物。"
+    "只输出合法动作 JSON，把要按的键放进 keys_33ms。"
+)
+
+def view_instruction(instruction, kind, provider):
+    """保留用户任务，只有自动探索的提示词需要替换图例。"""
+    task = instruction
+    if instruction == MC_AUTO_INSTRUCTION:
+        if kind == "schematic":
+            task = task.rsplit("只输出合法动作 JSON", 1)[0]
+        else:
+            task = "在《我的世界》生存模式向前探索，绕开墙壁、深坑、水域和敌对生物。"
+    if kind == "voxel":
+        task = "这是机器人第一人称体素简图，缺少实体和界面。 " + task
+    elif kind == "offscreen":
+        task = "这是机器人的第一人称游戏画面。 " + task
+    if provider == "ollama" and kind == "schematic" and instruction == MC_AUTO_INSTRUCTION:
+        return MC_AUTO_INSTRUCTION
+    return task

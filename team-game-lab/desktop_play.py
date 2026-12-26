@@ -35,6 +35,7 @@ sys.path.insert(0, str(SRC))
 import localgames  # noqa: E402
 import models  # noqa: E402
 import mc_controller  # noqa: E402
+import mc_guide  # noqa: E402
 
 SHOT_W, SHOT_H = 1280, 720
 RUNS = ROOT / "app" / "runs"
@@ -432,7 +433,8 @@ def run_input(game, model, a, window_id, out, log, instruction, run_id):
         img_w, img_h = image_size(shot)
         scale = (logical[0] / img_w, logical[1] / img_h)
         try:
-            r = models.decide(model, [str(shot)], instruction, history, max_tokens=96)
+            r = models.decide(model, [str(shot)], instruction,
+                              [] if model["kind"] == "mlx" else history, max_tokens=96)
         except Exception as e:
             print(f"[error] 第 {i} 步推理失败: {str(e)[:200]}", flush=True)
             return 1
@@ -453,7 +455,8 @@ def run_input(game, model, a, window_id, out, log, instruction, run_id):
         else:
             print(f"step {i} {r.get('sec')}s 无可执行动作: {row['error']}", flush=True)
         rows.append(row)
-        history.append(str(action or ""))
+        if model["kind"] == "ollama":
+            history = (history + [str(action or "")])[-2:]
         _log_row(log, row)
 
     summary = _base_summary(run_id, game, model, a, rows)
@@ -472,113 +475,180 @@ def run_input(game, model, a, window_id, out, log, instruction, run_id):
     return 0
 
 
-_FALLBACK_MODEL = None
-
-
 def decide_with_retry(model, frames, instruction, history, max_tokens=96,
-                      attempts=3, sleep=time.sleep):
-    """推理瞬断重试 + MLX 不可用时自动降级到 Ollama 视觉模型，避免中断后台续跑。"""
-    global _FALLBACK_MODEL
-    use = _FALLBACK_MODEL or model
-    last_err = None
-    for i in range(max(1, attempts)):
+                      attempts=3, sleep=time.sleep, *, allow_fallback=True, mode="Instant", timeout=30):
+    """只重试临时故障。降级仅作用于本轮探索，直控/观察不换模型。"""
+    attempts = max(1, attempts)
+    for i in range(attempts):
         try:
-            return models.decide(use, frames, instruction, history, max_tokens=max_tokens)
-        except Exception as e:
-            last_err = e
-            print(f"[warn] 推理异常（{i + 1}/{attempts}）: {str(e)[:120]}", flush=True)
+            result = models.decide(model, frames, instruction, history, max_tokens=max_tokens,
+                                   mode=mode, timeout=timeout)
+            return dict(result, actualModel=model.get("id"), attempts=i + (result.get("attempts") or 1))
+        except (ValueError, TypeError):
+            raise
+        except Exception as exc:
+            reason = str(exc)[:200]
+            print(f"[warn] 推理异常（{i + 1}/{attempts}）: {reason}", flush=True)
             if i + 1 < attempts:
                 sleep(0.6 * (i + 1))
-    if use is model and str(model.get("kind")) == "mlx":
-        fb = models.get("ollama:gemma4:latest")
-        if not fb:
-            fb = next((m for m in models.list_models()
-                       if m.get("kind") == "ollama" and m.get("vision")), None)
-        if fb:
-            print(f"[warn] MLX 连续失败，自动降级到 {fb['id']}", flush=True)
-            _FALLBACK_MODEL = fb
-            return models.decide(fb, frames, instruction, history, max_tokens=max_tokens)
-    raise last_err
+                continue
+            if not allow_fallback or model.get("kind") != "mlx":
+                raise
+            fb = models.get("ollama:gemma4:latest")
+            if not (fb and fb.get("vision")):
+                fb = next((m for m in models.list_models()
+                           if m.get("kind") == "ollama" and m.get("vision")), None)
+            if not fb:
+                raise
+            print(f"[warn] 本轮切换至 {fb['id']}，清空历史", flush=True)
+            r = models.decide(fb, frames[-1:], instruction, [], max_tokens=max_tokens, timeout=timeout)
+            return dict(r, actualModel=fb["id"], fallbackModel=fb, fallbackReason=reason,
+                        attempts=attempts + (r.get("attempts") or 1))
+
+
+def _has_input(action):
+    if not action:
+        return False
+    mouse = action.get("mouse") or {}
+    return any(action.get("keys_33ms") or []) or any(mouse.get(k) for k in ("dx", "dy", "wheel"))
+
+
+def _mc_dispatch(bridge, policy, action, age_ms, limit_ms):
+    if policy == "observe":
+        return [], "observe"
+    if policy == "model":
+        if age_ms > limit_ms:
+            return bridge.pause(), "stale"
+        if not _has_input(action):
+            return bridge.pause(), "idle"
+        return bridge.apply_model(action), "model"
+    # 探索模式由 A* 负责移动，不能将其位移归因给视觉模型。
+    if not action:
+        return bridge.pause(), "parseError"
+    if age_ms > limit_ms:
+        return bridge.apply({"keys_33ms": []}), "exploreOnly"
+    return bridge.apply(action), "explore"
 
 
 def run_mineflayer(game, model, a, out, log, instruction, run_id):
-    """零占用链路：bot 视角离屏渲染 → 模型 → Mineflayer 协议命令。
-
-    全程不截图、不启动/激活客户端、不调用 cliclick、不碰用户桌面。
-    """
-    print("[safe] Mineflayer 模式不使用物理键鼠", flush=True)
-    if a.allow_control:
-        print("[safe] 已忽略 --allow-control（协议控制器无需系统级键鼠）", flush=True)
-    if a.launch:
-        print("[safe] 已忽略 --launch：不启动、不激活任何 Minecraft 客户端窗口", flush=True)
-
-    avail = mc_controller.available()
-    if not avail.get("ok"):
-        print(f"[error] Mineflayer 依赖不可用：{avail.get('hint')}", flush=True)
-        return 2
-    if not avail.get("offscreenReady", False):
-        print("[warn] 当前视觉：状态示意图（不是真实画面）", flush=True)
-
+    """协议 bot 始终独占执行，不启动或操控任何游戏窗口。"""
+    policy = "observe" if getattr(a, "dry_run", False) else getattr(a, "mc_policy", "explore")
+    limit = getattr(a, "mc_max_age_ms", 1000)
+    window = getattr(a, "mc_mlx_frames", 1)
+    print(f"[safe] Mineflayer 模式 {policy}，忽略系统键鼠与启动窗口参数", flush=True)
     bridge = None
-    history = []
     rows = []
-    commands_sent = 0
+    active = model
+    prev_view = None
+    history = []
+    pairs = []
+    rc, failure = 0, None
     try:
+        avail = mc_controller.available()
+        if not avail.get("ok"):
+            rc = 2
+            raise RuntimeError(f"Mineflayer 依赖不可用：{avail.get('hint')}")
         bridge = mc_controller.start(a.mc_host, a.mc_port, a.mc_username)
-        print(f"[local] {game['name']} · 模型 {model['name']} · {a.steps} 步 · "
-              f"Mineflayer 协议控制（零桌面占用）", flush=True)
+        print(f"[local] {game['name']} · 模型 {model['name']} · {a.steps} 步", flush=True)
         for i in range(a.steps):
-            view = bridge.render_view(out / f"frame-{i:02d}.png")
+            start = time.monotonic()
+            row = {"step": i, "controller": "mineflayer", "policy": policy,
+                   "windowId": None, "requestedModel": model["id"], "actualModel": active["id"],
+                   "parseOk": False, "commands": []}
             try:
-                r = decide_with_retry(model, [view["path"]], instruction, history, max_tokens=96)
-            except Exception as e:
-                print(f"[error] 第 {i} 步推理连续失败: {str(e)[:200]}", flush=True)
-                return 1
-            action = r.get("action")
-            row = _base_row(i, view["path"], r, action)
-            row["windowId"] = None
-            row["controller"] = "mineflayer"
-            row["viewMode"] = view.get("mode")
-            row["viewReason"] = view.get("reason")
-            if action:
-                commands = bridge.apply(action)
-                commands_sent += len(commands)
-                row["commands"] = commands
-                escaped = any(c.get("source") == "auto-escape" for c in commands)
-                print(f"step {i} {r.get('sec')}s view={view.get('mode')} "
-                      f"thought={str(action.get('thought'))[:50]!r} commands={len(commands)}"
-                      f"{' escape=1' if escaped else ''}", flush=True)
-            else:
-                # 无动作也要发一帧全 False 的 control state，否则上一步按下的键会一直残留。
-                commands = bridge.apply({"keys_33ms": []})
-                commands_sent += len(commands)
-                row["commands"] = commands
-                print(f"step {i} {r.get('sec')}s 无可执行动作: {row['error']} "
-                      f"commands={len(commands)}", flush=True)
-            rows.append(row)
-            history.append(str(action or ""))
-            _log_row(log, row)
-
-        summary = _base_summary(run_id, game, model, a, rows)
-        summary["dryRun"] = False
-        summary["control"] = False       # 没有系统级键鼠接管
-        summary["controller"] = "mineflayer"
-        summary["commandsSent"] = commands_sent
-        summary["viewModes"] = sorted({x.get("viewMode") for x in rows if x.get("viewMode")})
-        summary["escapes"] = getattr(bridge, "_escape_count", 0)
-        summary["travel"] = round(getattr(bridge, "_travel", 0.0), 2)
-        print("SUMMARY " + json.dumps(summary, ensure_ascii=False), flush=True)
-        print("[done] 退出码 0", flush=True)
-        return 0
-    except Exception as e:
-        print(f"[error] Mineflayer 链路失败: {str(e)[:300]}", flush=True)
-        return 1
+                view = bridge.render_view(out / f"frame-{i:02d}.png")
+                shot, kind = view["path"], view["mode"]
+                rendered = time.monotonic()
+                row.update(shot=str(shot), viewMode=kind, viewReason=view.get("reason"),
+                           renderMs=round((rendered - start) * 1000))
+                if kind != prev_view:
+                    history.clear()
+                    pairs.clear()
+                    prev_view = kind
+                    print(f"[视觉] {kind} {view.get('reason') or ''}", flush=True)
+                if policy == "model" and kind not in ("offscreen", "voxel"):
+                    row.update(commands=bridge.pause(), decision="blocked")
+                    raise RuntimeError("模型直控需要第一人称画面，已停止。可改为只观察。")
+                prompt = mc_guide.view_instruction(instruction, kind, active["kind"])
+                frames, past = [shot], history
+                if active["kind"] == "mlx":
+                    frames = [p[0] for p in pairs] + [shot]
+                    past = [p[1] for p in pairs]
+                row.update(frameCount=len(frames), historyCount=len(past))
+                r = decide_with_retry(active, frames, prompt, past, max_tokens=96,
+                                      allow_fallback=policy == "explore",
+                                      attempts=3 if policy == "explore" else 1,
+                                      timeout=max(10, limit / 1000) if policy == "model" else 30)
+                if r.get("fallbackModel"):
+                    active = r["fallbackModel"]
+                    pairs.clear()
+                    history.clear()
+                    row.update(fallbackReason=r["fallbackReason"], frameCount=1, historyCount=0)
+                if r.get("historyReset"):
+                    pairs.clear()
+                    window = 1
+                    print("[warn] 服务不接受多帧，本轮改用单帧", flush=True)
+                action = r.get("action")
+                row.update(_base_row(i, shot, r, action))
+                row.update({k: r[k] for k in ("frameCount", "historyCount", "historyReset",
+                                                "inferenceMode", "actualModel") if k in r})
+                age = (time.monotonic() - start) * 1000
+                row.update(actionAgeMs=round(age), nonEmpty=_has_input(action))
+                commands, decision = _mc_dispatch(bridge, policy, action, age, limit)
+                row.update(commands=commands, decision=decision)
+                if active["kind"] == "ollama":
+                    history = (history + [str(action or "")])[-2:]
+                # 只有直控成功的连续原生动作才可与原画面配对。绝不回填模型猜测或 A* 动作。
+                raw = r.get("raw")
+                if isinstance(raw, str):
+                    raw = raw.strip().removesuffix("<|im_end|>").strip()
+                if (window > 1 and active["kind"] == "mlx" and decision == "model"
+                        and isinstance(raw, str) and raw.startswith("<|action_start|>")
+                        and raw.endswith("<|action_end|>")
+                        and commands and all(not c.get("result", {}).get("issues") for c in commands)):
+                    pairs = (pairs + [(shot, raw)])[-(window - 1):]
+                else:
+                    pairs.clear()
+                print(f"step {i} {row['actualModel']} {kind} {decision} "
+                      f"{age:.0f}ms commands={len(commands)}", flush=True)
+            except Exception as exc:
+                row["error"] = str(exc)[:300]
+                raise
+            finally:
+                row["elapsedMs"] = round((time.monotonic() - start) * 1000)
+                rows.append(row)
+                _log_row(log, row)
+    except Exception as exc:
+        rc = rc or 1
+        failure = str(exc)[:300]
+        print(f"[error] Mineflayer 链路失败: {failure}", flush=True)
     finally:
         if bridge is not None:
             try:
                 bridge.stop()
-            except Exception:
-                pass
+            except Exception as exc:
+                rc = rc or 1
+                failure = failure or f"关闭 Mineflayer 失败 {exc}"
+
+    if not rc and policy == "model" and rows and all(row.get("decision") == "stale" for row in rows):
+        rc, failure = 1, "所有模型动作均过期，未执行。请用观察模式检查延迟。"
+        print(f"[error] {failure}", flush=True)
+    summary = _base_summary(run_id, game, model, a, rows)
+    ages = sorted(r["actionAgeMs"] for r in rows if "actionAgeMs" in r)
+    summary.update(steps=len(rows), requestedSteps=a.steps, dryRun=policy == "observe",
+                   control=False, controller="mineflayer", policy=policy, error=failure,
+                   commandsSent=sum(len(x["commands"]) for x in rows),
+                   viewModes=sorted({x["viewMode"] for x in rows if x.get("viewMode")}),
+                   actualModels=list(dict.fromkeys(x["actualModel"] for x in rows if x.get("provider"))),
+                   modelActions=sum(x.get("decision") == "model" for x in rows),
+                   nonEmpty=sum(bool(x.get("nonEmpty")) for x in rows),
+                   stale=sum(x.get("decision") in ("stale", "exploreOnly") for x in rows),
+                   ageP95Ms=ages[(95 * len(ages) - 1) // 100] if ages else None,
+                   escapes=getattr(bridge, "_escape_count", 0),
+                   travel=round(getattr(bridge, "_travel", 0.0), 2))
+    print("SUMMARY " + json.dumps(summary, ensure_ascii=False), flush=True)
+    print(f"[done] 退出码 {rc}", flush=True)
+    return rc
 
 
 def main():
@@ -602,10 +672,20 @@ def main():
     ap.add_argument("--mc-host", default="127.0.0.1")
     ap.add_argument("--mc-port", type=int, default=25565)
     ap.add_argument("--mc-username", default="AutoPlayBot")
+    ap.add_argument("--mc-policy", choices=("explore", "observe", "model"), default="explore",
+                    help="探索由 A* 驱动。观察不写入。直控仅允许第一人称画面。")
+    ap.add_argument("--mc-mlx-frames", type=int, choices=range(1, 5), default=1,
+                    help="直控时可选的连续 MLX 帧数，默认兼容单帧服务")
+    ap.add_argument("--mc-max-age-ms", type=int, default=1000, help="超过此时限丢弃模型动作")
     a = ap.parse_args()
+    if a.mc_max_age_ms < 1:
+        ap.error("--mc-max-age-ms 必须为正整数")
 
-    games = localgames.scan()
-    game = next((g for g in games if g["id"] == a.target), None)
+    if a.controller == "mineflayer" and a.target.startswith("minecraft:"):
+        # 本地服与协议 bot 不需要 .minecraft 或任何已安装的桌面客户端。
+        game = {"id": a.target, "name": "Minecraft", "kind": "minecraft"}
+    else:
+        game = next((g for g in localgames.scan() if g["id"] == a.target), None)
     if not game:
         print(f"[error] 未检测到本地游戏: {a.target}", flush=True)
         return 2

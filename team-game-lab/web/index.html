@@ -106,8 +106,20 @@
           </div>
           <div class="mc-banner-text">
             <strong>Minecraft 后台玩 <span class="mc-stats" id="mcStats" hidden></span></strong>
-            <span>自动拉起本地 26.1 离线服 + 协议 bot，零键鼠 / 零桌面，持续探索并自动续跑</span>
+            <span id="mcPolicyHint">A* 负责移动，模型调整视角。持续探索，自动续跑。</span>
+            <span id="mcLastModel" hidden></span>
           </div>
+          <select id="mcPolicy" aria-label="Minecraft 控制方式">
+            <option value="explore">A* 探索</option>
+            <option value="observe">只观察 · 单轮</option>
+            <option value="model">模型直控 · 单轮</option>
+          </select>
+          <select id="mcMlxFrames" aria-label="直控时使用的连续画面数" hidden>
+            <option value="1">单帧</option>
+            <option value="2">连续 2 帧</option>
+            <option value="3">连续 3 帧</option>
+            <option value="4">连续 4 帧</option>
+          </select>
           <span class="mc-guide-status" id="mcGuideStatus" title="攻略官自动刷新状态">攻略：检测中</span>
           <button class="btn btn-subtle mc-server-btn" id="btnMcGuide" title="立即联网刷新攻略并更新策略">刷新攻略</button>
           <button class="btn btn-subtle mc-server-btn" id="btnMcServer" title="启动/停止本地 MC 服务端">本地服：检测中</button>

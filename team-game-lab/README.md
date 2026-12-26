@@ -1,16 +1,50 @@
 # AutoPlay — 自动玩游戏
 
-> 接手入口：先看 [HANDOFF.md](HANDOFF.md)（当前状态、三层目录、操作速查、MC 效果复盘、已知问题与待办）。
+> 接手入口：先看 [HANDOFF.md](HANDOFF.md)（历史运行记录及原环境说明），最新接入与验证见下文。
 
 一个 macOS 桌面应用：**选模型 → 选游戏对象 → 开始（默认只观察）→ 看结果**。
 
 游戏类型（棋盘 / 网页 / 3D 射击 / 本地 3D）属于内部性能细分，界面上不出现引擎名与分类，
 只体现在"用哪条链路把这一局跑完"。
 
+## Lumine 2 与 Minecraft
+
+在「Minecraft 后台玩」中选择控制方式。首次验证建议使用「只观察」，确认上轮的模型名、画面类型、非空动作数和延迟，再在测试存档中选择「模型直控」。所有模式都用 Mineflayer 连接服务器，不占用系统键鼠。
+
+| 模式 | 谁在控制 | 超时与模型故障 |
+|---|---|---|
+| A* 探索 `explore` | 延续原有导航、脱困和自动续跑。A* 负责移动，模型仅微调视角。 | 过期时忽略模型建议。临时错误有限重试，可在本轮切换到 Ollama，日志记录实际模型。 |
+| 只观察 `observe` | 单轮记录画面和模型输出。`--dry-run` 也走此路径。bot 会登录服务器，不发送移动、视角或交互指令。 | 不自动切换模型。 |
+| 模型直控 `model` | 单轮运行。清空 A* 目标，按顺序执行每个约 33 毫秒的按键切片，执行后释放按键。 | 空动作、过期或无有效画面时停下。只有状态图时拒绝直控，不自动换模型。 |
+
+**本地模型服务**　使用原有 `~/.dsh/team-game/lumine2/workflow.py serve --port 8909`。缺少该脚本时，AutoPlay 可用随包的 `lumine_mlx.py` 加载同一目录中已配置的 MLX Lumine 2 权重。兼容入口要求标准 `qwen3_5` 配置、分词器、图像处理配置和完整的权重分片，使用 `mlx-vlm==0.8.2` 与 Pillow。默认优先用 `~/modelscope-env/bin/python`，也可通过 `AUTOPLAY_MLX_PY` 指定解释器路径。适配器只在本机提供 Instant 推理，不负责下载模型或实现官方 SASH 缓存。
+
+**连续画面**　默认一帧配零条历史。选中直控与 MLX 后可以改为 2–4 帧。仅保留连续执行成功、没有报告问题的原生动作，N 帧对应 N−1 条历史。格式不匹配时清空历史，以当前单帧重试一次。切换视图或模型时清空上下文。MLX 不再收到示意图专用的 JSON 输出要求。
+
+**直控边界**　默认丢弃从开始渲染到返回决策超过 1,000 ms 的动作。可用 `--mc-max-age-ms` 调整。它是过期保护，和 200 ms 的目标控制周期是两项独立指标。支持移动、转向、数字键与滚轮切栏。右键支持使用手持物品或定向放置。短按左键挥手，连续六片只按左键才尝试挖掘准星下可达的原木或普通石头，禁止挖脚下支撑。挖掘超时约 5 秒。不支持的输入记在回执的 `issues` 中。该控制方式尚未实现自动配方合成或按库存验收任务。
+
+**日志**　打开 `~/.dsh/team-game/app/runs/<runId>/steps.jsonl`，核对 `requestedModel`、`actualModel`、`viewMode`、`viewReason`、`frameCount`、`historyCount`、`decision`、`actionAgeMs` 及 `commands`。`ageP95Ms` 是从开始渲染到决策返回的第 95 百分位耗时。`commandsSent` 包括暂停，`modelActions` 单列已下发的直控动作数，均不能代替游戏任务成功率。
+
+**从源码验证**　在 `team-game-lab` 目录下运行。前两行只用测试替身，完整的图像与 HTTP 测试需要 Pillow。第三行使用专用无头 Chrome 和合成区块，需先在运行目录准备可选的渲染依赖。最后一行仅生成应用包，不安装到系统应用目录。
+
+```bash
+python3 -m unittest discover
+node --test test_mc_render.js
+NODE_PATH="$HOME/.dsh/team-game/minecraft/mineflayer-bridge/node_modules" MC_TEST_CHROME=1 node --test test_mc_render.js
+./build_app.sh --build-only
+```
+
+**命令行示例**　仅在已有测试服和模型服务的环境中使用。第一条命令检查返回值，不执行游戏动作。第二条命令会实际操作游戏。
+
+```bash
+python3 desktop_play.py --target minecraft:default --controller mineflayer --model mlx:lumine2 --mc-policy observe --steps 20
+python3 desktop_play.py --target minecraft:default --controller mineflayer --model mlx:lumine2 --mc-policy model --mc-mlx-frames 2 --steps 20
+```
+
 ## 启动
 
 - 应用：`/Applications/AutoPlay.app`（**原生 macOS 窗口**：Swift `NSWindow + WKWebView` 启动器，零 Chrome 依赖）
-- 源码与重建：`~/.dsh/team-game/app/`
+- 源码与重建在仓库的 `team-game-lab/` 目录下。可写运行数据在 `~/.dsh/team-game/app/`
   - `mac_launcher.swift` — 原生启动器：主窗口用 WKWebView 加载本地服务；后台浮窗是原生置顶 `NSWindow`；
     通过 JS 桥接（`window.webkit.messageHandlers`）与页面双向通信；关窗时 POST `/api/shutdown` 回收服务
   - `webui_server.py` — Web UI 后端：本地 HTTP 服务（标准库），**直接复用 console_app 的纯函数与子进程逻辑**
@@ -48,7 +82,7 @@
 - **运行状态大卡**：`运行正常`（绿）/ `可运行 · 模型未就绪`（黄）/ `模型不可用 · 不能看图`（黄）/
   `环境异常`（红）；顶栏「⟳」按钮重新检测，MLX 模型未加载时出现「启动模型」，
   服务已在运行时该按钮切换为「停止模型」（红色，按进程存活性判断）。
-  MLX 服务自动使用装有 `mlx_vlm` 的 `modelscope-env` Python 启动 `lumine2/workflow.py serve --port 8909`，
+  MLX 服务优先启动原有 workflow，未提供时使用内置的本地适配器，
   权重预加载最长等待 180 秒；Ollama 掉线时大卡显示「Ollama 未运行」，本地游戏启动前即被明确拒绝，
   游戏网页仍可正常自动玩。
   网页分区在浏览器通道正常时，即使选纯文本模型也显示「运行正常」：网页游戏不依赖当前模型，
@@ -85,16 +119,16 @@
     `NET / STUCK / LADDER / UNREACH / ESCAPES / TRAVEL` 实时写进示意图与提示词。
     **攻略自动刷新**：每轮结束检查最近 8 轮统计，若脱困均值 ≥2.2 或位移均值 <4.0 且距上次刷新 ≥15 分钟，
     后台自动联网查具体攻略、按主题词门禁抽取要点、更新 `guides/*.md` 与 `mc_guide_policy.json`；
-    banner 上可点「刷新攻略」立即手动触发，策略在下一轮自动生效（联网失败时保留旧策略，绝不中断主链路）。
+    banner 上可点「刷新攻略」立即手动触发，策略在下一轮自动生效。只统计探索模式的移动结果，避免观察模式触发刷新。
     A* 寻路依赖 `mineflayer-pathfinder@2.4.5`（装在 `~/.dsh/team-game/minecraft/mineflayer-bridge`，
     2.4.5 对角跳补丁由 `mc_controller.ensure_pathfinder_patch()` 启动时幂等应用；缺失时降级为传统按键控制）：
     `npm install mineflayer-pathfinder@2.4.5 --no-audit --no-fund`。
   - **每轮跑完自动统计**：`SUMMARY` 与完成日志均带当轮 `escapes` / `travel` 与累计值；每轮自动追加一行到
     `~/.dsh/team-game/app/mc-rounds.jsonl`（含时间、轮次、合法动作、命令数、脱困、位移、退出码），
     服务重启后自动恢复累计，不丢历史。
-  - 通过 `desktop_play.py --controller mineflayer` 以协议 bot 控制，每 `步数` 步为一回合，3 秒后自动续跑，
+  - 通过 `desktop_play.py --controller mineflayer` 以协议 bot 控制，每 `步数` 步为一回合，仅 A* 探索在 3 秒后自动续跑，
     banner 上实时显示已跑轮次、合法动作数、当轮与累计脱困次数/位移；**不截屏、不动键鼠、不启动/激活任何 MC 客户端窗口**。
-  - 需要带视觉的模型（Ollama 视觉模型或 MLX 模型）；离屏 3D 渲染依赖不齐时自动用状态示意图并显示提示。
+  - 需要带视觉的模型（Ollama 视觉模型或 MLX 模型）；运行时优先尝试离屏 3D，其次体素视图，最后才使用状态图。
   - 对应 API：`POST /api/play {"mode":"mc","steps":20,...}`、`POST /api/mc/server {"action":"start|stop"}`、
     `GET /api/mc/stats?limit=20`（累计统计 + 最近轮次明细）、
     `GET /api/mc/guides`（知识库标题 / 可执行策略 / 最近刷新诊断）、
@@ -133,27 +167,26 @@ Minecraft 额外提供零物理键鼠、零桌面占用的协议链路。
 | 模式 | 视觉输入 | 动作输出 | 桌面占用 |
 |---|---|---|---|
 | `--controller input`（默认） | `screencapture -l <windowId>` 抓目标窗口，经 ctypes + CoreGraphics 枚举窗口；窗口抓帧失败**默认不回退**，该步记 `frameError` 并跳过；只有显式 `--allow-fullscreen-fallback` 才可能全屏截图。截图用 `sips -Z 1280` 等比缩放，按实际宽高分别换算 x/y 坐标 | observe 只判读；显式 `--allow-control` 后 cliclick | 不 open、不激活、不切前台；显式回退全屏时**可能截到前台用户桌面**（日志会醒目告警） |
-| `--controller mineflayer` | prismarine-viewer + 无头 Chrome 离屏渲染 bot 第一人称视角；不可用则用结构化世界状态合成**状态示意图（不是真实画面）** | Mineflayer 协议命令（bot.setControlState / look / jump），绝不调用 cliclick | **零占用**：不截图、不启动/激活客户端、不显示浏览器窗口、不碰用户桌面 |
+| `--controller mineflayer` | prismarine-viewer + 无头 Chrome 离屏渲染 bot 第一人称视角；不可用时按顺序尝试第一人称体素简图、状态图 | Mineflayer 协议命令（bot.setControlState / look / jump），绝不调用 cliclick | **零占用**：不截图、不启动/激活客户端、不显示浏览器窗口、不碰用户桌面 |
 
 GUI 接入（本地游戏分区的「运行方式」选 `Minecraft 免占用（零键鼠/零桌面）`）：
 
-- 开始前先跑 `python3 app/mc_controller.py probe`（`available()` 的 JSON，查 node + mineflayer，
-  并用 `offscreenReady` / `viewMode` 如实反映离屏 3D 是否可用，不联网、不启游戏）；缺依赖弹窗给出
+- 开始前先跑 `python3 mc_controller.py probe`（`available()` 的 JSON，查 node + mineflayer，
+  `offscreenReady` 表示渲染依赖是否齐全，游戏版本是否兼容需在连接后判定）；缺依赖弹窗给出
   `npm install mineflayer` 命令并中止。只支持 `kind:minecraft` 的游戏对象，端口须为 1-65535；
   MC 服地址只接受字母、数字、点、连字符、冒号（IPv6），含空格/引号/斜杠会被拒绝。
 - 该模式强制关闭并禁用「允许接管键鼠」，不追加 `--allow-control` / `--launch` / `--wait`，
   不调用 `iconify()`；日志写 `[安全] 免占用模式：不截屏、不动键鼠、不启动客户端、不占桌面`，
-  状态显示「正在连接 MC 服…」。选中该模式或启动时，若 `offscreenReady:false`，会用黄色日志明确写
-  「当前视觉：状态示意图（不是真实画面）」，状态提示同步标注。**默认视觉来源仍是状态示意图**
-  （本环境离屏 3D 不可用，见下）。
+  实际使用的渲染方式以每步的 `viewMode` 为准。
 
 关键约束：
 
 - `--controller mineflayer` 即使传了 `--allow-control` / `--launch` 也会被忽略并打印 `[safe]` 提示；
   不调用 `execute()`、`cliclick`、`localgames.launch()`、`capture_window()`、`screencapture`。
 - 该模式不依赖可见/前台的 Minecraft 客户端窗口；它连接的是 `localhost:25565` 上的原版 MC 服务器。
-- 离屏渲染失败时**绝不回退到截屏**：改由 bot 返回的方块/实体/坐标/血量生成状态示意图，
-  日志写 `viewMode:"schematic"` 与 `viewReason`，`SUMMARY` 写 `viewModes`；`viewMode:"offscreen"` 才是真实画面。
+- `offscreen` 使用独立无头 Chrome 渲染机器人的第一人称 3D 画面，同一轮复用浏览器。该视图不包含完整客户端 HUD。
+- `voxel` 使用已加载方块和机器人视角生成第一人称体素简图，不含原生材质、实体或 HUD。当前 26.1 走这个路径。
+- `schematic` 是带方向图例的状态图。离屏或体素渲染失败时记录 `viewReason`。世界采样无效时停止，不截取用户桌面。
 - `steps.jsonl` 每行新增 `windowId`（input 模式可为具体值，mineflayer 固定 null）；
   mineflayer 行额外含 `controller:"mineflayer"`、`viewMode`、`viewReason`、`commands`；
   `SUMMARY` 额外含 `controller`、`commandsSent`、`viewModes`，原有字段全部保留。
@@ -162,36 +195,16 @@ GUI 接入（本地游戏分区的「运行方式」选 `Minecraft 免占用（�
 前置条件：
 
 1. 本机运行一个原版 Java 版 Minecraft 服务器（默认 `127.0.0.1:25565`，可用 `--mc-host/--mc-port/--mc-username` 覆盖）。
-   使用软件里的「开始 MC 后台玩」时无需手动准备：`mc_server.py` 会自动拉起/复用 `~/.dsh/team-game/minecraft/server-26.1`
-   离线服务端（Mineflayer 支持 26.1 协议），端口可在界面修改；
-2. **默认状态示意图模式只需 Node.js 22+ 和 mineflayer**：在
-   `~/.dsh/team-game/minecraft/mineflayer-bridge/` 执行 `npm install mineflayer` 即可；
-   视觉是结构化世界状态合成的状态示意图（不是真实画面），无需 Chrome / canvas；
-3. **可选：离屏 3D 真实画面**——需要 `prismarine-viewer` + `canvas` 原生模块
-   （`build/Release/canvas.node`）+ 本机 Chrome（用于 `--headless=new` 截图），安装命令：
-   `npm install prismarine-viewer canvas --no-audit --no-fund`。**本机实测不可用**：Chrome headless
-   截图 rc=133/挂起，且 canvas 安装 21 分钟仍未产出 `canvas.node`；`probe` 的
-   `offscreenReady:false` / `viewMode:"schematic"` 会如实反映，offscreen 代码路径保留但不默认启用；
+   应用可复用本地服，或从已配置的 `~/.dsh/team-game/minecraft/server-26.1/server.jar` 启动。仓库和应用包均不附带游戏服务端。
+2. 在 `~/.dsh/team-game/minecraft/mineflayer-bridge/` 使用 Node.js 22 和 `npm install mineflayer mineflayer-pathfinder@2.4.5`。体素视图无需 Chrome。
+3. 如需离屏 3D，在该目录运行 `npm install --ignore-scripts prismarine-viewer@1.33.0 puppeteer-core@26.3.0`，并使用本机 Google Chrome。
+   此渲染器不使用原生 canvas。仅当 viewer 支持该协议版本时启用，测试用的 1.21.4 在支持列表中，26.1 不在其中。
 4. `desktop_play.py` 默认**不回退全屏截图**：无窗口 ID 或窗口抓帧失败时跳过该步并记 `frameError`；
    只有显式传 `--allow-fullscreen-fallback` 才可能调用全屏 `screencapture`（可能截到前台用户桌面，
    日志会醒目告警）；input 链路窗口抓帧还需要 macOS 屏幕录制权限。mineflayer 链路两者都不需要，
    且完全不调用 `capture()` / `capture_window()`。依赖缺失时 mineflayer 模式打印安装命令并以退出码 2 结束。
 
-验证（不占用键鼠、不截屏、不连真实 MC 服）：
-
-```bash
-python3 -m py_compile app/console_app.py app/desktop_play.py app/mc_controller.py \
-  app/test_no_input.py app/test_gui_commands.py
-python3 -m unittest app.test_no_input -v
-python3 -m unittest app.test_gui_commands -v
-python3 -m unittest app.test_model_output -v
-python3 -S app/mc_controller.py probe
-python3 -S app/console_app.py --selfcheck
-node --check app/mc_bridge.js
-```
-
-当前结果：`test_no_input` 22/22、`test_gui_commands` 7/7、`test_model_output` 16/16 全部通过；
-`probe` 输出合法 JSON（`offscreenReady:false` / `viewMode:"schematic"`），自检 8/8，`node --check` 通过。
+从当前目录运行 `python3 -S mc_controller.py probe` 检查依赖。完整测试命令见本文开头。
 
 ## 安全默认值
 
@@ -206,7 +219,7 @@ node --check app/mc_bridge.js
 6. **日志有上限**：运行日志最多保留最近 2000 行，超出自动裁剪最早的行，避免长时间挂机无限增长。
 7. **免占用链路 fail-fast**：Mineflayer bot 断线时 bridge 立即回 error，控制器不再空等到超时，
    本轮运行直接失败退出；离屏渲染的暂时性失败（服务未就绪/超时/内容为空）允许重试 3 次，
-   环境性失败（Chrome/canvas/prismarine-viewer/未找到）才永久禁用。
+   环境性失败（缺少 Chrome、viewer 或渲染依赖）才永久禁用。
 
 ## 进程判断（防止多开 / 进程堆积）
 

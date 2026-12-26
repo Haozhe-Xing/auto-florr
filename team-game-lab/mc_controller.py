@@ -4,7 +4,7 @@
 设计约束：
   * 不调用 screencapture / cliclick / open，不激活任何窗口，不截用户桌面；
   * 视觉输入优先由 bridge 用 prismarine-viewer + 无头 Chrome 渲染 bot 视角离屏 PNG；
-  * 离屏渲染不可用时，用 bot 结构化世界状态在内存里合成"状态示意图"（非真实画面），
+  * 离屏渲染不可用时，尝试第一人称体素视图，仍失败才合成"状态示意图"（非真实画面），
     并写入日志的 viewMode/viewReason，绝不回退到截屏。
 """
 import json
@@ -36,10 +36,8 @@ NODE_CANDIDATES = (
 READY_TIMEOUT = 30.0
 REQUEST_TIMEOUT = 60.0
 
-# 鼠标相对位移 → 视角弧度：dx>0（鼠标右移）→ yaw 增大（向右转）；
-# dy>0（鼠标下移）→ Python 侧 pitch 为负；JS 侧按 Minecraft 协议约定再取反，
-# 合成结果仍是"鼠标下移 → 视角向下"。缩放 0.15 rad/px 与 DXDY_LIMIT=150 匹配。
-LOOK_SCALE = 0.15
+# 与 JS 直控共用 MC 默认灵敏度。Mineflayer 的 yaw 向左为正，pitch 向上为正。
+LOOK_SCALE = math.radians(0.15)
 
 CONTROL_KEYS = ("forward", "back", "left", "right", "jump", "sneak", "sprint")
 
@@ -99,25 +97,23 @@ def _node_path():
 
 
 def _offscreen_ready():
-    """离屏 3D 真实画面所需三项都在：prismarine-viewer / canvas 原生模块 / Chrome。"""
-    viewer = (BRIDGE_DIR / "node_modules" / "prismarine-viewer").is_dir()
-    canvas = (BRIDGE_DIR / "node_modules" / "canvas" / "build" / "Release" / "canvas.node").is_file()
-    chrome = CHROME.exists()
-    return viewer and canvas and chrome
+    """检测浏览器渲染的依赖。实际可用性还取决于连接后的游戏版本。"""
+    modules = BRIDGE_DIR / "node_modules"
+    return (CHROME.is_file() and (modules / "prismarine-viewer").is_dir()
+            and (modules / "puppeteer-core").is_dir())
 
 
 OFFSCREEN_HINT = (
-    "可选：离屏 3D 真实画面需要 prismarine-viewer + canvas + Chrome：\n"
-    f"cd {BRIDGE_DIR} && npm install prismarine-viewer canvas --no-audit --no-fund；"
-    "并安装 Google Chrome。本机实测 Chrome headless rc=133/挂起、canvas.node 未产出，"
-    "当前不可用；默认状态示意图模式无需这些。"
+    "可选：离屏 3D 需要 Google Chrome 和支持该游戏版本的 viewer。\n"
+    f"cd {BRIDGE_DIR} && npm install --ignore-scripts prismarine-viewer@1.33.0 puppeteer-core@26.3.0 --no-audit --no-fund\n"
+    "不需要 canvas 原生模块。缺少依赖或版本不兼容时用体素视图，失败再回退状态示意图。"
 )
 
 
 def available():
     """检查依赖并如实反映视觉模式；不自动安装，只给明确安装命令。
 
-    ok 只代表状态示意图模式可用（node + mineflayer）；离屏 3D 另由 offscreenReady 表示。
+    ok 只代表协议依赖具备。offscreenReady 表示已检测到渲染依赖，运行时以 viewMode 为准。
     """
     node = _node_path()
     has_mineflayer = (BRIDGE_DIR / "node_modules" / "mineflayer").is_dir()
@@ -126,7 +122,7 @@ def available():
         "node": node,
         "mineflayer": has_mineflayer,
         "offscreenReady": offscreen,
-        "viewMode": "offscreen" if offscreen else "schematic",
+        "viewMode": "offscreen" if offscreen else ("voxel" if node and has_mineflayer else "schematic"),
         "offscreenHint": None if offscreen else OFFSCREEN_HINT,
     }
     if not node or not has_mineflayer:
@@ -141,7 +137,7 @@ def available():
         "ok": True,
         "bridge": str(BRIDGE_DIR),
         "hint": (None if offscreen else
-                 "状态示意图模式只需 mineflayer（当前不是真实画面）"),
+                 "优先尝试第一人称体素视图（无实体、HUD 或原始材质），失败时回退状态示意图"),
     })
     return base
 
@@ -189,7 +185,7 @@ def action_to_commands(action):
             dx = dy = 0.0
         if dx or dy:
             commands.append({"type": "look",
-                             "yaw": round(dx * LOOK_SCALE, 4),
+                             "yaw": round(-dx * LOOK_SCALE, 4),
                              "pitch": round(-dy * LOOK_SCALE, 4)})
     if jump_once:
         commands.append({"type": "jump"})
@@ -325,7 +321,7 @@ def _draw_schematic(state, path):
 
     # 把世界坐标旋转到以 bot 朝向为基准的局部坐标：右=+x，前=+y（图上向上）。
     # 这样模型看到的「上方」就是 W(forward)，「右方」就是 D(right)，与动作语义一致。
-    yaw = num(state.get("yaw"))
+    yaw = -num(state.get("yaw"))  # to_local 使用顺时针方位角
 
     cell, radius = 27, 10
     gx0, gy0 = 24, 150
@@ -454,6 +450,17 @@ class Controller:
     def _read_line(self, timeout):
         deadline = time.monotonic() + max(0.0, timeout)
         while True:
+            # 只有真正读到换行符才切出一行；半行继续攒，绝不调用阻塞的 readline()。
+            while "\n" in self._buf:
+                line, self._buf = self._buf.split("\n", 1)
+                if not line.strip():
+                    continue
+                try:
+                    msg = json.loads(line)
+                except (ValueError, TypeError):
+                    continue
+                if isinstance(msg, dict):
+                    return msg
             left = deadline - time.monotonic()
             if left <= 0:
                 raise TimeoutError("等待 Mineflayer bridge 响应超时")
@@ -470,17 +477,6 @@ class Controller:
             if not chunk:
                 raise RuntimeError("Mineflayer bridge 连接关闭")
             self._buf += chunk.decode("utf-8", "replace")
-            # 只有真正读到换行符才切出一行；半行继续攒，绝不调用阻塞的 readline()。
-            while "\n" in self._buf:
-                line, self._buf = self._buf.split("\n", 1)
-                if not line.strip():
-                    continue
-                try:
-                    msg = json.loads(line)
-                except (ValueError, TypeError):
-                    continue
-                if isinstance(msg, dict):
-                    return msg
 
     def _drain_available(self):
         """非阻塞丢弃非请求消息，避免缓冲区堆积（poll 用，不阻塞等待）。"""
@@ -515,11 +511,11 @@ class Controller:
             if left <= 0:
                 raise TimeoutError("等待 Mineflayer bridge 响应超时")
             msg = self._read_line(left)
-            if msg.get("id") == cid:
-                return msg
             if msg.get("type") == "error":
                 # fail-fast：bot 断线等错误不再当普通消息打印后空等到超时。
                 raise RuntimeError(str(msg.get("message"))[:200])
+            if msg.get("id") == cid:
+                return msg
 
     def _note_state(self, state):
         """攻略判据：相对锚点的净进展，而非帧间位移之和（避免来回抖动被算成探索）。"""
@@ -564,6 +560,51 @@ class Controller:
         state["unreachable"] = self._unreachable
         return state
 
+    def _control_request(self, command):
+        result = self._request(command, timeout=8)
+        if not result.get("ok"):
+            raise RuntimeError(result.get("reason") or "Mineflayer 拒绝动作")
+        return [dict(command, result=result)]
+
+    def pause(self):
+        """撤销 A* 目标和正在进行的动作，不触发探索或脱困。"""
+        self._stuck_steps = self._ladder_phase = 0
+        self._anchor = None
+        return self._control_request({"type": "pause"})
+
+    def apply_model(self, action):
+        """独占式直控。保留 33 ms 切片顺序，等待本次动作释放后再推进。"""
+        if not action:
+            return self.pause()
+        if not isinstance(action, dict):
+            self.pause()
+            raise ValueError("模型动作必须是对象")
+        keys = action.get("keys_33ms", [])
+        mouse = action.get("mouse", {})
+        try:
+            if not isinstance(keys, list) or len(keys) > 6 or not isinstance(mouse, dict):
+                raise ValueError("无效动作结构")
+            chunks = []
+            for chunk in keys:
+                if isinstance(chunk, str):
+                    chunk = [chunk]
+                if (not isinstance(chunk, list) or len(chunk) > 16
+                        or any(not isinstance(k, str) or len(k) > 24 for k in chunk)):
+                    raise ValueError("无效按键切片")
+                chunks.append([k.strip().lower() for k in chunk])
+            delta = {}
+            for field, limit in (("dx", 150), ("dy", 150), ("wheel", 10)):
+                v = mouse.get(field, 0)
+                if type(v) not in (int, float) or not -limit <= v <= limit or int(v) != v:
+                    raise ValueError(f"无效鼠标参数 {field}")
+                delta[field] = int(v)
+        except ValueError:
+            self.pause()
+            raise
+        if not any(chunks) and not any(delta.values()):
+            return self.pause()
+        return self._control_request({"type": "model", "keys": chunks, **delta})
+
     def apply(self, action):
         """按攻略驱动移动：A* 寻路优先，卡住走 repath→jump→backoff 三级阶梯。"""
         commands = []
@@ -607,35 +648,23 @@ class Controller:
         return commands
 
     def render_view(self, path):
-        """离屏渲染 bot 视角；失败时用结构化状态合成示意图，绝不触屏。"""
-        reason = None
+        """渲染失败时只在实际采样成功后生成状态图，禁止空地图驱动机器人。"""
         try:
             res = self._request({"type": "render", "path": str(path)}, timeout=45)
-            if res.get("ok") and Path(res.get("path") or path).exists():
-                try:
-                    st = self._request({"type": "state"}, timeout=10)
-                    if st.get("ok") and isinstance(st.get("data"), dict):
-                        self._note_state(st["data"])
-                except Exception:
-                    pass
-                return {"mode": "offscreen", "path": str(path), "reason": None}
-            reason = res.get("reason") or "bridge 未返回离屏画面"
         except RuntimeError:
-            # bridge 显式报的 error（如 bot 已断开）属于连接级失败，必须 fail-fast，
-            # 让 run_mineflayer 的异常捕获尽早返回非 0，而不是退化成空示意图继续跑。
             raise
-        except Exception as e:
-            reason = str(e)[:200]
-        state = {}
-        try:
-            res = self._request({"type": "state"}, timeout=10)
-            if res.get("ok") and isinstance(res.get("data"), dict):
-                state = res["data"]
-        except Exception:
-            pass
+        except Exception as exc:
+            res = {"reason": str(exc)[:200]}
+        st = self._request({"type": "state"}, timeout=12)
+        state = st.get("data")
+        if not st.get("ok") or not isinstance(state, dict) or not state.get("blocks"):
+            raise RuntimeError(st.get("reason") or "world_not_ready: 方块采样为空")
         self._note_state(state)
+        if res.get("ok") and Path(res.get("path") or path).exists():
+            return {"mode": res.get("mode", "offscreen"), "path": str(path), "reason": res.get("reason")}
         _draw_schematic(state, path)
-        return {"mode": "schematic", "path": str(path), "reason": reason}
+        return {"mode": "schematic", "path": str(path),
+                "reason": res.get("reason") or "bridge 未返回离屏画面"}
 
     def poll(self):
         rc = self.proc.poll()

@@ -29,6 +29,8 @@ import time
 import urllib.request
 from pathlib import Path
 
+from mc_guide import MC_AUTO_INSTRUCTION
+
 import tkinter as tk
 import tkinter.font as tkfont
 from tkinter import ttk, messagebox, filedialog
@@ -55,28 +57,10 @@ MODELS = _in_bundle("models.py", ROOT / "app" / "models.py")
 MC_CONTROLLER = _in_bundle("mc_controller.py", ROOT / "app" / "mc_controller.py")
 MC_SERVER = _in_bundle("mc_server.py", ROOT / "app" / "mc_server.py")
 
-# 后台玩 MC 的默认提示词：与 mc_controller._draw_schematic 的相对视角图严格一致。
-# 示意图已按 bot 朝向旋转（上方=前方 W），并带 STUCK 位移反馈，避免模型把世界坐标
-# 当成相对方向、一直按 W 顶墙或在水里"脑补草地"。
-MC_AUTO_INSTRUCTION = (
-    "你在《我的世界》生存模式控制一个 bot。图片是 bot 周围的状态示意图（非真实 3D 画面），"
-    "已按 bot 朝向旋转：上方=前方(W)，下方=后退(S)，左方=左移(A)，右方=右移(D)，"
-    "顶部白条指示正前方。左上角是坐标/生命/饥饿，图例：黄色=bot、绿色=草地、"
-    "棕色=泥土或树木、蓝色=水、灰色=石头、红色=敌对生物、紫色=其他实体、深色=空气或未探明、"
-    "格子右上角的白色小方块=齐头障碍(墙或树干，需跳跃或绕行)。"
-    "优先移动到绿色/棕色/灰色陆地，远离蓝色水域(长时间泡水会溺水)和红色怪物；"
-    "若四周全是水，用 Space 跳跃上浮"
-    "并配合 W/A/S/D 游向岸边。注意右上角的统计：NET=相对锚点净进展、STUCK=未取得净进展的步数、"
-    "LADDER=脱困阶梯、UNREACH=1 表示当前方向不可达。"
-    "按攻略：判卡看净进展而非原地来回抖动；卡住时先转向/重规划路径，再单次跳跃，最后后退转向，"
-    "绝不连续原地瞎跳或一直按 W 顶墙；阶梯用尽就换开阔方向，优先干燥落脚点，避开水域与红色怪物。"
-    "只输出合法动作 JSON，把要按的键放进 keys_33ms。"
-)
-
 PY = sys.executable
 # MLX 权重（mlx_vlm）装在 modelscope-env，系统 / launcher 的 python3 没有该依赖
 _MLX_PY = Path.home() / "modelscope-env/bin/python"
-MLX_PY = str(_MLX_PY) if _MLX_PY.exists() else PY
+MLX_PY = os.environ.get("AUTOPLAY_MLX_PY") or (str(_MLX_PY) if _MLX_PY.exists() else PY)
 NODE = shutil.which("node") or str(Path.home() / ".workbuddy/binaries/node/platforms/darwin-arm64/versions/22.23.4-6/bin/node")
 EGO = shutil.which("ego-browser") or str(Path.home() / ".local/bin/ego-browser")
 CLICLICK = shutil.which("cliclick") or "/opt/homebrew/bin/cliclick"
@@ -388,6 +372,19 @@ def port_open(port, host="127.0.0.1"):
         return False
 
 
+def mlx_service_cmd(model):
+    """优先兼容原工程。缺少外置脚本时使用仓库自带的离线服务。"""
+    directory = ROOT / "lumine2"
+    workflow = directory / "workflow.py"
+    if (model or {}).get("id") not in (None, "mlx:lumine2"):
+        raise ValueError("内置推理服务仅支持 MLX Lumine 2，请选择对应模型")
+    if workflow.is_file():
+        return [MLX_PY, str(workflow), "serve", "--port", "8909"]
+    if not (directory / "config.json").is_file() or not (model or {}).get("ready"):
+        raise FileNotFoundError(f"未找到完整的 Lumine 2 MLX 权重，请检查 {directory}")
+    return [MLX_PY, str(SRC_DIR / "lumine_mlx.py"), "--model-dir", str(directory), "--port", "8909"]
+
+
 def service_health():
     try:
         with urllib.request.urlopen("http://127.0.0.1:8909/", timeout=1) as r:
@@ -457,9 +454,13 @@ def build_auto_cmd(py, script, steps):
 
 
 def build_mc_auto_cmd(py, script, target, steps, model_id, host="127.0.0.1",
-                      port=25565, instruction=MC_AUTO_INSTRUCTION):
+                      port=25565, instruction=MC_AUTO_INSTRUCTION, policy="explore", frames=1):
     """Minecraft 后台协议控制命令：零键鼠、零桌面、不经 shell，内置修正后的图例提示词。"""
-    return [str(py), str(script),
+    if policy not in ("explore", "model", "observe"):
+        raise ValueError("未知 MC 控制方式")
+    if type(frames) is not int or not 1 <= frames <= 4:
+        raise ValueError("MLX 历史窗口必须为 1 到 4 帧")
+    return [str(py), str(script), "--mc-policy", policy, "--mc-mlx-frames", str(frames),
             "--target", str(target), "--steps", str(steps), "--model", str(model_id),
             "--controller", "mineflayer", "--mc-host", str(host), "--mc-port", str(port),
             "--mc-username", "AutoPlayBot", "--instruction", str(instruction)]
@@ -857,7 +858,7 @@ class App:
                 self._mc_probe = pre
             known = pre if pre is not None else (getattr(self, "_mc_probe", None) or {})
             ready = bool(known.get("offscreenReady"))
-            visual = "离屏 3D 真实画面" if ready else "状态示意图（非真实画面）"
+            visual = "优先离屏 3D，按游戏版本选择" if ready else "优先体素简图，失败后使用状态图"
             self.scope_hint.config(
                 text=f"免占用：不截屏、不动键鼠、不占桌面；视觉：{visual}",
                 foreground=YELLOW)
@@ -1277,11 +1278,8 @@ class App:
         lf = open(log, "ab")
         model_name = Path((self.model or {}).get("path") or str(ROOT / "lumine2")).name
         try:
-            # workflow.py serve 只接受 --port；MLX 权重固定从 lumine2 目录加载，
-            # 且必须用装有 mlx_vlm 的 MLX_PY 启动（不能用 launcher 的 python3）。
-            p = subprocess.Popen([MLX_PY, str(ROOT / "lumine2/workflow.py"), "serve",
-                                  "--port", "8909"],
-                                 cwd=str(ROOT / "lumine2"), stdout=lf, stderr=subprocess.STDOUT,
+            cmd = mlx_service_cmd(self.model)
+            p = subprocess.Popen(cmd, cwd=str(ROOT / "lumine2"), stdout=lf, stderr=subprocess.STDOUT,
                                  env=ENV, start_new_session=True)
             STATE_FILE.write_text(json.dumps({"pid": p.pid}, indent=2))
             self.q.put(("out", f"[模型] 启动 pid={p.pid} · {model_name}\n"))
@@ -1304,6 +1302,8 @@ class App:
                 self.q.put(("pending", ok))
         except Exception as e:
             self.q.put(("out", f"[模型] ✗ {e}\n"))
+            if self._pending_play:
+                self.q.put(("pending", False))
         finally:
             try:
                 lf.close()
@@ -1383,7 +1383,7 @@ class App:
                     messagebox.showwarning("缺少依赖", f"Minecraft 免占用链路依赖不可用：\n{hint}")
                     return
                 if not pre.get("offscreenReady"):
-                    self.term_insert("[视觉] 当前视觉：状态示意图（不是真实画面）\n", "warn")
+                    self.term_insert("[视觉] 优先使用第一人称体素简图，失败后使用状态图。\n", "warn")
                 if self.control_var.get():
                     self.term_insert("[安全] 免占用模式忽略接管键鼠\n", "warn")
                     self.control_var.set(False)

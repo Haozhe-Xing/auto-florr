@@ -47,7 +47,8 @@ def _load_rounds(path=None, limit=200):
                 if l.strip()]
     except (OSError, ValueError):
         return []
-    return [r for r in rows if isinstance(r, dict) and "escapes" in r]
+    return [r for r in rows if isinstance(r, dict) and "escapes" in r
+            and r.get("policy", "explore") == "explore"]
 
 
 def diagnose(rounds_file=None, window=8):

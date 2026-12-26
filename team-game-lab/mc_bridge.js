@@ -5,10 +5,11 @@
  * 视觉输入：prismarine-viewer 在 localhost 起一个无界面渲染服务，
  * 再用本机 Chrome 的 --headless=new 离屏截图 bot 第一人称视角到 PNG。
  * 不打开可见浏览器窗口、不启动 Minecraft 客户端、不占用用户键鼠/桌面。
- * 渲染不可用时返回 ok:false，由 Python 侧用结构化世界状态合成示意图。
+ * 渲染不可用时采用体素视图，仍失败才由 Python 侧合成状态示意图。
  */
 const mineflayer = require('mineflayer');
-const { spawn } = require('child_process');
+const { BotRenderer } = require('./mc_render');
+const { voxelFrame } = require('./mc_voxel');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -39,10 +40,6 @@ function warnSend(tag, e) {
   warn(tag, e);
   send({ type: 'error', where: tag, message: errText(e) });
 }
-
-let viewerFactory = null;
-try { viewerFactory = require('prismarine-viewer').mineflayer; }
-catch (e) { viewerFactory = null; warn('viewer-require', e); }
 
 const bot = mineflayer.createBot({ host, port, username });
 
@@ -183,20 +180,24 @@ function chooseExploreGoal(prefer) {
   return candidates[Math.min(2, candidates.length - 1)];
 }
 
-// Movements 依赖 bot.registry 与已加载区块，必须在 spawn + waitForChunksToLoad 之后构造。
-let chunksReady = false;
-async function ensureChunks() {
-  if (chunksReady) return true;
+// 以机器人所在区块的实际方块读数为准。空气是有效读数，未知位置不能当空气。
+// 限时等待，不依赖完整的 5×5 区块范围（低视距服务器可能永远无法满足）。
+let spawned = false;
+const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
+function localBlocksReady() {
+  if (!spawned || !bot.entity || botDead || shuttingDown) return false;
   try {
-    if (typeof bot.waitForChunksToLoad === 'function') {
-      await Promise.race([
-        bot.waitForChunksToLoad(),
-        new Promise((resolve) => setTimeout(resolve, 8000)),
-      ]);
-    }
-    chunksReady = true;
-  } catch (e) { warn('waitForChunksToLoad', e); }
-  return chunksReady;
+    const p = bot.entity.position.floored();
+    return [-1, 0, 1].every(dy => !!bot.blockAt(p.offset(0, dy, 0))?.name);
+  } catch (_) { return false; }
+}
+async function ensureChunks() {
+  const deadline = Date.now() + 8000;
+  while (!localBlocksReady()) {
+    if (Date.now() >= deadline || botDead || shuttingDown) return false;
+    await delay(100);
+  }
+  return true;
 }
 
 // 背包里可用来垫 1×1 塔的整方块（排除矿石/贵重方块）
@@ -240,8 +241,8 @@ function initPathfinder(force) {
 // 攻略：pathfinder.stop() 会真停（清 stopPathing/stateGoal/path/控制位），
 // 再 setGoal(null) 确保清干净；卡住时不能只喊 stop 等高通节点。
 function trueStopPathing() {
-  try { bot.pathfinder.stop(); } catch (e) { warn('trueStop.stop', e); }
-  try { bot.pathfinder.setGoal(null); } catch (e) { warn('trueStop.setGoal', e); }
+  try { bot.pathfinder?.stop(); } catch (e) { warn('trueStop.stop', e); }
+  try { bot.pathfinder?.setGoal(null); } catch (e) { warn('trueStop.setGoal', e); }
   for (const k of ['forward', 'back', 'left', 'right', 'jump', 'sneak', 'sprint']) {
     try { bot.setControlState(k, false); } catch (e) { warn('trueStop.control', e); }
   }
@@ -289,8 +290,7 @@ function setExploreGoal(prefer, force) {
 function currentGoalExists() { return !!(currentGoal && activeGoalObj); }
 
 let readySent = false;
-let viewerPort = 38000 + (process.pid % 5000);
-let viewerStarted = false;
+let renderer;
 let botDead = false;   // bot 断开后 fail-fast：后续命令一律立即返回 error，不再等超时
 
 function markBotDead(tag, e) {
@@ -303,46 +303,28 @@ function markBotDead(tag, e) {
 function markReady() {
   if (readySent) return;
   readySent = true;
-  if (viewerFactory) {
-    try {
-      viewerFactory(bot, { port: viewerPort, firstPerson: true, viewDistance: 2 });
-      viewerStarted = true;
-    } catch (e) {
-      warn('viewer-start', e);
-      send({ type: 'warn', message: 'viewer 启动失败: ' + errText(e) });
-    }
-  }
   send({ type: 'ready' });
 }
 bot.once('login', markReady);
 bot.once('spawn', () => {
   markReady();
   // 攻略：导航前确保目标区域区块已加载，避免选不到干燥落脚点。
-  ensureChunks().then(initPathfinder);
+  spawned = true;
+  ensureChunks().then(ready => { if (ready) initPathfinder(); });
 });
 bot.on('end', () => markBotDead('bot-end'));
 bot.on('error', (e) => markBotDead('bot-error', e));
-
-function httpAlive(url) {
-  return new Promise((resolve) => {
-    try {
-      const http = require('http');
-      const req = http.get(url, (res) => { res.resume(); resolve(res.statusCode === 200); });
-      req.setTimeout(1500, () => { req.destroy(); resolve(false); });
-      req.on('error', (e) => { warn('httpAlive.request', e); resolve(false); });
-    } catch (e) { warn('httpAlive', e); resolve(false); }
-  });
-}
 
 let renderDisabled = null;   // 环境性失败：永久缓存原因，避免每步重复等待 Chrome 超时
 let renderFailures = 0;      // 暂时性失败：允许重试，累计到阈值才永久禁用
 const RENDER_MAX_FAILURES = 3;
 // 环境性：本机缺少依赖/组件，重试无意义；暂时性：服务抖动/截图超时/内容为空，可恢复。
-const RENDER_ENV_MARKERS = ['Chrome', 'canvas', 'prismarine-viewer', '未找到'];
+const RENDER_ENV_MARKERS = ['canvas', 'prismarine-viewer', 'puppeteer-core', '未找到 Chrome', 'Cannot find module'];
 const RENDER_TRANSIENT_MARKERS = ['服务未就绪', '超时', '内容为空'];
 
 function isEnvRenderFailure(reason) {
   const s = String(reason || '');
+  if (RENDER_TRANSIENT_MARKERS.some((k) => s.includes(k))) return false;
   return RENDER_ENV_MARKERS.some((k) => s.includes(k));
 }
 
@@ -358,30 +340,14 @@ function noteRenderFailure(reason) {
 
 async function renderHeadless(outPath) {
   if (renderDisabled) throw new Error(renderDisabled);
-  if (!viewerFactory || !viewerStarted) throw new Error('prismarine-viewer 不可用');
-  if (!fs.existsSync(CHROME)) throw new Error('未找到 Chrome headless');
-  const url = `http://127.0.0.1:${viewerPort}/`;
-  if (!await httpAlive(url)) throw new Error('离屏渲染服务未就绪');
-  const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'mcview-'));
-  const args = [
-    '--headless=new', '--no-first-run', '--no-default-browser-check',
-    '--disable-extensions', '--mute-audio', '--hide-scrollbars',
-    '--enable-unsafe-swiftshader', '--use-gl=angle', '--use-angle=swiftshader',
-    `--user-data-dir=${profile}`, '--window-size=1280,720',
-    '--virtual-time-budget=1800', `--screenshot=${outPath}`, url,
-  ];
+  if (!renderer) renderer = new BotRenderer(bot, CHROME);
   try {
-    await new Promise((resolve, reject) => {
-      const child = spawn(CHROME, args, { stdio: 'ignore' });
-      const timer = setTimeout(() => { child.kill('SIGKILL'); reject(new Error('headless 截图超时')); }, 12000);
-      child.on('error', (e) => { clearTimeout(timer); reject(e); });
-      child.on('exit', () => { clearTimeout(timer); resolve(); });
-    });
-    const st = fs.statSync(outPath);
-    if (st.size < 2048) throw new Error('离屏截图内容为空');
-  } finally {
-    try { fs.rmSync(profile, { recursive: true, force: true }); }
-    catch (e) { warn('render-cleanup-profile', e); }
+    await renderer.capture(outPath);
+  } catch (e) {
+    const failed = renderer;
+    renderer = null;
+    await failed.close();
+    throw e;
   }
 }
 
@@ -428,6 +394,125 @@ function worldState() {
 
 function clampPitch(v) { return Math.max(-1.55, Math.min(1.55, v)); }
 
+// 只有显式选择模型直控才走这条分支；自由探索仍由 A* 负责。
+const motion = { w: 'forward', s: 'back', a: 'left', d: 'right', space: 'jump',
+                 shift: 'sneak', ctrl: 'sprint' };
+const slots = ['one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine'];
+const faces = [[0,-1,0], [0,1,0], [0,0,-1], [0,0,1], [-1,0,0], [1,0,0]];
+let generation = 0;
+let modelBusy = false;
+
+function pauseControl() {
+  generation++;
+  // pathfinder.stop() + setGoal(null) 会强制把位置移回方块中心。仅在有路线时使用，
+  // 否则直控的短步会被每次收尾抵消。
+  if (currentGoal || activeGoalObj || bot.pathfinder?.goal || bot.pathfinder?.isMoving?.()) {
+    trueStopPathing();
+  } else {
+    bot.clearControlStates?.();
+  }
+  currentGoal = null;
+  activeGoalObj = null;
+  if (bot.targetDigBlock) bot.stopDigging();
+  if (bot.usingHeldItem) bot.deactivateItem();
+}
+
+function targetBlock() {
+  // Mineflayer 的某些版本在 yaw 或 pitch 为零时 blockAtCursor 会漏判。
+  const { position, eyeHeight, yaw, pitch } = bot.entity;
+  const Vec3 = require('vec3');
+  const dir = new Vec3(-Math.sin(yaw) * Math.cos(pitch), Math.sin(pitch),
+                       -Math.cos(yaw) * Math.cos(pitch));
+  return bot.world.raycast(position.offset(0, eyeHeight, 0), dir, 4.5);
+}
+
+function rightClick(issues) {
+  const item = bot.heldItem;
+  if (!item) { issues.push('RB: 手中无物品'); return; }
+  if (!getMcData()?.blocksByName?.[item.name]) {
+    bot.activateItem();
+    return;
+  }
+  const block = targetBlock();
+  const face = faces[block?.face];
+  // forceLook:ignore 让指令同步发出，取消后绝不由异步转向补发一次放置。
+  if (!face || !bot._placeBlockWithOptions) {
+    issues.push('RB: 无有效放置面或当前版本不支持定向放置');
+    return;
+  }
+  const Vec3 = require('vec3');
+  return bot._placeBlockWithOptions(block, new Vec3(...face),
+    { forceLook: 'ignore', swingArm: 'right' }).catch(e => issues.push('RB: ' + errText(e)));
+}
+
+async function digOne(first, issues) {
+  const b = targetBlock();
+  // 仅对准同一原木或普通石头，且不破坏脚下支撑。禁止对朝向之外的方块盲挖。
+  if (!first || !b || !first.position.equals(b.position) || first.name !== b.name ||
+      !/^(?:stone|[a-z_]+_log)$/.test(b.name) || !bot.canDigBlock(b) ||
+      b.position.y < Math.floor(bot.entity.position.y) || !(bot.digTime(b) <= 5000)) {
+    issues.push('LB: 目标移动、不可达、非原木/石头或超出挖掘限制');
+    return;
+  }
+  let timer;
+  try {
+    await Promise.race([
+      bot.dig(b, 'ignore'),
+      new Promise((_, reject) => { timer = setTimeout(() => reject(Error('挖掘超时')), 5200); }),
+    ]);
+    return b.name;
+  } finally {
+    clearTimeout(timer);
+    if (bot.targetDigBlock) bot.stopDigging();
+  }
+}
+
+async function modelAction(msg) {
+  const { keys, dx, dy, wheel } = msg;
+  if (!Array.isArray(keys) || keys.length > 6 ||
+      keys.some(s => !Array.isArray(s) || s.length > 16 || s.some(k => typeof k !== 'string' || k.length > 24)) ||
+      ![dx,dy,wheel].every(Number.isInteger) || Math.abs(dx) > 150 || Math.abs(dy) > 150 || Math.abs(wheel) > 10) {
+    throw Error('无效直控动作');
+  }
+  const turn = generation;
+  function check() {
+    if (turn !== generation || botDead || shuttingDown) throw Error('直控已取消');
+    if (!localBlocksReady()) throw Error('world_not_ready');
+  }
+  check();
+  const issues = [];
+  // Mineflayer 的 yaw 向左为正、pitch 向上为正，默认灵敏度每像素 0.15 度。
+  const scale = 0.15 * Math.PI / 180;
+  if (dx || dy) await bot.look(bot.entity.yaw - dx * scale, clampPitch(bot.entity.pitch - dy * scale), true);
+  check();
+  if (wheel) bot.setQuickBarSlot(((bot.quickBarSlot - wheel) % 9 + 9) % 9);
+  const held = keys.length === 6 && keys.every(s => s.length === 1 && s[0] === 'lb');
+  const first = held ? targetBlock() : null;
+  let previous = [], placing = null;
+  for (const chunk of keys) {
+    check();
+    for (const [k, v] of Object.entries(motion)) bot.setControlState(v, chunk.includes(k));
+    if (previous.includes('rb') && !chunk.includes('rb') && bot.usingHeldItem) bot.deactivateItem();
+    for (const key of new Set(chunk)) {
+      if (previous.includes(key) || Object.hasOwn(motion, key)) continue;
+      const slot = /^[1-9]$/.test(key) ? Number(key) - 1 : slots.indexOf(key);
+      if (slot >= 0) bot.setQuickBarSlot(slot);
+      else if (key === 'lb') bot.swingArm();
+      else if (key === 'rb' && !placing) placing = rightClick(issues);
+      else issues.push('不支持或冲突的按键: ' + key);
+    }
+    previous = chunk;
+    await delay(33);
+  }
+  check();
+  bot.clearControlStates();
+  if (bot.usingHeldItem) bot.deactivateItem();
+  if (placing) await placing;
+  const dug = held ? await digOne(first, issues) : null;
+  check();
+  return { slices: keys.length, dug, issues: [...new Set(issues)] };
+}
+
 async function handle(msg) {
   const id = msg.id;
   // bot 已断开：control/look/jump/chat/state/render 立即回 error，不再空等到超时。
@@ -436,11 +521,50 @@ async function handle(msg) {
     send({ type: 'error', id, message: 'Mineflayer bot 已断开，无法执行命令' });
     return;
   }
+  let turn = generation;
+  if (shuttingDown) return;
+  if (modelBusy && !['pause', 'stop', 'state'].includes(msg.type)) {
+    send({ type: 'error', id, message: '直控动作尚未结束' });
+    return;
+  }
+  if (['explore', 'repath', 'state', 'render'].includes(msg.type)) {
+    if (!localBlocksReady()) {
+      // 进入未加载区块时先撤销旧动作，等待期间不沿旧路径盲走。
+      pauseControl();
+      turn = generation;
+      const ready = await ensureChunks();
+      if (generation !== turn || shuttingDown) {
+        send({ type: 'cancelled', id, ok: false, reason: '控制已切换' });
+        return;
+      }
+      if (!ready) {
+        send({ type: 'error', id, message: 'world_not_ready: 脚下区块未就绪' });
+        return;
+      }
+    }
+    initPathfinder();
+  }
   switch (msg.type) {
+    case 'pause':
+      pauseControl();
+      send({ type: 'pauseResult', id, ok: true });
+      break;
+    case 'model': {
+      modelBusy = true;
+      try {
+        pauseControl();
+        const result = await modelAction(msg);
+        send({ type: 'modelResult', id, ok: true, ...result });
+      } catch (e) {
+        send({ type: 'modelResult', id, ok: false, reason: errText(e) });
+      } finally {
+        modelBusy = false;
+        pauseControl();
+      }
+      break;
+    }
     case 'explore': {
       // 攻略：由 A* 寻路器主导移动，模型只给方向偏好；避免持续按 W 顶墙。
-      await ensureChunks();
-      initPathfinder();
       const prefer = Array.isArray(msg.prefer) ? msg.prefer : null;
       const force = !!msg.force;
       const g = pathfinderEnabled ? setExploreGoal(prefer, force) : null;
@@ -451,8 +575,6 @@ async function handle(msg) {
     case 'repath': {
       // 攻略脱困阶梯第 1 级：先真停旧路径（stop + setGoal(null) + 清控制位），
       // 再用同一个 goal 对象重设，而不是立刻盲跳或换新目标导致 GoalChanged。
-      await ensureChunks();
-      initPathfinder();
       const cfg = guidePolicy.escapeRepath || {};
       const reuse = cfg.reuseGoal !== false;
       let reused = false;
@@ -495,12 +617,12 @@ async function handle(msg) {
       break;
     }
     case 'look': {
-      // Python 的 pitch 采用屏幕符号（下移为负）；MC 协议 pitch 向下为正，这里取反。
+      // Python 已转为 Mineflayer 的弧度和符号，直接加到当前朝向。
       const yaw = Number(msg.yaw) || 0;
       const pitch = Number(msg.pitch) || 0;
       if (bot.entity) {
         try {
-          bot.look(bot.entity.yaw + yaw, clampPitch(bot.entity.pitch - pitch), true);
+          await bot.look(bot.entity.yaw + yaw, clampPitch(bot.entity.pitch + pitch), true);
         } catch (e) { warn('look', e); }
       }
       break;
@@ -509,6 +631,7 @@ async function handle(msg) {
       try {
         bot.setControlState('jump', true);
         setTimeout(() => {
+          if (turn !== generation) return;
           try { bot.setControlState('jump', false); }
           catch (e) { warn('jump.reset', e); }
         }, 60);
@@ -525,12 +648,19 @@ async function handle(msg) {
       try {
         await renderHeadless(String(msg.path));
         renderFailures = 0;        // 成功一次即清零，暂时性失败确实可恢复
-        send({ type: 'renderResult', id, ok: true, path: String(msg.path) });
+        send({ type: 'renderResult', id, ok: true, mode: 'offscreen', path: String(msg.path) });
       } catch (e) {
         const reason = errText(e);
-        warn('render', e);
-        noteRenderFailure(reason); // 环境性永久禁用；暂时性最多重试 3 次
-        fail(id, reason);
+        if (!renderDisabled) {
+          warn('render', e);
+          noteRenderFailure(reason);
+        }
+        try {
+          fs.writeFileSync(String(msg.path), voxelFrame(bot));
+          send({ type: 'renderResult', id, ok: true, mode: 'voxel', path: String(msg.path), reason });
+        } catch (fallback) {
+          fail(id, reason + ' / 体素视图不可用: ' + errText(fallback));
+        }
       }
       break;
     }
@@ -546,14 +676,17 @@ async function handle(msg) {
 }
 
 let shuttingDown = false;
-function shutdown() {
+async function shutdown() {
   if (shuttingDown) return;
   shuttingDown = true;
+  try { pauseControl(); } catch (e) { warn('pause', e); }
+  try { bot.end(); } catch (e) { warn('shutdown', e); }
+  const guard = setTimeout(() => process.exit(1), 3400);
   try {
-    if (bot.viewer && typeof bot.viewer.close === 'function') bot.viewer.close();
-    bot.end();
-  } catch (e) { warn('shutdown', e); }
-  setTimeout(() => process.exit(0), 300);
+    if (renderer) await renderer.close();
+  } catch (e) { warn('renderer.close', e); }
+  clearTimeout(guard);
+  process.exit(0);
 }
 
 const readline = require('readline');

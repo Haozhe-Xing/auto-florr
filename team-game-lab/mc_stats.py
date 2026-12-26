@@ -8,6 +8,10 @@ import json
 from pathlib import Path
 
 
+MODEL_METRICS = ("model", "actualModels", "policy", "viewModes", "modelActions", "nonEmpty", "stale",
+                 "ageP95Ms", "error")
+
+
 def load(path, stats):
     """从 JSONL 恢复累计轮次 / 脱困次数 / 位移，返回更新后的 stats。"""
     rounds, esc, travel = 0, 0, 0.0

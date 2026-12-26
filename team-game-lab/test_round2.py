@@ -80,6 +80,9 @@ class FakeBridge:
         self.applied.append(action)
         return mc_controller.action_to_commands(action)
 
+    def pause(self):
+        return self.apply({"keys_33ms": []})
+
     def stop(self):
         self.stopped = True
 
