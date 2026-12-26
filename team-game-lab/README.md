@@ -9,9 +9,21 @@
 
 ## Lumine 2 与 Minecraft
 
+图 1 展示当前控制方式。图 2 说明[千问将怎样把通关计划分给 Lumine 2](docs/minecraft-qwen-lumine.md)。
+
 [![AutoPlay 架构与 Minecraft 控制流程。机器人视图和指令进入 Lumine 2，当前模式决定是否通过 Mineflayer 执行动作。](docs/autoplay-architecture.svg)](docs/autoplay-architecture.svg)
 
 **图 1　AutoPlay 的 Minecraft 控制流程。**（a）定位 Minecraft 在仓库中的入口。（b）视图按从上到下的顺序尝试，只有离屏 3D 和体素简图可以用于模型直控。（c）`o` 表示一帧画面，`a` 表示两帧间已执行的动作。右侧色块表示按住按键，示例中机器人前进时在第 3、4 个切片同时按下空格键。
+
+### 千问制定通关计划，Lumine 2 执行子目标（规划中）
+
+**Qwen3.8-Flash-Next 尚未接入。** 计划在图 1（b）的「指令」入口增加一层全局规划。玩家输入「通关 Minecraft」，千问根据背包、装备、所在维度和已完成阶段规划路线。AutoPlay 保存完整计划，每次只把一个有完成条件的子目标交给 Lumine 2。
+
+[![千问规划从采集木材到击败末影龙的路线。Lumine 2 自主完成当前的木材采集任务，Mineflayer 执行。背包从 1 块增至 3 块时本地报告达标。](docs/minecraft-qwen-lumine.svg)](docs/minecraft-qwen-lumine.svg)
+
+**图 2　一个子目标可以包含多轮动作。** 千问决定先凑齐 3 块橡木原木。Lumine 2 自主选择要走向哪棵树、何时转向、挖掘和拾取。Mineflayer 执行动作并回传背包状态。只有整个子目标完成、持续受阻或环境发生重大变化时，才需要千问重新决策。[查看阶段拆解、记忆恢复与测试用例](docs/minecraft-qwen-lumine.md)。
+
+### 当前运行方式
 
 在「Minecraft 后台玩」中选择控制方式。首次验证建议使用「只观察」，确认上轮的模型名、画面类型、非空动作数和延迟，再在测试存档中选择「模型直控」。所有模式都用 Mineflayer 连接服务器，不占用系统键鼠。
 
