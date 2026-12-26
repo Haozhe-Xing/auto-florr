@@ -4,6 +4,14 @@ dsh（DeepSeek Harness）的「nuro-sama 式电脑自主控制」能力。**本�
 
 对标 Neuro-sama 的桌面操控范式：感知屏幕 → 本地 LLM 推理 → 执行动作 → 校验，形成全自主闭环。
 
+## 系统总览
+
+仓库有两个独立入口。[florr.io 守护进程](ARCHITECTURE.md)在浏览器中识别画面并执行操作。[AutoPlay](team-game-lab/README.md) 是 macOS 应用，支持网页游戏、本地游戏窗口和 Minecraft 后台控制。
+
+[![auto-florr 整体架构。上方比较两个运行入口，中间展示 Minecraft 的三种控制模式，下方展示 Lumine 2 的连续画面和按键时序。](team-game-lab/docs/autoplay-architecture.svg)](team-game-lab/docs/autoplay-architecture.svg)
+
+**图 1　从游戏画面到控制指令。**（a）展示各类游戏的输入和执行方式。（b）沿绿色箭头可以看到，只有 A* 探索和模型直控会通过 Mineflayer 向游戏发送动作。（c）以三帧画面为例，展示 Lumine 2 怎样接收历史动作并输出下一段按键序列。
+
 ## 策略决议（已确认）
 - **动作执行在本机**（claw 的 Mac）。
 - **仅能力**，不包装 Neuro-sama 人设/语气。

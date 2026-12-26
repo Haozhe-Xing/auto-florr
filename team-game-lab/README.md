@@ -9,6 +9,10 @@
 
 ## Lumine 2 与 Minecraft
 
+[![AutoPlay 架构与 Minecraft 控制流程。机器人视图和指令进入 Lumine 2，当前模式决定是否通过 Mineflayer 执行动作。](docs/autoplay-architecture.svg)](docs/autoplay-architecture.svg)
+
+**图 1　AutoPlay 的 Minecraft 控制流程。**（a）定位 Minecraft 在仓库中的入口。（b）视图按从上到下的顺序尝试，只有离屏 3D 和体素简图可以用于模型直控。（c）`o` 表示一帧画面，`a` 表示两帧间已执行的动作。右侧色块表示按住按键，示例中机器人前进时在第 3、4 个切片同时按下空格键。
+
 在「Minecraft 后台玩」中选择控制方式。首次验证建议使用「只观察」，确认上轮的模型名、画面类型、非空动作数和延迟，再在测试存档中选择「模型直控」。所有模式都用 Mineflayer 连接服务器，不占用系统键鼠。
 
 | 模式 | 谁在控制 | 超时与模型故障 |
