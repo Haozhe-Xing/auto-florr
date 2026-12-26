@@ -69,14 +69,22 @@ def trial(capture, move, seconds):
     cached = {}
     report['calls'] = dict(A=0,B=0)
     previous = None
+    misses = 0
     while time.monotonic() < end:
         frames = capture()
         views = match(frames)
+        if not views and misses < 2:
+            # A passing petal or a third player can obscure the pair briefly.
+            cached.clear()
+            misses += 1
+            time.sleep(.25)
+            continue
         if not views or math.hypot(*views['A']['delta']) > 350:
             return dict(report, reason='双人位置无法核实或距离过远')
+        misses = 0
         a, b = (observe(frames[k], views[k]) for k in 'AB')
         points = common(a[0], b[0], views['A'])
-        samples.append(dict(xp_pixels=[a[1], b[1]], targets=len(points),
+        samples.append(dict(elapsed=round(seconds+time.monotonic()-end,2), xp_pixels=[a[1], b[1]], targets=len(points),
                             distance=round(math.hypot(*views['A']['delta']))))
         regroup = samples[-1]['distance'] > 125
         if previous != regroup:

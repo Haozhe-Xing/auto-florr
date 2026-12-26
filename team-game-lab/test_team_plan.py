@@ -105,3 +105,24 @@ class ExecutionTest(unittest.TestCase):
         self.assertFalse(team_ego.step(capture,move,'会合',True)['applied'])
         capture.assert_called_once()
         move.assert_not_called()
+
+
+class ProfileIsolationTest(unittest.TestCase):
+    def test_other_florr_page_blocks_only_same_profile(self):
+        import team_ego
+        import subprocess
+        import shutil
+        if not shutil.which('node'):
+            self.skipTest('Node.js required')
+        script = """
+const profiles = async()=>['A','B'].map(id=>({id,name:'Florr '+id}));
+const listTaskSpaces = async()=>[
+ {id:1,profileId:'A',name:'Duo A'}, {id:2,profileId:'B',name:'Duo B'},
+ {id:3,profileId:process.argv[1],name:'game',recentTabTitles:['florr.io']}];
+const data={cleanup:process.argv[2]==='cleanup'};
+(async()=>{""" + team_ego.PREPARE + """})().catch(()=>process.exitCode=1);"""
+        for profile,mode,code in [('A','play',1),('B','play',1),('C','play',0),('A','cleanup',0)]:
+            result = subprocess.run(['node','-e',script,profile,mode],capture_output=True,text=True)
+            self.assertEqual(result.returncode,code,result.stderr)
+            if code:
+                self.assertIn('FLORR_BUSY '+profile+' 3',result.stdout)

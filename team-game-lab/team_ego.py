@@ -31,6 +31,12 @@ const entries = ['A','B'].map(k => {
   const matches = spaces.filter(s => s.name === 'Duo '+k && s.profileId === ids[0]?.id);
   if(ids.length !== 1 || matches.length !== 1) throw Error('missing profile or space '+k);
   if (data.ids && matches[0].id !== data.ids[k]) throw Error('space changed');
+  const conflict = spaces.find(s => s.id !== matches[0].id && s.profileId === ids[0].id &&
+    [s.name,...(s.recentTabTitles || [])].some(t => /florr[.]io/i.test(t)));
+  if(conflict && !data.cleanup) {
+    console.log('FLORR_BUSY '+k+' '+conflict.id);
+    throw Error('duplicate Florr session');
+  }
   return [k,matches[0]];
 });
 """
@@ -41,6 +47,10 @@ def ego(body, payload):
     proc = subprocess.run([ego_driver.EGO, 'nodejs'], input=source, text=True,
                           timeout=35, capture_output=True)
     reply = next((s for s in (proc.stdout+'\n'+proc.stderr).splitlines() if s.startswith('PAIR_OK')), None)
+    for line in (proc.stdout+'\n'+proc.stderr).splitlines():
+        if line.startswith('FLORR_BUSY '):
+            _, slot, space = line.split()
+            raise RuntimeError(f'Florr {slot} 已在空间 {space} 打开，先释放重复页面以免互踢')
     if proc.returncode or not reply:
         raise RuntimeError('Ego Lite 未确认操作，请检查两路专用配置、任务空间和页面状态')
     return json.loads(reply[8:]) if reply.startswith('PAIR_OK ') else None
@@ -81,7 +91,7 @@ const results = await Promise.allSettled(targets.map(async ([page,x,y,a])=>{
     if(data.attack) await page.keyboard.down('Space');
     if(a!=='wait'){
       await page.mouse.move(Math.round(x+a.dx),Math.round(y+a.dy),{label:'Lumine2 short move'});
-      if(data.attack) await page.evaluate(()=>new Promise(resolve=>setTimeout(()=>resolve(true),230)));
+      if(data.attack) await page.evaluate(()=>new Promise(resolve=>setTimeout(()=>resolve(true),85)));
       else await page.evaluate(()=>new Promise(resolve=>setTimeout(()=>resolve(true),110)));
     }
     if(data.attack) {
@@ -165,7 +175,7 @@ for(const [,s] of entries){
   }
 }
 console.log('PAIR_OK');
-""", dict(ids=ids))
+""", dict(ids=ids, cleanup=True))
 
 
 if __name__ == '__main__':

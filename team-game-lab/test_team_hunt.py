@@ -26,7 +26,7 @@ class HuntTests(unittest.TestCase):
     def test_refresh_and_stop(self, suggest, observe, locate, strategy):
         def view(x):
             return dict(own=(690,420), delta=(x,0), scale=1, size=(1384,853))
-        locate.side_effect = [[view(50)],[view(-50)]]*2 + [None,None]
+        locate.side_effect = [[view(50)],[view(-50)]]*2 + [None,None]*3
         observe.side_effect = [([(900,420)],20), ([(850,420)],22)]*2
         move = Mock()
         result = hunt.trial(lambda:dict(A='a', B='b'), move, 10)
@@ -44,7 +44,7 @@ class HuntTests(unittest.TestCase):
     def test_regroup_and_recheck_after_inference(self, suggest, observe, locate, strategy):
         def pair(x):
             return [[dict(own=(690,420), delta=(d,0), scale=1, size=(1384,853))] for d in (x,-x)]
-        locate.side_effect = pair(200) + pair(180) + pair(75) + [None,None]
+        locate.side_effect = pair(200) + pair(180) + pair(75) + [None,None]*3
         move = Mock()
         result = hunt.trial(lambda:dict(A='a', B='b'), move, 10)
         self.assertEqual(result['moves'], 1)
