@@ -1,5 +1,13 @@
 # AutoPlay — 自动玩游戏
 
+## 本地采集模式与可选规划器
+
+- 从本目录运行 `python3 -m unittest discover` 和 `node --check mc_bridge.js`。测试使用模拟控制器，无需启动游戏。
+- `desktop_play.py` 负责每一步的目标和状态记录，`mc_controller.py` 通过协议调用 `mc_bridge.js`。仅当目标含“当前目标是砍树收集木头。”且连接本机时启用采集逻辑。观察记录中的 `woodState`、`objective` 和 `executor` 可区分搜索、挖掘与拾取。单窗口录制见 [VanillaCapture](vanilla-capture/README.md)。
+- 可选的 `qwen_planner.py` 默认关闭。设置 `AUTOPLAY_QWEN=1` 后，Lumine2 模式会把游戏画面发给本机配置文件 `~/.dsh/profiles/desktop/cordis.patch.yml` 中的 describe-image 服务，并可能用 Bing 检索攻略。只在确认服务和数据范围后开启。规划失败时回退到原目标。
+- 在 macOS 上用 `AUTOPLAY_INSTALL=0 bash build_app.sh` 从当前源码构建，输出到 `~/.dsh/team-game/app/AutoPlay.app`。省略该变量会同时安装到 /Applications。启动器默认从 PATH 查找 Python，可通过 `AUTOPLAY_PYTHON` 指定解释器。
+
+
 > 接手入口：先看 [HANDOFF.md](HANDOFF.md)（当前状态、三层目录、操作速查、MC 效果复盘、已知问题与待办）。
 
 一个 macOS 桌面应用：**选模型 → 选游戏对象 → 开始（默认只观察）→ 看结果**。

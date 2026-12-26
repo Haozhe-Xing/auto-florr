@@ -353,8 +353,15 @@ def _parse_json(raw):
 
 
 def decide_mlx(frames, instruction, history=None, max_tokens=96, mode="Adaptive Thinking", timeout=240):
-    payload = {"frames": [str(f) for f in frames], "instruction": instruction,
-               "history": history or [], "maxTokens": max_tokens, "mode": mode}
+    fs = [str(f) for f in frames]
+    # act_server.infer 协议：history[i] 与第 i 帧配对（user[image_i] → assistant[history_i]），
+    # 最后一帧留给模型生成动作，故必须 len(history) == len(frames) - 1。
+    # 调用方按「单帧 + 累积历史」滚动调用时，把多余历史裁掉，避免 500
+    # "history/frames mismatch: N actions for 1 frames" 误触发 MLX 降级；
+    # 不用伪造空动作补齐（那会让模型把空动作当自己的历史，陷入空循环）。
+    hist = list(history or [])[:max(0, len(fs) - 1)]
+    payload = {"frames": fs, "instruction": instruction,
+               "history": hist, "maxTokens": max_tokens, "mode": mode}
     t0 = time.time()
     d = http_json(ACT, payload, timeout=timeout)
     # 轻量补齐：不改原生 action 语义，仅保证执行层读取的字段一定存在

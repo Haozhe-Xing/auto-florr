@@ -103,7 +103,11 @@ def _offscreen_ready():
     viewer = (BRIDGE_DIR / "node_modules" / "prismarine-viewer").is_dir()
     canvas = (BRIDGE_DIR / "node_modules" / "canvas" / "build" / "Release" / "canvas.node").is_file()
     chrome = CHROME.exists()
-    return viewer and canvas and chrome
+    voxel = BRIDGE_DIR / "voxel"
+    direct = ((voxel / "voxel.js").is_file() and
+              (Path.home()/".minecraft/versions/26.1/26.1.jar").is_file() and
+              all((voxel/"node_modules"/dep).is_dir() for dep in ("pngjs","adm-zip")))
+    return direct or (viewer and canvas and chrome)
 
 
 OFFSCREEN_HINT = (
@@ -564,6 +568,15 @@ class Controller:
         state["unreachable"] = self._unreachable
         return state
 
+    def harvest_wood(self, action=None):
+        result = self._request({"type":"wood"} if action is None else {"type":"wood","action":action}, timeout=24)
+        if result.get("phase") == "failed":
+            raise RuntimeError(result.get("reason", "wood failed"))
+        if result.get("type") != "woodResult":
+            raise RuntimeError(result.get("message", "Missing wood result"))
+        print("[wood]", result, flush=True)
+        return [result]
+
     def apply(self, action):
         """按攻略驱动移动：A* 寻路优先，卡住走 repath→jump→backoff 三级阶梯。"""
         commands = []
@@ -610,7 +623,7 @@ class Controller:
         """离屏渲染 bot 视角；失败时用结构化状态合成示意图，绝不触屏。"""
         reason = None
         try:
-            res = self._request({"type": "render", "path": str(path)}, timeout=45)
+            res = self._request({"type": "render", "path": str(path), "wood": getattr(self,"wood_mode",False)}, timeout=45)
             if res.get("ok") and Path(res.get("path") or path).exists():
                 try:
                     st = self._request({"type": "state"}, timeout=10)
@@ -618,7 +631,7 @@ class Controller:
                         self._note_state(st["data"])
                 except Exception:
                     pass
-                return {"mode": "offscreen", "path": str(path), "reason": None}
+                return {"mode": "offscreen", "path": str(path), "reason": None, "wood": res.get("wood")}
             reason = res.get("reason") or "bridge 未返回离屏画面"
         except RuntimeError:
             # bridge 显式报的 error（如 bot 已断开）属于连接级失败，必须 fail-fast，

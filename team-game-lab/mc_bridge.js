@@ -29,7 +29,7 @@ function fail(id, reason) {
   send({ type: id === undefined ? 'error' : 'renderResult', id, ok: false,
          reason: String(reason && reason.message ? reason.message : reason).slice(0, 300) });
 }
-function errText(e) { return String(e && e.message ? e.message : e).slice(0, 300); }
+function errText(e) { return String(e && e.message ? e.message : e).split('\n')[0].slice(0, 300); }
 // 统一错误出口：只写 stderr，绝不污染 stdout 的 JSON 行协议
 function warn(tag, e) {
   console.error('[bridge] ' + tag + ': ' + errText(e));
@@ -41,7 +41,9 @@ function warnSend(tag, e) {
 }
 
 let viewerFactory = null;
-try { viewerFactory = require('prismarine-viewer').mineflayer; }
+const voxelPath = path.resolve('voxel/voxel.js');
+const useVoxel = fs.existsSync(voxelPath) && fs.existsSync(path.join(os.homedir(),'.minecraft/versions/26.1/26.1.jar'));
+if (!useVoxel) try { viewerFactory = require('prismarine-viewer').mineflayer; }
 catch (e) { viewerFactory = null; warn('viewer-require', e); }
 
 const bot = mineflayer.createBot({ host, port, username });
@@ -288,10 +290,83 @@ function setExploreGoal(prefer, force) {
 }
 function currentGoalExists() { return !!(currentGoal && activeGoalObj); }
 
+const isLog = name => /_log$/.test(name) && !name.startsWith('stripped_');
+function woodCount() {
+  return bot.inventory.items().filter(i => isLog(i.name)).reduce((n,i) => n+i.count, 0);
+}
+
+async function digVisible(block) {
+  const current = bot.blockAtCursor(4.5);
+  if(current && current.position.equals(block.position) && current.name===block.name)
+    return bot.dig(current,'ignore');
+  return bot.dig(block,true,'raycast');
+}
+const skippedDrops = new Set();
+function nextDrop() {
+  return bot.nearestEntity(e=>e.name==='item' && !skippedDrops.has(e.id) &&
+    e.position.distanceTo(bot.entity.position)<8 && isLog(e.getDroppedItem()?.name||''));
+}
+async function harvestWood() {
+  await ensureChunks();
+  initPathfinder();
+  const pos = bot.entity.position;
+  if (!bot.blockAt(pos)) return { phase: 'loading' };
+  if (!pathfinderEnabled) return { phase: 'no-pathfinder' };
+  const logs = woodCount();
+  const move = (p, phase, range) => {
+    bot.pathfinder.setGoal(new pfGoals.GoalNear(p.x, p.y, p.z, range));
+    return { phase, logs, target: [p.x,p.y,p.z] };
+  };
+  const drop=nextDrop();
+  if(drop) {
+    const attempt=move(drop.position.floored(),'pickup',0);
+    const start=pos.clone(), life=revision;
+    for(let i=0;i<12;i++) {
+      await bot.waitForTicks(4);
+      if(life!==revision || fleeing) return {phase:'refresh',logs:woodCount()};
+      if(woodCount()>logs || !bot.entities[drop.id]) {
+        bot.pathfinder.setGoal(null);
+        return {...attempt,before:logs,logs:woodCount(),phase:woodCount()>logs?'collected':'drop-gone'};
+      }
+    }
+    if(bot.entity.position.distanceTo(start)>.5) return attempt;
+    bot.pathfinder.setGoal(null);
+    skippedDrops.add(drop.id);
+    return {...attempt,phase:'skip-stalled-drop'};
+  }
+  const ids = bot.registry.blocksArray.filter(b => isLog(b.name)).map(b => b.id);
+  const trees = bot.findBlocks({ matching: ids, maxDistance: 48, count: 64 })
+    .filter(p => !(p.x === Math.floor(pos.x) && p.z === Math.floor(pos.z) && p.y < pos.y));
+  for (const p of trees) {
+    const b = bot.blockAt(p);
+    if (!b || !bot.canDigBlock(b)) continue;
+    // Trace to the block centre, including the near face of neighbouring logs.
+    const eye = pos.offset(0, bot.entity.eyeHeight || 1.62, 0);
+    const ray = p.offset(0.5, 0.5, 0.5).minus(eye);
+    const hit = bot.world.raycast(eye, ray.normalize(), 4.5);
+    if (!hit) continue;
+    if (!hit.position.equals(p)) {
+      if (hit.name.endsWith('_leaves') && bot.canDigBlock(hit)) {
+        bot.pathfinder.setGoal(null);
+        await digVisible(hit);
+        return { phase: 'clear-leaves', logs, block: hit.name };
+      }
+      continue;
+    }
+    bot.pathfinder.setGoal(null);
+    await digVisible(b);
+    await bot.waitForTicks(12);
+    return { phase: 'dig', block: b.name, before: logs, logs: woodCount() };
+  }
+  if (trees.length) return move(trees[0], 'approach', 1);
+  return { phase: 'search', logs, target: setExploreGoal(null, true) };
+}
+
 let readySent = false;
 let viewerPort = 38000 + (process.pid % 5000);
 let viewerStarted = false;
 let botDead = false;   // bot 断开后 fail-fast：后续命令一律立即返回 error，不再等超时
+let shuttingDown = false;
 
 function markBotDead(tag, e) {
   if (botDead) return;
@@ -314,13 +389,13 @@ function markReady() {
   }
   send({ type: 'ready' });
 }
-bot.once('login', markReady);
+// Wait for spawn so pose and inventory are available.
 bot.once('spawn', () => {
   markReady();
   // 攻略：导航前确保目标区域区块已加载，避免选不到干燥落脚点。
   ensureChunks().then(initPathfinder);
 });
-bot.on('end', () => markBotDead('bot-end'));
+bot.on('end', () => { if (!shuttingDown) markBotDead('bot-end', '连接已结束'); });
 bot.on('error', (e) => markBotDead('bot-error', e));
 
 function httpAlive(url) {
@@ -357,6 +432,11 @@ function noteRenderFailure(reason) {
 }
 
 async function renderHeadless(outPath) {
+  if (useVoxel) {
+    await ensureChunks();
+    require(voxelPath)(bot,outPath);
+    return;
+  }
   if (renderDisabled) throw new Error(renderDisabled);
   if (!viewerFactory || !viewerStarted) throw new Error('prismarine-viewer 不可用');
   if (!fs.existsSync(CHROME)) throw new Error('未找到 Chrome headless');
@@ -385,6 +465,63 @@ async function renderHeadless(outPath) {
   }
 }
 
+let woodMode=false, revision=0, frameRevision=0, fleeing=false, lastEscape=0;
+bot.on('death',()=>{revision++; fleeing=false;});
+bot.on('physicsTick',()=>{
+  if(!woodMode || !pathfinderEnabled || bot.health<=0 || Date.now()-lastEscape<800) return;
+  const danger=bot.nearestEntity(e=>/^(zombie|husk|drowned|skeleton|creeper|spider|witch|zombie_villager)$/.test(e.name) &&
+      e.position.distanceTo(bot.entity.position)<7);
+  if(!danger) {
+    if(fleeing) { bot.pathfinder.setGoal(null); fleeing=false; }
+    return;
+  }
+  const pos=danger.position;
+  lastEscape=Date.now();
+  if(!fleeing) revision++;
+  fleeing=true;
+  bot.pathfinder.setGoal(new pfGoals.GoalInvert(new pfGoals.GoalNear(pos.x,pos.y,pos.z,10)));
+});
+function woodStatus() {
+  const logs = woodCount(), aim = bot.blockAtCursor(4.5)?.name || 'air';
+  const ids = bot.registry.blocksArray.filter(b=>isLog(b.name)).map(b=>b.id);
+  const tree = bot.findBlocks({matching:ids,maxDistance:32,count:8})
+    .find(p=>!(p.x===Math.floor(bot.entity.position.x)&&p.z===Math.floor(bot.entity.position.z)&&p.y<bot.entity.position.y));
+  const drop = nextDrop();
+  return {logs,aim,fleeing,health:bot.health,drop:!!drop,nearest:tree ? Object.values(tree.minus(bot.entity.position.floored())) : null};
+}
+async function actWood(a) {
+  if(fleeing || frameRevision!==revision || bot.health<=0)
+    return {source:'safety-assist',phase:fleeing?'evade':'refresh',logs:woodCount()};
+  if (nextDrop())
+    return {source:'pickup-assist',...await harvestWood()};
+  const keys = (a.keys_33ms||[]).flat().map(k=>String(k).toLowerCase());
+  const dx = Number(a.mouse?.dx)||0, dy = Number(a.mouse?.dy)||0;
+  const map = {w:'forward',s:'back',a:'left',d:'right',space:'jump',lshift:'sneak',lctrl:'sprint'};
+  const moves=keys.filter(k=>map[k]);
+  const attack=keys.includes('lb');
+  if(!attack && !moves.length && !dx && !dy)
+    return {source:'idle-assist',...await harvestWood()};
+  if(bot.pathfinder) bot.pathfinder.setGoal(null);
+  const before=woodCount();
+  if(dx||dy) await bot.look(bot.entity.yaw-dx*0.00262,clampPitch(bot.entity.pitch-dy*0.00262),true);
+  if(moves.length) {
+    try {
+      for(const k of moves) bot.setControlState(map[k],true);
+      await bot.waitForTicks(4);
+    } finally { bot.clearControlStates(); }
+  }
+  if(attack) {
+    const b=bot.blockAtCursor(4.5);
+    if(b && isLog(b.name) && bot.canDigBlock(b) && !(b.position.y<bot.entity.position.y &&
+       b.position.x===Math.floor(bot.entity.position.x)&&b.position.z===Math.floor(bot.entity.position.z))){
+      await digVisible(b);
+      await bot.waitForTicks(12);
+      return {source:'lumine2',phase:'dig',block:b.name,before,logs:woodCount()};
+    }
+    return {source:'aim-assist',...await harvestWood()};
+  }
+  return {source:'lumine2',phase:moves.length?'move':'look',before,logs:woodCount()};
+}
 function worldState() {
   checkGoalReached();
   const p = bot.entity ? bot.entity.position : { x: 0, y: 0, z: 0 };
@@ -437,6 +574,20 @@ async function handle(msg) {
     return;
   }
   switch (msg.type) {
+    case 'wood': {
+      try {
+        send({ type: 'woodResult', id, ...await actWood(msg.action||{}) });
+      } catch (e) {
+        if (/Block not in view|Digging aborted|digging cancelled/i.test(errText(e)) && !botDead) {
+          if(!fleeing && bot.health>0 && pathfinderEnabled) {
+            const pos=bot.entity.position.floored();
+            bot.pathfinder.setGoal(new pfGoals.GoalInvert(new pfGoals.GoalNear(pos.x,pos.y,pos.z,1)));
+          }
+          send({type:'woodResult',id,source:'reposition-assist',phase:'reposition',logs:woodCount()});
+        } else send({ type: 'woodResult', id, phase: 'failed', reason: errText(e) });
+      }
+      break;
+    }
     case 'explore': {
       // 攻略：由 A* 寻路器主导移动，模型只给方向偏好；避免持续按 W 顶墙。
       await ensureChunks();
@@ -523,9 +674,11 @@ async function handle(msg) {
       break;
     case 'render': {
       try {
+        woodMode=!!msg.wood;
         await renderHeadless(String(msg.path));
+        frameRevision=revision;
         renderFailures = 0;        // 成功一次即清零，暂时性失败确实可恢复
-        send({ type: 'renderResult', id, ok: true, path: String(msg.path) });
+        send({ type: 'renderResult', id, ok: true, path: String(msg.path), wood: msg.wood ? woodStatus() : null });
       } catch (e) {
         const reason = errText(e);
         warn('render', e);
@@ -545,7 +698,6 @@ async function handle(msg) {
   }
 }
 
-let shuttingDown = false;
 function shutdown() {
   if (shuttingDown) return;
   shuttingDown = true;

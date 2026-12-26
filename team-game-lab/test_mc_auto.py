@@ -23,6 +23,23 @@ class McAutoInstructionTests(unittest.TestCase):
         self.assertIn("Space", s)
 
 
+class WoodProtocolTests(unittest.TestCase):
+    def test_harvest_records_inventory(self):
+        from unittest.mock import Mock
+        ctrl = Mock()
+        reply = {"type": "woodResult", "phase": "dig", "before": 0, "logs": 1}
+        ctrl._request.return_value = reply
+        self.assertEqual(mc_controller.Controller.harvest_wood(ctrl), [reply])
+        ctrl._request.assert_called_once_with({"type": "wood"}, timeout=24)
+
+    def test_disconnect_does_not_count_as_harvest(self):
+        from unittest.mock import Mock
+        ctrl = Mock()
+        ctrl._request.return_value = {"type": "error", "message": "offline"}
+        with self.assertRaisesRegex(RuntimeError, "offline"):
+            mc_controller.Controller.harvest_wood(ctrl)
+
+
 class McStuckEscapeTests(unittest.TestCase):
     def _controller(self):
         class _FakeProc:

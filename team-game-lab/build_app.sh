@@ -3,8 +3,7 @@
 set -euo pipefail
 
 APP="$HOME/.dsh/team-game/app/AutoPlay.app"
-SRC="$HOME/.dsh/team-game/app/console_app.py"
-PY="/Users/claw/.workbuddy/binaries/python/versions/3.13.12/bin/python3"
+SRC="$(cd "$(dirname "$0")" && pwd)/console_app.py"
 
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
@@ -29,7 +28,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </dict></plist>
 PLIST
 
-for f in console_app.py autoplay.py static_server.py models.py localgames.py webgames.py desktop_play.py mc_controller.py mc_server.py mc_stats.py mc_guide.py mc_guide_refresh.py guide_lookup.py mc_bridge.js webui_server.py mac_launcher.swift; do
+for f in console_app.py autoplay.py static_server.py models.py localgames.py webgames.py qwen_planner.py desktop_play.py mc_controller.py mc_server.py mc_stats.py mc_guide.py mc_guide_refresh.py guide_lookup.py mc_bridge.js webui_server.py mac_launcher.swift; do
   cp "$(dirname "$SRC")/$f" "$APP/Contents/Resources/$f"
 done
 mkdir -p "$APP/Contents/Resources/web" "$APP/Contents/Resources/guides" "$APP/Contents/Resources/guides/cache"
@@ -50,8 +49,8 @@ fi
 cat > "$APP/Contents/MacOS/launcher" <<'LAUNCH'
 #!/bin/bash
 # Finder 启动时 PATH 很干净，这里显式补全所有工具链路径。
-export PATH="/Users/claw/.workbuddy/binaries/python/versions/3.13.12/bin:/Users/claw/.workbuddy/binaries/node/platforms/darwin-arm64/versions/22.23.4-6/bin:/Users/claw/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
-PY="/Users/claw/.workbuddy/binaries/python/versions/3.13.12/bin/python3"
+export PATH="$HOME/.workbuddy/binaries/python/versions/3.13.12/bin:$HOME/.workbuddy/binaries/node/platforms/darwin-arm64/versions/22.23.4-6/bin:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
+PY="${AUTOPLAY_PYTHON:-$(command -v python3)}"
 APPRES="$(cd "$(dirname "$0")/../Resources" && pwd)"
 NATIVE="$(cd "$(dirname "$0")" && pwd)/AutoPlayNative"
 PORT=8791
@@ -73,7 +72,7 @@ fi
 
 # 单实例守卫：清理旧 bundle 残留壳，避免 LaunchServices 把旧进程误判为已运行实例。
 # 放在服务就绪之后：若当前实例仍在但服务曾掉线，上面已把它拉起，这里只避免重复开壳。
-SELF_BUNDLE="/Applications/AutoPlay.app"
+SELF_BUNDLE="$(cd "$APPRES/../.." && pwd)"
 ALREADY=0
 for pid in $(pgrep -f "AutoPlayNative" 2>/dev/null || true); do
   [ "$pid" = "$$" ] && continue
@@ -134,6 +133,11 @@ PY
 sips -s format icns "$APP/Contents/Resources/AppIcon.png" --out "$APP/Contents/Resources/AppIcon.icns" >/dev/null 2>&1 \
   || { echo "WARN: icns 生成失败，使用 PNG 作为图标"; cp "$APP/Contents/Resources/AppIcon.png" "$APP/Contents/Resources/AppIcon.icns"; }
 rm -f "$APP/Contents/Resources/AppIcon.png"
+
+if [ "${AUTOPLAY_INSTALL:-1}" = 0 ]; then
+  echo "BUILT: $APP"
+  exit 0
+fi
 
 # 注册 Launch Services（让 Finder 认识新 app）
 LSREG=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister

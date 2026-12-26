@@ -1,0 +1,9 @@
+<plist version="1.0"><dict>
+<key>CFBundleExecutable</key><string>VanillaCapture</string>
+<key>CFBundleIdentifier</key><string>local.autoplay.VanillaCapture</string>
+<key>CFBundleName</key><string>VanillaCapture</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleVersion</key><string>1</string>
+<key>LSMinimumSystemVersion</key><string>15.2</string>
+<key>NSHighResolutionCapable</key><true/>
+</dict></plist>
