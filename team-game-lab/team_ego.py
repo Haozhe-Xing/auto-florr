@@ -27,10 +27,13 @@ def still_valid(before, current, actions):
 # Resolve both profile IDs at every round. Never fall back to the default profile.
 PREPARE = """
 const accounts = await profiles(), spaces = await listTaskSpaces();
-const entries = ['A','B'].map(k => {
+const entries = (data.roster || ['A','B']).map(k => {
   const ids = accounts.filter(p => p.name === 'Florr '+k);
   const matches = spaces.filter(s => s.name === 'Duo '+k && s.profileId === ids[0]?.id);
-  if(ids.length !== 1 || matches.length !== 1) throw Error('missing profile or space '+k);
+  if(ids.length !== 1 || matches.length !== 1) {
+    console.log('MISSING_ROLE '+k);
+    throw Error('missing profile or space '+k);
+  }
   if (data.ids && matches[0].id !== data.ids[k]) throw Error('space changed');
   const conflict = spaces.find(s => s.id !== matches[0].id && s.profileId === ids[0].id &&
     [s.name,...(s.recentTabTitles || [])].some(t => /florr[.]io/i.test(t)));
@@ -49,6 +52,9 @@ def ego(body, payload):
                           timeout=35, capture_output=True)
     reply = next((s for s in (proc.stdout+'\n'+proc.stderr).splitlines() if s.startswith('PAIR_OK')), None)
     for line in (proc.stdout+'\n'+proc.stderr).splitlines():
+        if line.startswith('MISSING_ROLE '):
+            k = line.split()[-1]
+            raise RuntimeError(f'请准备独立配置 Florr {k} 和对应的 Duo {k} 空间，每个空间只打开一个 Florr 页面')
         if line.startswith('FLORR_BUSY '):
             _, slot, space = line.split()
             raise RuntimeError(f'Florr {slot} 已在空间 {space} 打开，先释放重复页面以免互踢')
@@ -85,7 +91,7 @@ for (const [k,page] of pages) {
   if(!data.slots.includes(k)) continue;
   const [w,h] = await page.evaluate(()=>[innerWidth,innerHeight]);
   if(w!==1384 || h!==853) throw Error('viewport changed');
-  await page.mouse.click(692,463,{label:'游客开始'});
+  await page.mouse.click(692,463,{label:data.reconnect?'确认服务器断线':'游客开始'});
   await page.mouse.move(692,427,{label:'停止移动'});
 }
 console.log('PAIR_OK');
@@ -149,9 +155,11 @@ def run(goal, apply, *, hunt_seconds=0):
         return dict(_run(goal, apply, hunt_seconds), workers=workers)
 
 
-def _run(goal, apply, hunt_seconds, *, observe=None):
+def _run(goal, apply, hunt_seconds, *, observe=None, roster=team_plan.SLOTS):
+    def request(body,payload):
+        return ego(body,dict(payload,roster=list(roster)))
     with tempfile.TemporaryDirectory(prefix='team-ego-') as d:
-        ids = ego("""
+        ids = request("""
 if(entries.some(([,s])=>s.ownership!=='user')) throw Error('space busy');
 console.log('PAIR_OK '+JSON.stringify(Object.fromEntries(entries.map(([k,s])=>[k,s.id]))));
 """, {})
@@ -159,8 +167,8 @@ console.log('PAIR_OK '+JSON.stringify(Object.fromEntries(entries.map(([k,s])=>[k
 
         def capture():
             nonlocal index
-            paths = {k:str(Path(d)/f'{0 if observe else index}-{k}.png') for k in team_plan.SLOTS}
-            ego(OPEN + """
+            paths = {k:str(Path(d)/f'{0 if observe else index}-{k}.png') for k in roster}
+            request(OPEN + """
 await Promise.all(pages.map(async ([k,p])=>{
   await p.waitForLoadState();
   await p.screenshot({path:data.paths[k]});
@@ -171,15 +179,15 @@ console.log('PAIR_OK');
             return paths
 
         def move(actions, sizes):
-            ego(OPEN + MOVE, dict(ids=ids, actions=actions, sizes=sizes, attack=bool(hunt_seconds)))
+            request(OPEN + MOVE, dict(ids=ids, actions=actions, sizes=sizes, attack=bool(hunt_seconds or observe)))
 
-        def start(slots):
-            ego(OPEN + START, dict(ids=ids, slots=slots))
+        def start(slots, reconnect=False):
+            request(OPEN + START, dict(ids=ids, slots=slots, reconnect=reconnect))
 
         monitor = florr_status.Monitor(capture, start if hunt_seconds else None)
         try:
             if observe:
-                return observe(monitor)
+                return observe(monitor, move, start, roster)
             if hunt_seconds:
                 import team_hunt
                 result = team_hunt.trial(monitor.check, move, hunt_seconds, monitor=monitor)
@@ -199,7 +207,7 @@ console.log('PAIR_OK');
                 florr_status.publish(monitor.states,'任务异常停止，请检查页面和模型连接')
             raise
         finally:
-            ego("""
+            request("""
 for(const [,s] of entries){
   if(s.ownership==='agent'){
     const task = await useTaskSpace(s.name);
@@ -210,16 +218,9 @@ console.log('PAIR_OK');
 """, dict(ids=ids, cleanup=True))
 
 
-def watch(monitor):
-    """Read only. Closing the parent pipe also releases the two spaces."""
-    import select
-    import sys
-    import time
-    while not select.select([sys.stdin], [], [], 0)[0]:
-        monitor.read()
-        print(json.dumps(dict(states=monitor.states, updated=int(time.time()))), flush=True)
-        if select.select([sys.stdin], [], [], 4)[0]:
-            break
+def watch(monitor, move, start, roster):
+    from team_live import Live
+    Live(monitor,move,start,roster).run()
 
 
 if __name__ == '__main__':
@@ -230,10 +231,11 @@ if __name__ == '__main__':
                        help='训练场结伴打怪测试，最多 180 秒')
     modes.add_argument('--move', action='store_true', help='通过位置复核后短暂移动一次')
     modes.add_argument('--watch', action='store_true', help=argparse.SUPPRESS)
+    parser.add_argument('--roles',type=int,default=2,choices=range(2,7),help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.watch:
         try:
-            _run('', False, 0, observe=watch)
+            _run('', False, 0, observe=watch,roster=tuple("ABCDEF"[:args.roles]))
         except Exception as exc:
             print(json.dumps(dict(error=str(exc)[:160])), flush=True)
             raise SystemExit(1)

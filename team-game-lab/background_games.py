@@ -27,6 +27,7 @@ class BackgroundGames:
         self.watcher = self.latest = self.watch_thread = None
         self.watch_error = ''
         self.stopping = False
+        self.watch_roles = 2
 
     def _monitor(self):
         worker = self.watcher
@@ -54,7 +55,7 @@ class BackgroundGames:
                 self.watcher = None
                 self.stopping = False
 
-    def _start_watch(self):
+    def _start_watch(self,roles=2):
         if self.watcher:
             return dict(ok=False,error='已有监控任务')
         python = Path.home()/'modelscope-env/bin/python'
@@ -62,11 +63,12 @@ class BackgroundGames:
         if not python.exists() or not script.exists() or not ego_driver.available():
             return dict(ok=False,error='未找到监控脚本、OpenCV 环境或 Ego Lite')
         try:
-            self.watcher = subprocess.Popen([str(python),str(script),'--watch'],
+            self.watcher = subprocess.Popen([str(python),str(script),'--watch','--roles',str(roles)],
                 cwd=self.cwd,env=self.env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,
                 text=True,start_new_session=True)
         except OSError as exc:
             return dict(ok=False,error=str(exc)[:120])
+        self.watch_roles = roles
         self.latest = None
         self.watch_error = ''
         self.watch_thread = threading.Thread(target=self._monitor,daemon=True)
@@ -92,12 +94,14 @@ class BackgroundGames:
         elif not self.watcher:
             mode, msg = 'off', info.get('message','监控已停止')
         elif not data:
-            mode, msg = 'starting', '正在连接 Duo A 和 Duo B'
+            mode, msg = 'starting', '正在连接 Florr 各角色页面'
         elif time.time()-data['updated'] > 15:
             mode, msg = 'stale', '超过 15 秒未收到新画面'
         else:
-            mode, msg = 'live', '只读 · 每 4 秒采样，不发送游戏输入'
-        return dict(info, mode=mode, message=msg)
+            mode, msg = 'live', info.get('phase','只读监控')
+        if mode in ('off','error'):
+            info.update(hunting=False,workers={},players={})
+        return dict(info, mode=mode, roles=self.watch_roles, message=msg)
 
     def snapshot(self):
         with self.lock:
@@ -113,8 +117,29 @@ class BackgroundGames:
         with self.lock:
             if self.closed:
                 return dict(ok=False, error="正在退出")
+            roles = data.get('roles',self.watch_roles)
+            if action in ('watchFlorr','huntFlorr'):
+                if type(roles)!=int or not 2<=roles<=6:
+                    return dict(ok=False,error='Florr 需要 2–6 个角色')
+                if self.watcher and roles!=self.watch_roles:
+                    return dict(ok=False,error='更改角色数前请停止当前监控')
+            if action in ('huntFlorr','pauseFlorr'):
+                if self.stopping:
+                    return dict(ok=False,error='正在交还游戏页面')
+                if not self.watcher:
+                    if action=='pauseFlorr':
+                        return dict(ok=True)
+                    result = self._start_watch(roles)
+                    if not result['ok']:
+                        return result
+                try:
+                    self.watcher.stdin.write('hunt\n' if action=='huntFlorr' else 'pause\n')
+                    self.watcher.stdin.flush()
+                except (OSError,ValueError):
+                    return dict(ok=False,error='监控连接已中断')
+                return dict(ok=True)
             if action == 'watchFlorr':
-                return self._start_watch()
+                return self._start_watch(roles)
             if action in ('unwatchFlorr','stopAll'):
                 self._stop_watch()
                 if action == 'unwatchFlorr':

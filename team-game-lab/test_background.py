@@ -80,7 +80,7 @@ print('WEB_RESULT ' + json.dumps(dict(game=game, inputs=3, score=7)))
     def test_watch_start_refresh_and_release(self):
         script = Path(self.pool.cwd)/'team_ego.py'
         script.write_text("""import sys,time,json
-assert sys.argv[1:] == ['--watch']
+assert sys.argv[1:] == ['--watch','--roles','2']
 print(json.dumps(dict(states=dict(A='playing',B='lobby'), updated=int(time.time()))),flush=True)
 sys.stdin.read()
 """)

@@ -57,19 +57,69 @@ def match(frames):
     return matches[0] if len(matches) == 1 else None
 
 
-def trial(capture, move, seconds, *, monitor=None):
+def group_goals(frames):
+    """Each visible pair can cooperate while distant members use their own targets."""
+    from itertools import combinations
+    candidates = {k:motion.locate(p,candidates=True) or [] for k,p in frames.items()}
+    links = {}
+    for a,b in combinations(frames,2):
+        pairs = [(x,y) for x in candidates[a] for y in candidates[b]
+                 if motion.paired(dict(A=x,B=y))]
+        if len(pairs)==1:
+            x,y = pairs[0]
+            for k,j,v in [(a,b,x),(b,a,y)]:
+                links.setdefault(k,[]).append((math.hypot(*v['delta']),j,v))
+    views = {}
+    near = {}
+    for k in frames:
+        if links.get(k):
+            distance,j,v = min(links[k],key=lambda item:item[0])
+            if distance<=350:
+                views[k],near[k] = v,j
+                continue
+        views[k] = dict(own=(692,427),peer=(-100,-100),size=(1384,853),scale=853/865,delta=(0,0))
+    seen = {k:observe(p,views[k]) for k,p in frames.items()}
+    goals = {}
+    for k,view in views.items():
+        if k in near and math.hypot(*view['delta'])>125:
+            goals[k] = view
+            continue
+        targets = seen[k][0]
+        if k in near:
+            targets = common(targets,seen[near[k]][0],view) or targets
+        if targets:
+            point = min(targets,key=lambda p:math.dist(p,view['own']))
+            if math.dist(point,view['own'])>100:
+                goals[k] = target(view,point)
+    return views,seen,near,goals
+
+
+def trial(capture, move, seconds, *, monitor=None, live=None):
     if not 1 <= seconds <= 180:
         raise ValueError('测试时长应为 1 到 180 秒')
-    plan = team_plan.strategy(capture(), '两名游客在训练场一起攻击野怪升级', battle=True)
+    def plan_for(frames):
+        if live:
+            live.guard()
+            live.phase = 'Qwen 统筹两路画面'
+            live.plans += 1
+        plan = team_plan.strategy(frames, '所有游客在训练场攻击野怪升级，互见时合作',
+                                  battle='live' if live else True)
+        if live:
+            live.guard()
+            live.strategy = plan['strategy']
+        return plan
+
+    plan = plan_for(capture())
     samples = []
     report = dict(plan, samples=samples, attacks=0, moves=0, inferences=0)
-    if plan['strategy'] != 'hunt':
+    if plan['strategy'] == 'hold':
         return report
     end = time.monotonic() + seconds
     if monitor:
         monitor.deadline = end
     cached = {}
-    report['calls'] = dict(A=0,B=0)
+    slots = live.roster if live else ('A','B')
+    report['calls'] = dict.fromkeys(slots,0)
     previous = None
     misses = 0
     while time.monotonic() < end:
@@ -78,43 +128,53 @@ def trial(capture, move, seconds, *, monitor=None):
         if monitor and generation != monitor.generation:
             cached.clear()
             previous = None
-            if not match(frames):
+            if not live and not match(frames):
                 return dict(report, reason='画面已恢复，等待两名游客重新会合')
-            plan = team_plan.strategy(frames, '两名游客恢复后继续在训练场结伴打怪', battle=True)
-            if plan['strategy'] != 'hunt':
+            plan = plan_for(frames)
+            if plan['strategy'] == 'hold':
                 return dict(report, reason='恢复后 Qwen 选择等待')
             continue
-        views = match(frames)
-        if not views and misses < 2:
-            # A passing petal or a third player can obscure the pair briefly.
-            cached.clear()
-            misses += 1
-            time.sleep(.25)
-            continue
-        if not views or math.hypot(*views['A']['delta']) > 350:
-            return dict(report, reason='双人位置无法核实或距离过远')
-        misses = 0
-        a, b = (observe(frames[k], views[k]) for k in 'AB')
-        points = common(a[0], b[0], views['A'])
-        samples.append(dict(elapsed=round(seconds+time.monotonic()-end,2), xp_pixels=[a[1], b[1]], targets=len(points),
-                            distance=round(math.hypot(*views['A']['delta']))))
-        regroup = samples[-1]['distance'] > 125
-        if previous != regroup:
-            cached.clear()
-            previous = regroup
-        goals = {}
-        if regroup:
-            goals = views
-        elif points:
-            # Match the same monster in each viewport, then use its own pixel location.
-            x, y = views['A']['delta']
-            projected = (points[0][0]-x, points[0][1]-y)
-            peer = min(b[0], key=lambda p: math.dist(p, projected))
-            for k, point in [('A',points[0]), ('B',peer)]:
-                if math.dist(point, views[k]['own']) > 100:
-                    goals[k] = target(views[k], point)
+        if live:
+            live.guard()
+            views,seen,near,goals = group_goals(frames)
+            if previous != near:
+                cached.clear()
+                previous = near
+            live.phase = '结伴追击' if near else '各自打怪'
+            samples.append(dict(xp_pixels=[seen[k][1] for k in slots]))
+        else:
+            views = match(frames)
+            if not views and misses < 2:
+                # A passing petal or a third player can obscure the pair briefly.
+                cached.clear()
+                misses += 1
+                time.sleep(.25)
+                continue
+            if not views or math.hypot(*views['A']['delta']) > 350:
+                return dict(report, reason='双人位置无法核实或距离过远')
+            misses = 0
+            a, b = (observe(frames[k], views[k]) for k in 'AB')
+            points = common(a[0], b[0], views['A'])
+            samples.append(dict(elapsed=round(seconds+time.monotonic()-end,2), xp_pixels=[a[1], b[1]], targets=len(points),
+                                distance=round(math.hypot(*views['A']['delta']))))
+            regroup = samples[-1]['distance'] > 125
+            if previous != regroup:
+                cached.clear()
+                previous = regroup
+            goals = {}
+            if regroup:
+                goals = views
+            elif points:
+                # Match the same monster in each viewport, then use its own pixel location.
+                x, y = views['A']['delta']
+                projected = (points[0][0]-x, points[0][1]-y)
+                peer = min(b[0], key=lambda p: math.dist(p, projected))
+                for k, point in [('A',points[0]), ('B',peer)]:
+                    if math.dist(point, views[k]['own']) > 100:
+                        goals[k] = target(views[k], point)
 
-        actions = dict(A='wait', B='wait')
+
+        actions = dict.fromkeys(slots,'wait')
         for k, goal in goals.items():
             cmd, expires = cached.get(k, (None,0))
             if cmd and time.monotonic() < expires and motion.approaching((cmd['dx'],cmd['dy']), goal):
@@ -122,8 +182,12 @@ def trial(capture, move, seconds, *, monitor=None):
         if goals and all(actions[k] == 'wait' for k in goals):
             def predict(k):
                 return suggest(k, frames[k], goals[k], report['calls'][k] % 2)
+            if live:
+                live.phase += ' · Lumine2 推理中'
             predictions = team_runtime.parallel(goals, predict)
             for k, cmd in predictions.items():
+                if live:
+                    live.stats[k]['calls'] += 1
                 report['calls'][k] += 1
                 report['inferences'] += 1
                 cached[k] = (cmd, time.monotonic()+8)

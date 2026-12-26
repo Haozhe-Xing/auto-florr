@@ -32,7 +32,7 @@ def classify(path):
     if present('afk',white[70:760,120:1264]):
         return 'afk'
     if present('offline',white[310:445,510:880]):
-        return 'offline'
+        return 'lost' if present('lost',white[405:448,590:800]) else 'offline'
     if (present('guest',white[394:435,650:735]) and present('start',white[442:488,636:730])
             and np.mean(cv2.inRange(img[445:483,623:760],(30,155,55),(145,245,160))>0)>.55):
         return 'lobby'
@@ -89,6 +89,7 @@ class Monitor:
     def __init__(self, capture, start=None):
         self.capture, self.start = capture, start
         self.attempted = set()
+        self.recovered = set()
         self.states = {}
         self.deadline = None
         self.generation = 0
@@ -117,6 +118,26 @@ class Monitor:
                 self.stop('AFK Check 仍在，已停止')
         if 'offline' in self.states.values():
             self.stop('连接已断开，请检查重复登录')
+        lost = [k for k,v in self.states.items() if v=='lost']
+        if lost:
+            if not self.start or self.recovered.intersection(lost) or 'unknown' in self.states.values():
+                self.stop('服务器连接丢失，已停止')
+            before = self.states
+            frames = self.read()
+            if before != self.states:
+                self.stop('断线页面已变化')
+            self.recovered.update(lost)
+            self.generation += 1
+            self.start(lost, reconnect=True)
+            for _ in range(15):
+                time.sleep(1)
+                frames = self.read()
+                if all(v in ('lobby','playing') for v in self.states.values()):
+                    break
+                if any(v in ('offline','afk') for v in self.states.values()):
+                    self.stop('重连中断，请检查页面')
+            else:
+                self.stop('重连未确认，请检查页面')
         slots = [k for k,v in self.states.items() if v=='lobby']
         if slots:
             if not self.start or self.attempted.intersection(slots) or 'unknown' in self.states.values():

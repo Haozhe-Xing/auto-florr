@@ -9,19 +9,27 @@
 .bg-top b{padding:2px 8px;font-size:11px;border-radius:12px;font-variant-numeric:tabular-nums}
 .bg-top button{margin-left:auto}
 .bg-panel small{display:block;color:#9aadb2;font-size:11.5px;margin-top:5px}
-.bg-games{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;margin-top:11px}
-.bg-games button{padding:7px 0}
-.bg-item{border-top:1px solid #2c383c;padding-top:10px;margin-top:10px}
-.bg-title span{font-size:11px;color:#8de7bc;margin-right:auto}
-.bg-title button{padding:4px 7px}
-.bg-item:is([data-state=stopped],[data-state=paused],[data-state=pausing]) span{color:#d6bea0}
 .bg-error,.bg-item[data-state=failed] span{color:#ffaca1;overflow-wrap:anywhere;font-size:12px}
 .bg-error:not(:empty){margin-top:6px}
-.bg-panel label{display:flex;align-items:center;justify-content:space-between;margin:10px 0 6px;font-size:12px;color:#c9dad7}
 .bg-panel select{font:inherit;background:#19282c;color:#a5f7d2;border:1px solid #354247;border-radius:7px;padding:4px 6px;max-width:72%}
-.bg-duo{border-left:3px solid #76dbaa;background:#1a312c;padding:8px 10px;margin:10px 0;border-radius:5px;color:#a5f7d2;font-size:12px}
-.bg-duo[data-alert=true]{border-color:#f6bb61;color:#ffda9e;background:#382d20}
-.bg-duo small{color:inherit;margin-top:2px}
-.bg-duo .bg-title{flex-wrap:wrap}
-.bg-duo .bg-title span{color:inherit}
-.bg-slots{margin-top:4px;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.bg-players:empty,.bg-duo small:empty{display:none}
+.bg-players>div{background:#101c20;padding:6px;border-radius:7px;font-variant-numeric:tabular-nums}
+.bg-players img{display:block;width:100%;height:auto;margin-top:4px;border-radius:4px}
+.bg-players small{color:#c3d9d2;font-size:11px}
+.bg-list{container-type:inline-size;margin:9px 0}
+.bg-game{border-top:1px solid #304046;padding:6px 0}
+.bg-line{display:grid;grid-template-columns:minmax(0,1fr) auto auto auto;gap:7px;align-items:center}
+.bg-panel .bg-line select{max-width:none;min-width:54px;padding:4px}
+.bg-panel .bg-name{border:0;text-align:left;padding:5px 0;background:none;font-weight:600;overflow:hidden;text-overflow:ellipsis}
+.bg-name::before{content:'▸';display:inline-block;color:#89b2a4;margin-right:5px}
+.bg-name[aria-expanded=true]::before{transform:rotate(90deg)}
+.bg-actions{display:flex;gap:4px;justify-content:flex-end;min-width:94px}
+.bg-actions button{flex:1}
+.bg-actions .bg-start{color:#94e7bd;background:#1b382e;border-color:#35634e}
+.bg-badge{color:#99aaa9;font-size:11px;text-align:center;min-width:36px}
+.bg-game:is([data-state=live],[data-state=running]) .bg-badge{color:#86eabe}
+.bg-game:is([data-state=error],[data-state=failed],[data-state=stale]) .bg-badge{color:#ffae9f}
+.bg-details{padding:3px 4px 7px}
+.bg-players{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(130px,100%),1fr));gap:6px;margin-top:7px}
+.bg-players>div{background:#101c20;padding:6px;border-radius:7px;font-variant-numeric:tabular-nums}
+@container(max-width:310px){.bg-line{gap:3px}.bg-actions{min-width:78px}.bg-actions button{font-size:11px;padding:5px 4px}.bg-panel .bg-line select{font-size:11px;min-width:43px;padding:3px 1px}.bg-badge{min-width:26px}}

@@ -46,7 +46,7 @@
     el('summary').textContent = total + ' 运行' + (paused ? ' · ' + paused + ' 暂停' : '');
     const afk = Object.entries(d.background.florr?.states || {}).filter(([,v])=>v==='afk');
     const mode = d.background.florr?.mode;
-    if (mode==='live') el('summary').textContent += ' · 监控中';
+    if (mode==='live') el('summary').textContent = d.background.florr.hunting ? (d.background.florr.roles+' 人挂机中') : '监控中';
     if (mode==='stale') el('summary').textContent = '监控超时';
     if (mode==='live' && afk.length) el('summary').textContent = 'AFK Check · '+afk.map(([k])=>k).join('/');
     el('indicator').dataset.tone = total || mode==='live' ? 'active' : '';
