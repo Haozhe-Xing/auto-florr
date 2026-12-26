@@ -74,3 +74,35 @@ class StatusTests(unittest.TestCase):
             with self.assertRaises(status.Stopped):
                 self.monitor('offline','offline').check()
         self.start.assert_not_called()
+
+    @patch('florr_status.panel_bytes',return_value=b'same')
+    @patch('florr_status.read_disconnect',return_value=dict(
+        title='连接已断开',reason='你太久没有操作。',button='确定'))
+    @patch('florr_status.approve',return_value=True)
+    @patch('florr_status.time.monotonic')
+    def test_rearm_after_stable_gameplay(self,clock,approve,read,panel):
+        outage = ['offline','offline','lobby','lobby','playing']
+        m = self.monitor(*outage,'playing','playing',*outage)
+        clock.return_value = 100
+        m.check()
+        clock.return_value = 159
+        m.check()
+        self.assertIn('B',m.recovered)
+        clock.return_value = 160
+        m.check()
+        self.assertFalse(m.recovered | m.attempted)
+        self.assertEqual(m.check()['B'],'playing')
+        self.assertEqual(read.call_count,2)
+        self.assertEqual(approve.call_count,2)
+        self.assertEqual(self.start.call_count,4)
+
+    @patch('florr_status.time.monotonic')
+    def test_time_offline_does_not_rearm(self,clock):
+        m = self.monitor('playing','offline')
+        m.recovered.add('B')
+        clock.return_value = 1
+        m.check()
+        clock.return_value = 300
+        with self.assertRaisesRegex(status.Stopped,'暂停重试'):
+            m.check()
+        self.start.assert_not_called()

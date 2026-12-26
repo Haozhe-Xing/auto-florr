@@ -127,6 +127,7 @@ class Monitor:
         self.capture, self.start = capture, start
         self.attempted = set()
         self.recovered = set()
+        self.playing_since = {}
         self.feedback = {}
         self.states = {}
         self.deadline = None
@@ -135,6 +136,17 @@ class Monitor:
     def read(self):
         frames = self.capture()
         self.states = {k:classify(p) for k,p in frames.items()}
+        # A recovery attempt belongs to one outage, not the whole live session.
+        # Only fresh gameplay observations can rearm it, never an elapsed timeout alone.
+        if self.attempted or self.recovered:
+            now = time.monotonic()
+            for k in self.attempted | self.recovered:
+                if self.states.get(k) != 'playing':
+                    self.playing_since.pop(k, None)
+                elif now - self.playing_since.setdefault(k, now) >= 60:
+                    self.attempted.discard(k)
+                    self.recovered.discard(k)
+                    self.playing_since.pop(k)
         return frames
 
     def stop(self, reason):
@@ -157,7 +169,10 @@ class Monitor:
         offline = [k for k,v in self.states.items() if v=='offline']
         panels = {}
         if offline:
-            if (not self.start or self.recovered.intersection(offline) or 'unknown' in self.states.values()
+            repeated = self.recovered.intersection(offline)
+            if repeated:
+                self.stop(','.join(sorted(repeated))+' 重连后未稳定在线 60 秒又断线，暂停重试')
+            if (not self.start or 'unknown' in self.states.values()
                     or (self.deadline and time.monotonic()>=self.deadline)):
                 self.stop('连接已断开，请检查页面')
             for k in offline:
@@ -181,7 +196,7 @@ class Monitor:
             self.start(lost, reconnect=True)
             for k in offline:
                 self.feedback[k] += ' · 已点击，等待确认'
-            for _ in range(15):
+            for _ in range(30):
                 time.sleep(1)
                 frames = self.read()
                 if all(v in ('lobby','playing') for v in self.states.values()):
