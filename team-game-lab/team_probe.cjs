@@ -30,9 +30,9 @@ async function check() {
         await page.screenshot({path:frames[i]});
       }));
       const {stdout} = await run(process.env.PYTHON || 'python3', ['-S','-c',
-        'import sys,json,team_plan as t; print(json.dumps(t.plan(dict(zip(t.SLOTS,sys.argv[1:3])),sys.argv[3],json.loads(sys.argv[4]))))',
+        'import sys,json,team_plan as t; print(json.dumps(t.plan(dict(zip(t.SLOTS,sys.argv[1:3])),sys.argv[3],json.loads(sys.argv[4]),exchange=True)))',
         ...frames,'同一训练室，两方各自只看得到另一人的提示。让双方按对方向，一方掉线则全部等待。',JSON.stringify(previous)],
-        {cwd:__dirname,timeout:100000});
+        {cwd:__dirname,timeout:200000});
       const result = JSON.parse(stdout);
       const actual = await Promise.all(pages.map(async (p,i) => {
         const key = keys[result.actions[slots[i]]];

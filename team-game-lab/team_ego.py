@@ -1,0 +1,153 @@
+"""One bounded Florr decision using two existing Ego Lite spaces."""
+import argparse
+import json
+import subprocess
+import tempfile
+from pathlib import Path
+
+import ego_driver
+import team_motion
+import team_plan
+
+
+def still_valid(before, current, actions):
+    if not team_motion.paired(current):
+        return False
+    for k, action in actions.items():
+        if action == 'wait':
+            continue
+        if (before[k]['size'] != current[k]['size'] or
+                not team_motion.approaching((action['dx'], action['dy']), current[k])):
+            return False
+    return True
+
+
+# Resolve both profile IDs at every round. Never fall back to the default profile.
+PREPARE = """
+const accounts = await profiles(), spaces = await listTaskSpaces();
+const entries = ['A','B'].map(k => {
+  const ids = accounts.filter(p => p.name === 'Florr '+k);
+  const matches = spaces.filter(s => s.name === 'Duo '+k && s.profileId === ids[0]?.id);
+  if(ids.length !== 1 || matches.length !== 1) throw Error('missing profile or space '+k);
+  if (data.ids && matches[0].id !== data.ids[k]) throw Error('space changed');
+  return [k,matches[0]];
+});
+"""
+
+
+def ego(body, payload):
+    source = 'const data = ' + json.dumps(payload) + ';\n' + PREPARE + body
+    proc = subprocess.run([ego_driver.EGO, 'nodejs'], input=source, text=True,
+                          timeout=35, capture_output=True)
+    reply = next((s for s in (proc.stdout+'\n'+proc.stderr).splitlines() if s.startswith('PAIR_OK')), None)
+    if proc.returncode or not reply:
+        raise RuntimeError('Ego Lite 未确认操作，请检查两路专用配置、任务空间和页面状态')
+    return json.loads(reply[8:]) if reply.startswith('PAIR_OK ') else None
+
+
+OPEN = """
+for (const [,s] of entries) {
+  if(s.ownership !== (data.claim ? 'user' : 'agent')) throw Error('ownership changed');
+}
+const pages = [];
+for (const [k,s] of entries) {
+  const task = data.claim ? await claimTaskSpace(s.id) : await useTaskSpace(s.name);
+  const page = task.page('p1');
+  if ((await task.pages()).length !== 1 || new URL(await page.url()).origin !== 'https://florr.io')
+    throw Error('unexpected game tab');
+  await page.snapshot();
+  const ready = await page.evaluate(() => location.origin === 'https://florr.io' &&
+    !!document.querySelector('canvas') && !document.querySelector('input[type=password],iframe') &&
+    !document.activeElement?.matches('input,textarea,[contenteditable=true]'));
+  if(!ready) throw Error('game page blocked');
+  pages.push([k,page]);
+}
+"""
+
+MOVE = """
+const targets = await Promise.all(pages.map(async ([k,page])=>{
+  const [w,h] = await page.evaluate(()=>[innerWidth,innerHeight]);
+  const [sw,sh] = data.sizes[k], a = data.actions[k];
+  if (w!==sw || h!==sh) throw Error('viewport changed');
+  return [page,w/2,h/2,a];
+}));
+const results = await Promise.allSettled(targets.map(async ([page,x,y,a])=>{
+  try {
+    if(a!=='wait'){
+      await page.mouse.move(Math.round(x+a.dx),Math.round(y+a.dy),{label:'Lumine2 short move'});
+      await page.evaluate(()=>new Promise(resolve=>setTimeout(()=>resolve(true),110)));
+    }
+  } finally {
+    await page.mouse.move(Math.round(x),Math.round(y),{label:'Center pointer'});
+  }
+}));
+if(results.some(r=>r.status==='rejected')) throw Error('movement interrupted');
+console.log('PAIR_OK');
+"""
+
+
+def step(capture, move, goal, apply):
+    initial = capture()
+    assignment = team_plan.strategy(initial, goal)
+    report = dict(assignment, applied=False)
+    if assignment['strategy'] == 'hold':
+        return dict(report, **team_motion.wait('战略等待'))
+    fresh = capture()
+    decision = team_motion.decide(fresh, assignment['roles'])
+    report.update(decision)
+    if not apply or not any(isinstance(a, dict) for a in decision['actions'].values()):
+        return report
+    before = {k: team_motion.locate(fresh[k]) for k in team_plan.SLOTS}
+    latest = capture()
+    current = {k: team_motion.locate(latest[k]) for k in team_plan.SLOTS}
+    if not still_valid(before, current, decision['actions']):
+        return dict(report, reason='位置已变化，取消本次移动')
+    move(decision['actions'], {k:v['size'] for k,v in current.items()})
+    report['applied'] = True
+    return report
+
+
+def run(goal, apply):
+    with tempfile.TemporaryDirectory(prefix='team-ego-') as d:
+        ids = ego("""
+if(entries.some(([,s])=>s.ownership!=='user')) throw Error('space busy');
+console.log('PAIR_OK '+JSON.stringify(Object.fromEntries(entries.map(([k,s])=>[k,s.id]))));
+""", {})
+        index = 0
+
+        def capture():
+            nonlocal index
+            paths = {k:str(Path(d)/f'{index}-{k}.png') for k in team_plan.SLOTS}
+            ego(OPEN + """
+await Promise.all(pages.map(async ([k,p])=>{
+  await p.waitForLoadState();
+  await p.screenshot({path:data.paths[k]});
+}));
+console.log('PAIR_OK');
+""", dict(ids=ids, claim=index == 0, paths=paths))
+            index += 1
+            return paths
+
+        def move(actions, sizes):
+            ego(OPEN + MOVE, dict(ids=ids, actions=actions, sizes=sizes))
+
+        try:
+            return step(capture, move, goal, apply)
+        finally:
+            ego("""
+for(const [,s] of entries){
+  if(s.ownership==='agent'){
+    const task = await useTaskSpace(s.name);
+    await task.finish({keep:['p1']});
+  }
+}
+console.log('PAIR_OK');
+""", dict(ids=ids))
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description='接管 Duo A/B 完成一次协作判断，保留两个标签页')
+    parser.add_argument('--goal', default='Florr 训练场两名游客互相靠近会合。')
+    parser.add_argument('--move', action='store_true', help='通过位置复核后短暂移动一次')
+    args = parser.parse_args()
+    print(json.dumps(run(args.goal, args.move), ensure_ascii=False))

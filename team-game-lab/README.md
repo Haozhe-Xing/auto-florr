@@ -9,20 +9,26 @@
 - 拖动浮窗顶栏移动位置，可切换置顶、收起为状态条、返回主窗口。关闭浮窗时主窗口仍开着，任务继续。退出应用会清理任务，重启后不会自动恢复。
 - `background_games.py` 负责进程与局间等待。`web/background.js` 是两处共享的控制面板。运行 `python3 -m unittest test_background` 可验证并发上限、暂停恢复、异常隔离和退出清理。
 
-## 单个 Qwen 协调两个视角的实验
+## 双人协作 · Qwen 分工，Lumine2 操作
 
-在服务器已配置 describe-image 的环境中，以下命令每轮将两张截图作为同一条请求发送到配置的模型服务。请只使用可以分享的游戏画面。
+`team_plan.py` 把两张游戏画面放进同一条 Qwen 请求。模型只选择双方会合、A 留守、B 留守或一起等待，并判断各自状态。输出协议不含坐标、方向、按键或自由文本指令。若任一方掉线、登录中或无法确认共同任务，双方都等待。
+
+`team_motion.py` 分别在本机调用同一个 Lumine2 服务。每次只给需要移动的角色看自己的游戏画面。Florr 视觉检测提供自身和另一朵黄花的位置，Lumine2 输出相对鼠标位移。方向偏离、非法输入或空动作最多重试一次，仍不合格则整组不执行。两路必须能相互核对位置，距离进入约 90 像素的会合范围时停止，阈值随画面高度缩放。
+
+服务器已配置 describe-image，截图会发送到该服务。先启动本地 Lumine2 服务。以下命令在应用源码目录中执行，使用装有 OpenCV 的 Python。
 
 ```sh
-python3 team_plan.py A.png B.png
-node team_probe.cjs
-python3 -m unittest test_team_plan
+# 用自己的两张同时刻 PNG 回放，不打开浏览器
+~/modelscope-env/bin/python team_plan.py A.png B.png
+# 接管同一个 Ego Lite 中指定的两个页面，重新截图，只输出建议
+~/modelscope-env/bin/python team_ego.py
+# 明确允许执行一次短移动，随后让鼠标回到画面中心
+~/modelscope-env/bin/python team_ego.py --move
 ```
 
-- `team_plan.py` 对两张 PNG 做联合判断，只打印建议。画面不确定、操作受阻或缺少共同任务证据时，两路都等待。它不会打开游戏、登录或处理人机验证。
-- `team_probe.cjs` 需要 Chrome 和可由 Node 解析的 `playwright-core`。脚本启动两个隔离的临时浏览器环境，页面只显示另一方需要按的方向。每轮同时分发两路按键并核对收到的事件，最后模拟 B 掉线。此测试仅访问内存中的本地测试页，不连接游戏服务器。
-- Florr 实战回放的两组画面分别包含挂机检测和登录加载。Qwen 均让双方等待，耗时 59.04 秒和 49.40 秒。样本来自不同时间，无法验证双账号同场。两轮本地协作按键均正确，分别耗时 39.17 秒和 37.33 秒。测试只能证明联合规划与按键分发，无法证明实时战斗可用。
-- 并行挂机与该实验各自独立。模型的旧指令可能在返回时已经失效，实机应用前需校验同场状态与画面时效，并由本地控制器处理实时动作。
+Ego Lite 入口要求 `Florr A` 和 `Florr B` 分别对应 `Duo A` 和 `Duo B`，每个空间仅打开一个已进入训练场的 Florr 页面。运行结束后保留页面。Qwen 返回后重新抓帧，移动前再复核一次，发现角色换边、过近、视口改变或目标不明确就取消。黄花检测适用于标准训练场外观，无法凭颜色辨认多名玩家。该命令独立于浮窗的并行挂机，不会自动续跑。
+
+`python3 -m unittest test_team_plan` 检查模型分工、位置校验和两路停止逻辑。旧版 `team_probe.cjs` 是单独的本地键盘互助实验，使用 Chrome 和 playwright-core，方向提示交给 Lumine2 读取。
 
 ## 在其他游戏中使用 Minecraft 的规划流程
 
