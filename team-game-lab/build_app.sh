@@ -71,6 +71,24 @@ if ! curl -fsS --noproxy '*' "$URL" >/dev/null 2>&1; then
   done
 fi
 
+# 单实例守卫：清理旧 bundle 残留壳，避免 LaunchServices 把旧进程误判为已运行实例。
+# 放在服务就绪之后：若当前实例仍在但服务曾掉线，上面已把它拉起，这里只避免重复开壳。
+SELF_BUNDLE="/Applications/AutoPlay.app"
+ALREADY=0
+for pid in $(pgrep -f "AutoPlayNative" 2>/dev/null || true); do
+  [ "$pid" = "$$" ] && continue
+  BIN=$(lsof -p "$pid" 2>/dev/null | awk '$4=="txt" && /AutoPlayNative/ {print $NF; exit}')
+  case "$BIN" in
+    "$SELF_BUNDLE"/*) ALREADY=1 ;;
+    *.Trash/*|*AutoPlay.app.old*)
+      echo "[launcher] 终止旧版残留壳 pid=$pid ($BIN)" >&2
+      kill -TERM "$pid" 2>/dev/null || true ;;
+  esac
+done
+if [ "$ALREADY" = "1" ]; then
+  exit 0
+fi
+
 # 原生窗口：NSWindow + WKWebView，零 Chrome 依赖。
 # 窗口关闭时原生层 POST /api/shutdown，服务在 SHUTDOWN_DELAY 后自行退出。
 exec "$NATIVE"

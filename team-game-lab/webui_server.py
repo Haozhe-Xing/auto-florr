@@ -10,6 +10,7 @@
       /api/scan、/api/add-local、/api/add-web、/api/service/*、/api/mc/server、
       /api/play、/api/stop、/api/icon、/api/shutdown
 """
+import fcntl
 import json
 import os
 import queue
@@ -1013,6 +1014,15 @@ class Server(ThreadingHTTPServer):
 
 
 def main():
+    # 独占锁：防止 launcher 与手工后台常驻命令同时拉起两个 webui_server。
+    lock_path = core.APP_DIR / ".webui.lock"
+    lock_fd = open(lock_path, "a+")
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print("[webui] 已有实例在运行，本实例退出", flush=True)
+        lock_fd.close()
+        return
     srv = Server(("127.0.0.1", PORT), Handler)
 
     def watch():
@@ -1026,6 +1036,11 @@ def main():
         srv.serve_forever()
     finally:
         srv.server_close()
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        except Exception:
+            pass
+        lock_fd.close()
     BACKEND.log("[系统] 服务已退出", "info")
 
 
