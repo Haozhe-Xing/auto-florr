@@ -56,8 +56,27 @@
     return { native: '能直接出动作', intent: '看画面给意图', none: '不能看图' }[m.drive] || '';
   }
 
+  function adaptiveWeb(d) {
+    return d.mode !== 'local' && $('#webStrategy').value === 'adaptive'
+      && d.webGames.find(g => g.id === d.selectedWeb)?.engine !== 'fps';
+  }
+
   function renderHealth(d) {
-    const h = d.health || {};
+    const h = {...d.health};
+    if (adaptiveWeb(d) && h.checks?.some(c => c.key === 'gateway')) {
+      const ready = h.plannerConfigured && h.mlxLoaded;
+      h.checks = h.checks.map(c => c.key !== 'gateway' ? c : {
+        key:'infer', label:'自主规划', ok:ready, optional:true,
+        text: h.plannerConfigured ? 'Qwen · 已配置' : '缺少 Qwen 配置',
+        hint: h.mlxLoaded ? 'Lumine2 已加载' : '连续操作需启动 Lumine2'
+      });
+      if (h.checks.find(c => c.key === 'browser')?.ok) {
+        h.title = '自主规划';
+        h.sub = '每步检查操作结果，遇到停滞重新规划';
+        h.tone = ready ? 'good' : 'warn';
+      }
+      h.needMlx = !h.mlxLoaded;
+    }
     const hero = $('#heroCard');
     hero.classList.remove('tone-good', 'tone-warn', 'tone-bad');
     hero.classList.add('tone-' + (h.tone || 'muted'));
@@ -170,7 +189,7 @@
       $('#statInputs').textContent = result.inputs ?? '—';
       $('#statScore').textContent = result.score ?? '—';
       $('#statLabel').textContent = result.scoreLabel || '得分';
-      const method = {keyboard:'键盘',keys:'键盘',pointer:'点击',drag:'拖拽',typing:'文本'}[result.channel] || '通用';
+      const method = {adaptive:'自主规划',keyboard:'键盘',keys:'键盘',pointer:'点击',drag:'拖拽',typing:'文本'}[result.channel] || '通用';
       $('#statEnd').textContent = method + ' · ' + (result.stopped === 'steps' ? '达到设定步数' : result.stopped);
     }
     const autoOn = !!d.autoLoop && !d.mcLoop;
@@ -215,10 +234,22 @@
     if (document.activeElement !== $('#mcPort')) $('#mcPort').value = d.mcPort || '25565';
 
     const scope = $('#scopeHint');
+    const fps = web && d.webGames.find(g => g.id === d.selectedWeb)?.engine === 'fps';
+    const strategy = $('#webStrategy'), goal = $('#agentGoal');
+    const target = web ? 'web:' + d.selectedWeb : 'local:' + d.selectedLocal;
+    if (goal.dataset.target !== target) {
+      goal.value = '';
+      goal.dataset.target = target;
+    }
+    strategy.hidden = !web;
+    goal.hidden = web && !adaptiveWeb(d);
+    $('#planning').hidden = fps || (!web && mine);
+    strategy.disabled = goal.disabled = !!(d.running || d.autoLoop || S.busy);
     if (web) {
       const selected = d.webGames.find(g => g.id === d.selectedWeb);
       scope.className = 'safety-hint';
       scope.textContent = selected?.engine === 'fps' ? '独立 Hybrid 引擎 · 需安装 3D 运行环境'
+        : adaptiveWeb(d) ? '游戏画面、文字和目标会发送到配置的 Qwen 服务。仅使用可信游戏页，建议先试 3 步。'
         : (selected?.custom || selected?.source === '在线') ?
           '通用模式会将游戏画面和页面文字发给本地模型。请只使用可信的游戏页面。'
         : '本地策略 · 只读取游戏画面和页面状态，无需模型推理';
@@ -235,6 +266,8 @@
       scope.className = 'safety-hint';
     }
 
+    if (!web && !mine && d.model?.id === 'mlx:lumine2' && d.health?.plannerConfigured)
+      scope.textContent += ' 窗口画面与目标会发送到 Qwen。';
     const rs = $('#runState');
     rs.className = 'run-state tone-' + (d.runStatus.tone || 'muted');
     $('#runText').textContent = d.runStatus.text || '待机';
@@ -391,12 +424,17 @@
       else S.state.steps = v; // 后端已确认，本地同步避免下次轮询回退
     };
 
+    $('#webStrategy').onchange = () => {
+      renderControl(S.state);
+      renderHealth(S.state);
+    };
     $('#btnPlay').onclick = async () => {
       const steps = parseInt($('#stepsInput').value);
       // 手动开始只用当前标签的 mode（local/web）；auto 由专门的后台按钮控制
       const tabMode = $('#tabLocal').classList.contains('active') ? 'local' : 'web';
       const body = {
-        mode: tabMode,
+        mode: tabMode, adaptive: adaptiveWeb(S.state),
+        goal: $('#agentGoal').hidden ? '' : $('#agentGoal').value.trim(),
         steps: isNaN(steps) ? 0 : steps,
         controller: $('#controllerSelect').value,
         mcHost: $('#mcHost').value.trim(),
@@ -455,7 +493,7 @@
         await act('/api/stop', {}, '已停止后台自动玩');
       } else {
         S.busy = true; renderControl(S.state);
-        const r = await api('/api/play', { mode: 'auto', steps: isNaN(steps) ? 0 : steps });
+        const r = await api('/api/play', { mode: 'auto', adaptive: adaptiveWeb(S.state), goal: adaptiveWeb(S.state) ? $('#agentGoal').value.trim() : '', steps: isNaN(steps) ? 0 : steps });
         S.busy = false;
         if (r.ok === false) toast(r.error, 'err');
         else toast('后台自动玩已启动，不占用键鼠和桌面', 'ok');

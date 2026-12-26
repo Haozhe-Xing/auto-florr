@@ -129,6 +129,13 @@
             <span id="btnMcAutoText">开始 MC 后台玩</span>
           </button>
         </div>
+        <div id="planning" class="planning">
+          <select id="webStrategy" aria-label="执行策略">
+            <option value="fast">默认策略</option>
+            <option value="adaptive">自主规划 · Qwen</option>
+          </select>
+          <input id="agentGoal" aria-label="本局目标" maxlength="240" placeholder="可选目标，例如收集三颗星">
+        </div>
         <div class="control-row">
           <button class="btn btn-primary" id="btnPlay">
             <svg viewBox="0 0 24 24" class="btn-ico"><path d="M5 3l14 9-14 9z"/></svg>

@@ -87,8 +87,12 @@ def run(game, url, steps, mode, env):
         print(f"[error] Ego Lite 执行失败 · {type(exc).__name__}")
         return 1
     finally:
-        # A separate round releases only our own pages, never a user-owned space.
-        cleanup = f"""
+        finish(space, env)
+
+
+def finish(space, env):
+    # A separate round releases only our own pages, never a user-owned space.
+    cleanup = f"""
 const name = {json.dumps(space)};
 const entry = (await listTaskSpaces()).find(s => s.name === name);
 if (entry?.ownership === "agent") {{
@@ -96,10 +100,10 @@ if (entry?.ownership === "agent") {{
   await task.finish({{keep: []}});
 }}
 """
-        try:
-            closed = subprocess.run([EGO, "nodejs"], input=cleanup, text=True,
-                                    capture_output=True, timeout=12, env=env)
-            if closed.returncode:
-                print("[warn] Ego Lite 未能确认页面已关闭")
-        except (OSError, subprocess.TimeoutExpired):
-            print("[warn] Ego Lite 清理超时或不可用")
+    try:
+        closed = subprocess.run([EGO, "nodejs"], input=cleanup, text=True,
+                                capture_output=True, timeout=12, env=env)
+        if closed.returncode:
+            print("[warn] Ego Lite 未能确认页面已关闭")
+    except (OSError, subprocess.TimeoutExpired):
+        print("[warn] Ego Lite 清理超时或不可用")

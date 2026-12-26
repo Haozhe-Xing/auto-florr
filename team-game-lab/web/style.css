@@ -568,3 +568,7 @@ button:focus-visible,select:focus-visible{outline:2px solid var(--accent);outlin
 }
 .brand-mark .play{color:#18301e;text-shadow:none}
 .web-mode .scene{max-width:350px}
+.planning{display:flex;flex-wrap:wrap;gap:10px;margin:0 0 14px}
+.planning input,.planning select{min-width:0;max-width:100%;padding:9px 12px;font:inherit;color:inherit;background:#102529;border:1px solid #355353;border-radius:10px}
+.planning input{flex:1 1 190px}
+.planning :focus-visible{outline:2px solid #54dfbc}

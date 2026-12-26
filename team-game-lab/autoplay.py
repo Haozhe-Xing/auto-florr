@@ -192,11 +192,26 @@ def pick_next_game(v2_only=False):
     return game, rounds + 1
 
 
+def play_adaptive(game, steps, goal, url=None):
+    import web_agent
+    try:
+        if game["engine"] == "fps":
+            raise ValueError("3D 射击请使用 Hybrid 引擎")
+        if not 1 <= steps <= 100 or len(goal) > 240:
+            raise ValueError("自主模式限 1-100 步，目标最多 240 字")
+        return web_agent.run(dict(game, url=url or game["url"]), steps, goal.strip(), ENV)
+    except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        print(f"[error] {exc}", flush=True)
+        return 1
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("action", choices=["list", "play", "serve", "auto"])
     ap.add_argument("game_id", nargs="?")
     ap.add_argument("--steps", type=int, default=None)
+    ap.add_argument("--adaptive", action="store_true", help="使用视觉规划和动作反馈")
+    ap.add_argument("--goal", default="", help="自主模式的游戏目标")
     ap.add_argument("--mode", default="team", choices=["team", "solo", "random"])
     ap.add_argument("--seed", type=int, default=7)
     ap.add_argument("--url", default=None, help="自定义游戏网址（game_id=url 时）")
@@ -210,7 +225,10 @@ def main():
         return 0 if ensure_static_server() else 1
 
     if a.action == "auto":
-        game, rounds = pick_next_game(v2_only=a.v2_only)
+        game, rounds = pick_next_game(v2_only=a.v2_only or a.adaptive)
+        if a.adaptive:
+            return play_adaptive(game, a.steps if a.steps is not None else 6, a.goal,
+                                 a.url if a.action == "play" else None)
         steps = a.steps or game["steps"]
         print(f"[round] 第 {rounds} 回合", flush=True)
         if game["engine"] == "fps":
@@ -225,6 +243,9 @@ def main():
         if not game:
             print(f"[error] 未知游戏: {a.game_id}", flush=True)
             return 2
+        if a.adaptive:
+            return play_adaptive(game, a.steps if a.steps is not None else 6, a.goal,
+                                 a.url if a.action == "play" else None)
         steps = a.steps or game["steps"]
         if game["engine"] == "v2":
             return play_v2(game, steps, a.mode, a.url or game.get("url"))

@@ -58,11 +58,16 @@ def parse_int_strict(v, allow_str=False):
     return None
 
 
+def display_command(cmd):
+    return core.cmd_display([v for v in cmd if not str(v).startswith(("--goal=", "--instruction="))])
+
+
 class Backend:
     def __init__(self):
         self.models = []
         self.model = None
         self.local_items = []
+        self.web_options = []
         self.web_items = []
         self.selected_local = None
         self.selected_web = None
@@ -402,6 +407,7 @@ class Backend:
             title, tone, sub = "环境异常", "bad", "缺少本地游戏依赖（node / cliclick）；游戏网页仍可尝试"
 
         return {"tone": tone, "title": title, "sub": sub, "checks": checks,
+                "plannerConfigured": self.planner_configured(), "mlxLoaded": bool(mlx_loaded),
                 "needMlx": bool(is_mlx and not mlx_loaded),
                 "serviceNote": f"运行中 · {json.dumps(h, ensure_ascii=False)}" if mlx_loaded
                                else "未启动（MLX 模型需要；Ollama 模型不需要）"}
@@ -487,6 +493,11 @@ class Backend:
         return {"ok": True}
 
     # ---------------------------------------------------------------- 运行
+    @staticmethod
+    def planner_configured():
+        return (os.getenv("AUTOPLAY_QWEN", "1") != "0" and
+                (Path.home() / ".dsh/profiles/desktop/cordis.patch.yml").is_file())
+
     def start_play(self, payload):
         with self.proc_lock:
             if self.proc and self.proc.poll() is None:
@@ -557,13 +568,24 @@ class Backend:
             if not web_it:
                 return {"ok": False, "error": "先选一个网页游戏"}
 
+        adaptive = mode in ("web", "auto") and payload.get("adaptive") is True
+        goal = payload.get("goal", "")
+        if not isinstance(goal, str) or len(goal) > 240 or "\0" in goal:
+            return {"ok": False, "error": "目标需为 240 字以内的文本"}
+        goal = goal.strip()
+        if adaptive:
+            if (web_it or {}).get("engine") == "fps":
+                return {"ok": False, "error": "3D 射击请使用 Hybrid 引擎"}
+            if not self.planner_configured():
+                return {"ok": False, "error": "请配置 describe-image 并启用 Qwen"}
         if mode in ("web", "auto") and (web_it or {}).get("engine") != "fps":
             if not ego_driver.available():
                 return {"ok": False, "error": "未找到 Ego Lite，请安装 ego-browser"}
-            if mode == "web" and web_it["id"] not in ego_driver.LOCAL and not core.port_open(3000):
+            if not adaptive and mode == "web" and web_it["id"] not in ego_driver.LOCAL and not core.port_open(3000):
                 return {"ok": False, "error": "网页模型网关未连接，请检查本机 3000 端口"}
 
         # ── 第二段：校验通过，提交状态并启动 ──
+        self.web_options = ["--adaptive", "--goal=" + goal] if adaptive else []
         self.mode = "local" if mode == "mc" else mode
         # 只有显式后台自动玩 / MC 后台玩才开启续跑；手动点任何一次都关闭，避免误续跑。
         self.auto_loop = mode in ("auto", "mc")
@@ -597,7 +619,7 @@ class Backend:
             self.log("[安全] 不截屏、不动键鼠、不启动客户端、不占用户桌面", "warn")
             cmd = core.build_mc_auto_cmd(core.PY, core.DESKTOP_PLAY, mc_target, steps,
                                          self.model["id"], host=mc_host, port=mc_port)
-            self.log(f"[命令] {core.cmd_display(cmd)}", "info")
+            self.log(f"[命令] {display_command(cmd)}", "info")
             if self.model["kind"] == "mlx":
                 h = core.service_health()
                 if not (h and h.get("loaded")):
@@ -608,11 +630,11 @@ class Backend:
                     return {"ok": True, "msg": "正在启动模型，就绪后自动继续"}
             self.set_run("MC 后台玩中…", "ok")
         elif mode == "auto":
-            # 后台自动玩：自动轮转零依赖网页游戏，不占键鼠/桌面，也不需要视觉模型。
+            # 后台自动玩：自动轮转零依赖网页游戏，不占键鼠/桌面。
             self.log(f"\n=== 后台自动玩 · 每回合 {steps} 步 · 自动轮转网页游戏 ===", "cmd")
             self.log("[安全] 后台模式：ego-browser 独立进程操作页面，不占用键鼠、不弹前台", "warn")
-            cmd = core.build_auto_cmd(core.PY, core.AUTOPLAY, steps)
-            self.log(f"[命令] {core.cmd_display(cmd)}", "info")
+            cmd = core.build_auto_cmd(core.PY, core.AUTOPLAY, steps) + self.web_options
+            self.log(f"[命令] {display_command(cmd)}", "info")
             self.set_run("后台自动玩中…", "ok")
         elif mode == "local":
             self.set_controller(controller, host_raw, port_raw, allow_raw)
@@ -632,13 +654,15 @@ class Backend:
                 control = bool(self.allow_control)
                 cmd = core.build_local_cmd(core.PY, core.DESKTOP_PLAY, local_it["id"], steps, self.model["id"],
                                            allow_control=control)
+                if goal:
+                    cmd.append("--instruction=" + goal)
                 if control:
                     self.log("[安全] 已允许接管键鼠：会移动鼠标、按键，并启动游戏", "warn")
                     self.set_run("正在启动游戏…", "warn")
                 else:
                     self.log("[安全] 观察模式：只判读画面，不移动鼠标、不按键、不启动游戏", "warn")
                     self.set_run("正在观察…", "warn")
-            self.log(f"[命令] {core.cmd_display(cmd)}", "info")
+            self.log(f"[命令] {display_command(cmd)}", "info")
             if self.model["kind"] == "mlx":
                 h = core.service_health()
                 if not (h and h.get("loaded")):
@@ -649,7 +673,7 @@ class Backend:
                     return {"ok": True, "msg": "正在启动模型，就绪后自动继续"}
         else:
             self.log(f"\n=== 网页游戏：{web_it['name']} · {steps} 步 ===", "cmd")
-            cmd = core.build_web_cmd(core.PY, core.AUTOPLAY, web_it["id"], steps)
+            cmd = core.build_web_cmd(core.PY, core.AUTOPLAY, web_it["id"], steps) + self.web_options
             self.set_run("正在自动玩…", "warn")
 
         self._run_bg(cmd, str(core.APP_DIR))
@@ -699,7 +723,7 @@ class Backend:
             label = "Minecraft 后台玩"
             running_text = "MC 后台玩中…"
         else:
-            cmd = core.build_auto_cmd(core.PY, core.AUTOPLAY, steps)
+            cmd = core.build_auto_cmd(core.PY, core.AUTOPLAY, steps) + self.web_options
             label = "后台自动玩"
             running_text = "后台自动玩中…"
         self.log(f"\n=== {label} · 下一回合 · {steps} 步 ===", "cmd")

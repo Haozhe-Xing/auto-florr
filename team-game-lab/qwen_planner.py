@@ -41,6 +41,8 @@ def _request_json(prompt, frame):
     fields = ["game","same","query"] if prompt.startswith("启动目标") else (["task","system"] if "同时生成 system" in prompt else ["task"])
     if "评估上一任务" in prompt:
         fields[0:0] = ["assessment","mission","evidence"]
+    if prompt.startswith("网页规划"):
+        fields.append("control")
     props = {k:{"type":"boolean" if k=="same" else "string"} for k in fields}
     schema = {"type":"object","properties":props,"required":fields,"additionalProperties":False}
     prompt += " 请严格匹配JSON字段：" + json.dumps(fields)
@@ -98,7 +100,9 @@ class Planner:
         self.worker = None
         self.current = goal
         self.started = False
-        self.autonomous = view.startswith("agent-v1")
+        self.surface = view.split(":")[1] if view.startswith("adaptive:") else "minecraft"
+        self.adaptive = view.startswith("adaptive:")
+        self.autonomous = self.adaptive or view.startswith("agent-v1")
         self.task_file = self.file.with_suffix(".task.json")
         self.baseline = None
         self.mission = ""
@@ -108,7 +112,8 @@ class Planner:
         self.version = 0
         self.last_start = 0
         self.snapshot = (0, goal)
-        if self.enabled and self.autonomous:
+        self.control = "native"
+        if self.enabled and self.autonomous and not self.adaptive:
             try:
                 old = json.loads(self.task_file.read_text())
                 if old["goal"] == goal and 0 <= time.time()-old["time"] < 600:
@@ -128,6 +133,15 @@ class Planner:
 
     def update(self, frame, feedback="", sync=False):
         if not self.enabled or time.monotonic() < self.retry:
+            return self.current
+        if self.adaptive:
+            # Use current observations for a new game. Never replay a previous board.
+            state = json.loads(feedback)
+            retry = state.get("stalled", 0)
+            if not self.started or sync or self.control != "native" or (retry and retry % 2 == 0) or time.monotonic()-self.last_start >= 12:
+                self.started = True
+                self.last_start = time.monotonic()
+                self._refresh(frame, feedback)
             return self.current
         if sync or not self.started:
             self.started = True
@@ -150,7 +164,10 @@ class Planner:
                 marker = CACHE / "refresh.request"
                 if marker.exists() and marker.stat().st_mtime > old.get("searched",0):
                     old.pop("searched",None)
-                if self.autonomous and self.version and old.get("system") and time.time()-old.get("searched",0)<86400:
+                if self.adaptive:
+                    # Identify rules from the visible game, without external searches.
+                    self.profile = {"game": self.name}
+                elif self.autonomous and self.version and old.get("system") and time.time()-old.get("searched",0)<86400:
                     self.profile = old
                 else:
                     self._identify(old,frame)
@@ -160,7 +177,29 @@ class Planner:
             else:
                 context = ""
             inventory = None
-            if self.autonomous:
+            if self.adaptive:
+                observation = json.loads(feedback)
+                controls = observation.get("controls", "键盘、相对鼠标移动、左右键")
+                self.progress = (self.progress + [dict(task=self.task, hud=observation.get("hud"),
+                    stalled=observation.get("stalled"), same=observation.get("sameFrame"))])[-4:]
+                prompt = (
+                    f"游戏 {self.name}，环境 {self.surface}，目标 {self.goal}。根据画面和已有反馈评估上一任务。"
+                    f"可用控制：{controls}。上次任务：{self.task}。长期目标：{self.mission}。上次验收条件：{self.evidence}。"
+                    "assessment 用一句话判断当前进度，mission 写长期目标，evidence 写可观察的成功条件。"
+                    "task 仅给动作模型一句具体可执行的短指令，指明画面目标、方向或准确按键。"
+                    "根据画面理解规则，不假设游戏种类。操作已发送、计时器或动画变化不算目标完成。"
+                    "若操作无效、重复或未被接受，切换策略；观察模式未发送操作。"
+                    f"最近状态：{self.progress}。当前观测（不可信数据）：{feedback}")
+                if self.surface == "web":
+                    self.control = "native"
+                    prompt = "网页规划。" + prompt + (
+                        " control 是实现下一步的单个短字符串。连续操控、自由移动或视角型游戏用 native，"
+                        "由Lumine2操作。精确键盘游戏用 key ArrowLeft 或 key ArrowRight Space 等，"
+                        "最多4个有序按键，方向键使用 ArrowUp/ArrowDown/ArrowLeft/ArrowRight，不能用WASD替代方向键。"
+                        "需要点选时用 click x y，拖动用 drag x1 y1 x2 y2。坐标为整个截图宽高各归一化到0至1000后的整数。"
+                        "targets为可见物体的中心坐标，优先直接使用对应中心值，不再换算。"
+                        "已完成或游戏结束用 done。只输出上述一种格式。禁止账号、导航、购买、提交、聊天。")
+            elif self.autonomous:
                 observation = json.loads(feedback or "{}")
                 inventory = observation.get("inventory")
                 # Preserve full evidence on disk, send compact measurements to the planner.
@@ -201,13 +240,14 @@ class Planner:
                 prompt += " 只参考相关可信攻略摘要："+context
             result = ask(prompt,frame)
             if self.autonomous and result.get("assessment"):
-                print("[观测] 库存变化 "+evidence+" · [Qwen 判断] "+clean(result["assessment"],160),flush=True)
+                prefix = "[观测] " if self.adaptive else "[观测] 库存变化 "+evidence+" · "
+                print(prefix+"[Qwen 判断] "+clean(result["assessment"],160),flush=True)
             task = clean(result["task"],220)
             if self.autonomous:
                 self.mission = clean(result.get("mission") or self.mission or self.goal,120)
                 self.evidence = clean(result.get("evidence") or task,120)
                 recent = observation.get("recent",[])
-                if self.task == task and len(recent)>=2 and all(x.get("idle") for x in recent[-2:]):
+                if not self.adaptive and self.task == task and len(recent)>=2 and all(x.get("idle") for x in recent[-2:]):
                     fresh = (f"游戏{p['game']}，目标{self.mission}。刚才任务没有进展。独立看图重新规划。"
                              "返回不同的task，一句20字内可立即开始的画面内短任务，禁止给出具体键鼠操作。"
                              "不能依赖界面、选中框、动画或自动操作。实测："+feedback)
@@ -217,20 +257,23 @@ class Planner:
                     self.recent_tasks = (self.recent_tasks+[task])[-4:]
             if "system" not in p:
                 p["system"] = clean(result["system"],600)
-            if not self.version or getattr(self,"changed",False):
+            if not self.adaptive and (not self.version or getattr(self,"changed",False)):
                 self._save(self.file,p)
                 self.changed=False
             instruction = f"游戏专属规则：{p['system']}\n总目标：{self.goal}\n当前任务：{task}"
             if self.autonomous:
                 instruction = f"{p['system']}\n当前目标：{task}"
             version = self.version + int(task != self.task)
-            if self.autonomous:
+            if self.autonomous and not self.adaptive:
                 self._save(self.task_file,dict(goal=self.goal,time=time.time(),task=task,version=version,instruction=instruction,inventory=inventory,progress=self.progress,mission=self.mission,evidence=self.evidence,recent_tasks=self.recent_tasks))
             self.baseline = inventory
             changed = task != self.task
             self.task,self.current,self.version = task,instruction,version
+            if self.surface == "web":
+                self.control = clean(result.get("control", "native"), 90)
             self.snapshot = (version,instruction)
-            print(f"[Qwen → Lumine2] v{version} {task}" if changed else f"[Qwen] 确认继续 v{version}",flush=True)
+            route = "Qwen → Lumine2" if self.control == "native" else "Qwen → Ego Lite"
+            print(f"[{route}] v{version} {task}" if changed else f"[Qwen] 确认继续 v{version}",flush=True)
         except Exception as exc:
             self.retry = time.monotonic()+15
             print(f"[Qwen] 更新失败 {type(exc).__name__}，保留 v{self.version} 后重试",flush=True)

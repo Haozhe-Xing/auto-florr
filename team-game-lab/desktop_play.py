@@ -19,7 +19,6 @@
 mineflayer 链路完全不碰屏幕与桌面。
 """
 import argparse
-import hashlib
 import ctypes
 import ctypes.util
 import json
@@ -33,7 +32,7 @@ SRC = Path(__file__).resolve().parent
 ROOT = Path.home() / ".dsh" / "team-game"
 sys.path.insert(0, str(SRC))
 
-from qwen_planner import Planner
+from adaptive_loop import AdaptiveLoop
 import localgames  # noqa: E402
 import models  # noqa: E402
 import mc_controller  # noqa: E402
@@ -400,8 +399,7 @@ def run_input(game, model, a, window_id, out, log, instruction, run_id):
     # 实际坐标倍率在每步抓帧后按图片真实宽高计算（init 时先给等比 1:1 占位）
     scale = (1.0, 1.0)
     cursor = [logical[0] // 2, logical[1] // 2]
-    planner = Planner(game, model, instruction)
-    history = []
+    loop = AdaptiveLoop(game, model, instruction, "window")
     rows = []
     print(f"[local] {game['name']}（{game['source']}）· 模型 {model['name']} · {a.steps} 步 · "
           f"{'仅观察（不动键鼠）' if observe else '接管键鼠'}", flush=True)
@@ -436,7 +434,12 @@ def run_input(game, model, a, window_id, out, log, instruction, run_id):
         img_w, img_h = image_size(shot)
         scale = (logical[0] / img_w, logical[1] / img_h)
         try:
-            r = models.decide(model, [str(shot)], planner.update(shot) if window_id else instruction, history, max_tokens=96)
+            decision = loop.observe(shot, {"imageSize":[img_w,img_h], "observeOnly":observe,
+                                           "cursor":cursor.copy()}, rows) if window_id else None
+            if decision:
+                r = models.decide(model, decision.frames, decision.instruction, decision.history, max_tokens=96)
+            else:
+                r = models.decide(model, [str(shot)], instruction, [], max_tokens=96)
         except Exception as e:
             print(f"[error] 第 {i} 步推理失败: {str(e)[:200]}", flush=True)
             return 1
@@ -457,7 +460,9 @@ def run_input(game, model, a, window_id, out, log, instruction, run_id):
         else:
             print(f"step {i} {r.get('sec')}s 无可执行动作: {row['error']}", flush=True)
         rows.append(row)
-        history.append(str(action or ""))
+        if decision:
+            row.update(decision.metadata())
+            row["commands"] = [] if observe else row.get("calls", [])
         _log_row(log, row)
 
     summary = _base_summary(run_id, game, model, a, rows)
@@ -514,7 +519,7 @@ def run_mineflayer(game, model, a, out, log, instruction, run_id):
         print("[warn] 当前视觉：状态示意图（不是真实画面）", flush=True)
 
     bridge = None
-    planner = Planner(game,model,instruction,"agent-v1.2:"+str(a.mc_host)+":"+str(a.mc_port))
+    loop = AdaptiveLoop(game,model,instruction,"minecraft","agent-v1.2:"+str(a.mc_host)+":"+str(a.mc_port))
     rows = []
     commands_sent = 0
     try:
@@ -524,30 +529,20 @@ def run_mineflayer(game, model, a, out, log, instruction, run_id):
             view = bridge.render_view(out / f"frame-{i:02d}.png")
             state = view.get("state") or {}
             observation = {k:state[k] for k in ("health","food","pos","cursor","selected","inventory","travel") if k in state}
-            frame_id = hashlib.sha256(Path(view["path"]).read_bytes()).hexdigest()[:16]
-            observation["sameFrame"] = frame_id == rows[-1]["frameId"] if rows else None
-            observation["view"] = "第一人称区块渲染" if view["mode"]=="offscreen" else "俯视状态示意图"
+            observation["view"] = "第一人称区块渲染" if view["mode"] == "offscreen" else "俯视状态示意图"
             observation["orientation"] = [state.get("yaw"),state.get("pitch")]
-            observation["recentDistinctFrames"] = len({x["frameId"] for x in rows[-4:]} | {frame_id})
-            observation["recent"] = [{"input":x["modelKeys"],"mouse":x.get("mouse"),"idle":not x["commands"],"effect":[c.get("applied",[])[:2] for c in x["commands"]],"cursor":x["observation"].get("cursor"),"position":x["observation"].get("pos"),"task":x["taskVersion"]} for x in rows[-4:]]
-            planner.update(view["path"],json.dumps(observation,ensure_ascii=False))
-            version,plan = planner.snapshot
-            if planner.enabled and not version:
+            decision = loop.observe(view["path"], observation, rows)
+            if loop.planner.enabled and not decision.version:
                 print("[Qwen] 等待初始任务，本帧不执行任何操作",flush=True)
                 time.sleep(5)
                 continue
-            frames, history = [view["path"]], []
-            if rows and planner.enabled:
-                prev=rows[-1]
-                if (prev["taskVersion"]==version and prev["commands"] and not prev["ignored"]
-                        and prev["frameId"]!=frame_id and prev["parseOk"] and prev["raw"]):
-                    frames.insert(0,prev["shot"])
-                    history.append(prev["raw"])
+            frames, history = decision.frames, decision.history
+            version, plan = decision.version, decision.instruction
             r = decide_with_retry(model,frames,plan,history,max_tokens=96,instant=True)
             action=r.get("action")
             row=_base_row(i,view["path"],r,action)
-            row.update(frameId=frame_id,contextFrames=len(frames),controller="mineflayer",windowId=None,viewMode=view["mode"],viewReason=view.get("reason"),
-                       taskVersion=version,qwenTask=plan.rpartition("当前目标：")[2].split("\n你直接操控")[0],observation=observation,
+            row.update(**decision.metadata(), controller="mineflayer", windowId=None,
+                       viewMode=view["mode"], viewReason=view.get("reason"),
                        modelKeys=row.get("modelKeys",[]),keys_33ms=(action or {}).get("keys_33ms",[]))
             commands=bridge.apply(action or {"keys_33ms":[]})
             row["commands"]=commands
