@@ -1,0 +1,97 @@
+"""One local model process per active character, independent of game adapters."""
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, ExitStack
+from contextvars import ContextVar, copy_context
+import fcntl
+from pathlib import Path
+import subprocess
+import time
+
+import models
+
+BASE = 8909
+_active = ContextVar('team_workers', default=None)
+
+
+def parallel(slots, fn):
+    with ThreadPoolExecutor(max_workers=len(slots)) as pool:
+        jobs = {k: pool.submit(copy_context().run, fn, k) for k in slots}
+        return {k: job.result() for k, job in jobs.items()}
+
+
+def infer(slot, frame, prompt, *, adaptive=False):
+    workers = _active.get()
+    if workers is None:
+        port = BASE + 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'.index(slot)
+    else:
+        port = workers[slot]['port']
+        if listener(port) != workers[slot]['pid']:
+            raise RuntimeError(f'{slot} 的 Lumine2 进程已变化')
+    url = f'http://127.0.0.1:{port}/act'
+    return models.decide_mlx([str(Path(frame).resolve())], prompt, endpoint=url,
+                             mode='Adaptive Thinking' if adaptive else 'Instant',
+                             timeout=90 if adaptive else 35, temperature=.3 if adaptive else 0,
+                             max_tokens=160 if adaptive else 96)
+
+
+def listener(port):
+    proc = subprocess.run(['lsof','-nP',f'-iTCP:{port}','-sTCP:LISTEN','-t'],
+                          capture_output=True, text=True, timeout=5)
+    if proc.returncode == 1 and not proc.stderr:
+        return None
+    pid = int(proc.stdout.strip())
+    cmd = subprocess.check_output(['ps','-p',str(pid),'-o','command='], text=True)
+    if 'act_server.py' not in cmd:
+        raise RuntimeError(f'端口 {port} 已被其他服务占用')
+    return pid
+
+
+@contextmanager
+def session(slots):
+    slots = tuple(slots)
+    if not slots or len(set(slots)) != len(slots):
+        raise ValueError('角色标识必须唯一')
+    home = Path.home()
+    root = home/'.dsh/team-game/lumine2'
+    locks = home/'.dsh/team-game/worker-locks'
+    locks.mkdir(parents=True, exist_ok=True)
+    workers = {}
+    with ExitStack() as stack:
+        for slot in slots:
+            for port in range(BASE, BASE+26):
+                lock = (locks/str(port)).open('a')
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    lock.close()
+                    continue
+                stack.enter_context(lock)
+                pid = listener(port)
+                if pid is None:
+                    log = stack.enter_context((locks/f'{port}.log').open('ab'))
+                    proc = subprocess.Popen([home/'modelscope-env/bin/python', root/'act_server.py',
+                                             '--port',str(port),'--preload'], cwd=root,
+                                            stdout=log, stderr=subprocess.STDOUT)
+                    stack.callback(proc.wait)
+                    stack.callback(proc.terminate)
+                    deadline = time.monotonic()+60
+                    while proc.poll() is None and time.monotonic() < deadline:
+                        if listener(port) == proc.pid:
+                            break
+                        time.sleep(.5)
+                    else:
+                        raise RuntimeError(f'Lumine2 启动失败，见 {log.name}')
+                    pid = proc.pid
+                health = models.http_json(f'http://127.0.0.1:{port}/', timeout=4)
+                if not health.get('ok') or 'loaded' not in health or any(
+                        w['pid'] == pid for w in workers.values()):
+                    raise RuntimeError('需要独立的 Lumine2 进程')
+                workers[slot] = dict(port=port,pid=pid)
+                break
+            else:
+                raise RuntimeError('没有空闲的角色进程')
+        token = _active.set(workers)
+        try:
+            yield workers
+        finally:
+            _active.reset(token)

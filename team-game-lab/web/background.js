@@ -27,7 +27,16 @@ window.backgroundPanel = function (root) {
   const help = make('small', '点击游戏持续开局 · 独立网页，不占键鼠');
   const error = make('div', '', 'bg-error');
   error.setAttribute('role','alert');
-  root.append(top, help, row, list, error);
+  const label = make('label','新任务角色数 ');
+  const roles = make('select');
+  for(let n=1;n<=6;n++) roles.add(new Option(n===1?'1 · 本地策略':n+' · 1 Qwen + '+n+' Lumine2', n));
+  label.append(roles);
+  roles.onchange = () => {
+    help.textContent = roles.value==='1' ? '点击游戏持续开局 · 独立网页，不占键鼠' :
+      '每角色独立页面和进程 · 每局 5 步 · 截图发送至 Qwen';
+    last = '';
+  };
+  root.append(top, label, help, row, list, error);
   let last = '', busy = false;
   root.addEventListener('click', async e => {
     const btn = e.target.closest('button');
@@ -37,7 +46,8 @@ window.backgroundPanel = function (root) {
     btn.disabled = true;
     try {
       const r = await fetch('/api/background', {method:'POST',
-        headers:{'Content-Type':'application/json'}, body:JSON.stringify(btn.dataset)});
+        headers:{'Content-Type':'application/json'}, body:JSON.stringify({...btn.dataset,
+          roles:Number(btn.dataset.roles || roles.value)})});
       const d = await r.json();
       if (!d.ok) error.textContent = d.error || '操作失败';
     } catch { error.textContent = '连接中断，请检查本地服务'; }
@@ -56,7 +66,7 @@ window.backgroundPanel = function (root) {
     games.forEach(g => {
       const exists = active.some(j => j.game === g.id);
       const b = button((exists ? '✓ ' : '＋ ') + g.name, 'start', g.id);
-      b.title = g.name + ' · 每局最多 ' + g.steps + ' 步';
+      b.title = g.name + ' · 每局最多 ' + (roles.value==='1' ? g.steps : 5) + ' 步';
       b.disabled = exists || active.length >= limit;
       b.classList.toggle('on', exists);
       row.append(b);
@@ -65,7 +75,7 @@ window.backgroundPanel = function (root) {
       const item = make('div', null, 'bg-item');
       item.dataset.state = j.state;
       const title = make('div', null, 'bg-title');
-      title.append(make('strong',j.name),make('span',labels[j.state]));
+      title.append(make('strong', j.roles>1 ? j.name+' × '+j.roles : j.name),make('span',labels[j.state]));
       const act = (label, action) => {
         const b = button(label,action,j.game,j.id);
         b.setAttribute('aria-label',j.name + ' ' + label);
@@ -73,7 +83,9 @@ window.backgroundPanel = function (root) {
         return b;
       };
       if (terminal(j)) {
-        act('重开','start').disabled = active.length >= limit;
+        const restart = act('重开','start');
+        restart.dataset.roles = j.roles || 1;
+        restart.disabled = active.length >= limit;
         act('移除','dismiss');
       } else if (j.state !== 'stopping') {
         if (['paused','pausing'].includes(j.state)) act('继续','resume');

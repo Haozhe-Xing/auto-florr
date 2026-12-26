@@ -8,6 +8,7 @@ from pathlib import Path
 import ego_driver
 import team_motion
 import team_plan
+import team_runtime
 
 
 def still_valid(before, current, actions):
@@ -122,6 +123,11 @@ def step(capture, move, goal, apply):
 
 
 def run(goal, apply, *, hunt_seconds=0):
+    with team_runtime.session(team_plan.SLOTS) as workers:
+        return dict(_run(goal, apply, hunt_seconds), workers=workers)
+
+
+def _run(goal, apply, hunt_seconds):
     with tempfile.TemporaryDirectory(prefix='team-ego-') as d:
         ids = ego("""
 if(entries.some(([,s])=>s.ownership!=='user')) throw Error('space busy');

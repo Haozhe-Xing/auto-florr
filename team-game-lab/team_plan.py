@@ -8,6 +8,7 @@ from pathlib import Path
 
 import qwen_planner as qwen
 import team_motion
+import team_runtime
 
 SLOTS = ('A', 'B')
 STATES = ('ready', 'blocked', 'uncertain')
@@ -102,4 +103,5 @@ if __name__ == '__main__':
     parser.add_argument('B')
     parser.add_argument('--goal', default='Florr 训练场两名游客互相靠近会合。')
     args = parser.parse_args()
-    print(json.dumps(plan({'A': args.A, 'B': args.B}, args.goal), ensure_ascii=False))
+    with team_runtime.session(SLOTS):
+        print(json.dumps(plan({'A': args.A, 'B': args.B}, args.goal), ensure_ascii=False))

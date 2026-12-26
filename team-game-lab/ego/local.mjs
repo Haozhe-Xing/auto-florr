@@ -1,6 +1,6 @@
 // Fast path for the bundled pages. Observe only visible cells, rendered pixels
 // and the HUD. All input goes through Ego Lite, never through game internals.
-function observe(game) {
+export function observe(game) {
   const read = id => Number(document.getElementById(id).textContent);
   if (game === 'dock') {
     const center = selector => {

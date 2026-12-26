@@ -4,6 +4,7 @@ import time
 
 import team_motion as motion
 import team_plan
+import team_runtime
 
 
 def observe(path, view):
@@ -39,14 +40,14 @@ def target(view, point):
     return dict(view, peer=point, delta=tuple(a-b for a,b in zip(point, view['own'])))
 
 
-def suggest(frame, goal, retry=False):
+def suggest(slot, frame, goal, retry=False):
     x, y = goal['delta']
     horizontal = ('右' if x > 0 else '左') if abs(x) > .45*abs(y) else ''
     vertical = ('下' if y > 0 else '上') if abs(y) > .45*abs(x) else ''
     prompt = f'请将鼠标向{horizontal}{vertical}方移动一大段距离，不要点击。'
     if not retry:
         prompt = motion.instruction(goal, False)
-    result = motion.models.decide_mlx([frame], prompt, mode='Instant', temperature=0, timeout=25)
+    result = team_runtime.infer(slot, frame, prompt)
     return motion.proposal(result['action'], goal)
 
 
@@ -65,9 +66,9 @@ def trial(capture, move, seconds):
     if plan['strategy'] != 'hunt':
         return report
     end = time.monotonic() + seconds
-    cached = None
-    expires = 0
-    role = None
+    cached = {}
+    report['calls'] = dict(A=0,B=0)
+    previous = None
     while time.monotonic() < end:
         frames = capture()
         views = match(frames)
@@ -77,24 +78,41 @@ def trial(capture, move, seconds):
         points = common(a[0], b[0], views['A'])
         samples.append(dict(xp_pixels=[a[1], b[1]], targets=len(points),
                             distance=round(math.hypot(*views['A']['delta']))))
-        action = 'wait'
         regroup = samples[-1]['distance'] > 125
-        if role != regroup:
-            cached = None
-            role = regroup
-        if regroup or (points and math.dist(points[0], views['A']['own']) > 100):
-            goal = views['A'] if regroup else target(views['A'], points[0])
-            if (not cached or time.monotonic() >= expires or
-                    not motion.approaching((cached['dx'], cached['dy']), goal)):
-                cached = suggest(frames['A'], goal, report['inferences'] % 2)
-                expires = time.monotonic() + 8
+        if previous != regroup:
+            cached.clear()
+            previous = regroup
+        goals = {}
+        if regroup:
+            goals = views
+        elif points:
+            # Match the same monster in each viewport, then use its own pixel location.
+            x, y = views['A']['delta']
+            projected = (points[0][0]-x, points[0][1]-y)
+            peer = min(b[0], key=lambda p: math.dist(p, projected))
+            for k, point in [('A',points[0]), ('B',peer)]:
+                if math.dist(point, views[k]['own']) > 100:
+                    goals[k] = target(views[k], point)
+
+        actions = dict(A='wait', B='wait')
+        for k, goal in goals.items():
+            cmd, expires = cached.get(k, (None,0))
+            if cmd and time.monotonic() < expires and motion.approaching((cmd['dx'],cmd['dy']), goal):
+                actions[k] = cmd
+        if goals and all(actions[k] == 'wait' for k in goals):
+            def predict(k):
+                return suggest(k, frames[k], goals[k], report['calls'][k] % 2)
+            predictions = team_runtime.parallel(goals, predict)
+            for k, cmd in predictions.items():
+                report['calls'][k] += 1
                 report['inferences'] += 1
-                # Always recapture both views after inference before acting.
-                continue
-            action = cached
+                cached[k] = (cmd, time.monotonic()+8)
+            # Recheck both views before any movement. Invalid results never cross slots.
+            continue
         if time.monotonic() >= end:
             break
-        move(dict(A=action, B='wait' if regroup else action), {k:v['size'] for k,v in views.items()})
+        move(actions, {k:v['size'] for k,v in views.items()})
+        samples[-1]['actions'] = actions
         report['attacks'] += 1
-        report['moves'] += int(action != 'wait')
+        report['moves'] += int(any(a != 'wait' for a in actions.values()))
     return dict(report, reason='测试时间结束')

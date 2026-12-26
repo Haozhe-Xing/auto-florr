@@ -1,8 +1,7 @@
 """Per-slot inference. Observations may veto an action but never synthesize one."""
 import math
-from pathlib import Path
 
-import models
+import team_runtime
 
 SLOTS = ('A', 'B')
 ARRIVED = 90
@@ -90,23 +89,27 @@ def decide(frames, roles):
             return wait('两路角色位置无法互相核对')
         if any(math.hypot(*v['delta']) <= ARRIVED*v['scale'] for v in views.values()):
             return wait('已进入会合范围')
-    attempts, actions = [], {}
-    for key, other in [('A', 'B'), ('B', 'A')]:
+    def decide_one(key):
+        attempts = []
         if roles[key] == 'hold':
-            actions[key] = 'wait'
-            continue
+            return 'wait', attempts
         view = None if exchange else views[key]
-        frame = Path(frames[other if exchange else key]).resolve()
+        other = 'B' if key == 'A' else 'A'
+        frame = frames[other if exchange else key]
         for retry in range(2):
             prompt = ('这是队友屏幕。读取中间文字提示，立即按提示的那个方向键，只按一次。'
                       if exchange else instruction(view, retry))
-            result = models.decide_mlx([str(frame)], prompt, mode='Instant', timeout=25,
-                                       temperature=0)
+            result = team_runtime.infer(key, frame, prompt)
             value = proposal(result.get('action'), view)
             attempts.append(dict(slot=key, seconds=result['sec'], accepted=value is not None))
             if value is not None:
-                actions[key] = value
-                break
-        if key not in actions:
+                return value, attempts
+        return None, attempts
+
+    results = team_runtime.parallel(SLOTS, decide_one)
+    actions = {k:r[0] for k,r in results.items()}
+    attempts = [a for _,items in results.values() for a in items]
+    for key, action in actions.items():
+        if action is None:
             return wait(f'{key} 未生成可验证动作', attempts)
     return dict(executor='Lumine2', actions=actions, attempts=attempts, reason='已校验')

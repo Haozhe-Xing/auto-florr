@@ -6,6 +6,7 @@ import subprocess
 import threading
 import time
 import uuid
+from pathlib import Path
 
 import ego_driver
 from webgames import BUILTIN
@@ -51,10 +52,13 @@ class BackgroundGames:
                     return dict(ok=False, error=f"最多同时挂 {LIMIT} 款，请先停止一款")
                 if not ego_driver.available():
                     return dict(ok=False, error="找不到 Ego Lite")
-                steps = data.get("steps", GAMES[key]["steps"])
+                roles = data.get("roles", 1)
+                if type(roles) is not int or not 1 <= roles <= 6:
+                    return dict(ok=False, error="角色数应为 1–6")
+                steps = data.get("steps", GAMES[key]["steps"] if roles == 1 else 5)
                 if type(steps) is not int or not 1 <= steps <= 100:
                     return dict(ok=False, error="步数需为 1–100 的整数")
-                j = dict(game=key, id=uuid.uuid4().hex, name=GAMES[key]["name"],
+                j = dict(game=key, roles=roles, id=uuid.uuid4().hex, name=GAMES[key]["name"],
                          state="waiting", rounds=0, steps=steps, inputs=0, result=None,
                          started=time.time(), error="", _proc=None, _pause=False)
                 j["_thread"] = threading.Thread(target=self._loop, args=(j,), daemon=True)
@@ -101,6 +105,9 @@ class BackgroundGames:
 
     def _loop(self, j):
         cmd = self.command + [j["game"], "--steps", str(j["steps"])]
+        if j["roles"] > 1:
+            cmd = [self.command[0], str(Path(self.command[1]).with_name('team_web.py')), j['game'],
+                   '--roles', str(j['roles']), '--steps', str(j['steps'])]
         try:
             while True:
                 with self.lock:

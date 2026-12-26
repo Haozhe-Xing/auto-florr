@@ -22,7 +22,7 @@ class HuntTests(unittest.TestCase):
     @patch('team_plan.strategy', return_value=dict(strategy='hunt'))
     @patch('team_motion.locate')
     @patch('team_hunt.observe')
-    @patch('team_hunt.suggest', return_value=dict(dx=120,dy=0))
+    @patch('team_hunt.suggest', side_effect=lambda slot,*args:dict(dx=120 if slot=='A' else 95,dy=0))
     def test_refresh_and_stop(self, suggest, observe, locate, strategy):
         def view(x):
             return dict(own=(690,420), delta=(x,0), scale=1, size=(1384,853))
@@ -33,8 +33,9 @@ class HuntTests(unittest.TestCase):
         self.assertEqual(result['moves'],1)
         self.assertEqual(result['attacks'],1)
         move.assert_called_once()
-        self.assertEqual(move.call_args.args[0],dict(A=suggest.return_value, B=suggest.return_value))
+        self.assertEqual(move.call_args.args[0],dict(A=dict(dx=120,dy=0), B=dict(dx=95,dy=0)))
         self.assertEqual(observe.call_count,4)
+        self.assertCountEqual([c.args[:2] for c in suggest.call_args_list], [('A','a'),('B','b')])
 
     @patch('team_plan.strategy', return_value=dict(strategy='hunt'))
     @patch('team_motion.locate')

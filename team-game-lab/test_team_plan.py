@@ -23,7 +23,7 @@ def action(dx, dy):
 class TeamTest(unittest.TestCase):
     @patch.dict(os.environ, AUTOPLAY_QWEN='1')
     @patch('qwen_planner.send_plan', return_value=response())
-    @patch('team_motion.models.decide_mlx', side_effect=[action(-30,100), action(20,-80)])
+    @patch('team_runtime.models.decide_mlx', side_effect=lambda *a,**kw: action(-30,100) if ":8909/" in kw["endpoint"] else action(20,-80))
     @patch('team_motion.locate', side_effect=[view(-65,170), view(65,-170)])
     def test_one_strategy_fresh_frames_two_executors(self, locate, decide, request):
         with tempfile.TemporaryDirectory() as temp:
@@ -40,7 +40,7 @@ class TeamTest(unittest.TestCase):
         self.assertNotEqual(content[2]['image_url'], content[4]['image_url'])
         schema = body['response_format']['json_schema']['schema']
         self.assertEqual(set(schema['properties']), {'shared','strategy','A','B'})
-        self.assertEqual([c.args[0] for c in decide.call_args_list],
+        self.assertCountEqual([c.args[0] for c in decide.call_args_list],
                          [[str(latest[k].resolve())] for k in 'AB'])
         self.assertEqual(result['actions']['A'], dict(dx=-30, dy=100))
         self.assertEqual(result['actions']['B'], dict(dx=20, dy=-80))
@@ -55,14 +55,14 @@ class TeamTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 pair.validate(r)
 
-    @patch('team_motion.models.decide_mlx', side_effect=[action(0,-80)]*2)
+    @patch('team_runtime.models.decide_mlx', return_value=action(0,-80))
     @patch('team_motion.locate', side_effect=[view(-65,170), view(65,-170)])
     def test_wrong_direction_never_sent(self, locate, decide):
         result = motion.decide(dict(A='a',B='b'),pair.validate(response())['roles'])
         self.assertEqual(result['actions'], dict(A='wait', B='wait'))
-        self.assertEqual(decide.call_count, 2)
+        self.assertEqual(decide.call_count, 3)
 
-    @patch('team_motion.models.decide_mlx', return_value=action(0,-80))
+    @patch('team_runtime.models.decide_mlx', return_value=action(0,-80))
     @patch('team_motion.locate', side_effect=[view(-65,170), view(65,-170)])
     def test_anchor_skips_inference(self, locate, decide):
         result = motion.decide(dict(A='a',B='b'),pair.validate(response(strategy='anchor_A'))['roles'])

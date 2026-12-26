@@ -352,7 +352,7 @@ def _parse_json(raw):
     return best if _action_score(best) > 0 else None   # 普通文本/无动作字段一律拒绝
 
 
-def decide_mlx(frames, instruction, history=None, max_tokens=96, mode="Adaptive Thinking", timeout=240, temperature=0.0):
+def decide_mlx(frames, instruction, history=None, max_tokens=96, mode="Adaptive Thinking", timeout=240, temperature=0.0, *, endpoint=None):
     fs = [str(f) for f in frames]
     # act_server.infer 协议：history[i] 与第 i 帧配对（user[image_i] → assistant[history_i]），
     # 最后一帧留给模型生成动作，故必须 len(history) == len(frames) - 1。
@@ -364,7 +364,7 @@ def decide_mlx(frames, instruction, history=None, max_tokens=96, mode="Adaptive 
                "history": hist, "maxTokens": max_tokens, "mode": mode}
     t0 = time.time()
     if temperature: payload["temperature"] = temperature
-    d = http_json(ACT, payload, timeout=timeout)
+    d = http_json(endpoint or ACT, payload, timeout=timeout)
     # 轻量补齐：不改原生 action 语义，仅保证执行层读取的字段一定存在
     action = d.get("action")
     if isinstance(action, dict):
