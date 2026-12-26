@@ -22,3 +22,6 @@
 .bg-duo{border-left:3px solid #76dbaa;background:#1a312c;padding:8px 10px;margin:10px 0;border-radius:5px;color:#a5f7d2;font-size:12px}
 .bg-duo[data-alert=true]{border-color:#f6bb61;color:#ffda9e;background:#382d20}
 .bg-duo small{color:inherit;margin-top:2px}
+.bg-duo .bg-title{flex-wrap:wrap}
+.bg-duo .bg-title span{color:inherit}
+.bg-slots{margin-top:4px;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}

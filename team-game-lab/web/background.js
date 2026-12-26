@@ -37,7 +37,14 @@ window.backgroundPanel = function (root) {
     last = '';
   };
   const duo = make('div', null, 'bg-duo');
-  duo.hidden = true;
+  const toggle = button('开始监控','watchFlorr');
+  const heading = make('div',null,'bg-title');
+  const badge = make('span');
+  const slots = make('div',null,'bg-slots');
+  const note = make('small');
+  heading.append(make('strong','Florr 双人'),badge,toggle);
+  duo.append(heading,slots,note);
+  const modes = {off:'未监控',error:'异常',starting:'连接中',live:'实时监控',stale:'画面超时',stopping:'停止中'};
   duo.setAttribute('role','status');
   const statusNames = {afk:'AFK Check',offline:'断线',lobby:'游客大厅',playing:'游戏中',unknown:'待确认'};
   root.append(top, duo, label, help, row, list, error);
@@ -63,17 +70,21 @@ window.backgroundPanel = function (root) {
     if (last === key) return;
     last = key;
     const {jobs, games, limit, florr} = data;
-    duo.hidden = !florr;
-    if (florr) {
-      const stamp = new Date(florr.updated*1000).toLocaleTimeString('zh-CN',{hour12:false});
-      const states = ['A','B'].map(k => k+' · '+(statusNames[florr.states[k]] || '待确认'));
-      duo.dataset.alert = String(Object.values(florr.states).some(s => ['afk','offline'].includes(s)));
-      duo.replaceChildren(make('strong','Florr  '+states.join('  /  ')),
-        make('small',florr.message),make('small','上次检测 '+stamp));
-    }
+    const mode = florr?.mode || 'off';
+    const watching = ['live','stale','starting','stopping'].includes(mode);
+    badge.textContent = modes[mode];
+    toggle.textContent = watching ? '停止监控' : '开始监控';
+    toggle.dataset.action = watching ? 'unwatchFlorr' : 'watchFlorr';
+    toggle.disabled = mode==='stopping';
+    duo.dataset.alert = String(['stale','error'].includes(mode) ||
+      (mode==='live' && Object.values(florr.states).some(s=>['afk','offline'].includes(s))));
+    const stamp = florr?.updated ? new Date(florr.updated*1000).toLocaleTimeString('zh-CN',{hour12:false}) : '';
+    slots.textContent = stamp ? (mode==='live' ? '' : '上次 · ') +
+      ['A','B'].map(k=>k+' '+(statusNames[florr.states[k]] || '待确认')).join('  /  ')+' · '+stamp : '';
+    note.textContent = mode==='off' ? '只读查看 Duo A / B，监控时占用这两个页面' : florr.message;
     const active = jobs.filter(j => !terminal(j));
     count.textContent = active.length + ' / ' + limit;
-    stopAll.disabled = !active.length;
+    stopAll.disabled = !active.length && !watching;
     row.replaceChildren();
     games.forEach(g => {
       const exists = active.some(j => j.game === g.id);

@@ -24,12 +24,86 @@ class BackgroundGames:
         self.lock = threading.Condition()
         self.jobs = {}
         self.closed = False
+        self.watcher = self.latest = self.watch_thread = None
+        self.watch_error = ''
+        self.stopping = False
+
+    def _monitor(self):
+        worker = self.watcher
+        if worker is None:
+            return
+        try:
+            for line in worker.stdout:
+                update = json.loads(line)
+                with self.lock:
+                    if update.get('error'):
+                        self.watch_error = update['error']
+                    else:
+                        self.latest = update
+            worker.wait()
+        except (ValueError, OSError) as exc:
+            with self.lock:
+                self.watch_error = str(exc)[:120]
+        finally:
+            worker.stdout.close()
+            with self.lock:
+                if not worker.stdin.closed:
+                    worker.stdin.close()
+                if not self.stopping and not self.watch_error:
+                    self.watch_error = '监控进程退出，请检查 Ego Lite 和 OpenCV'
+                self.watcher = None
+                self.stopping = False
+
+    def _start_watch(self):
+        if self.watcher:
+            return dict(ok=False,error='已有监控任务')
+        python = Path.home()/'modelscope-env/bin/python'
+        script = Path(self.command[1]).with_name('team_ego.py')
+        if not python.exists() or not script.exists() or not ego_driver.available():
+            return dict(ok=False,error='未找到监控脚本、OpenCV 环境或 Ego Lite')
+        try:
+            self.watcher = subprocess.Popen([str(python),str(script),'--watch'],
+                cwd=self.cwd,env=self.env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,
+                text=True,start_new_session=True)
+        except OSError as exc:
+            return dict(ok=False,error=str(exc)[:120])
+        self.latest = None
+        self.watch_error = ''
+        self.watch_thread = threading.Thread(target=self._monitor,daemon=True)
+        self.watch_thread.start()
+        return dict(ok=True)
+
+    def _stop_watch(self):
+        if self.watcher and not self.stopping:
+            self.stopping = True
+            self.watcher.stdin.close()
+
+    def _florr(self):
+        data = self.latest
+        if not self.watcher:
+            saved = florr_status.snapshot()
+            if saved and (not data or saved['updated'] > data['updated']):
+                data = saved
+        info = dict(data or dict(states={},updated=0))
+        if self.watch_error:
+            mode, msg = 'error', self.watch_error
+        elif self.stopping:
+            mode, msg = 'stopping', '正在交还两个游戏页面'
+        elif not self.watcher:
+            mode, msg = 'off', info.get('message','监控已停止')
+        elif not data:
+            mode, msg = 'starting', '正在连接 Duo A 和 Duo B'
+        elif time.time()-data['updated'] > 15:
+            mode, msg = 'stale', '超过 15 秒未收到新画面'
+        else:
+            mode, msg = 'live', '只读 · 每 4 秒采样，不发送游戏输入'
+        return dict(info, mode=mode, message=msg)
 
     def snapshot(self):
         with self.lock:
             jobs = [{k: v for k, v in j.items() if not k.startswith("_")}
                     for j in self.jobs.values()]
-            return dict(limit=LIMIT, jobs=jobs, florr=florr_status.snapshot(), games=[
+            return dict(limit=LIMIT, jobs=jobs, florr=self._florr(), games=[
                 dict(id=k, name=g["name"], steps=g["steps"]) for k, g in GAMES.items()])
 
     def control(self, data):
@@ -39,6 +113,12 @@ class BackgroundGames:
         with self.lock:
             if self.closed:
                 return dict(ok=False, error="正在退出")
+            if action == 'watchFlorr':
+                return self._start_watch()
+            if action in ('unwatchFlorr','stopAll'):
+                self._stop_watch()
+                if action == 'unwatchFlorr':
+                    return dict(ok=True)
             if action == "stopAll":
                 for j in self.jobs.values():
                     self._stop(j)
@@ -147,7 +227,8 @@ class BackgroundGames:
     def shutdown(self):
         with self.lock:
             self.closed = True
-            threads = []
+            self._stop_watch()
+            threads = [self.watch_thread] if self.watch_thread else []
             for j in self.jobs.values():
                 self._stop(j)
                 threads.append(j["_thread"])

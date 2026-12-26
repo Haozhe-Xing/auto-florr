@@ -149,7 +149,7 @@ def run(goal, apply, *, hunt_seconds=0):
         return dict(_run(goal, apply, hunt_seconds), workers=workers)
 
 
-def _run(goal, apply, hunt_seconds):
+def _run(goal, apply, hunt_seconds, *, observe=None):
     with tempfile.TemporaryDirectory(prefix='team-ego-') as d:
         ids = ego("""
 if(entries.some(([,s])=>s.ownership!=='user')) throw Error('space busy');
@@ -159,7 +159,7 @@ console.log('PAIR_OK '+JSON.stringify(Object.fromEntries(entries.map(([k,s])=>[k
 
         def capture():
             nonlocal index
-            paths = {k:str(Path(d)/f'{index}-{k}.png') for k in team_plan.SLOTS}
+            paths = {k:str(Path(d)/f'{0 if observe else index}-{k}.png') for k in team_plan.SLOTS}
             ego(OPEN + """
 await Promise.all(pages.map(async ([k,p])=>{
   await p.waitForLoadState();
@@ -178,6 +178,8 @@ console.log('PAIR_OK');
 
         monitor = florr_status.Monitor(capture, start if hunt_seconds else None)
         try:
+            if observe:
+                return observe(monitor)
             if hunt_seconds:
                 import team_hunt
                 result = team_hunt.trial(monitor.check, move, hunt_seconds, monitor=monitor)
@@ -193,7 +195,8 @@ console.log('PAIR_OK');
         except florr_status.Stopped as exc:
             return dict(reason=str(exc), states=monitor.states, restarted=sorted(monitor.attempted))
         except Exception:
-            florr_status.publish(monitor.states,'任务异常停止，请检查页面和模型连接')
+            if not observe:
+                florr_status.publish(monitor.states,'任务异常停止，请检查页面和模型连接')
             raise
         finally:
             ego("""
@@ -207,6 +210,18 @@ console.log('PAIR_OK');
 """, dict(ids=ids, cleanup=True))
 
 
+def watch(monitor):
+    """Read only. Closing the parent pipe also releases the two spaces."""
+    import select
+    import sys
+    import time
+    while not select.select([sys.stdin], [], [], 0)[0]:
+        monitor.read()
+        print(json.dumps(dict(states=monitor.states, updated=int(time.time()))), flush=True)
+        if select.select([sys.stdin], [], [], 4)[0]:
+            break
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description='接管 Duo A/B 完成一次协作判断，保留两个标签页')
     parser.add_argument('--goal', default='Florr 训练场两名游客互相靠近会合。')
@@ -214,5 +229,13 @@ if __name__ == '__main__':
     modes.add_argument('--hunt', type=int, choices=range(1,181), metavar='SECONDS',
                        help='训练场结伴打怪测试，最多 180 秒')
     modes.add_argument('--move', action='store_true', help='通过位置复核后短暂移动一次')
+    modes.add_argument('--watch', action='store_true', help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.watch:
+        try:
+            _run('', False, 0, observe=watch)
+        except Exception as exc:
+            print(json.dumps(dict(error=str(exc)[:160])), flush=True)
+            raise SystemExit(1)
+        raise SystemExit(0)
     print(json.dumps(run(args.goal, args.move, hunt_seconds=args.hunt), ensure_ascii=False))

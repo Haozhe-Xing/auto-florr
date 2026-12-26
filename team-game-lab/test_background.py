@@ -76,3 +76,28 @@ print('WEB_RESULT ' + json.dumps(dict(game=game, inputs=3, score=7)))
         self.assertIn("offline", failed["error"])
         self.wait_for("coord", lambda j: j["rounds"] >= 2)
         self.assertTrue(self.pool.control(dict(failed, action="dismiss"))["ok"])
+
+    def test_watch_start_refresh_and_release(self):
+        script = Path(self.pool.cwd)/'team_ego.py'
+        script.write_text("""import sys,time,json
+assert sys.argv[1:] == ['--watch']
+print(json.dumps(dict(states=dict(A='playing',B='lobby'), updated=int(time.time()))),flush=True)
+sys.stdin.read()
+""")
+        root = Path(self.pool.cwd)
+        (root/'modelscope-env/bin').mkdir(parents=True)
+        (root/'modelscope-env/bin/python').symlink_to(sys.executable)
+        with patch('background_games.Path.home',return_value=root):
+            self.assertTrue(self.pool.control(dict(action='watchFlorr'))['ok'])
+            self.assertFalse(self.pool.control(dict(action='watchFlorr'))['ok'])
+            for _ in range(100):
+                if self.pool.snapshot()['florr']['mode']=='live':
+                    break
+                time.sleep(.02)
+            self.assertEqual(self.pool.snapshot()['florr']['mode'],'live')
+            self.assertEqual(self.pool.snapshot()['florr']['states']['B'],'lobby')
+            self.pool.latest['updated'] -= 20
+            self.assertEqual(self.pool.snapshot()['florr']['mode'],'stale')
+            self.assertTrue(self.pool.control(dict(action='unwatchFlorr'))['ok'])
+            self.pool.watch_thread.join(2)
+            self.assertEqual(self.pool.snapshot()['florr']['mode'],'off')

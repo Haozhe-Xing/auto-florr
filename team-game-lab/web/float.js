@@ -45,8 +45,11 @@
     const paused = jobs.filter(j => j.state === 'paused').length;
     el('summary').textContent = total + ' 运行' + (paused ? ' · ' + paused + ' 暂停' : '');
     const afk = Object.entries(d.background.florr?.states || {}).filter(([,v])=>v==='afk');
-    if (afk.length) el('summary').textContent = 'AFK Check · '+afk.map(([k])=>k).join('/');
-    el('indicator').dataset.tone = total ? 'active' : '';
+    const mode = d.background.florr?.mode;
+    if (mode==='live') el('summary').textContent += ' · 监控中';
+    if (mode==='stale') el('summary').textContent = '监控超时';
+    if (mode==='live' && afk.length) el('summary').textContent = 'AFK Check · '+afk.map(([k])=>k).join('/');
+    el('indicator').dataset.tone = total || mode==='live' ? 'active' : '';
     const local = d.mode === 'local';
     const game = (local ? d.localGames : d.webGames).find(g => g.id === (local ? d.selectedLocal : d.selectedWeb));
     el('primary').textContent = d.mcLoop ? 'Minecraft · 后台' : d.autoLoop ? '网页轮换' :
@@ -71,9 +74,7 @@
       render(d);
       el('tasks').inert = false;
     } catch {
-      const afk = Object.entries(d.background.florr?.states || {}).filter(([,v])=>v==='afk');
-    if (afk.length) el('summary').textContent = 'AFK Check · '+afk.map(([k])=>k).join('/');
-    el('indicator').dataset.tone = 'lost';
+      el('indicator').dataset.tone = 'lost';
       el('summary').textContent = '重连中';
       el('stamp').textContent = '连接中断 · 状态未更新';
       el('tasks').inert = el('stop').disabled = true;
