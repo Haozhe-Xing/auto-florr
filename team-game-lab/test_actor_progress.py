@@ -240,6 +240,24 @@ class ExplorationMemoryTests(unittest.TestCase):
             mc.publish_view('A',view)
             self.assertEqual((root/'A.png').read_bytes(),b'frame')
             self.assertIn('Y 2.0',(root/'A.txt').read_text())
+            import json
+            def snapshot():
+                return json.loads((root/'A.json').read_text())
+            self.assertIsNone(snapshot()['playerSlots'])
+            slots=[None]*46
+            slots[36]=dict(name='stone',count=12)
+            slots[45]=dict(name='shield',count=1)
+            view['state'].update(playerSlots=slots,hotbarStart=36,hotbarIndex=0,
+                health=15.5,food=18,experience=dict(level=4,progress=.25),blocks=[{}])
+            mc.publish_view('A',view)
+            data=snapshot()
+            self.assertEqual(data['playerSlots'],slots)
+            self.assertEqual(data['hotbarIndex'],0)
+            self.assertEqual(data['experience']['level'],4)
+            self.assertNotIn('blocks',data)
+            view['state']['playerSlots']=[None]*46
+            mc.publish_view('A',view)
+            self.assertFalse(any(snapshot()['playerSlots']))
 
     @patch('team_runtime.infer')
     def test_play_forbidden_key_stays_blocked(self,infer):

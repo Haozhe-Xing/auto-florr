@@ -296,6 +296,14 @@ function worldState() {
     yaw: bot.entity ? bot.entity.yaw : 0,
     pitch: bot.entity ? bot.entity.pitch : 0,
     blocks, entities, held:held.slice(), timedOut:expired.slice(),
+    // Preserve empty slots, armor and off-hand separately from the legacy item list.
+    playerSlots: bot.inventory.slots.map(item => item ? {
+      name: item.name, count: item.count, displayName: item.displayName
+    } : null),
+    hotbarStart: bot.QUICK_BAR_START,
+    hotbarIndex: bot.quickBarSlot,
+    experience: bot.experience,
+    gameMode: bot.game?.gameMode,
     inventory: bot.inventory.items().map(i=>[i.name,i.count]),
     selected: bot.heldItem?.name || null,
     cursor: bot.blockAtCursor(4.5)?.name || null,

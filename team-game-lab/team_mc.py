@@ -141,11 +141,15 @@ def publish_view(slot, view):
     try:
         pos = view['state'].get('pos') or {}
         label = '  '.join(f'{a.upper()} {pos[a]:.1f}' for a in 'xyz' if a in pos)
-        for ext, data in [('txt',label.encode()),('png',Path(view['path']).read_bytes())]:
+        fields=('playerSlots','hotbarStart','hotbarIndex','selected','health','food',
+                'experience','gameMode','cursor','pos','gameVersion')
+        player={k:view['state'].get(k) for k in fields}
+        snapshot=json.dumps(player,ensure_ascii=False,allow_nan=False).encode()
+        for ext, data in [('txt',label.encode()),('json',snapshot),('png',Path(view['path']).read_bytes())]:
             with tempfile.NamedTemporaryFile(dir=root,delete=False) as out:
                 out.write(data)
             os.replace(out.name,root/f'{slot}.{ext}')
-    except OSError:
+    except (OSError,ValueError,TypeError):
         pass
 
 
