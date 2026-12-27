@@ -196,3 +196,17 @@ class SharedActorTests(unittest.TestCase):
                   route=dict(direction='后',climb=False))
         self.assertEqual(mc.last_direction([dict(roles=dict(A=role))],'A'),'后')
         self.assertIsNone(mc.last_direction([dict(roles=dict(A=dict(task='play',text='前方空地')))],'A'))
+
+    def test_observed_failure_expires_on_position_or_heading_change(self):
+        pos=dict(x=2,y=4,z=1)
+        state=dict(corridor(),pos=pos)
+        entry=dict(start=dict(A=pos),end=dict(A=pos),heading=dict(A=0),
+                   roles=dict(A=dict(task='play',route=dict(direction='前',climb=False))))
+        history=[entry,entry]
+        blocked=mc.blocked_directions(history,'A',state)
+        self.assertEqual(blocked,{'前'})
+        self.assertEqual(list(mc.routes_for(state,'前',blocked)),['后方连续3格空地'])
+        self.assertFalse(mc.blocked_directions(history,'B',state))
+        self.assertFalse(mc.blocked_directions(history,'A',dict(state,yaw=1)))
+        self.assertFalse(mc.blocked_directions(history,'A',dict(state,pos=dict(pos,x=3))))
+        self.assertFalse(mc.blocked_directions([entry],'A',state))

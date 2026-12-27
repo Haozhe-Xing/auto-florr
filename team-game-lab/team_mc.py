@@ -41,10 +41,12 @@ def passages(state):
     return result
 
 
-def routes_for(state, last=None):
+def routes_for(state, last=None, blocked=()):
     options = {}
     steps = {}
     for direction, line in passages(state).items():
+        if direction in blocked:
+            continue
         length = next((i for i,cell in enumerate(line) if cell!='净空'), len(line))
         if line[0]=='可登台阶':
             steps[f'{direction}方高一格平台'] = dict(direction=direction, climb=True)
@@ -92,6 +94,27 @@ def last_direction(previous, slot):
     return None
 
 
+def blocked_directions(previous, slot, state):
+    """Ignore repeated failed approaches only while position and heading match."""
+    attempts = {}
+    for row in reversed(previous):
+        start = row.get('start',{}).get(slot)
+        end = row.get('end',{}).get(slot)
+        heading = row.get('heading',{}).get(slot)
+        if not start or not end or not state.get('pos') or heading is None:
+            break
+        if (abs(heading - state.get('yaw',0)) > .1 or
+                displacement(start,state['pos']) >= .05 or
+                displacement(start,end) >= .05 or
+                abs(start.get('y',0)-state['pos'].get('y',0)) >= .05):
+            break
+        role = row.get('roles',{}).get(slot,{})
+        direction = role.get('route',{}).get('direction')
+        if direction and role.get('task')=='play':
+            attempts[direction] = attempts.get(direction,0)+1
+    return {direction for direction,n in attempts.items() if n >= 2}
+
+
 def continue_walk(role, receipt, start, state):
     route = role.get('route',{})
     if receipt != 1 or role['task'] != 'play' or route.get('climb') is not False:
@@ -108,7 +131,12 @@ def plan(views,previous=None):
     for k, view in views.items():
         facts[k]['近到远三格'] = passages(view.get('state') or {})
     previous = game_context.previous('minecraft') if previous is None else previous
-    routes = {k:routes_for(view.get('state') or {},last_direction(previous,k)) for k,view in views.items()}
+    routes = {}
+    for k,view in views.items():
+        state = view.get('state') or {}
+        blocked = blocked_directions(previous,k,state)
+        facts[k]['无进展方向'] = sorted(blocked)
+        routes[k] = routes_for(state,last_direction(previous,k),blocked)
     choices = {k:list(options) for k,options in routes.items()}
     for k in choices:
         facts[k]['可选目的地'] = choices[k]
@@ -168,13 +196,14 @@ def run(count,steps,port):
                 roles=plan(views,previous)
             receipts=team_runtime.parallel(slots,safe_act)
             starts = {k:views[k]['state'].get('pos') for k in slots}
+            headings = {k:views[k]['state'].get('yaw') for k in slots}
             views=team_runtime.parallel(slots,capture)
             ends = {k:views[k]['state'].get('pos') for k in slots}
             # Continue a short walk only while movement and the path are confirmed.
             # Every slice still comes from fresh Lumine2 inference on a new capture.
             reuse = all(continue_walk(roles[k],receipts[k],starts[k],views[k]['state'])
                         for k in slots)
-            event = dict(roles=roles,inputs=receipts,start=starts,end=ends)
+            event = dict(roles=roles,inputs=receipts,start=starts,end=ends,heading=headings)
             previous = (previous + [event])[-3:]
             team_vision.log(dict(game='minecraft',**event,
                 terrain={k:passages(views[k]['state']) for k in slots},
