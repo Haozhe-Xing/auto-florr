@@ -44,7 +44,7 @@ class SurvivalGuideTests(unittest.TestCase):
         team_mc.plan({'A':dict(path=__file__,state=state)},[],guide=guide)
         text=send.call_args.args[0]['messages'][-1]['content'][1]['text']
         facts=json.loads(text.split(' ',1)[1])
-        self.assertEqual(facts['inventory'],state['inventory'])
+        self.assertEqual(facts['inventory'],{'oak_log':2})
         self.assertEqual(facts['共用攻略']['summary'],'攻略示例')
         self.assertEqual(facts['附近树木'][0]['forward'],2)
         self.assertEqual(facts['附近树木'][0]['right'],2)
@@ -117,3 +117,11 @@ class SurvivalGuideTests(unittest.TestCase):
         self.assertEqual(result['keys'],[['Shift','e','RB'],['MB','2']])
         self.assertEqual(result['wheel'],-1)
         self.assertEqual(command('dock',dict(action=dict(mouse=dict(wheel=1))))['wheel'],1)
+
+    def test_owned_station_is_visible_without_hiding_choices(self):
+        state=dict(inventory=[['crafting_table',1],['crafting_table',1]],
+                   options=[dict(kind='craft',name='crafting_table',count=1,cost=['oak_planks×4']),
+                            dict(kind='place',name='crafting_table')])
+        choices=team_mc.interactions(state)
+        self.assertEqual(len(choices),2)
+        self.assertTrue(all('背包已有2' in label for label in choices))
