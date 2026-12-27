@@ -153,6 +153,23 @@ LIVE_PROMPT = """只输出团队规划JSON。逐人先判定当前状态，再�
 强制复核 strategy 和事实：只要有一名 play 且有其他 wait，团队策略选择 solo。围绕自身的花瓣是已装备的武器，不是地面掉落物。若附近没有明确可攻击目标，只提出一个探索目标及可观察的停止条件，不虚构物品、敌人或倒计时。复活目标只写可见入口和恢复状态，不能假设自动复活。不要说明如何操作。"""
 
 
+def stalled_roles(frames, recent):
+    """Three map observations without XP change and no acknowledged travel command."""
+    if len(recent)<3:
+        return []
+    stuck=[]
+    for k in frames:
+        samples=recent[-3:]
+        if any((r.get('roles') or {}).get(k)!='play' for r in samples):
+            continue
+        bars=[(r.get('score') or {}).get(k) for r in samples]
+        receipts=[(r.get('inputs') or {}).get(k) for r in samples]
+        if (None not in bars and len(set(bars))==1 and
+                not any(isinstance(a,dict) and (a.get('dx') or a.get('dy')) for a in receipts)):
+            stuck.append(k)
+    return stuck
+
+
 def live_decision(frames, guide, history):
     if os.getenv('AUTOPLAY_QWEN') == '0':
         raise RuntimeError('需要 Qwen 团队规划')
@@ -175,11 +192,20 @@ def live_decision(frames, guide, history):
     if recent:
         content.append(dict(type='text',text='逐人核对上轮实际输入及画面结果：'+
                             json.dumps(recent[-1].get('inputs',{}),ensure_ascii=False)))
+    stalled=stalled_roles(frames,recent)
+    if stalled:
+        content.append(dict(type='text',text='以下角色连续三轮经验条不变且没有移动指令：'+
+            ','.join(stalled)+'。重新确认是否仍在场内。若仍可玩，优先离开墙角、水岸或障碍，'
+            '找通往地图内侧的新路线。不要重复原地攻击。text只写可见的开阔区域和相对方位，例如右上方草地。'
+            '不同地图位置的角色不能假定在一起，先确认彼此可见再会合。'))
     result = qwen.send_plan(dict(model=qwen.MODEL,temperature=.1,stream=False,max_tokens=620,
         enable_thinking=False,response_format=dict(type='json_schema',
         json_schema=dict(name='florr_live',strict=True,schema=schema)),
         messages=[dict(role='system',content=LIVE_PROMPT+'\n'+team_vision.POLICY),dict(role='user',content=content)]))
     result['roles']=team_vision.validate_roles(frames,result.get('roles'),set(tasks))
+    for k in stalled:
+        if result['roles'][k]['task']=='play':
+            result['roles'][k]['reposition']=True
     if (result['strategy'] not in strategies or type(result['guide'])!=int
             or not 0<=result['guide']<=len(notes) or not isinstance(result['brief'],str)):
         raise ValueError('Qwen 团队计划无效')

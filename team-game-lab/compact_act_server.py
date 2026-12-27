@@ -5,6 +5,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 
 
 def check_memory():
@@ -12,7 +13,7 @@ def check_memory():
     avail = int(re.search(r'(\d+)%',subprocess.check_output(['memory_pressure','-Q'],text=True))[1])
     swap = float(re.search(r'used = ([\d.]+)M',subprocess.check_output(['sysctl','vm.swapusage'],text=True))[1])
     if pressure!=1 or avail<13 or swap>18360 or shutil.disk_usage('.').free<45*2**30:
-        raise RuntimeError('MC 内存或磁盘保护，停止加载')
+        raise RuntimeError(f'MC 资源保护 pressure={pressure} free={avail}% swap={swap}MiB')
 
 
 def main():
@@ -34,7 +35,15 @@ def main():
             return self.head(x[:,-1:,:])
 
     def prepare():
-        check_memory()
+        # Wait without loading weights if another inference is using the memory.
+        for attempt in range(16):
+            try:
+                check_memory()
+                break
+            except RuntimeError:
+                if attempt == 15:
+                    raise
+                time.sleep(2)
         mx.set_cache_limit(256*2**20)
         mx.set_memory_limit(13*2**30)
         server.load_model()

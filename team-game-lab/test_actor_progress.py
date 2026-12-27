@@ -71,3 +71,59 @@ class ModelTests(unittest.TestCase):
         response=vision.predict('A','p.png',role,game='florr',pointer=[10,10],previous='模型未输出输入')
         self.assertEqual(infer.call_count,2)
         self.assertFalse(any(response['action']['keys_33ms']))
+
+
+class ProgressFeedbackTests(unittest.TestCase):
+    def test_attack_without_progress_is_per_actor(self):
+        import team_plan
+        recent = [dict(roles=dict(A='play',B='play'),score=dict(A=30,B=i),
+                       inputs=dict(A=dict(dx=0,dy=0,keys=[['Space']]), B='empty'))
+                  for i in range(3)]
+        self.assertEqual(team_plan.stalled_roles('AB',recent),['A'])
+        recent[-1]['inputs']['A']['dx'] = 14
+        self.assertEqual(team_plan.stalled_roles('AB',recent),[])
+        recent[-1]['inputs']['A']['dx'] = 0
+        recent[-1]['roles']['A'] = 'recover'
+        self.assertEqual(team_plan.stalled_roles('AB',recent),[])
+
+    def test_obscured_or_ambiguous_button(self):
+        from unittest.mock import Mock
+        import sys
+        cv=Mock()
+        image=Mock(shape=(850,1380,3))
+        candidate=(610,500,150,40,4800)
+        with patch.dict(sys.modules,cv2=cv):
+            cv.connectedComponentsWithStats.return_value=(None,None,[(),candidate])
+            button = vision.visible_button(image,'recover','unknown','绿色继续')
+            self.assertIn('左上',vision.aim_prompt(button,[910,610]))
+            self.assertIn('LB',vision.aim_prompt(button,[680,520]))
+            self.assertIsNone(vision.visible_button(image,'recover','afk','继续'))
+            cv.connectedComponentsWithStats.return_value=(None,None,[(),candidate,candidate])
+            self.assertIsNone(vision.visible_button(image,'recover','unknown','继续'))
+
+    def test_walk_requires_clearance_and_actual_progress(self):
+        state=corridor()
+        state.update(health=20,pos=dict(x=1,z=1))
+        start=dict(x=1,z=0)
+        role=dict(task='play',text='后方连续3格空地')
+        self.assertTrue(mc.continue_walk(role,1,start,state))
+        self.assertFalse(mc.continue_walk(role,1,state['pos'],state))
+        self.assertFalse(mc.continue_walk(role,0,start,state))
+        state['health']=6
+        self.assertFalse(mc.continue_walk(role,1,start,state))
+
+    def test_step_needs_overhead_clearance(self):
+        state=corridor()
+        for b in state['blocks']:
+            if b['z']==1 and b['y']==0:
+                b['name']='stone'
+        self.assertNotIn('后方高一格平台',mc.destinations(state))
+        state['blocks'] += [dict(x=0,y=2,z=z,name='air') for z in (0,1)]
+        self.assertIn('后方高一格平台',mc.destinations(state))
+
+    def test_pulsing_button_keeps_its_center(self):
+        before=('继续',621,491,141,38)
+        self.assertTrue(vision.same_button(before,('继续',623,493,138,35)))
+        self.assertFalse(vision.same_button(before,('继续',643,493,138,35)))
+        self.assertFalse(vision.same_button(before,('开始',623,493,138,35)))
+        self.assertFalse(vision.same_button(before,None))
