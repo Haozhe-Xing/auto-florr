@@ -2,6 +2,7 @@ import unittest
 from unittest.mock import patch, Mock, MagicMock
 import sys
 import team_vision as v
+import florr_actor
 
 class VisionTests(unittest.TestCase):
     def test_actions_are_not_invented(self):
@@ -15,7 +16,7 @@ class VisionTests(unittest.TestCase):
         self.assertEqual(roles['B']['task'],'wait')
 
     @patch.dict(sys.modules,cv2=MagicMock())
-    @patch('team_vision.log')
+    @patch('florr_actor.log')
     @patch('team_runtime.infer')
     @patch('florr_status.classify',side_effect=lambda f:'playing' if f=='arena' else 'unknown')
     def test_independent_actor(self, classify, infer, log):
@@ -30,7 +31,7 @@ class VisionTests(unittest.TestCase):
         infer.side_effect=decide
         move=Mock(return_value=dict(A=dict(sent=True,cursor=[610,402])))
         plan=dict(strategy='solo',brief='act',roles=roles)
-        result=v.turn(live,frames,plan,lambda:frames,move)
+        result=florr_actor.turn(live,frames,plan,lambda:frames,move)
         self.assertEqual(set(move.call_args.args[0]),{'A'})
         self.assertEqual(live.stats['A']['moves'],1)
         self.assertIn('TimeoutError',result['inputs']['B'])
@@ -42,11 +43,11 @@ class VisionTests(unittest.TestCase):
         infer.side_effect=None
         infer.return_value=dict(action=dict(keys_33ms=[['LB']]))
         move.return_value=dict(B=dict(sent=True,cursor=[600,400]))
-        v.turn(live,frames,plan,lambda:frames,move)
+        florr_actor.turn(live,frames,plan,lambda:frames,move)
         self.assertEqual(set(move.call_args.args[0]),{'B'})
         infer.return_value=dict(action={})
         move.reset_mock()
-        v.turn(live,frames,plan,lambda:frames,move)
+        florr_actor.turn(live,frames,plan,lambda:frames,move)
         move.assert_not_called()
 
     def test_review_is_deduplicated_and_never_a_demo(self):

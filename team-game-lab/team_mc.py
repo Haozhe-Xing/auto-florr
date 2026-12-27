@@ -41,22 +41,36 @@ def passages(state):
     return result
 
 
-def destinations(state, last=None):
+def routes_for(state, last=None):
     options = {}
-    steps = []
+    steps = {}
     for direction, line in passages(state).items():
         length = next((i for i,cell in enumerate(line) if cell!='净空'), len(line))
         if line[0]=='可登台阶':
-            steps.append(f'{direction}方高一格平台')
+            steps[f'{direction}方高一格平台'] = dict(direction=direction, climb=True)
         if length:
-            options[f'{direction}方连续{length}格空地'] = length
+            options[direction] = length
     # Keep an escape route at dead ends, but don't propose immediate reversals
     # if the actor has another clear corridor.
     opposite = {'前':'后','后':'前','左':'右','右':'左'}.get(last)
-    onward = {name:n for name,n in options.items() if name[0] != opposite}
+    onward = {name:n for name,n in options.items() if name != opposite}
     routes = onward or options
     minimum = min(2, max(routes.values(),default=0))
-    return steps + [name for name,n in routes.items() if n >= minimum]
+    for direction,n in routes.items():
+        if n >= minimum:
+            steps[f'{direction}方连续{n}格空地'] = dict(direction=direction, climb=False)
+    return steps
+
+
+def destinations(state,last=None):
+    return list(routes_for(state,last))
+
+
+def movement_prompt(route):
+    key = {'前':'W', '后':'S', '左':'A', '右':'D'}[route['direction']]
+    if route['climb']:
+        return f'现在按住 {key} 键和 Space 键不放，跳上台阶。'
+    return f'现在按住 {key} 键不放，连续六个时间片保持移动。'
 
 
 def displacement(start, end):
@@ -74,17 +88,18 @@ def last_direction(previous, slot):
             moved = displacement(step['start'].get(slot),step['end'].get(slot))
             if not moved or moved < .02:
                 continue
-        return role.get('text','')[:1]
+        return role.get('route',{}).get('direction')
     return None
 
 
 def continue_walk(role, receipt, start, state):
-    if receipt != 1 or role['task'] != 'play' or not role['text'].endswith('格空地'):
+    route = role.get('route',{})
+    if receipt != 1 or role['task'] != 'play' or route.get('climb') is not False:
         return False
     movement = displacement(start, state.get('pos'))
     if not movement or movement < .05 or (state.get('health') or 0) < 12:
         return False
-    return passages(state)[role['text'][0]][:2] == ['净空','净空']
+    return passages(state).get(route.get('direction'),[])[:2] == ['净空','净空']
 
 
 def plan(views,previous=None):
@@ -93,13 +108,18 @@ def plan(views,previous=None):
     for k, view in views.items():
         facts[k]['近到远三格'] = passages(view.get('state') or {})
     previous = game_context.previous('minecraft') if previous is None else previous
-    choices = {k:destinations(view.get('state') or {},last_direction(previous,k)) for k,view in views.items()}
+    routes = {k:routes_for(view.get('state') or {},last_direction(previous,k)) for k,view in views.items()}
+    choices = {k:list(options) for k,options in routes.items()}
     for k in choices:
         facts[k]['可选目的地'] = choices[k]
-    return team_vision.assignments('minecraft',{k:v['path'] for k,v in views.items()},facts,
+    roles = team_vision.assignments('minecraft',{k:v['path'] for k,v in views.items()},facts,
             [{key:row[key] for key in ('start','end','inputs','score') if key in row}
              for row in previous],
             '安全探索，只移动观察，不破坏方块。角色需两格净空，一格洞不可穿行。结合近到远三格与实际位置，选可达开阔处，优先离开狭窄死角。无输入或位置未变时重新选路线，禁止重复原目标。text从可选目的地中原样选一项，优先登上安全的高一格平台离开低洼地，避免折返。危险或无安全路线则等待。', destinations=choices)
+    for k, role in roles.items():
+        if role['task']=='play':
+            role['route'] = routes[k][role['text']]
+    return roles
 
 
 def run(count,steps,port):
@@ -121,13 +141,8 @@ def run(count,steps,port):
         def act(k):
             if roles[k]['task']!='play':
                 return 0
-            goal = team_vision.objective(roles[k])
-            key = {'前':'W', '后':'S', '左':'A', '右':'D'}[goal[0]]
-            prompt = f'现在按住 {key} 键不放，连续六个时间片保持移动。'
-            if goal.endswith('平台'):
-                prompt = f'现在按住 {key} 键和 Space 键不放，跳上台阶。'
-            prediction = team_runtime.infer(k, views[k]['path'], prompt)
-            prediction['actor_prompt'] = prompt
+            prompt = movement_prompt(roles[k]['route'])
+            prediction = team_vision.infer_step(k, views[k]['path'], prompt)
             action=prediction.get('action') or {}
             first=Path(folder)/(k+'-before.png')
             first.write_bytes(Path(views[k]['path']).read_bytes())

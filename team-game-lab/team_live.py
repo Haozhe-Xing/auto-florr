@@ -15,6 +15,7 @@ import team_hunt
 import team_plan
 import team_runtime
 import team_vision
+import florr_actor
 
 
 def picture(img, fmt):
@@ -159,7 +160,7 @@ class Live:
                     self.plans += 1
                     self.guide_sent = bool(self.guide)
                     self.choice = plan['guide']
-                    report = team_vision.turn(self,frames,plan,capture,move)
+                    report = florr_actor.turn(self,frames,plan,capture,move)
                     self.context.remember(report)
                     self.cancel.wait(.5)
         except Cancelled:

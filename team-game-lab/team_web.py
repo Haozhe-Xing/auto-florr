@@ -107,8 +107,12 @@ def run(game, count, steps):
                 candidates={}
                 def predict(k):
                     try:
+                        prev = dict(sent=state[k]['sent'])
+                        if k in data['cursors']:
+                            x,y = data['cursors'][k]
+                            prev.update(dx=state[k]['cursor'][0]-x,dy=state[k]['cursor'][1]-y)
                         r=team_vision.predict(k,frames[k],roles[k],pointer=state[k]['cursor'],
-                            size=state[k]['size'],previous=dict(score=state[k]['score'],sent=state[k]['sent']))
+                            size=state[k]['size'],controls=GOALS.get(game),previous=prev)
                         first=Path(d)/(k+'-before.png')
                         first.write_bytes(Path(frames[k]).read_bytes())
                         candidates[k]=(r,first)

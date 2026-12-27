@@ -4,6 +4,7 @@ from unittest.mock import patch
 
 import team_mc as mc
 import team_vision as vision
+import florr_actor
 
 
 def corridor(yaw=0):
@@ -51,7 +52,7 @@ class ModelTests(unittest.TestCase):
     def test_lobby_prompt_never_generates_a_click_on_its_own(self,infer):
         infer.return_value=dict(action=dict(keys_33ms=[[]]*6))
         role=dict(task='enter',text='进入游戏')
-        response=vision.predict('B','page.png',role,game='florr',pointer=[120,70])
+        response=florr_actor.predict('B','page.png',role)
         self.assertFalse(any(response['action']['keys_33ms']))
         self.assertFalse(infer.call_args.kwargs['adaptive'])
         self.assertIn('LB',response['actor_prompt'])
@@ -68,7 +69,7 @@ class ModelTests(unittest.TestCase):
     def test_only_retry_empty_gameplay_once(self,infer):
         infer.return_value=dict(action=dict(keys_33ms=[[]]*6))
         role=dict(task='play',text='攻击蜜蜂')
-        response=vision.predict('A','p.png',role,game='florr',pointer=[10,10],previous='模型未输出输入')
+        response=florr_actor.predict('A','p.png',role,idle=True)
         self.assertEqual(infer.call_count,2)
         self.assertFalse(any(response['action']['keys_33ms']))
 
@@ -94,18 +95,18 @@ class ProgressFeedbackTests(unittest.TestCase):
         candidate=(610,500,150,40,4800)
         with patch.dict(sys.modules,cv2=cv):
             cv.connectedComponentsWithStats.return_value=(None,None,[(),candidate])
-            button = vision.visible_button(image,'recover','unknown','绿色继续')
-            self.assertIn('左上',vision.aim_prompt(button,[910,610]))
-            self.assertIn('LB',vision.aim_prompt(button,[680,520]))
-            self.assertIsNone(vision.visible_button(image,'recover','afk','继续'))
+            button = florr_actor.visible_button(image,'recover','unknown','绿色继续')
+            self.assertIn('左上',florr_actor.aim_prompt(button,[910,610])[0])
+            self.assertIn('LB',florr_actor.aim_prompt(button,[680,520])[0])
+            self.assertIsNone(florr_actor.visible_button(image,'recover','afk','继续'))
             cv.connectedComponentsWithStats.return_value=(None,None,[(),candidate,candidate])
-            self.assertIsNone(vision.visible_button(image,'recover','unknown','继续'))
+            self.assertIsNone(florr_actor.visible_button(image,'recover','unknown','继续'))
 
     def test_walk_requires_clearance_and_actual_progress(self):
         state=corridor()
         state.update(health=20,pos=dict(x=1,z=1))
         start=dict(x=1,z=0)
-        role=dict(task='play',text='后方连续3格空地')
+        role=dict(task='play',text='Explore',route=dict(direction='后',climb=False))
         self.assertTrue(mc.continue_walk(role,1,start,state))
         self.assertFalse(mc.continue_walk(role,1,state['pos'],state))
         self.assertFalse(mc.continue_walk(role,0,start,state))
@@ -132,12 +133,66 @@ class ProgressFeedbackTests(unittest.TestCase):
     def test_retry_only_after_idle_on_target(self,infer):
         infer.return_value=dict(action=dict(keys_33ms=[[]]*6))
         button=('继续',620,490,140,40)
-        vision.button_prediction('A','a.png',vision.aim_prompt(button,[840,670]))
+        florr_actor.button_prediction('A','a.png',florr_actor.aim_prompt(button,[840,670]))
         self.assertEqual(infer.call_count,1)
-        aligned=vision.aim_prompt(button,[700,510])
-        reply=vision.button_prediction('B','b.png',aligned)
+        aligned=florr_actor.aim_prompt(button,[700,510])
+        reply=florr_actor.button_prediction('B','b.png',aligned)
         self.assertEqual(infer.call_count,3)
         self.assertFalse(any(reply['action']['keys_33ms']))
         infer.return_value=dict(action=dict(keys_33ms=[['LB']]))
-        vision.button_prediction('A','a.png',aligned)
+        florr_actor.button_prediction('A','a.png',aligned)
         self.assertEqual(infer.call_count,4)
+
+
+class SharedActorTests(unittest.TestCase):
+    @patch('team_runtime.infer')
+    def test_unregistered_game_needs_no_specific_prompt(self,infer):
+        role=dict(task='play',text='Collect the flag')
+        infer.return_value=dict(action=dict(keys_33ms=[['Up']]))
+        response=vision.predict('C','capture.png',role,previous={'sent':False})
+        self.assertEqual(infer.call_count,1)
+        self.assertIn(role['text'],response['actor_prompt'])
+        self.assertNotIn('Space',response['actor_prompt'])
+        self.assertEqual(vision.packet(response['action'])['keys'],[['ArrowUp']])
+        vision.predict('C','capture.png',dict(task='wait',text='wait'))
+        self.assertEqual(infer.call_count,1)
+
+    @patch('team_runtime.infer')
+    def test_action_protocol_across_web_games(self,infer):
+        import team_web
+        cases={'lights':[['Space']], 'mine':[['LB']], 'runner':[['Down']],
+               'coord':[['LB']], 'target':[['LB']], 'dock':[['LB'],['LB'],[]]}
+        for game,keys in cases.items():
+            with self.subTest(game=game):
+                infer.reset_mock()
+                infer.side_effect=[dict(action=dict(keys_33ms=[[]])),
+                                   dict(action=dict(keys_33ms=keys,mouse=dict(dx=8,dy=-12)))]
+                result=vision.predict('C','frame.png',dict(task='play',text='goal'),
+                                      previous=dict(sent=False),controls=team_web.GOALS[game])
+                self.assertEqual(infer.call_count,2)
+                cmd=team_web.command(game,result)
+                self.assertEqual((cmd['dx'],cmd['dy']),(8,-12))
+                self.assertEqual(cmd['keys'],[['ArrowDown']] if game=='runner' else keys)
+                self.assertNotIn('花朵',result['actor_prompt'])
+
+    @patch('team_runtime.infer')
+    def test_malformed_or_blocked_actions_are_not_retried(self,infer):
+        for invalid in (None,dict(keys_33ms=[['Tab']]),dict(mouse=dict(wheel=1))):
+            infer.reset_mock()
+            infer.return_value=dict(action=invalid)
+            vision.infer_step('C','page.png','go',retry_prompt='retry')
+            self.assertEqual(infer.call_count,1)
+
+    @patch('team_runtime.infer')
+    def test_alignment_is_independent_of_language_and_trigger_words(self,infer):
+        infer.return_value=dict(action=dict(keys_33ms=[[]]*6))
+        florr_actor.button_prediction('B','page.png',('label LB',False))
+        self.assertEqual(infer.call_count,1)
+        florr_actor.button_prediction('B','page.png',('Confirm',True))
+        self.assertEqual(infer.call_count,3)
+
+    def test_route_metadata_survives_translation(self):
+        role=dict(task='play',text='Cross the clearing',
+                  route=dict(direction='后',climb=False))
+        self.assertEqual(mc.last_direction([dict(roles=dict(A=role))],'A'),'后')
+        self.assertIsNone(mc.last_direction([dict(roles=dict(A=dict(task='play',text='前方空地')))],'A'))
