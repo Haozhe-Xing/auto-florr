@@ -330,15 +330,8 @@ def run(count,steps,port):
         def act(k):
             if roles[k]['task']=='wait':
                 return 0
-            route = roles[k].get('route',{})
-            if 'index' in route:
-                receipt = bots[k].perform(route['index'])
-                results[k] = receipt['detail']
-                inputs[k] += 1
-                return int(receipt['ok'])
-            prompt = movement_prompt(route)
-            prediction = team_vision.infer_step(k, views[k]['path'], prompt,
-                retry_prompt=roles[k]['text']+'，上次没有输入。'+prompt)
+            # A planner choice describes a goal, never an input authorization.
+            prediction = team_vision.predict(k, views[k]['path'], roles[k])
             action=prediction.get('action') or {}
             first=Path(folder)/(k+'-before.png')
             first.write_bytes(Path(views[k]['path']).read_bytes())
@@ -392,6 +385,7 @@ def run(count,steps,port):
                          results=results,inventory=inventory)
             previous = (previous + [event])[-3:]
             team_vision.log(dict(game='minecraft',scope=scope,plannerSeconds=planning,**event,
+                actorSource='lumine2',decoding={k:r.get('inferSec') for k,(r,_) in candidates.items()},
                 trees={k:tree_hints(views[k]['state']) for k in slots},
                 available={k:list(interactions(views[k]['state'])) for k in slots},
                 terrain={k:passages(views[k]['state']) for k in slots},

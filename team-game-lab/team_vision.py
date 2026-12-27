@@ -53,12 +53,22 @@ def radial_motion(action, pointer, size):
                 dy=size[1]//2 + action['dy'] - pointer[1])
 
 
-def verified_click(before, current, pointer):
-    """Resolve an explicitly selected control only after a second observation."""
-    if not same_button(before,current):
+def verified_pointer_action(before, current, pointer, action, size):
+    """Validate the model packet unchanged. Never synthesize a click or snap to center."""
+    if not action or not same_button(before, current) or action.get('wheel'):
         return None
-    _,x,y,w,h=current
-    return dict(dx=x+w//2-pointer[0],dy=y+h//2-pointer[1],keys=[['LB'],[]])
+    if any(key != 'LB' for part in action['keys'] for key in part):
+        return None
+    x, y = pointer[0]+action['dx'], pointer[1]+action['dy']
+    if not (0 <= x < size[0] and 0 <= y < size[1]):
+        return None
+    if any(action['keys']):
+        for _, left, top, width, height in (before, current):
+            if not (left <= x < left+width and top <= y < top+height):
+                return None
+    elif not (action['dx'] or action['dy']):
+        return None
+    return action
 
 
 def same_button(a, b):

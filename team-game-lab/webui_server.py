@@ -103,7 +103,8 @@ class Backend:
         self.log_lock = threading.Lock()
         self.q = queue.Queue()
         self.proc = None
-        self.proc_lock = threading.Lock()
+        self.proc_lock = threading.RLock()
+        self._generation = 0
         self._stopping = False         # 用户主动 stop 标记：rc 到达时按「已停止」处理而非失败
         self._pending_play = None
         self.health = self._empty_health()
@@ -415,32 +416,32 @@ class Backend:
                                else "未启动（MLX 模型需要；Ollama 模型不需要）"}
 
     # ---------------------------------------------------------------- 服务
-    def start_service(self):
+    def start_service(self, pending=None):
         h = core.service_health()
         if h and h.get("loaded"):
-            if self._pending_play:
-                self.q.put(("pending", True))
+            if pending is not None:
+                self.q.put(("pending", (pending, True)))
             return {"ok": True, "msg": "模型已就绪"}
         self.log("[模型] 正在启动推理服务…", "warn")
-        threading.Thread(target=self._service_worker, daemon=True).start()
+        threading.Thread(target=self._service_worker, args=(pending,), daemon=True).start()
         return {"ok": True, "msg": "正在启动模型"}
 
-    def _service_worker(self):
+    def _service_worker(self, pending):
         log = core.ROOT / "minecraft/runs/app-service.log"
-        log.parent.mkdir(parents=True, exist_ok=True)
-        lf = open(log, "ab")
-        model_name = Path((self.model or {}).get("path") or str(core.ROOT / "lumine2")).name
+        ok = False
         try:
+            log.parent.mkdir(parents=True, exist_ok=True)
+            model_name = Path((self.model or {}).get("path") or str(core.ROOT / "lumine2")).name
             # workflow.py serve 只接受 --port；MLX 权重固定从 lumine2 目录加载，
             # 且必须用装有 mlx_vlm 的 MLX_PY 启动（不能用 launcher 的 python3）。
-            p = subprocess.Popen(
-                [core.MLX_PY, str(core.ROOT / "lumine2/workflow.py"), "serve",
-                 "--port", "8909"],
-                cwd=str(core.ROOT / "lumine2"), stdout=lf, stderr=subprocess.STDOUT,
-                env=core.ENV, start_new_session=True)
+            with log.open("ab") as lf:
+                p = subprocess.Popen(
+                    [core.MLX_PY, str(core.ROOT / "lumine2/workflow.py"), "serve",
+                     "--port", "8909"],
+                    cwd=str(core.ROOT / "lumine2"), stdout=lf, stderr=subprocess.STDOUT,
+                    env=core.ENV, start_new_session=True)
             core.STATE_FILE.write_text(json.dumps({"pid": p.pid}, indent=2))
             self.q.put(("out", f"[模型] 启动 pid={p.pid} · {model_name}\n"))
-            ok = False
             exited = False
             for _ in range(360):  # 19GB 权重预加载可能需数分钟
                 if p.poll() is not None:
@@ -455,15 +456,11 @@ class Backend:
                 "[模型] ✗ 启动进程已退出（见 app-service.log）\n" if exited
                 else "[模型] ✗ 加载超时（180s），详见 app-service.log\n")
             self.q.put(("out", msg))
-            if self._pending_play:
-                self.q.put(("pending", ok))
         except Exception as e:
             self.q.put(("out", f"[模型] ✗ {e}\n"))
         finally:
-            try:
-                lf.close()
-            except Exception:
-                pass
+            if pending is not None:
+                self.q.put(("pending", (pending, ok)))
             self.q.put(("refresh", None))
 
     @staticmethod
@@ -500,9 +497,20 @@ class Backend:
         return (os.getenv("AUTOPLAY_QWEN", "1") != "0" and
                 (Path.home() / ".dsh/profiles/desktop/cordis.patch.yml").is_file())
 
+    def _wait_for_model(self, cmd, mode):
+        # 每次启动独立标记，旧的模型加载结果不能唤醒下一次任务。
+        pending = (cmd, mode)
+        with self.proc_lock:
+            self._pending_play = pending
+        self.log("[模型] 推理服务未就绪，先自动启动…", "warn")
+        self.set_run("正在启动模型…", "warn")
+        self.start_service(pending)
+        return {"ok": True, "msg": "正在启动模型，就绪后自动继续"}
+
     def start_play(self, payload):
         with self.proc_lock:
-            if self.proc and self.proc.poll() is None:
+            generation = getattr(self, "_generation", 0)
+            if self._pending_play is not None or (self.proc and self.proc.poll() is None):
                 return {"ok": False, "error": "已有任务在进行，请先停止或等待完成。"}
 
         # ── 第一段：只校验，不改任何状态（校验失败后 mode / autoLoop / steps 必须原样） ──
@@ -588,23 +596,9 @@ class Backend:
             if not adaptive and mode == "web" and web_it["id"] not in ego_driver.LOCAL and not core.port_open(3000):
                 return {"ok": False, "error": "网页模型网关未连接，请检查本机 3000 端口"}
 
-        # ── 第二段：校验通过，提交状态并启动 ──
-        self.web_options = ["--adaptive", "--goal=" + goal] if adaptive else []
-        self.mode = "local" if mode == "mc" else mode
-        # 只有显式后台自动玩 / MC 后台玩才开启续跑；手动点任何一次都关闭，避免误续跑。
-        self.auto_loop = mode in ("auto", "mc")
-        self.mc_loop = mode == "mc"
-        self._loop_kind = "mc" if mode == "mc" else ("web" if mode == "auto" else None)
-        self.steps = steps
-
         if mode == "mc":
-            # 自动确保本地 26.1 离线服务端在线（已在线则复用，不重复起 java）。
-            self.log(f"\n=== Minecraft 后台玩 · 每回合 {steps} 步 · 协议控制（零键鼠 / 零桌面） ===", "cmd")
             sr = core.run_json(core.MC_SERVER, "start", "--port", str(mc_port), timeout=75)
             if not sr or not sr.get("ok"):
-                self.auto_loop = False
-                self.mc_loop = False
-                self._loop_kind = None
                 err = (sr or {}).get("error") or "本地 MC 服务端启动失败"
                 self.log(f"[MC 服] ✗ {err}", "err")
                 self.set_run("MC 服未就绪", "bad")
@@ -613,91 +607,102 @@ class Backend:
             self.mc_server = sr.get("status") or core.run_json(core.MC_SERVER, "status", timeout=10)
             self.log("[MC 服] " + ("复用已运行的本地服务端" if sr.get("reused")
                                  else "已启动本地 26.1 离线服务端"), "ok")
-            self.mc_probe = pre
-            self._mc_target = mc_target
-            self._mc_model = self.model["id"]
-            self.mc_host = mc_host
-            self.mc_port = str(mc_port)
-            if not pre.get("offscreenReady"):
-                self.log("[视觉] 当前视觉：状态示意图（不是真实画面）", "warn")
-            self.log("[安全] 不截屏、不动键鼠、不启动客户端、不占用户桌面", "warn")
-            cmd = core.build_mc_auto_cmd(core.PY, core.DESKTOP_PLAY, mc_target, steps,
-                                         self.model["id"], host=mc_host, port=mc_port)
-            self.log(f"[命令] {display_command(cmd)}", "info")
-            if self.model["kind"] == "mlx":
-                h = core.service_health()
-                if not (h and h.get("loaded")):
-                    self._pending_play = (cmd, "Minecraft 后台玩", "mc")
-                    self.log("[模型] 推理服务未就绪，先自动启动…", "warn")
-                    self.set_run("正在启动模型…", "warn")
-                    self.start_service()
-                    return {"ok": True, "msg": "正在启动模型，就绪后自动继续"}
-            self.set_run("MC 后台玩中…", "ok")
-        elif mode == "auto":
-            # 后台自动玩：自动轮转零依赖网页游戏，不占键鼠/桌面。
-            self.log(f"\n=== 后台自动玩 · 每回合 {steps} 步 · 自动轮转网页游戏 ===", "cmd")
-            self.log("[安全] 后台模式：ego-browser 独立进程操作页面，不占用键鼠、不弹前台", "warn")
-            cmd = core.build_auto_cmd(core.PY, core.AUTOPLAY, steps) + self.web_options
-            self.log(f"[命令] {display_command(cmd)}", "info")
-            self.set_run("后台自动玩中…", "ok")
-        elif mode == "local":
-            self.set_controller(controller, host_raw, port_raw, allow_raw)
-            self.log(f"\n=== 本地游戏：{local_it['name']} · {steps} 步 · {self.model['name']} ===", "cmd")
-            if controller == "mineflayer":
+        with self.proc_lock:
+            if (generation != getattr(self, "_generation", 0) or self._pending_play is not None
+                    or self.proc is not None):
+                return {"ok": False, "error": "任务已取消或已有任务在运行"}
+            self.web_options = ["--adaptive", "--goal=" + goal] if adaptive else []
+            self.mode = "local" if mode == "mc" else mode
+            # 只有显式后台自动玩 / MC 后台玩才开启续跑；手动点任何一次都关闭，避免误续跑。
+            self.auto_loop = mode in ("auto", "mc")
+            self.mc_loop = mode == "mc"
+            self._loop_kind = "mc" if mode == "mc" else ("web" if mode == "auto" else None)
+            self.steps = steps
+
+            if mode == "mc":
+                # 自动确保本地 26.1 离线服务端在线（已在线则复用，不重复起 java）。
+                self.log(f"\n=== Minecraft 后台玩 · 每回合 {steps} 步 · 协议控制（零键鼠 / 零桌面） ===", "cmd")
                 self.mc_probe = pre
+                self._mc_target = mc_target
+                self._mc_model = self.model["id"]
+                self.mc_host = mc_host
+                self.mc_port = str(mc_port)
                 if not pre.get("offscreenReady"):
                     self.log("[视觉] 当前视觉：状态示意图（不是真实画面）", "warn")
-                if self.allow_control:
-                    self.log("[安全] 免占用模式忽略接管键鼠", "warn")
-                    self.allow_control = False
-                cmd = core.build_local_cmd(core.PY, core.DESKTOP_PLAY, local_it["id"], steps, self.model["id"],
-                                           controller="mineflayer", host=mc_host, port=mc_port)
-                if goal:
-                    cmd.append("--instruction=" + goal)
-                self.log("[安全] 免占用模式：不截屏、不动键鼠、不启动客户端、不占桌面", "warn")
-                self.set_run("正在连接 MC 服…", "warn")
-            else:
-                control = bool(self.allow_control)
-                cmd = core.build_local_cmd(core.PY, core.DESKTOP_PLAY, local_it["id"], steps, self.model["id"],
-                                           allow_control=control)
-                if goal:
-                    cmd.append("--instruction=" + goal)
-                if control:
-                    self.log("[安全] 已允许接管键鼠：会移动鼠标、按键，并启动游戏", "warn")
-                    self.set_run("正在启动游戏…", "warn")
+                self.log("[安全] 不截屏、不动键鼠、不启动客户端、不占用户桌面", "warn")
+                cmd = core.build_mc_auto_cmd(core.PY, core.DESKTOP_PLAY, mc_target, steps,
+                                             self.model["id"], host=mc_host, port=mc_port)
+                self.log(f"[命令] {display_command(cmd)}", "info")
+                if self.model["kind"] == "mlx":
+                    h = core.service_health()
+                    if not (h and h.get("loaded")):
+                        return self._wait_for_model(cmd, mode)
+                self.set_run("MC 后台玩中…", "ok")
+            elif mode == "auto":
+                # 后台自动玩：自动轮转零依赖网页游戏，不占键鼠/桌面。
+                self.log(f"\n=== 后台自动玩 · 每回合 {steps} 步 · 自动轮转网页游戏 ===", "cmd")
+                self.log("[安全] 后台模式：ego-browser 独立进程操作页面，不占用键鼠、不弹前台", "warn")
+                cmd = core.build_auto_cmd(core.PY, core.AUTOPLAY, steps) + self.web_options
+                self.log(f"[命令] {display_command(cmd)}", "info")
+                self.set_run("后台自动玩中…", "ok")
+            elif mode == "local":
+                self.set_controller(controller, host_raw, port_raw, allow_raw)
+                self.log(f"\n=== 本地游戏：{local_it['name']} · {steps} 步 · {self.model['name']} ===", "cmd")
+                if controller == "mineflayer":
+                    self.mc_probe = pre
+                    if not pre.get("offscreenReady"):
+                        self.log("[视觉] 当前视觉：状态示意图（不是真实画面）", "warn")
+                    if self.allow_control:
+                        self.log("[安全] 免占用模式忽略接管键鼠", "warn")
+                        self.allow_control = False
+                    cmd = core.build_local_cmd(core.PY, core.DESKTOP_PLAY, local_it["id"], steps, self.model["id"],
+                                               controller="mineflayer", host=mc_host, port=mc_port)
+                    if goal:
+                        cmd.append("--instruction=" + goal)
+                    self.log("[安全] 免占用模式：不截屏、不动键鼠、不启动客户端、不占桌面", "warn")
+                    self.set_run("正在连接 MC 服…", "warn")
                 else:
-                    self.log("[安全] 观察模式：只判读画面，不移动鼠标、不按键、不启动游戏", "warn")
-                    self.set_run("正在观察…", "warn")
-            self.log(f"[命令] {display_command(cmd)}", "info")
-            if self.model["kind"] == "mlx":
-                h = core.service_health()
-                if not (h and h.get("loaded")):
-                    self._pending_play = (cmd, local_it["name"], "local")
-                    self.log("[模型] 推理服务未就绪，先自动启动…", "warn")
-                    self.set_run("正在启动模型…", "warn")
-                    self.start_service()
-                    return {"ok": True, "msg": "正在启动模型，就绪后自动继续"}
-        else:
-            self.log(f"\n=== 网页游戏：{web_it['name']} · {steps} 步 ===", "cmd")
-            cmd = core.build_web_cmd(core.PY, core.AUTOPLAY, web_it["id"], steps) + self.web_options
-            self.set_run("正在自动玩…", "warn")
+                    control = bool(self.allow_control)
+                    cmd = core.build_local_cmd(core.PY, core.DESKTOP_PLAY, local_it["id"], steps, self.model["id"],
+                                               allow_control=control)
+                    if goal:
+                        cmd.append("--instruction=" + goal)
+                    if control:
+                        self.log("[安全] 已允许接管键鼠：会移动鼠标、按键，并启动游戏", "warn")
+                        self.set_run("正在启动游戏…", "warn")
+                    else:
+                        self.log("[安全] 观察模式：只判读画面，不移动鼠标、不按键、不启动游戏", "warn")
+                        self.set_run("正在观察…", "warn")
+                self.log(f"[命令] {display_command(cmd)}", "info")
+                if self.model["kind"] == "mlx":
+                    h = core.service_health()
+                    if not (h and h.get("loaded")):
+                        return self._wait_for_model(cmd, mode)
+            else:
+                self.log(f"\n=== 网页游戏：{web_it['name']} · {steps} 步 ===", "cmd")
+                cmd = core.build_web_cmd(core.PY, core.AUTOPLAY, web_it["id"], steps) + self.web_options
+                self.set_run("正在自动玩…", "warn")
 
-        self._run_bg(cmd, str(core.APP_DIR))
-        return {"ok": True}
+            self._pending_play = object()
+            self._run_bg(cmd, str(core.APP_DIR), self._pending_play)
+            return {"ok": True}
 
     def set_run(self, text, tone):
         self.run_status = {"text": text, "tone": tone}
 
-    def _run_bg(self, cmd, cwd):
-        threading.Thread(target=self._worker, args=(cmd, cwd), daemon=True).start()
+    def _run_bg(self, cmd, cwd, pending):
+        threading.Thread(target=self._worker, args=(cmd, cwd, pending), daemon=True).start()
 
-    def _worker(self, cmd, cwd):
+    def _worker(self, cmd, cwd, pending):
         try:
             shell = isinstance(cmd, str)
-            p = subprocess.Popen(cmd, shell=shell, cwd=cwd, stdout=subprocess.PIPE,
-                                 stderr=subprocess.STDOUT, text=True, bufsize=1,
-                                 env=core.ENV, start_new_session=True)
             with self.proc_lock:
+                if pending is None or self._pending_play is not pending:
+                    return
+                self._pending_play = None
+                p = subprocess.Popen(cmd, shell=shell, cwd=cwd, stdout=subprocess.PIPE,
+                                     stderr=subprocess.STDOUT, text=True, bufsize=1,
+                                     env=core.ENV, start_new_session=True)
                 self.proc = p
             cmd_lock = core.APP_DIR / ".command-pgid"
             try:
@@ -714,28 +719,30 @@ class Backend:
             self.q.put(("out", f"[异常] {e}\n"))
             self.q.put(("rc", -1))
 
-    def _auto_continue(self):
+    def _auto_continue(self, generation=None):
         """后台自动玩：延迟后自动触发下一回合（不再重复走 start_play 的模式判断）。"""
+        if generation is None:
+            generation = getattr(self, "_generation", 0)
         time.sleep(3)
-        if not self.auto_loop:
-            return
         with self.proc_lock:
-            if self.proc and self.proc.poll() is None:
+            if (not self.auto_loop or generation != getattr(self, "_generation", 0)
+                    or self.proc is not None or self._pending_play is not None):
                 return
-        steps = self.steps
-        if self._loop_kind == "mc":
-            cmd = core.build_mc_auto_cmd(core.PY, core.DESKTOP_PLAY, self._mc_target, steps,
-                                         self._mc_model, host=self.mc_host, port=self.mc_port)
-            label = "Minecraft 后台玩"
-            running_text = "MC 后台玩中…"
-        else:
-            cmd = core.build_auto_cmd(core.PY, core.AUTOPLAY, steps) + self.web_options
-            label = "后台自动玩"
-            running_text = "后台自动玩中…"
-        self.log(f"\n=== {label} · 下一回合 · {steps} 步 ===", "cmd")
-        # 新回合真正开始后立刻回到「运行中」文案（否则第 2 回合起仍停在「准备下一回合…」）
-        self.set_run(running_text, "ok")
-        self._run_bg(cmd, str(core.APP_DIR))
+            steps = self.steps
+            if self._loop_kind == "mc":
+                cmd = core.build_mc_auto_cmd(core.PY, core.DESKTOP_PLAY, self._mc_target, steps,
+                                             self._mc_model, host=self.mc_host, port=self.mc_port)
+                label = "Minecraft 后台玩"
+                running_text = "MC 后台玩中…"
+            else:
+                cmd = core.build_auto_cmd(core.PY, core.AUTOPLAY, steps) + self.web_options
+                label = "后台自动玩"
+                running_text = "后台自动玩中…"
+            self.log(f"\n=== {label} · 下一回合 · {steps} 步 ===", "cmd")
+            # 新回合真正开始后立刻回到「运行中」文案（否则第 2 回合起仍停在「准备下一回合…」）
+            self.set_run(running_text, "ok")
+            self._pending_play = object()
+            self._run_bg(cmd, str(core.APP_DIR), self._pending_play)
 
     def _kill_proc(self, sig):
         with self.proc_lock:
@@ -750,10 +757,12 @@ class Backend:
 
     def shutdown_cleanup(self):
         """服务退出前终止正在跑的任务进程组，避免关窗后子进程（autoplay.py / ego-browser / mc_bridge）成为孤儿。"""
-        self.auto_loop = False
-        self.mc_loop = False
-        self._loop_kind = None
-        self._pending_play = None
+        with self.proc_lock:
+            self._generation = getattr(self, "_generation", 0) + 1
+            self.auto_loop = False
+            self.mc_loop = False
+            self._loop_kind = None
+            self._pending_play = None
         if self._kill_proc(signal.SIGTERM):
             for _ in range(12):
                 with self.proc_lock:
@@ -776,11 +785,13 @@ class Backend:
 
     def stop_command(self):
         # 停止后台自动玩 / MC 后台玩：先关续跑标志（即使在回合间隙也算成功），再杀当前进程
-        was_auto = self.auto_loop
-        self.auto_loop = False
-        self.mc_loop = False
-        self._loop_kind = None
         with self.proc_lock:
+            self._generation = getattr(self, "_generation", 0) + 1
+            was_auto = self.auto_loop
+            self.auto_loop = False
+            self.mc_loop = False
+            self._loop_kind = None
+            pending, self._pending_play = self._pending_play, None
             p = self.proc
         if p and p.poll() is None:
             try:
@@ -795,8 +806,9 @@ class Backend:
                     self._stopping = False
                 self.log(f"[停止] 失败: {e}", "err")
                 return {"ok": False, "error": str(e)}
-        if was_auto:
-            self.log("[停止] 已结束后台自动玩（当前处于回合间隙）", "warn")
+        if pending is not None or was_auto:
+            self.log("[停止] 已取消等待模型的任务" if pending is not None else
+                     "[停止] 已结束后台自动玩（当前处于回合间隙）", "warn")
             self.set_run("已停止", "muted")
             return {"ok": True}
         return {"ok": False, "error": "当前没有运行中的任务"}
@@ -873,6 +885,7 @@ class Backend:
             elif kind == "rc":
                 ok = val == 0
                 with self.proc_lock:
+                    generation = getattr(self, "_generation", 0)
                     was_stopping = self._stopping
                     self._stopping = False
                     self.proc = None
@@ -899,7 +912,7 @@ class Backend:
                     label = "MC 后台玩" if self._loop_kind == "mc" else "后台自动玩"
                     self.set_run(f"{label}中 · 准备下一回合…", "ok")
                     self.log("[后台] 3 秒后自动开始下一回合（点停止可随时结束）", "info")
-                    threading.Thread(target=self._auto_continue, daemon=True).start()
+                    threading.Thread(target=self._auto_continue, args=(generation,), daemon=True).start()
                 else:
                     if self.auto_loop and not ok:
                         self.log("[后台] 本回合失败，停止自动续跑", "warn")
@@ -911,11 +924,18 @@ class Backend:
             elif kind == "refresh":
                 self.health = self._compute_health()
             elif kind == "pending":
-                pending, self._pending_play = self._pending_play, None
-                if not pending:
-                    continue
-                cmd, name, mode = pending
-                if val:
+                with self.proc_lock:
+                    if self._pending_play is None or self._pending_play is not val[0]:
+                        continue
+                    pending, ok = val
+                    if not ok:
+                        self._pending_play = None
+                        self.auto_loop = self.mc_loop = False
+                        self._loop_kind = None
+                        self.set_run("模型未就绪", "bad")
+                        self.log("[模型] 启动失败，未开始任务", "err")
+                        continue
+                    cmd, mode = pending
                     self.log("[模型] 就绪，继续", "ok")
                     if mode == "mc":
                         self.set_run("MC 后台玩中…", "ok")
@@ -923,15 +943,12 @@ class Backend:
                         self.set_run("正在连接 MC 服…", "warn")
                     else:
                         self.set_run("正在启动游戏…" if core.cmd_has(cmd, "--allow-control") else "正在观察…", "warn")
-                    self._run_bg(cmd, str(core.APP_DIR))
-                else:
-                    self.set_run("模型未就绪", "bad")
-                    self.log("[模型] 启动失败，未开始任务", "err")
+                    self._run_bg(cmd, str(core.APP_DIR), pending)
 
     # ---------------------------------------------------------------- 状态输出
     def state(self, since=0):
         with self.proc_lock:
-            running = bool(self.proc and self.proc.poll() is None)
+            running = self._pending_play is not None or bool(self.proc and self.proc.poll() is None)
         return {
             "ok": True,
             "models": self.models,
