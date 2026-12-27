@@ -3,6 +3,7 @@ from pathlib import Path
 
 import florr_status
 import team_runtime
+import team_vision
 from team_vision import infer_step, log, objective, packet, review_sample, same_button
 
 
@@ -18,9 +19,10 @@ def predict(slot, frame, role, *, idle=False):
         prompt = goal + '。快速移动鼠标，离开障碍。'
         if idle:
             retry = '移动鼠标让花朵离开边缘，前往' + goal
-    elif idle and any(word in goal for word in ('攻击','打怪','击杀','消灭')):
-        prompt = goal + '。现在按住 Space 键不放，连续六个时间片保持攻击。'
-        retry = '现在按住 Space 键不放，连续六个时间片保持攻击。'
+    elif any(word in goal for word in ('攻击','打怪','击杀','消灭')) and (
+            idle or role.get('engage') or '原地攻击' in goal):
+        prompt = '现在按住 Space 键不放，连续六个时间片保持攻击。'
+        retry = goal + '。按住空格键攻击。'
     else:
         prompt = goal + '。向目标快速移动鼠标，控制花朵靠近。'
         if idle:
@@ -54,6 +56,25 @@ def visible_button(image, task, state, text):
                 area>.55*bw*bh and abs(x+bw/2-w/2)<w*.09 and .43*h<y+bh/2<.71*h):
             matches.append((label,x,y,bw,bh))
     return matches[0] if len(matches)==1 else None
+
+
+def named_control(image, task, state, text):
+    """Check the selected label inside the actual button on each frame."""
+    import cv2
+    name = {('enter','lobby'):'start', ('recover','unknown'):'continue',
+            ('ack','offline'):'ack', ('ack','lost'):'ack'}.get((task,state))
+    if not name or any(word in text for word in ('不要','禁止','取消','付费','购买','广告','验证','登录账号')):
+        return None
+    button=visible_button(image,task,state,text)
+    if not button:
+        return None
+    _,x,y,w,h=button
+    glyph=florr_status.labels()[name]
+    mask=cv2.inRange(image[y:y+h,x:x+w],(186,)*3,(255,)*3)
+    if min(h-glyph.shape[0],w-glyph.shape[1])<0:
+        return None
+    score=cv2.minMaxLoc(cv2.matchTemplate(mask,glyph,cv2.TM_CCORR_NORMED))[1]
+    return button if score>.84 else None
 
 
 def aim_prompt(button, pointer):
@@ -103,61 +124,51 @@ def turn(live,frames,plan,capture,move):
 
     observed={}
     scopes={}
-    buttons={}
+    controls={}
     def decide(k):
-        live.stats[k]['calls']+=1
         try:
-            # Browser screenshots omit the cursor. Show only the last reported
-            # device location, never a target, recommended path or button.
+            # Steering starts at the neutral center, independent of the last menu click.
             path=Path(frames[k])
             image=cv2.imread(str(path))
-            x,y=live.pointers[k]
-            button=visible_button(image,tasks[k],states[k],roles[k]['text'])
-            if button:
-                buttons[k]=button
+            x,y=(n//2 for n in sizes[k])
+            if tasks[k] in ('enter','recover','ack'):
+                control=named_control(image,tasks[k],states[k],roles[k]['text'])
+                if not control:
+                    results[k]='未确认目标文字，等待重新规划'
+                    return None
+                controls[k]=control
+                scopes[k]='verified_button'
+                return None
+            live.stats[k]['calls']+=1
             for color,width in [((0,0,0),4),((255,255,255),2)]:
                 cv2.line(image,(x,y),(x+5,y+14),color,width)
                 cv2.line(image,(x,y),(x+13,y+6),color,width)
                 cv2.line(image,(x+4,y+4),(x+15,y+15),color,width)
-            # Qwen selects a field of view around the current cursor.
+            # Qwen chooses the field of view around the player.
             # Map model deltas back to CSS pixels when downsampling the map.
             width,height=sizes[k]
             scope=roles[k].get('focus','wide')
-            if tasks[k] in ('enter','ack') and abs(x-width/2)<width/9 and abs(y-height/2)<height/9:
-                scope='close'
             scopes[k]=scope
             div={'wide':1,'panel':2,'close':3}.get(scope,1)
             w,h=width//div,height//div
             left=max(0,min(width-w,x-w//2))
             top=max(0,min(height-h,y-h//2))
-            if button:
-                _,bx,by,bw,bh=button
-                cx,cy=bx+bw//2,by+bh//2
-                div=3 if abs(x-cx)<width//7 and abs(y-cy)<height//7 else 2
-                w,h=width//div,height//div
-                if abs(x-cx)>=w//2 or abs(y-cy)>=h//2:
-                    w,h=width,height
-                left=max(0,min(width-w,cx-w//2))
-                top=max(0,min(height-h,cy-h//2))
-                scopes[k]='button'
             image=image[top:top+h,left:left+w]
-            scale = min(1,640/w) if tasks[k]=='play' else 1
+            scale = min(1,640/w)
             if scale < 1:
                 image=cv2.resize(image,(round(w*scale),round(h*scale)),interpolation=cv2.INTER_AREA)
             view=path.with_suffix('.pointer.png')
             if not cv2.imwrite(str(view),image):
                 raise OSError('cursor view')
-            if button:
-                prompt = aim_prompt(button,(x,y))
-                response = button_prediction(k,view,prompt)
-            else:
-                response=predict(k,str(view),roles[k],idle=live.stats[k].get('idle',False))
+            last=live.receipts.get(k)
+            moved=isinstance(last,dict) and (last.get('dx') or last.get('dy')) and not any(last.get('keys',[]))
+            response=predict(k,str(view),dict(roles[k],engage=bool(moved)),idle=live.stats[k].get('idle',False))
             observed[k]=(response,view)
             parsed = packet(response.get('action'))
             if parsed and scale < 1:
                 for axis in ('dx','dy'):
                     parsed[axis]=round(parsed[axis]/scale)
-            return parsed
+            return team_vision.radial_motion(parsed,live.pointers[k],sizes[k])
         except Exception as exc:
             results[k]='推理异常 '+type(exc).__name__
             return None
@@ -168,6 +179,15 @@ def turn(live,frames,plan,capture,move):
     for k,a in packets.items():
         if k in results:
             continue
+        if k in controls:
+            state=florr_status.classify(fresh[k])
+            current=named_control(cv2.imread(str(fresh[k])),tasks[k],state,roles[k]['text'])
+            click=team_vision.verified_click(controls[k],current,live.pointers[k])
+            if click is None:
+                results[k]='按钮变化，放弃旧动作'
+            else:
+                actions[k]=dict(click,cursor=live.pointers[k])
+            continue
         if not a:
             results[k]='格式或输入未获允许'
         elif not (a['dx'] or a['dy'] or any(a['keys'])):
@@ -177,17 +197,6 @@ def turn(live,frames,plan,capture,move):
         elif tasks[k]!='play' and any(key!='LB' for part in a['keys'] for key in part):
             results[k]='恢复界面仅接受指针输入'
         else:
-            if k in buttons:
-                button=buttons[k]
-                current = visible_button(cv2.imread(str(fresh[k])),tasks[k],states[k],roles[k]['text'])
-                if not same_button(button,current):
-                    results[k]='按钮变化，放弃旧动作'
-                    continue
-                _,bx,by,bw,bh=current
-                x,y=live.pointers[k]
-                if any(a['keys']) and not (bx<=x+a['dx']<bx+bw and by<=y+a['dy']<by+bh):
-                    results[k]='落点不在按钮内，未执行'
-                    continue
             actions[k]=dict(a,cursor=live.pointers[k])
     if actions:
         receipts=move(actions,sizes)

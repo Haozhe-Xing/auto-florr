@@ -21,10 +21,10 @@ class VisionTests(unittest.TestCase):
     @patch('florr_status.classify',side_effect=lambda f:'playing' if f=='arena' else 'unknown')
     def test_independent_actor(self, classify, infer, log):
         sys.modules['cv2'].imread.return_value.shape=(800,1200,3)
-        frames=dict(A='arena',B='over')
+        frames=dict(A='arena',B='arena')
         live=Mock(pending={},feedback={},stats={k:dict(calls=0,moves=0,attacks=0) for k in frames},
                   pointers={},receipts={},plans=2)
-        roles=dict(A=dict(task='play',text='first'),B=dict(task='recover',text='second'))
+        roles=dict(A=dict(task='play',text='first'),B=dict(task='play',text='second'))
         def decide(k,f,prompt,**kw):
             if k=='B':raise TimeoutError()
             return dict(action=dict(mouse=dict(dx=10,dy=2)))

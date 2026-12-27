@@ -29,7 +29,7 @@ def classify(path):
     white = cv2.inRange(img, (186,186,186), (255,255,255))
     def present(key, region):
         return cv2.minMaxLoc(cv2.matchTemplate(region, labels()[key],cv2.TM_CCORR_NORMED))[1] > .84
-    if present('afk',white[70:760,120:1264]):
+    if any(present(k,white[70:760,120:1264]) for k in ('afk','afk_alt')):
         return 'afk'
     if present('offline',white[310:445,510:880]):
         return 'lost' if present('lost',white[405:448,590:800]) else 'offline'

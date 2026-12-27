@@ -1,5 +1,6 @@
 """One Ego Lite owner. Camera and model work share the same pair of pages."""
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import json
 import math
 import select
@@ -24,16 +25,32 @@ def picture(img, fmt):
     return base64.b64encode(buf).decode() if ok else ''
 
 
+def experience_width(img):
+    """Locate the fill edge, including dimmed fills, ignoring the level text."""
+    import cv2
+    import numpy as np
+    hsv=cv2.cvtColor(img[106:116,90:227],cv2.COLOR_BGR2HSV)
+    mask=cv2.inRange(hsv,(30,85,140),(49,190,255))
+    filled=np.flatnonzero((mask>0).sum(axis=0)>=3)
+    return int(filled[-1]+1) if len(filled) else 0
+
+
 def telemetry(path, state):
     import cv2
     if state != 'playing':
         return {}
     img = cv2.imread(path)
-    xp = cv2.inRange(img[106:116,90:227],(92,225,198),(130,255,247))
-    width = int((xp>0).sum(axis=1).max())
+    width = experience_width(img)
     return dict(hud=picture(img[60:122,15:242],'.png'),
                 scene=picture(cv2.resize(img,(256,158),interpolation=cv2.INTER_AREA),'.jpg'),
                 xp=width)
+
+
+def can_continue(plan,frames):
+    """Only an uninterrupted gameplay objective can span two planning frames."""
+    return bool(plan and frames and set(plan['roles'])==set(frames) and
+                all(plan['roles'][k]['task']=='play' and
+                    florr_status.classify(path)=='playing' for k,path in frames.items()))
 
 
 class Cancelled(Exception):
@@ -146,12 +163,29 @@ class Live:
                         self.guard()
                         return self.move(actions,sizes)
 
+                plan = None
                 while not self.cancel.is_set():
                     self.phase = 'Qwen 读取各角色画面与提示'
                     frames = capture('plan')
+                    # One planner per game. Keep each local actor working on fresh
+                    # observations while the next strategy is in flight.
                     try:
-                        plan = team_plan.live_decision(frames,self.guide,self.context.payload())
+                        with ThreadPoolExecutor(max_workers=1) as planner:
+                            pending = planner.submit(team_plan.live_decision,frames,
+                                                     self.guide,self.context.payload())
+                            started = time.monotonic()
+                            for _ in range(2):
+                                if pending.done() or time.monotonic()-started>7 or not can_continue(plan,frames):
+                                    break
+                                current = capture('follow')
+                                if pending.done() or not can_continue(plan,current):
+                                    break
+                                report = florr_actor.turn(self,current,plan,capture,move)
+                                self.context.remember(report)
+                                self.guard()
+                            plan = pending.result()
                     except (ValueError,KeyError,TypeError,OSError) as exc:
+                        plan = None
                         self.phase='规划未完成，等待新画面 · '+type(exc).__name__
                         team_vision.log(dict(game='florr',error=self.phase))
                         self.cancel.wait(4)
@@ -160,6 +194,8 @@ class Live:
                     self.plans += 1
                     self.guide_sent = bool(self.guide)
                     self.choice = plan['guide']
+                    if all(role['task']=='play' for role in plan['roles'].values()):
+                        frames = capture('actor')
                     report = florr_actor.turn(self,frames,plan,capture,move)
                     self.context.remember(report)
                     self.cancel.wait(.5)

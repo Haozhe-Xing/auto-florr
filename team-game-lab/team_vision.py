@@ -45,6 +45,22 @@ def predict(slot, frame, role, *, pointer=None, size=None, previous=None, contro
     return infer_step(slot, frame, prompt, adaptive=True, retry_prompt=retry)
 
 
+def radial_motion(action, pointer, size):
+    """Map a model steering vector from a neutral stick to a relative mouse."""
+    if not action or not (action['dx'] or action['dy']) or any(action['keys']):
+        return action
+    return dict(action,dx=size[0]//2 + action['dx'] - pointer[0],
+                dy=size[1]//2 + action['dy'] - pointer[1])
+
+
+def verified_click(before, current, pointer):
+    """Resolve an explicitly selected control only after a second observation."""
+    if not same_button(before,current):
+        return None
+    _,x,y,w,h=current
+    return dict(dx=x+w//2-pointer[0],dy=y+h//2-pointer[1],keys=[['LB'],[]])
+
+
 def same_button(a, b):
     # A UI may animate a button around its center. Validate both the label and geometry.
     if not a or not b or a[0]!=b[0]:
