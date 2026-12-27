@@ -22,7 +22,14 @@ GOALS = dict(lights='用方向键移动蓝框，亮灯时按空格关灯',runner
 def plan(game,frames,state=None,previous=None):
     return team_vision.assignments(game,frames,state or {},
         previous if previous is not None else game_context.previous(game),
-        '依据界面规则完成当前关卡或提高得分。各窗口独立，不把队友的进度当作本人进度。')
+        '依据界面规则完成当前关卡或提高得分。各窗口独立，不把队友的进度当作本人进度。stalled表示画面和指针连续未变的步数。达到2步时先看文字提示，重新判断阻碍，换一个具体可验证的子目标，勿复述失败计划。')
+
+
+def stalled_steps(previous, before, after, same_frame):
+    if after['done'] or not same_frame or any(
+            before.get(k)!=after.get(k) for k in ('cursor','score','cell','lane')):
+        return 0
+    return previous + 1
 
 
 def command(game,result):
@@ -117,6 +124,7 @@ def run(game, count, steps):
         try:
             state = turn(data)
             inputs = 0
+            stalled = dict.fromkeys(slots,0)
             previous=game_context.previous(game)
             for _ in range(steps):
                 roles=plan(game,frames,state,previous)
@@ -142,14 +150,22 @@ def run(game, count, steps):
                 data.update(start=False,cursors={k:v['cursor'] for k,v in state.items()},
                             recover={k:roles[k]['task']=='recover' for k in active},
                             commands=team_runtime.parallel(active,predict))
+                prior = state
                 state = turn(data)
+                for k in slots:
+                    if k not in candidates:
+                        stalled[k] = 0
+                        continue
+                    same = candidates[k][1].read_bytes()==Path(frames[k]).read_bytes()
+                    stalled[k] = stalled_steps(stalled[k],prior[k],state[k],same)
                 for k,(r,first) in candidates.items():
                     team_vision.review_sample(game,k,roles[k],r,first,frames[k],state[k]['sent'])
                 inputs += sum(v['sent'] for v in state.values())
-                previous=[dict(roles=roles,inputs={k:v['sent'] for k,v in state.items()},
-                               score={k:v['score'] for k,v in state.items()})]
-                team_vision.log(dict(game=game,**previous[0]))
-            return dict(game=game,inputs=inputs,workers=workers,roles=roles,scoreLabel='各角色',
+                event=dict(roles=roles,stalled=stalled.copy(),inputs={k:v['sent'] for k,v in state.items()},
+                               score={k:v['score'] for k,v in state.items()})
+                previous=(previous+[event])[-3:]
+                team_vision.log(dict(game=game,**event))
+            return dict(game=game,inputs=inputs,workers=workers,roles=roles,stalled=stalled,scoreLabel='各角色',
                         score=' / '.join(str(state[k]['score']) for k in slots))
         finally:
             team_runtime.parallel(slots,lambda k:ego_driver.finish(spaces[k],os.environ))

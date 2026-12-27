@@ -1,5 +1,6 @@
 """Optional retrieval prior for the local MLX actor. No game IDs or page state."""
 import json
+import hashlib
 from itertools import islice
 from pathlib import Path
 import re
@@ -39,9 +40,58 @@ def locate(frame, ref):
     return (x + ref.shape[1] // 2, y + ref.shape[0] // 2)
 
 
+def moving_marker(first, second):
+    """Look for a compact, single-color object translating between demonstrations."""
+    if first.shape != second.shape:
+        return None
+    changed = cv2.cvtColor(cv2.absdiff(first, second), cv2.COLOR_BGR2GRAY) > 24
+    pixels = first[changed]
+    if not 20 < len(pixels) < first.shape[0] * first.shape[1] // 10:
+        return None
+    colors, counts = np.unique(pixels, axis=0, return_counts=True)
+    for i in np.argsort(-counts)[:3]:
+        if counts[i] < 12:
+            break
+        color = tuple(map(int, colors[i]))
+        a, b = [cv2.inRange(frame, color, color) for frame in (first, second)]
+        area = cv2.countNonZero(a)
+        if area > counts[i] * 1.5 or abs(area - cv2.countNonZero(b)) > area * 0.15:
+            continue
+        x, y, w, h = cv2.boundingRect(a)
+        u, v, r, s = cv2.boundingRect(b)
+        if (
+            min(w, h) >= 5
+            and max(w, h) < min(a.shape) // 4
+            and abs(w - r) + abs(h - s) <= 3
+            and abs(x - u) + abs(y - v) > min(w, h) // 2
+        ):
+            return color
+    return None
+
+
+def neighborhood(image, color):
+    mask = cv2.inRange(image, color, color)
+    x, y, w, h = cv2.boundingRect(mask)
+    if min(w, h) < 5 or max(w, h) >= min(mask.shape) // 4:
+        return None
+    size = max(w, h)
+    center = (x + w // 2, y + h // 2)
+    return [
+        cv2.resize(
+            cv2.getRectSubPix(image, (n * size, n * size), center),
+            (24, 24),
+            interpolation=cv2.INTER_AREA,
+        ).astype("float32")
+        for n in (1, 3, 5)
+    ]
+
+
 class Memory:
     def __init__(self, root):
         self.entries = []
+        self.keyboard = {}
+        self.markers = {}
+        self.previous = None
         root = Path(root).resolve()
         with (root / "train.jsonl").open(encoding="utf-8") as data:
             for line in islice(data, 1500):
@@ -60,6 +110,20 @@ class Memory:
                     continue
         if self.entries:
             self.features = np.stack([e[0] for e in self.entries])
+
+        self.previous = None
+        self.colors = {
+            i: self.markers[episode]
+            for i, (episode, _) in self.keyboard.items()
+            if episode in self.markers
+            and list(self.markers.values()).count(self.markers[episode]) >= 2
+        }
+        self.local = {
+            i: neighborhood(frame, self.markers[episode])
+            for i, (episode, frame) in self.keyboard.items()
+            if i in self.colors
+        }
+        self.keyboard.clear()
 
     def _add(self, root, line):
         r = json.loads(line)
@@ -98,15 +162,61 @@ class Memory:
                     return
         elif dx or dy:
             return
+        if end is None and "episode" in r and isinstance(r.get("step"), int):
+            episode = r["episode"]
+            small = image[::3, ::3].copy()
+            if (
+                episode not in self.markers
+                and self.previous is not None
+                and self.previous[:2] == (episode, r["step"] - 1)
+            ):
+                color = moving_marker(self.previous[2], small)
+                if color:
+                    self.markers[episode] = color
+            self.previous = (episode, r["step"], small)
+            self.keyboard[len(self.entries)] = (episode, small)
         self.entries.append((thumbnail(image), image.shape[:2], keys, start, end))
 
-    def retrieve(self, image, cursor):
+    def retrieve(self, image, cursor, *, retry=False, diagnostics=None):
         if not self.entries:
             return []
         dist = np.abs(self.features - thumbnail(image)).mean(axis=(1, 2, 3))
+        # A moved focus indicator can change very few global pixels. Compare
+        # neighborhoods only when multiple episodes share one learned marker.
+        nearest = np.argsort(dist)
+        if dist.min() <= 4 and self.local.get(nearest[0]) is not None:
+            color = self.colors[nearest[0]]
+            view = neighborhood(image[::3, ::3].copy(), color)
+            if view:
+                ranks = []
+                for i, ref in self.local.items():
+                    if (
+                        not ref
+                        or self.colors[i] != color
+                        or dist[i] > dist.min() + 3
+                        or image.shape[:2] != self.entries[i][1]
+                    ):
+                        continue
+                    delta = [np.abs(a - b).mean() for a, b in zip(ref, view)]
+                    if delta[0] < 12:
+                        ranks.append((delta[0] + delta[1] + delta[2] * 0.3, i))
+                if ranks:
+                    ranks.sort()
+                    if diagnostics is not None:
+                        diagnostics["localized"] = True
+                    return list(
+                        dict.fromkeys(
+                            "<|action_start|>0 0 0"
+                            + SEP
+                            + SEP.join(self.entries[i][2])
+                            + "<|action_end|>"
+                            for d, i in ranks
+                            if d <= ranks[0][0] + 1.5
+                        )
+                    )[:3]
         choices = []
-        for idx in np.argsort(dist)[:10]:
-            if dist[idx] > min(3.5, dist.min() + 0.55):
+        for idx in nearest[:10]:
+            if dist[idx] > min(4.0 if retry else 3.5, dist.min() + 0.55):
                 break
             _, shape, keys, start, end = self.entries[idx]
             if image.shape[:2] != shape:
@@ -181,6 +291,37 @@ class Prior:
         return logits + bonus
 
 
+class Feedback:
+    """Only retry unchanged views within a single, owned actor process."""
+
+    def __init__(self):
+        self.last = None
+        self.failed = set()
+        self.idle = False
+
+    def prepare(self, image, cursor):
+        key = (
+            image.shape,
+            hashlib.blake2b(image, digest_size=16).digest(),
+            tuple(cursor),
+        )
+        if key != self.last:
+            self.failed.clear()
+            self.idle = False
+        self.last = key
+        return self.idle or bool(self.failed)
+
+    def observe(self, action, raw):
+        self.idle = False
+        if not action:
+            return
+        mouse = action.get("mouse") or {}
+        if not (mouse.get("dx") or mouse.get("dy") or any(action.get("keys_33ms", []))):
+            self.idle = True
+        else:
+            self.failed.add(raw.strip())
+
+
 def install(server, root):
     from PIL import Image
     from mlx_vlm import generate
@@ -189,15 +330,28 @@ def install(server, root):
 
     base = server.infer
     bank = Memory(root)
+    feedback = Feedback()
 
     def infer(frames, instruction, history, max_tokens, mode, temperature):
         if mode != "VisualMemory":
+            feedback.last = None
             return base(frames, instruction, history, max_tokens, mode, temperature)
         check_memory()
         req = json.loads(instruction)
         frame = cv2.imread(frames[-1])
         cursor = req["cursor"]
-        candidates = bank.retrieve(frame, cursor)
+        retry = feedback.prepare(frame, cursor)
+        match = {}
+        candidates = [
+            raw
+            for raw in bank.retrieve(frame, cursor, retry=retry, diagnostics=match)
+            if raw not in feedback.failed
+        ]
+        strength = min(12.0, max(0.0, req.get("strength", 12.0)))
+        if retry and strength:
+            # A strongly disfavored key can trail idle by over 24 logits.
+            # Only extend the retry margin for unambiguous local matches.
+            strength += 16.0 if match and len(candidates) == 1 else 4.0
         prompt = server.default_prompt(req["goal"], "Instant")
         text = (
             "<|im_start|>system\n" + prompt + "<|im_end|>\n<|im_start|>user\n"
@@ -208,7 +362,7 @@ def install(server, root):
         prior = Prior(
             server.PROCESSOR.tokenizer,
             candidates,
-            min(12.0, max(0.0, req.get("strength", 12.0))),
+            strength,
         )
         out = generate(
             server.MODEL,
@@ -224,12 +378,16 @@ def install(server, root):
             action = server.parse_action(out.text)
         except ValueError:
             action = None
+        feedback.observe(action, out.text)
         return dict(
             action=action,
             raw=out.text,
             parseError=None if action else "invalid",
             diagnostics=dict(
+                localized=bool(match),
                 count=len(candidates),
+                retry=retry,
+                strength=strength,
                 gap=prior.trace,
                 peak=round(mx.get_peak_memory() / 2**30, 2),
             ),

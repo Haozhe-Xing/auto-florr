@@ -18,6 +18,7 @@ def passages(state):
     blocks = {(b['x'], b['y'], b['z']): b['name'] for b in state.get('blocks', [])}
     yaw = state.get('yaw') or 0
     air = {'air', 'cave_air', 'void_air'}
+    support = {'stone','dirt','grass_block','granite','andesite','sand','gravel','deepslate','diorite','cobblestone'}
     result = {}
     for i, direction in enumerate(('前','右','后','左')):
         angle = yaw - i * math.pi/2
@@ -31,8 +32,10 @@ def passages(state):
                 line.append('头部受阻')
             elif foot not in air:
                 clear = (blocks.get((x,2,z)) in air and blocks.get((0,2,0)) in air)
-                solid = foot in {'stone','dirt','grass_block','granite','andesite','sand','gravel','deepslate'}
+                solid = foot in support
                 line.append('可登台阶' if clear and solid else '台阶或障碍')
+            elif floor in air and blocks.get((x,-2,z)) in support:
+                line.append('可下台阶')
             elif floor in air or floor in ('lava','water'):
                 line.append('无安全地面')
             else:
@@ -61,6 +64,10 @@ def routes_for(state, last=None, blocked=()):
     for direction,n in routes.items():
         if n >= minimum:
             steps[f'{direction}方连续{n}格空地'] = dict(direction=direction, climb=False)
+    if not steps:
+        for direction,line in passages(state).items():
+            if direction not in blocked and line[0]=='可下台阶':
+                steps[f'{direction}方低一格平台'] = dict(direction=direction, climb=False)
     return steps
 
 
@@ -143,7 +150,7 @@ def plan(views,previous=None):
     roles = team_vision.assignments('minecraft',{k:v['path'] for k,v in views.items()},facts,
             [{key:row[key] for key in ('start','end','inputs','score') if key in row}
              for row in previous],
-            '安全探索，只移动观察，不破坏方块。角色需两格净空，一格洞不可穿行。结合近到远三格与实际位置，选可达开阔处，优先离开狭窄死角。无输入或位置未变时重新选路线，禁止重复原目标。text从可选目的地中原样选一项，优先登上安全的高一格平台离开低洼地，避免折返。危险或无安全路线则等待。', destinations=choices)
+            '安全探索，只移动观察，不破坏方块。角色需两格净空，一格洞不可穿行。结合近到远三格与实际位置，选可达开阔处，优先离开狭窄死角。无输入或位置未变时重新选路线，禁止重复原目标。text从可选目的地中原样选一项，优先登上安全的高一格平台离开低洼地，避免折返。低一格平台已有实心落脚点，可正常走下。危险或无安全路线则等待。', destinations=choices)
     for k, role in roles.items():
         if role['task']=='play':
             role['route'] = routes[k][role['text']]
