@@ -23,7 +23,7 @@ def infer_step(slot, frame, prompt, *, adaptive=False, retry_prompt=None):
     """Only retry a valid idle response, before any input is sent."""
     response = team_runtime.infer(slot, str(frame), prompt, adaptive=adaptive)
     action = packet(response.get('action'))
-    if retry_prompt and action and not (action['dx'] or action['dy'] or any(action['keys'])):
+    if retry_prompt and action and not (action['dx'] or action['dy'] or action.get('wheel') or any(action['keys'])):
         prompt = retry_prompt
         response = team_runtime.infer(slot, str(frame), prompt)
     return dict(response, actor_prompt=prompt)
@@ -90,16 +90,24 @@ def packet(action):
     if not isinstance(mouse,dict):return None
     dx,dy = mouse.get('dx',0),mouse.get('dy',0)
     parts = action.get('keys_33ms') or []
-    if mouse.get('wheel') or type(dx)!=int or type(dy)!=int or not isinstance(parts,list) or len(parts)>6:
+    if type(mouse.get('wheel',0))!=int or type(dx)!=int or type(dy)!=int or not isinstance(parts,list) or len(parts)>6:
         return None
-    allowed={'lb':'LB','space':'Space','w':'w','a':'a','s':'s','d':'d',
-             'up':'ArrowUp','down':'ArrowDown','left':'ArrowLeft','right':'ArrowRight'}
+    allowed={key:key for key in 'abcdefghijklmnopqrstuvwxyz0123456789'}
+    for key in ('LB','RB','MB','Space','Escape','Enter','Shift','Backspace',
+                'ArrowUp','ArrowDown','ArrowLeft','ArrowRight'):
+        allowed[key.lower()]=key
+    for name in ('Up','Down','Left','Right'):
+        allowed[name.lower()]='Arrow'+name
+    allowed.update(esc='Escape',lshift='Shift',rshift='Shift',**{'return':'Enter'})
+    allowed.update({word:str(i) for i,word in enumerate('zero one two three four five six seven eight nine'.split())})
     keys=[]
     for part in parts:
         if not isinstance(part,list) or any(str(k).lower() not in allowed for k in part):
             return None
         keys.append([allowed[str(k).lower()] for k in part])
-    return dict(dx=dx,dy=dy,keys=keys)
+    result=dict(dx=dx,dy=dy,keys=keys)
+    if mouse.get('wheel'): result['wheel']=mouse['wheel']
+    return result
 
 
 def review_sample(game,slot,role,response,before,after,receipt,*,root=None):
@@ -115,7 +123,7 @@ def review_sample(game,slot,role,response,before,after,receipt,*,root=None):
         action=packet(response.get('action'))
         if action is None:
             return
-        if not (action['dx'] or action['dy'] or any(action['keys'])) and not receipt:
+        if not (action['dx'] or action['dy'] or action.get('wheel') or any(action['keys'])) and not receipt:
             reason='empty'
         elif any('LB' in part for part in action['keys']) and receipt:
             reason='check_click_outcome'
@@ -167,6 +175,11 @@ def assignments(game, frames, observations, history, purpose, *, destinations=No
                 type='string', enum=[*destinations[k], wait_label])))
             for k in frames
         }
+    if game=='minecraft' and destinations is not None:
+        for definition in properties.values():
+            definition['properties']={'evidence':dict(type='string'),**definition['properties']}
+            definition['required']=['evidence','task','text']
+        purpose+=' evidence 用一句短话写出当前关键事实和可验证收益。若库存已有同类产物，比较替代配方的价值。'
     schema=dict(type='object',properties=properties,
                 required=list(frames),additionalProperties=False)
     content=[dict(type='text',text=json.dumps(dict(game=game,history=history),ensure_ascii=False))]

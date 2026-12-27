@@ -142,7 +142,7 @@ class Live:
     def play(self):
         try:
             self.phase = '读取 Florr 训练场攻略'
-            self.guide = team_plan.training_guide()
+            reader = team_plan.qwen.BackgroundGuide(team_plan.live_guide)
             self.guard()
             with tempfile.TemporaryDirectory() as folder, team_runtime.session(self.roster) as workers:
                 self.workers = workers
@@ -166,6 +166,10 @@ class Live:
                 plan = None
                 while not self.cancel.is_set():
                     self.phase = 'Qwen 读取各角色画面与提示'
+                    latest = reader.read('florr',ttl=180 if self.guide else 45)
+                    if latest and latest!=self.guide:
+                        self.guide=latest
+                        team_vision.log(dict(game='florr',sources=latest['source'],hits=len(latest['notes'])))
                     frames = capture('plan')
                     # One planner per game. Keep each local actor working on fresh
                     # observations while the next strategy is in flight.
@@ -174,31 +178,33 @@ class Live:
                             pending = planner.submit(team_plan.live_decision,frames,
                                                      self.guide,self.context.payload())
                             started = time.monotonic()
-                            for _ in range(2):
-                                if pending.done() or time.monotonic()-started>7 or not can_continue(plan,frames):
-                                    break
-                                current = capture('follow')
-                                if pending.done() or not can_continue(plan,current):
-                                    break
+                            # Run each field objective once, during the next visual scan.
+                            # The actor checks every slot against current and pre-input frames.
+                            if plan is not None:
+                                current = capture('actor')
                                 report = florr_actor.turn(self,current,plan,capture,move)
                                 self.context.remember(report)
                                 self.guard()
+                                plan = None
                             plan = pending.result()
                     except (ValueError,KeyError,TypeError,OSError) as exc:
                         plan = None
                         self.phase='规划未完成，等待新画面 · '+type(exc).__name__
                         team_vision.log(dict(game='florr',error=self.phase))
-                        self.cancel.wait(4)
+                        self.cancel.wait(1.5)
                         continue
                     self.guard()
                     self.plans += 1
+                    team_vision.log(dict(game='florr',plannerSeconds=round(time.monotonic()-started,2),
+                                         guideChoice=plan['guide'],brief=plan['brief'][:120]))
                     self.guide_sent = bool(self.guide)
                     self.choice = plan['guide']
-                    if all(role['task']=='play' for role in plan['roles'].values()):
-                        frames = capture('actor')
-                    report = florr_actor.turn(self,frames,plan,capture,move)
-                    self.context.remember(report)
-                    self.cancel.wait(.5)
+                    if any(r['task'] not in ('play','wait') for r in plan['roles'].values()):
+                        # Revalidate a menu action before starting another decision.
+                        report = florr_actor.turn(self,capture('actor'),plan,capture,move)
+                        self.context.remember(report)
+                        plan = None
+                    self.cancel.wait(.05)
         except Cancelled:
             pass
         except florr_status.Stopped as exc:

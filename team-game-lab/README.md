@@ -133,7 +133,7 @@ python3 autoplay.py auto --adaptive --steps 3
   - `mc_stats.py` — 每轮完成自动落盘 JSONL、累计脱困次数/位移与重启恢复
   - `mc_guide.py` — 按 mtime 热读取攻略官产出的 `guides/mc_guide_policy.json`，驱动净进展判据、脱困阶梯与 Movements 参数（缺失时回退默认）
   - `mc_guide_refresh.py` + `guide_lookup.py` — 攻略官自动刷新闭环：按最近轮次统计诊断症状 → 联网查具体子问题 → 抽取高相关要点入库 → 合并生成策略 → 下一轮自动生效
-  - `mc_bridge.js` — Mineflayer bridge（stdin JSON 命令 → bot API，stdout 只输出 JSON 行；按攻略策略接入 mineflayer-pathfinder A* 寻路、真停与复用 goal 脱困）
+  - `mc_bridge.js` — Mineflayer bridge（stdin JSON 命令 → bot API，stdout 只输出 JSON 行；可选生存交互由 mc_interactions.js 提供）
   - `autoplay.py` — 网页游戏引擎（v2 探测 / 3D 射击确定性瞄准）
   - `static_server.py` — 本地网页多线程静态服务
   - `build_app.sh` — 重新构建 `.app`（改完运行 `./build_app.sh`，再复制到 /Applications）
@@ -180,21 +180,12 @@ python3 autoplay.py auto --adaptive --steps 3
   - 内置与状态示意图真实图例一致的提示词：示意图按 bot 朝向旋转（上方=W 前进、右方=D、左方=A、下方=S），
     图例为黄色=bot / 绿色=草地 / 棕色=泥土或树木 / 蓝色=水 / 灰色=石头 / 红色=敌对生物 / 紫色=其他实体 /
     深色=空气 / 格子右上角白块=齐头障碍；避开水域与怪物、被水包围时跳跃上浮，避免模型在示意图里脑补草地并溺水。
-  - **攻略驱动的导航与脱困**（由 `autoplay-guides` 查攻略专家产出策略，见 `guides/`）：
-    `mc_bridge.js` 接入 `mineflayer-pathfinder`（A* 寻路、`liquidCost=4` / `digCost=4` / `placeCost=12`、
-    `allow1by1towers`、禁跑酷、安全下落 ≤3、`thinkTimeout=8000`），在已加载区块里优先挑选「干燥落脚点」
-    并远离敌对生物，由寻路器主导移动，模型只做视角微调；按上游 PR #393 给 2.4.5 的
-    `getMoveDiagonal` 幂等补上 `if (y === 1) return`（禁止会撞角的对角跳，消除反复 `path_reset('stuck')`）；
-    `repath` 先 `stop() + setGoal(null) + 清控制位` 真停，再用**同一个 goal 对象**重设，避免换对象触发 `GoalChanged`。
-    Python 侧按**相对锚点净进展**判卡（锚点 2 格 / 7 步，而非帧间位移之和，避免正常绕障被误判卡住），
-    卡住时走 `repath → jump → backoff` 三级阶梯，阶梯用尽标记 `unreachable` 并换目标，不无限瞎跳。
-    `NET / STUCK / LADDER / UNREACH / ESCAPES / TRAVEL` 实时写进示意图与提示词。
-    **攻略自动刷新**：每轮结束检查最近 8 轮统计，若脱困均值 ≥2.2 或位移均值 <4.0 且距上次刷新 ≥15 分钟，
-    后台自动联网查具体攻略、按主题词门禁抽取要点、更新 `guides/*.md` 与 `mc_guide_policy.json`；
-    banner 上可点「刷新攻略」立即手动触发，策略在下一轮自动生效（联网失败时保留旧策略，绝不中断主链路）。
-    A* 寻路依赖 `mineflayer-pathfinder@2.4.5`（装在 `~/.dsh/team-game/minecraft/mineflayer-bridge`，
-    2.4.5 对角跳补丁由 `mc_controller.ensure_pathfinder_patch()` 启动时幂等应用；缺失时降级为传统按键控制）：
-    `npm install mineflayer-pathfinder@2.4.5 --no-audit --no-fund`。
+  - **后台生存交互**。`team_mc.py` 默认启用本地存档交互。允许挖掘、装备、进食、放置和消耗材料，寻路也可能破坏沿途方块。可在
+    `~/.dsh/team-game/logs/actor-turns.jsonl` 查看角色决策、动作回执和背包变化。
+    Qwen 根据截图、当前材料、攻略和候选动作选择当步目标，Lumine2 处理普通移动和列表外的自由操作，保留鼠标与快捷栏输入。
+    `mc_interactions.js` 只响应所选交互，用 Mineflayer 接近、挖掘、拾取或按当前背包的
+    可用配方合成一次，附近有工作台时可用 3×3 配方。接近目标依赖 `mineflayer-pathfinder`，安装在
+    `~/.dsh/team-game/minecraft/mineflayer-bridge`。方块已破坏不代表物品已入包。
   - **每轮跑完自动统计**：`SUMMARY` 与完成日志均带当轮 `escapes` / `travel` 与累计值；每轮自动追加一行到
     `~/.dsh/team-game/app/mc-rounds.jsonl`（含时间、轮次、合法动作、命令数、脱困、位移、退出码），
     服务重启后自动恢复累计，不丢历史。

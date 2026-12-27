@@ -47,6 +47,8 @@ if (!useVoxel) try { viewerFactory = require('prismarine-viewer').mineflayer; }
 catch (e) { viewerFactory = null; warn('viewer-require', e); }
 
 const bot = mineflayer.createBot({ host, port, username });
+let interactions=null;
+let offers=[];
 
 let chunksReady = false;
 async function ensureChunks() {
@@ -95,6 +97,8 @@ function markReady() {
 // Wait for spawn so pose and inventory are available.
 bot.on('death',()=>releaseAll());
 bot.once('spawn', () => {
+  if (host === '127.0.0.1' && process.argv.includes('--survival'))
+    interactions=require('./mc_interactions')(bot);
   markReady();
 
   ensureChunks().catch(e=>warn("chunks",e));
@@ -323,6 +327,8 @@ function worldState() {
     yaw: bot.entity ? bot.entity.yaw : 0,
     pitch: bot.entity ? bot.entity.pitch : 0,
     trees:nearbyTrees(),
+    workstation:interactions?.table()?.name || null,
+    options:interactions ? (offers=interactions.actions()) : [],
     blocks, entities, held:held.slice(), timedOut:expired.slice(),
     // Preserve empty slots, armor and off-hand separately from the legacy item list.
     playerSlots: bot.inventory.slots.map(item => item ? {
@@ -349,6 +355,18 @@ async function handle(msg) {
     return;
   }
   switch (msg.type) {
+    case 'perform': {
+      const option=Number.isInteger(msg.index) && offers[msg.index];
+      offers=[];
+      try {
+        if (!interactions || !option) throw Error('invalid option');
+        releaseAll();
+        const detail=await interactions.perform(option);
+        survey=null;
+        send({type:'receipt',id,ok:true,detail});
+      } catch(e) { send({type:'receipt',id,ok:false,detail:errText(e)}); }
+      break;
+    }
     case 'input': {
       const result=await execute(msg.action||{});
       send({type:'inputResult',id,...result});

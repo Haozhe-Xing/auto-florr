@@ -74,7 +74,7 @@ def play(game, url, steps, goal, space, env, folder):
     initial = state["hud"]
     stopped = "steps"
     for i in range(steps):
-        obs = dict(state, controls="方向键、字母、数字、空格、Enter、相对移动、左键。points 为可见区域名称及千分制 x,y,宽,高。")
+        obs = dict(state, controls="方向键、字母、数字、空格、Enter、Shift、Escape、相对移动、鼠标左中右键、拖动和滚轮。points 为可见区域名称及千分制 x,y,宽,高。")
         decision = loop.observe(frame, obs, rows)
         if not decision.version or loop.planner.retry > time.monotonic():
             raise RuntimeError("未获得 Qwen 计划，请检查 describe-image 配置及模型服务")

@@ -87,9 +87,19 @@ class Stages:
 
     def sources(self,name,topic):
         if not self.enabled:return []
-        self.guide=research(self.root,name,self.version,topic)
+        from concurrent.futures import ThreadPoolExecutor
+        queries=[topic,topic+' progression requirements',topic+' controls common mistakes']
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            docs=list(pool.map(lambda q:research(self.root,name,self.version,q),queries))
+        items={}
+        for i in range(8):
+            for doc in docs:
+                if i<len(doc['items']):
+                    item=doc['items'][i]
+                    items.setdefault(item['url'],item)
+        self.guide=dict(next((d for d in docs if d['items']),docs[0]),items=list(items.values()),queries=queries)
         print('[攻略]',self.guide['status'],len(self.guide['items']),flush=True)
-        return [x['text'] for x in self.guide['items'] if x['match']!='different'][:4]
+        return [x['text'] for x in self.guide['items'] if x['match']!='different'][:6]
 
     def review(self,result,frame,state,prior):
         # Keep measurements separate from the model's visual interpretation.

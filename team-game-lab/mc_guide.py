@@ -129,10 +129,12 @@ FIRST_DAY = "https://www.minecraft.net/en-us/article/how-survive-your-first-day"
 FIRST_DAY_NOTE = ("生存开局先找可达的天然树干，采下原木后靠近拾取。确认背包有原木再合成木板，"
                   "备足木板再做工作台和木棍。不能把看见树、走路或挥手当成已取得材料。")
 SEARCH_PROMPT = """你是 Minecraft Java 生存攻略检索员。依据背包、模式、当前瓶颈选择一个最近可验收的子问题。
-空背包先查如何从当前环境找到并取得首批原木，困在低处时先查怎样安全回到地表。
+空背包先查如何从当前环境找到并取得首批原木，已有可采集资源时优先查资源用途，找不到资源且困在低处时再查如何回到地表。
 有材料后再查对应的合成条件。优先官方教程与 Minecraft Wiki。不要查下载、商品、
 服务器列表、机器人插件、寻路器源码或开发报错。只选公开玩法主题，不输出坐标、玩家和服务器信息。"""
 TOPICS = {
+    "tools": ("Minecraft survival tools pickaxe harvesting stone ores upgrades",
+              ("pickaxe","stone","mining","tool","石镐","采矿","工具")),
     "surface": ("Minecraft survival cave safe staircase back to surface daylight",
                 ("cave", "surface", "stair", "地表", "洞穴", "台阶")),
     "wood": ("Minecraft survival first day gather wood tree logs planks",
@@ -161,19 +163,22 @@ def survival_guide(state, *, cache_dir=None):
     import qwen_planner as qwen
     inventory=state.get('inventory') or []
     materials=sorted({name for name,n in inventory if n and name.endswith(('_log','_planks','_stem'))})
-    facts=dict(hasWood=bool(materials),treesNearby=bool(state.get('trees')),
+    timber=any(o.get('kind')=='gather' and o.get('name','').endswith(('_log','_stem'))
+               for o in state.get('options',[]))
+    useful=sorted({o['name'] for o in state.get('options',[]) if o.get('uses')})
+    facts=dict(revision=4,station=state.get('workstation'),ingredients=useful,hasWood=bool(materials),treesNearby=bool(state.get('trees')) or timber,
                mode=state.get('gameMode'),version=state.get('gameVersion'))
-    fallback='craft' if materials else 'wood' if facts['treesNearby'] else 'surface'
+    fallback='tools' if facts['station'] else 'craft' if materials else 'wood' if facts['treesNearby'] else 'surface'
     path=(cache_dir or USER_GUIDES_DIR)/('survival-'+fallback+'.json')
     try:
         old=json.loads(path.read_text())
-        if old.get('facts')==facts and time.time()-old['time']<(21600 if old.get('hits') else 1800):
+        if old.get('facts')==facts and time.time()-old['time']<(1800 if old.get('hits') else 180):
             return old
     except (OSError,ValueError,KeyError,TypeError,AttributeError):
         pass
     topic=fallback
     schema=dict(type='object',additionalProperties=False,required=['topic'],
-                properties=dict(topic=dict(type='string',enum=list(TOPICS))))
+                properties=dict(topic=dict(type='string',enum=[fallback]+[key for key in TOPICS if key!=fallback])))
     source='inventory'
     try:
         result=qwen.send_plan(dict(model=qwen.MODEL,stream=False,temperature=0,
@@ -188,14 +193,17 @@ def survival_guide(state, *, cache_dir=None):
     except (OSError,ValueError,KeyError,TypeError):
         pass
     query=TOPICS[topic][0]
+    queries=list(dict.fromkeys([query,TOPICS[fallback][0],
+        'Minecraft survival wood planks crafting table recipe guide',
+        '我的世界 生存 开局 原木 木板 工作台 合成 教程']))
     try:
-        raw=qwen.search(query)
-        hits=[hit[:360] for hit in raw if relevant_hit(hit,topic)][:2]
+        raw=qwen.search_many(queries)
+        hits=[hit[:360] for hit in raw if any(relevant_hit(hit,key) for key in {topic,fallback,'craft'})][:4]
         outcome='matched' if hits else 'no_relevant_results'
     except (OSError,ValueError):
         hits=[]
         outcome='search_failed'
-    data=dict(time=time.time(),facts=facts,topic=topic,selector=source,query=query,hits=hits,
+    data=dict(time=time.time(),facts=facts,topic=topic,selector=source,query=query,queries=queries,hits=hits,
               outcome=outcome,reference=FIRST_DAY,summary=FIRST_DAY_NOTE)
     try:
         path.parent.mkdir(parents=True,exist_ok=True)
@@ -205,3 +213,29 @@ def survival_guide(state, *, cache_dir=None):
     except OSError:
         pass
     return data
+
+
+def live_guide(state):
+    import guide_lookup
+    guide=survival_guide(state)
+    if guide['hits']:
+        return guide
+    if state.get('workstation'):
+        url='https://www.digminecraft.com/tool_recipes/make_wooden_pickaxe.php'
+    else:
+        url='https://www.digminecraft.com/basic_recipes/make_crafting_table.php'
+    body=guide_lookup.fetch(url,timeout=5) or ''
+    lines=[' '.join(line.split())[:350] for line in body.splitlines()
+           if 'planks' in line.lower() and ('crafting' in line.lower() or 'pickaxe' in line.lower()) and '<|' not in line]
+    if lines:
+        return dict(guide,hits=[url+' '+max(lines,key=len)],outcome='direct_recipe')
+    return guide
+
+
+def guide_snapshot(reader,state):
+    key=(state.get('workstation'),state.get('gameVersion'),state.get('gameMode'),bool(state.get('trees')),
+         tuple(sorted(o['name'] for o in state.get('options',[]) if o.get('uses'))),
+         any(n and name.endswith(('_log','_planks','_stem')) for name,n in state.get('inventory',[])))
+    result=reader.read(key,state,ttl=180)
+    return result or dict(time=0,selector='cache',topic='initial',query='',hits=[],reference=FIRST_DAY,
+                          summary=FIRST_DAY_NOTE,outcome=reader.error or 'search_pending')

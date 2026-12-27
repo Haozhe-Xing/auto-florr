@@ -29,7 +29,7 @@ def predict(slot, frame, role, *, idle=False):
             retry = '向目标快速移动鼠标。' + goal
     response = team_runtime.infer(slot, frame, prompt, sampling=.65)
     action = packet(response.get('action'))
-    if retry and action and not (action['dx'] or action['dy'] or any(action['keys'])):
+    if retry and action and not (action['dx'] or action['dy'] or action.get('wheel') or any(action['keys'])):
         prompt = retry
         response = team_runtime.infer(slot, frame, prompt, sampling=.65)
     return dict(response, actor_prompt=prompt)
@@ -190,12 +190,12 @@ def turn(live,frames,plan,capture,move):
             continue
         if not a:
             results[k]='格式或输入未获允许'
-        elif not (a['dx'] or a['dy'] or any(a['keys'])):
+        elif not (a['dx'] or a['dy'] or a.get('wheel') or any(a['keys'])):
             results[k]='模型未输出输入'
         elif florr_status.classify(fresh[k])!=states[k]:
             results[k]='状态变化，放弃旧动作'
-        elif tasks[k]!='play' and any(key!='LB' for part in a['keys'] for key in part):
-            results[k]='恢复界面仅接受指针输入'
+        elif tasks[k]!='play' and any(key not in ('LB','Enter','Space','Escape') for part in a['keys'] for key in part):
+            results[k]='恢复界面未确认该操作'
         else:
             actions[k]=dict(a,cursor=live.pointers[k])
     if actions:
@@ -206,7 +206,7 @@ def turn(live,frames,plan,capture,move):
                 results[k]='未收到页面回执'
                 continue
             live.pointers[k]=entry['cursor']
-            results[k]=dict(cursor=entry['cursor'],dx=a['dx'],dy=a['dy'],keys=a['keys'])
+            results[k]=dict(cursor=entry['cursor'],dx=a['dx'],dy=a['dy'],wheel=a.get('wheel',0),keys=a['keys'])
             live.stats[k]['moves']+=int(bool(a['dx'] or a['dy']))
             live.stats[k]['attacks']+=int(tasks[k]=='play' and any(
                 key in ('LB','Space') for part in a['keys'] for key in part))

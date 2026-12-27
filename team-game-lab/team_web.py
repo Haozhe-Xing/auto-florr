@@ -34,12 +34,13 @@ def stalled_steps(previous, before, after, same_frame):
 
 def command(game,result):
     cmd=team_vision.packet(result.get('action'))
-    if cmd and (cmd['dx'] or cmd['dy'] or any(cmd['keys'])):
+    if cmd and (cmd['dx'] or cmd['dy'] or cmd.get('wheel') or any(cmd['keys'])):
         return cmd
     return None
 
 
 SCRIPT = """
+const {gameInput}=await import(new URL('./adaptive.mjs',data.module).href);
 const {observe} = await import(data.module);
 const results = {};
 for (const [k,name] of Object.entries(data.spaces)){
@@ -55,28 +56,7 @@ for (const [k,name] of Object.entries(data.spaces)){
   let sent = false;
   if(cmd && (!state.msg || data.recover?.[k])){
     const nx=Math.max(0,Math.min(w-1,x+cmd.dx)),ny=Math.max(0,Math.min(h-1,y+cmd.dy));
-    const held=new Set();
-    async function change(key,down){
-      if(key==='LB'){
-        if(down) await p.mouse.down(); else await p.mouse.up();
-      } else if(down) await p.keyboard.down(key); else await p.keyboard.up(key);
-    }
-    try {
-      const drag=cmd.keys.length>1 && cmd.keys.every(slice=>slice.includes('LB'));
-      const moving=x!==nx || y!==ny;
-      // Each turn reconnects to Ego Lite. Restore the pointer before pressing.
-      if(drag) await p.mouse.move(x,y,{label:'Lumine2 '+k});
-      if(!drag && (moving || cmd.keys.some(slice=>slice.includes('LB')))) await p.mouse.move(nx,ny,{label:'Lumine2 '+k});
-      for(const [i,slice] of (cmd.keys.length?cmd.keys:[[]]).entries()){
-        for(const key of held) if(!slice.includes(key)){await change(key,false);held.delete(key);}
-        for(const key of slice) if(!held.has(key)){await change(key,true);held.add(key);}
-        if(moving && drag){
-          const fraction=(i+1)/cmd.keys.length;
-          await p.mouse.move(Math.round(x+(nx-x)*fraction),Math.round(y+(ny-y)*fraction),{label:'Lumine2 '+k});
-        }
-        if(held.size) await p.evaluate(()=>new Promise(resolve=>setTimeout(()=>resolve(true),33)));
-      }
-    }finally{for(const key of held) await change(key,false);}
+    await gameInput(p,cmd,[x,y],[nx,ny]);
     x=nx;y=ny;
     sent=true;
     state = await p.evaluate(observe,data.game);

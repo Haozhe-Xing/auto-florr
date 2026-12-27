@@ -1,6 +1,6 @@
 // The browser receives bounded actions only. It has no model configuration.
 const aliases = {Left:'ArrowLeft',Right:'ArrowRight',Up:'ArrowUp',Down:'ArrowDown',' ':'Space'};
-const allowed = /^(?:[a-zA-Z0-9]|Arrow(?:Up|Down|Left|Right)|Space|Enter)$/;
+const allowed = /^(?:[a-zA-Z0-9]|Arrow(?:Up|Down|Left|Right)|Space|Enter|Shift|Escape|Backspace|LB|RB|MB)$/;
 const unsafe = 'a[href],form,input,textarea,select,[contenteditable],iframe';
 const clamp = (n, size) => Math.max(0, Math.min(size - 1, Math.round(n)));
 
@@ -48,30 +48,24 @@ export async function perform(page, request) {
       applied.push('LB');
     }
   } else {
-    const {dx=0,dy=0} = action.mouse || {};
-    if (Number.isFinite(dx) && Number.isFinite(dy) && (dx || dy)) {
-      await move(x+dx,y+dy);
-      applied.push('move');
-    }
-    let previous = new Set();
-    for (const slice of (action.keys_33ms || []).slice(0,6)) {
-      const keys = new Set(Array.isArray(slice) ? slice.slice(0,5) : []);
-      for (const key of keys) {
-        if (!action.sequence && previous.has(key)) continue;
-        if (key === 'LB') {
-          await checkPoint();
-          await page.mouse.click(Math.round(x),Math.round(y),{label:'Click inside game'});
-        } else if (typeof key === 'string' && allowed.test(aliases[key] || key)) {
-          const safe = await page.evaluate(({origin,unsafe}) => location.origin === origin &&
-            !document.querySelector('input[type=password]') && !document.activeElement?.closest(unsafe),
-            {origin:request.origin,unsafe});
-          if (!safe) throw Error('键盘焦点已离开游戏');
-          await page.keyboard.press(aliases[key] || key);
-        } else { ignored.push(key); continue; }
-        applied.push(key);
+    const {dx=0,dy=0,wheel=0} = action.mouse || {};
+    const start=[x,y];
+    if (![dx,dy,wheel].every(Number.isFinite)) throw Error('Invalid pointer data');
+    x=clamp(x+dx,view.w); y=clamp(y+dy,view.h);
+    const keys=(action.keys_33ms || []).map(slice=>{
+      const result=[];
+      for (const key of slice) {
+        const name=aliases[key] || key;
+        if(typeof name==='string' && allowed.test(name)) result.push(name);
+        else ignored.push(key);
       }
-      previous = keys;
-    }
+      return result;
+    });
+    applied.push(...await gameInput(page,{keys,wheel,sequence:action.sequence},start,[x,y],async()=>{
+      await checkPoint();
+      const safe=await page.evaluate(unsafe=>!document.activeElement?.closest(unsafe),unsafe);
+      if (!safe) throw Error('键盘焦点已离开游戏');
+    }));
   }
   await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() =>
     requestAnimationFrame(() => resolve(true)))));
@@ -150,4 +144,50 @@ export async function perform(page, request) {
   if (state.origin !== request.origin || state.blocked) throw Error('页面发生跳转或要求登录');
   await page.screenshot({path:request.frame});
   return {...state,cursor:[x,y],applied,ignored};
+}
+
+// One executor for independent game pages, co-op and single-player inference.
+export async function gameInput(page, cmd, start, end, check = async()=>{}) {
+  const buttons=new Map([['LB','left'],['RB','right'],['MB','middle']]);
+  const held=new Set(), applied=[];
+  const [x,y]=start, [nx,ny]=end;
+  const slices=cmd.keys;
+  const drag=slices.length>1 && [...buttons.keys()].some(k=>slices.every(s=>s.includes(k)));
+  const move=(x,y)=>page.mouse.move(Math.round(x),Math.round(y),{label:'Lumine2'});
+  async function change(key,down) {
+    if (down) await check();
+    const input=buttons.has(key)?page.mouse:page.keyboard;
+    const param=buttons.has(key)?{button:buttons.get(key)}:key;
+    if(down) await input.down(param); else await input.up(param);
+  }
+  const moving=x!==nx || y!==ny;
+  if (drag) await move(x,y);
+  else if (moving || cmd.wheel || slices.some(s=>s.some(k=>buttons.has(k)))) await move(nx,ny);
+  if (moving) applied.push('move');
+  if (cmd.wheel) {
+    await check();
+    await page.mouse.wheel(0,-100*cmd.wheel);
+    applied.push('wheel');
+  }
+  try {
+    for (const [i,slice] of slices.entries()) {
+      for (const key of held) if(cmd.sequence || !slice.includes(key)) {
+        await change(key,false);
+        held.delete(key);
+      }
+      for (const key of slice) if(!held.has(key)) {
+        await change(key,true);
+        held.add(key);
+        applied.push(key);
+      }
+      if (drag && moving) {
+        const t=(i+1)/slices.length;
+        await move(x+(nx-x)*t,y+(ny-y)*t);
+      }
+      if (held.size) await page.evaluate(()=>new Promise(r=>setTimeout(()=>r(true),33)));
+    }
+  } finally {
+    await Promise.all([...held].map(k=>change(k,false)));
+  }
+  return applied;
 }

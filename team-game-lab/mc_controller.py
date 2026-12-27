@@ -395,6 +395,12 @@ class Controller:
         state["travel"] = round(self._travel,2)
         return state
 
+    def perform(self, index):
+        result = self._request({"type":"perform","index":index}, timeout=42)
+        if result.get("type") != "receipt":
+            raise RuntimeError("missing interaction receipt")
+        return result
+
     def apply(self, action):
         reply = self._request({"type":"input","action":{
             **({"continuous":True} if getattr(self,"continuous",False) is True else {}),
@@ -487,7 +493,7 @@ class Controller:
             pass
 
 
-def start(host="127.0.0.1", port=25565, username="AutoPlayBot"):
+def start(host="127.0.0.1", port=25565, username="AutoPlayBot", *, survival=False):
     """启动 bridge 并等待 ready；超时/异常则终止进程并抛错，不留后台进程。"""
     avail = available()
     if not avail.get("ok"):
@@ -500,7 +506,7 @@ def start(host="127.0.0.1", port=25565, username="AutoPlayBot"):
         [str(BRIDGE_DIR / "node_modules"), env.get("NODE_PATH", "")]).rstrip(os.pathsep)
     proc = subprocess.Popen(
         [avail["node"], str(BRIDGE_JS), "--host", str(host), "--port", str(port),
-         "--username", str(username)],
+         "--username", str(username)] + (["--survival"] if survival else []),
         cwd=str(BRIDGE_DIR), env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
         stderr=stderr_file, text=False, bufsize=0, start_new_session=True)
     ctrl = Controller(proc, stderr_file)

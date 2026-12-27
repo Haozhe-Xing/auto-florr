@@ -23,7 +23,8 @@ class SurvivalGuideTests(unittest.TestCase):
             self.assertEqual(first,second)
             self.assertEqual(first['hits'],[hit])
             self.assertNotIn('1843',str(plan.call_args))
-            search.assert_called_once_with(mc_guide.TOPICS['wood'][0])
+            self.assertGreaterEqual(search.call_count,3)
+            search.assert_any_call(mc_guide.TOPICS['wood'][0])
             plan.assert_called_once()
 
     @patch('qwen_planner.search',side_effect=TimeoutError)
@@ -47,3 +48,72 @@ class SurvivalGuideTests(unittest.TestCase):
         self.assertEqual(facts['共用攻略']['summary'],'攻略示例')
         self.assertEqual(facts['附近树木'][0]['forward'],2)
         self.assertEqual(facts['附近树木'][0]['right'],2)
+
+    def test_dynamic_actions_use_server_indices(self):
+        state=dict(options=[dict(kind='unknown'),
+                            dict(kind='craft',name='slime_block',count=1,cost=['slime_ball×9']),
+                            dict(kind='gather',name='gravel',distance=2.1,visible=True)])
+        actions=team_mc.interactions(state)
+        self.assertEqual([r['index'] for r in actions.values()],[1,2])
+        self.assertEqual(team_mc.interactions({}),{})
+        for route in actions.values():
+            self.assertFalse(team_mc.continue_walk(dict(task='play',route=route),1,None,state))
+
+    @patch('team_mc.qwen.send_plan')
+    def test_planner_can_select_non_wood_recipe(self, send):
+        state=dict(inventory=[['clay_ball',4]],
+                   options=[dict(kind='craft',name='clay',count=1,cost=['clay_ball×4'])])
+        label=next(iter(team_mc.interactions(state)))
+        send.return_value={'A':dict(task='play',text=label)}
+        roles=team_mc.plan({'A':dict(path=__file__,state=state)},[])
+        self.assertEqual(roles['A']['route'],dict(index=0,kind='craft',name='clay'))
+
+    def test_delta_counts_split_stacks_and_consumption(self):
+        self.assertEqual(team_mc.inventory_delta([['a',3],['b',1]],[['a',1],['a',2],['c',4]]),
+                         {'b':-1,'c':4})
+
+    @patch('team_mc.qwen.send_plan')
+    def test_free_action_is_forwarded(self, send):
+        send.side_effect=[{'A':dict(task='play',text=text)} for text in ('自由操作','转身查看身后生物')]
+        roles=team_mc.plan({'A':dict(path=__file__,state={})},[])
+        self.assertEqual(roles['A'],dict(task='play',text='转身查看身后生物'))
+
+    def test_background_search_has_one_request_and_isolates_keys(self):
+        import threading
+        import qwen_planner as q
+        entered=threading.Event()
+        release=threading.Event()
+        calls=[]
+        def fetch(topic):
+            calls.append(topic)
+            entered.set()
+            release.wait(2)
+            return topic
+        reader=q.BackgroundGuide(fetch)
+        self.assertIsNone(reader.read('one','wood'))
+        self.assertIsNone(reader.read('one','wood'))
+        self.assertTrue(entered.wait(1))
+        self.assertEqual(len(calls),1)
+        release.set()
+        reader.worker.join(2)
+        self.assertEqual(reader.read('one','wood'),'wood')
+        self.assertIsNone(reader.read('two','tools'))
+        reader.worker.join(2)
+        self.assertEqual(reader.read('two','tools'),'tools')
+
+    @patch('qwen_planner.search')
+    def test_search_diversity_partial_timeout(self, search):
+        import qwen_planner as q
+        def fetch(query):
+            if query=='bad': raise TimeoutError()
+            return [query,'duplicate']
+        search.side_effect=fetch
+        self.assertEqual(q.search_many(['a','bad','b','b']),['a','b','duplicate'])
+
+    def test_combined_inputs_and_wheel(self):
+        from team_web import command
+        action=dict(mouse=dict(wheel=-1),keys_33ms=[['shift','e','RB'],['MB','two']])
+        result=command('runner',dict(action=action))
+        self.assertEqual(result['keys'],[['Shift','e','RB'],['MB','2']])
+        self.assertEqual(result['wheel'],-1)
+        self.assertEqual(command('dock',dict(action=dict(mouse=dict(wheel=1))))['wheel'],1)

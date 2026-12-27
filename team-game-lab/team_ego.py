@@ -98,6 +98,7 @@ console.log('PAIR_OK');
 """
 
 NATIVE = """
+const {gameInput}=await import(data.engine);
 const received={};
 await Promise.allSettled(pages.map(async ([k,page])=>{
   const cmd=data.actions[k];
@@ -106,23 +107,8 @@ await Promise.allSettled(pages.map(async ([k,page])=>{
   if(w!==data.sizes[k][0] || h!==data.sizes[k][1]) return;
   const x=Math.max(0,Math.min(w-1,cmd.cursor[0]+cmd.dx));
   const y=Math.max(0,Math.min(h-1,cmd.cursor[1]+cmd.dy));
-  const held=new Set();
-  async function change(key,down){
-    if(key==='LB') {
-      if(down) await page.mouse.down(); else await page.mouse.up();
-    } else if(down) await page.keyboard.down(key); else await page.keyboard.up(key);
-  }
-  try {
-    if(cmd.dx || cmd.dy || cmd.keys.some(slice=>slice.includes("LB"))) await page.mouse.move(x,y,{label:'Lumine2 '+k});
-    for(const slice of cmd.keys){
-      for(const key of held) if(!slice.includes(key)){await change(key,false); held.delete(key);}
-      for(const key of slice) if(!held.has(key)){await change(key,true);held.add(key);}
-      if(held.size) await page.evaluate(()=>new Promise(resolve=>setTimeout(()=>resolve(true),33)));
-    }
-    received[k]={sent:true,cursor:[x,y]};
-  } finally {
-    for(const key of held) await change(key,false);
-  }
+  await gameInput(page,cmd,cmd.cursor,[x,y]);
+  received[k]={sent:true,cursor:[x,y]};
 }));
 console.log('PAIR_OK '+JSON.stringify(received));
 """
@@ -210,7 +196,7 @@ console.log('PAIR_OK');
 
         def move(actions, sizes):
             if observe:
-                return request(OPEN + NATIVE,dict(ids=ids,actions=actions,sizes=sizes))
+                return request(OPEN + NATIVE,dict(ids=ids,actions=actions,sizes=sizes,engine=(ego_driver.ASSETS/"adaptive.mjs").as_uri()))
             request(OPEN + MOVE, dict(ids=ids, actions=actions, sizes=sizes, attack=bool(hunt_seconds or observe)))
 
         def start(slots, reconnect=False):
