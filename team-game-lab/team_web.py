@@ -46,7 +46,7 @@ for (const [k,name] of Object.entries(data.spaces)){
   let state = await p.evaluate(observe,data.game);
   const cmd = data.commands[k];
   let sent = false;
-  if(cmd){
+  if(cmd && (!state.msg || data.recover?.[k])){
     const nx=Math.max(0,Math.min(w-1,x+cmd.dx)),ny=Math.max(0,Math.min(h-1,y+cmd.dy));
     const held=new Set();
     async function change(key,down){
@@ -55,10 +55,18 @@ for (const [k,name] of Object.entries(data.spaces)){
       } else if(down) await p.keyboard.down(key); else await p.keyboard.up(key);
     }
     try {
+      const drag=cmd.keys.length>1 && cmd.keys.every(slice=>slice.includes('LB'));
+      const moving=x!==nx || y!==ny;
+      // Each turn reconnects to Ego Lite. Restore the pointer before pressing.
+      if(drag) await p.mouse.move(x,y,{label:'Lumine2 '+k});
+      if(!drag && (moving || cmd.keys.some(slice=>slice.includes('LB')))) await p.mouse.move(nx,ny,{label:'Lumine2 '+k});
       for(const [i,slice] of (cmd.keys.length?cmd.keys:[[]]).entries()){
         for(const key of held) if(!slice.includes(key)){await change(key,false);held.delete(key);}
         for(const key of slice) if(!held.has(key)){await change(key,true);held.add(key);}
-        if(i===0 && (x!==nx || y!==ny)) await p.mouse.move(nx,ny,{label:'Lumine2 '+k});
+        if(moving && drag){
+          const fraction=(i+1)/cmd.keys.length;
+          await p.mouse.move(Math.round(x+(nx-x)*fraction),Math.round(y+(ny-y)*fraction),{label:'Lumine2 '+k});
+        }
         if(held.size) await p.evaluate(()=>new Promise(resolve=>setTimeout(()=>resolve(true),33)));
       }
     }finally{for(const key of held) await change(key,false);}
@@ -69,7 +77,7 @@ for (const [k,name] of Object.entries(data.spaces)){
   if(data.start) await p.mouse.move(x,y,{label:'Center pointer'});
   await p.screenshot({path:data.frames[k]});
   results[k]={cursor:[x,y],size:[w,h],score:state.score,done:!!state.msg,sent,
-              cell:state.cursor,lit:state.lit};
+              lane:state.lane,cell:state.cursor,lit:state.lit};
 }
 console.log('WEB_RESULT '+JSON.stringify(results));
 """
@@ -84,13 +92,25 @@ def turn(data):
     raise RuntimeError('Ego Lite 未确认角色页面或输入')
 
 
+def actor_step(slot, frame, role, state, previous, controls, memory):
+    if memory and role['task']=='play':
+        goal=team_vision.objective(role)
+        response=team_runtime.infer(slot,frame,goal,cursor=state['cursor'])
+        return dict(response,actor_prompt=goal)
+    return team_vision.predict(slot,frame,role,pointer=state['cursor'],
+        size=state['size'],controls=controls,previous=previous)
+
+
 def run(game, count, steps):
     if game not in ego_driver.LOCAL or not 1 <= count <= 6 or not 1 <= steps <= 100:
         raise ValueError('游戏、角色数或步数无效')
     slots = 'ABCDEF'[:count]
     name = 'AutoPlay-'+uuid.uuid4().hex
     spaces = {k:name+'-'+k for k in slots}
-    with team_runtime.session(slots) as workers, ego_driver.local_page(game) as url, tempfile.TemporaryDirectory() as d:
+    memory=Path.home()/'.dsh/team-game/training/batch01'
+    if os.getenv('AUTOPLAY_ACTION_MEMORY')=='0' or not (memory/'train.jsonl').is_file():
+        memory=None
+    with team_runtime.session(slots,memory=memory) as workers, ego_driver.local_page(game) as url, tempfile.TemporaryDirectory() as d:
         frames = {k:str(Path(d)/(k+'.png')) for k in slots}
         data = dict(game=game,spaces=spaces,url=url,frames=frames,start=True,cursors={},commands={},
                     module=(ego_driver.ASSETS/'local.mjs').as_uri())
@@ -111,8 +131,7 @@ def run(game, count, steps):
                         if k in data['cursors']:
                             x,y = data['cursors'][k]
                             prev.update(dx=state[k]['cursor'][0]-x,dy=state[k]['cursor'][1]-y)
-                        r=team_vision.predict(k,frames[k],roles[k],pointer=state[k]['cursor'],
-                            size=state[k]['size'],controls=GOALS.get(game),previous=prev)
+                        r=actor_step(k,frames[k],roles[k],state[k],prev,GOALS.get(game),memory)
                         first=Path(d)/(k+'-before.png')
                         first.write_bytes(Path(frames[k]).read_bytes())
                         candidates[k]=(r,first)
@@ -121,6 +140,7 @@ def run(game, count, steps):
                         team_vision.log(dict(game=game,role=k,error=type(exc).__name__))
                         return None
                 data.update(start=False,cursors={k:v['cursor'] for k,v in state.items()},
+                            recover={k:roles[k]['task']=='recover' for k in active},
                             commands=team_runtime.parallel(active,predict))
                 state = turn(data)
                 for k,(r,first) in candidates.items():

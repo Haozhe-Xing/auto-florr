@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, ExitStack
 from contextvars import ContextVar, copy_context
 import fcntl
+import json
 from pathlib import Path
 import subprocess
 import time
@@ -19,7 +20,7 @@ def parallel(slots, fn):
         return {k: job.result() for k, job in jobs.items()}
 
 
-def infer(slot, frame, prompt, *, adaptive=False):
+def infer(slot, frame, prompt, *, adaptive=False, cursor=None):
     workers = _active.get()
     if workers is None:
         port = BASE + 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'.index(slot)
@@ -28,6 +29,12 @@ def infer(slot, frame, prompt, *, adaptive=False):
         if listener(port) != workers[slot]['pid']:
             raise RuntimeError(f'{slot} 的 Lumine2 进程已变化')
     url = f'http://127.0.0.1:{port}/act'
+    if cursor is not None:
+        if not workers or not workers[slot].get('visual_memory'):
+            raise RuntimeError('Visual memory requires an owned worker')
+        return models.decide_mlx([str(Path(frame).resolve())],
+            json.dumps(dict(goal=prompt,cursor=cursor)),endpoint=url,
+            mode='VisualMemory',timeout=60)
     return models.decide_mlx([str(Path(frame).resolve())], prompt, endpoint=url,
                              mode='Adaptive Thinking' if adaptive else 'Instant',
                              timeout=90 if adaptive else 35, temperature=.3 if adaptive else 0,
@@ -47,7 +54,9 @@ def listener(port):
 
 
 @contextmanager
-def session(slots, *, compact=False):
+def session(slots, *, compact=False, memory=None):
+    if memory is not None:
+        compact = True
     slots = tuple(slots)
     if not slots or len(set(slots)) != len(slots):
         raise ValueError('角色标识必须唯一')
@@ -75,7 +84,8 @@ def session(slots, *, compact=False):
                     script = Path(__file__).resolve().with_name('compact_act_server.py') if compact else root/'act_server.py'
                     log = stack.enter_context((locks/f'{port}.log').open('ab'))
                     proc = subprocess.Popen([home/'modelscope-env/bin/python', script,
-                                             '--port',str(port),'--preload'], cwd=root,
+                                             '--port',str(port),'--preload',
+                                             *(['--memory',str(memory)] if memory else [])], cwd=root,
                                             stdout=log, stderr=subprocess.STDOUT)
                     stack.callback(proc.wait)
                     stack.callback(proc.terminate)
@@ -92,6 +102,8 @@ def session(slots, *, compact=False):
                         w['pid'] == pid for w in workers.values()):
                     raise RuntimeError('需要独立的 Lumine2 进程')
                 workers[slot] = dict(port=port,pid=pid)
+                if memory:
+                    workers[slot]['visual_memory'] = True
                 break
             else:
                 raise RuntimeError('没有空闲的角色进程')

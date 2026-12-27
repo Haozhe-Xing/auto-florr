@@ -20,6 +20,7 @@ def main():
     cli = argparse.ArgumentParser()
     cli.add_argument('--port',required=True,type=int)
     cli.add_argument('--preload',action='store_true')
+    cli.add_argument('--memory',type=Path)
     args = cli.parse_args()
     sys.path.insert(0,str(Path.home()/'.dsh/team-game/lumine2'))
     import act_server as server
@@ -59,6 +60,9 @@ def main():
         print('MC 4bit ready',round(mx.get_peak_memory()/2**30,2),'GiB',flush=True)
 
     server.worker.submit(prepare).result()
+    if args.memory:
+        import action_memory
+        server.worker.submit(action_memory.install,server,args.memory).result()
     server.ThreadingHTTPServer(('127.0.0.1',args.port),server.Handler).serve_forever()
 
 
