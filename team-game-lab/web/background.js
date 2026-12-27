@@ -87,16 +87,27 @@ window.backgroundPanel = function(root) {
       return b;
     }));
   }
+  const activity=new Map();
   function showFlorr(row,f,watching) {
     const active=f.hunting;
     const mode=f.mode||'off';
     const afk=Object.keys(f.states||{}).filter(k=>f.states[k]==='afk');
     const offline=Object.keys(f.states||{}).filter(k=>['lost','offline'].includes(f.states[k]));
+    const idle=[];
+    if(!active) activity.clear();
+    if(active && mode==='live') for(const [k,p] of Object.entries(f.players||{})) {
+      const prev=activity.get(k);
+      const tick=[f.started,f.states[k],p.moves,p.attacks].join('/');
+      if(!prev || prev.tick!==tick || p.calls<prev.calls || !p.dialog ||
+          !/模型未输出输入|推理异常|未获允许|未收到页面回执/.test(p.dialog)) {
+        activity.set(k,{tick,calls:p.calls});
+      } else if(p.calls-prev.calls>=3) idle.push(k);
+    }
     row.roles.disabled=watching;
     if(watching) row.roles.value=String(f.roles);
     row.badge.textContent=mode==='live' && afk.length ? 'AFK '+afk.join(',') :
-      mode==='live' && offline.length ? '断线 '+offline.join(',') : mode==='live' && active ? '挂机中' : states[mode];
-    row.el.dataset.state=mode==='live' && (afk.length||offline.length) ? 'error' : mode;
+      mode==='live' && offline.length ? '断线 '+offline.join(',') : idle.length ? '无输入 '+idle.join(',') : mode==='live' && active ? '挂机中' : states[mode];
+    row.el.dataset.state=mode==='live' && (afk.length||offline.length||idle.length) ? 'error' : mode;
     row.alert.textContent=mode==='error'?f.message:'';
     const blocked=['starting','stopping'].includes(mode);
     controls(row,active ? [['停挂','pauseFlorr',blocked],['停止','unwatchFlorr',blocked]] :
@@ -147,6 +158,13 @@ window.backgroundPanel = function(root) {
       row.el.dataset.state=j?.state||'off';
       row.badge.textContent=states[row.el.dataset.state];
       row.alert.textContent=j?.error||'';
+      if(on && game.id==='minecraft' && j.result && !j.error && ['running','waiting'].includes(j.state)) {
+        const stalled=Object.entries(j.result.net||{}).filter(([,v])=>v!=null && v<0.05).map(([k])=>k);
+        if(!j.result.inputs || stalled.length) {
+          row.badge.textContent=!j.result.inputs?'上局无输入':'上局未移动 '+stalled.join(',');
+          row.el.dataset.state='error';
+        }
+      }
       const resume=['paused','pausing'].includes(j?.state);
       controls(row,on ? [[resume?'继续':'暂停',resume?'resume':'pause',j.state==='stopping'],
           ['停止','stop',j.state==='stopping']] : [['挂机','start',active.length>=data.limit]],j?.id);
@@ -157,8 +175,11 @@ window.backgroundPanel = function(root) {
       if(j?.result) {
         const r=j.result;
         row.details.append(make('small','上局'+(r.scoreLabel||'得分')+' '+(r.score??'—')));
-        for(const [k,w] of Object.entries(r.workers||{}))
-          row.details.append(make('small',k+' · Lumine2 '+w.port+' · '+({play:'参与',hold:'等待',explore:'探索',follow:'跟随',survey:'观察'}[r.roles[k]]||'等待')));
+        for(const [k,w] of Object.entries(r.workers||{})) {
+          const role=r.roles?.[k];
+          row.details.append(make('small',k+' · Lumine2 '+w.port+' · '+({play:'参与',hold:'等待',explore:'探索',follow:'跟随',survey:'观察'}[role?.task||role]||'等待')+(role?.text?' · '+role.text:'')));
+          if(r.travel?.[k]!=null) row.details.append(make('small',k+' · 累计路程 '+r.travel[k]+' 格'));
+        }
       }
     }
   };
