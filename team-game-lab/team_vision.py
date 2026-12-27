@@ -25,7 +25,7 @@ def button(path, task):
     return candidates[0] if len(candidates)==1 else None
 
 
-def click_point(action, box, scale=2):
+def click_point(action, box, scale=2, scale_y=None):
     if not isinstance(action,dict):
         return None
     slices = action.get('keys_33ms') or []
@@ -38,7 +38,7 @@ def click_point(action, box, scale=2):
     dx,dy = mouse.get('dx',0),mouse.get('dy',0)
     x,y,w,h = box
     if type(dx)==type(dy)==int:
-        point = (x+round(dx/scale),y+round(dy/scale))
+        point = (x+round(dx/scale),y+round(dy/(scale_y or scale)))
         if still_inside(point,box):
             return point
 
@@ -53,14 +53,14 @@ def still_inside(point, box):
 def propose(k, path, task, box, scope):
     import cv2
     x,y,_,_ = box
-    w,h,scale = {'panel':(225,130,2),'close':(160,90,3),'wide':(450,265,1)}[scope]
+    w,h = {'panel':(225,130),'close':(160,90),'wide':(450,265)}[scope]
     image = cv2.imread(str(path))[y-h:y+h,x-w:x+w]
     focus = Path(path).with_suffix('.focus.png')
-    if not cv2.imwrite(str(focus),cv2.resize(image,(2*w*scale,2*h*scale))):
+    if not cv2.imwrite(str(focus),cv2.resize(image,(900,520))):
         raise OSError('无法保存按钮视图')
     goal = '关闭断线提示，点击确定' if task=='ack' else '进入游客训练场，点击开始'
     result = team_runtime.infer(k,focus,goal+'。光标在视图中心的目标按钮上。现在请按下鼠标左键 LB。',adaptive=True)
-    return click_point(result.get('action'),box,scale)
+    return click_point(result.get('action'),box,450/w,260/h)
 
 
 def turn(live, frames, plan, capture, click, move):
