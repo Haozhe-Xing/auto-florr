@@ -30,7 +30,9 @@ def passages(state):
             elif head not in air:
                 line.append('头部受阻')
             elif foot not in air:
-                line.append('台阶或障碍')
+                clear = (blocks.get((x,2,z)) in air and blocks.get((0,2,0)) in air)
+                solid = foot in {'stone','dirt','grass_block','granite','andesite','sand','gravel','deepslate'}
+                line.append('可登台阶' if clear and solid else '台阶或障碍')
             elif floor in air or floor in ('lava','water'):
                 line.append('无安全地面')
             else:
@@ -41,8 +43,11 @@ def passages(state):
 
 def destinations(state, last=None):
     options = {}
+    steps = []
     for direction, line in passages(state).items():
         length = next((i for i,cell in enumerate(line) if cell!='净空'), len(line))
+        if line[0]=='可登台阶':
+            steps.append(f'{direction}方高一格平台')
         if length:
             options[f'{direction}方连续{length}格空地'] = length
     # Keep an escape route at dead ends, but don't propose immediate reversals
@@ -51,7 +56,7 @@ def destinations(state, last=None):
     onward = {name:n for name,n in options.items() if name[0] != opposite}
     routes = onward or options
     minimum = min(2, max(routes.values(),default=0))
-    return [name for name,n in routes.items() if n >= minimum]
+    return steps + [name for name,n in routes.items() if n >= minimum]
 
 
 def displacement(start, end):
@@ -73,6 +78,15 @@ def last_direction(previous, slot):
     return None
 
 
+def continue_walk(role, receipt, start, state):
+    if receipt != 1 or role['task'] != 'play' or not role['text'].endswith('格空地'):
+        return False
+    movement = displacement(start, state.get('pos'))
+    if not movement or movement < .05 or (state.get('health') or 0) < 12:
+        return False
+    return passages(state)[role['text'][0]][:2] == ['净空','净空']
+
+
 def plan(views,previous=None):
     facts={k:{name:(view.get('state') or {}).get(name) for name in
              ('pos','health','food','yaw','pitch','travel')} for k,view in views.items()}
@@ -85,7 +99,7 @@ def plan(views,previous=None):
     return team_vision.assignments('minecraft',{k:v['path'] for k,v in views.items()},facts,
             [{key:row[key] for key in ('start','end','inputs','score') if key in row}
              for row in previous],
-            '安全探索，只移动观察，不破坏方块。角色需两格净空，一格洞不可穿行。结合近到远三格与实际位置，选可达开阔处，优先离开狭窄死角。无输入或位置未变时重新选路线，禁止重复原目标。text从可选目的地中原样选一项，优先持续探索，避免折返。危险或无安全路线则等待。', destinations=choices)
+            '安全探索，只移动观察，不破坏方块。角色需两格净空，一格洞不可穿行。结合近到远三格与实际位置，选可达开阔处，优先离开狭窄死角。无输入或位置未变时重新选路线，禁止重复原目标。text从可选目的地中原样选一项，优先登上安全的高一格平台离开低洼地，避免折返。危险或无安全路线则等待。', destinations=choices)
 
 
 def run(count,steps,port):
@@ -110,6 +124,8 @@ def run(count,steps,port):
             goal = team_vision.objective(roles[k])
             key = {'前':'W', '后':'S', '左':'A', '右':'D'}[goal[0]]
             prompt = f'现在按住 {key} 键不放，连续六个时间片保持移动。'
+            if goal.endswith('平台'):
+                prompt = f'现在按住 {key} 键和 Space 键不放，跳上台阶。'
             prediction = team_runtime.infer(k, views[k]['path'], prompt)
             prediction['actor_prompt'] = prompt
             action=prediction.get('action') or {}
@@ -130,13 +146,19 @@ def run(count,steps,port):
                 return type(exc).__name__
         views=team_runtime.parallel(slots,capture)
         origin = {k:(views[k].get('state') or {}).get('pos') for k in slots}
-        for _ in range(steps):
+        reuse = False
+        for step in range(steps):
             candidates={}
-            roles=plan(views,previous)
+            if not reuse or step % 3 == 0:
+                roles=plan(views,previous)
             receipts=team_runtime.parallel(slots,safe_act)
             starts = {k:views[k]['state'].get('pos') for k in slots}
             views=team_runtime.parallel(slots,capture)
             ends = {k:views[k]['state'].get('pos') for k in slots}
+            # Continue a short walk only while movement and the path are confirmed.
+            # Every slice still comes from fresh Lumine2 inference on a new capture.
+            reuse = all(continue_walk(roles[k],receipts[k],starts[k],views[k]['state'])
+                        for k in slots)
             event = dict(roles=roles,inputs=receipts,start=starts,end=ends)
             previous = (previous + [event])[-3:]
             team_vision.log(dict(game='minecraft',**event,

@@ -272,7 +272,7 @@ function worldState() {
   for (let dz = -4; dz <= 4; dz++) {
     for (let dx = -4; dx <= 4; dx++) {
       // y=+1 是齐头障碍（一格高的墙/树干），必须采样，否则示意图看起来像可通行空气。
-      for (const dy of [-1, 0, 1]) {
+      for (const dy of [-1, 0, 1, 2]) {
         try {
           const b = bot.blockAt(new Vec3(Math.floor(p.x) + dx, base + dy, Math.floor(p.z) + dz));
           if (b && b.name) blocks.push({ x: dx, y: dy, z: dz, name: b.name });
