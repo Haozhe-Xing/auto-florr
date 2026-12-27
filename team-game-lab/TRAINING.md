@@ -1,5 +1,7 @@
 # Lumine2 单帧动作数据
 
+连续研究使用 [空闲调度器](server/training/autoresearch/ongoing/idle/README.md)。早期的六小时调度仅用于历史对照。见[环境导出、实验入口与 001 复跑](repro/README.md)。只在本机保留样本、模型输出、验证记录、权重和通知身份。
+
 在服务器的 AutoPlay 源码目录运行。每轮使用本地游戏和独立的 Ego Lite 任务空间，结束后关闭该空间。不要把数据目录放在 Git 仓库中。
 
 ```sh

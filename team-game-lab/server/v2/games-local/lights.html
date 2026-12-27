@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="zh"><head><meta charset="utf-8"><title>Lights Out 25 — 关灯</title>
+<style>
+  body{margin:0;background:#0d1117;color:#e6edf3;font:16px/1.5 -apple-system,sans-serif;display:flex;flex-direction:column;align-items:center;justify-content:center;height:100vh}
+  #hud{font-size:22px;margin-bottom:14px;letter-spacing:1px}
+  #grid{display:grid;grid-template-columns:repeat(5,72px);grid-template-rows:repeat(5,72px);gap:8px}
+  .c{border-radius:8px;background:#1f2937;border:2px solid #30363d;transition:none}
+  .c.on{background:#f0b429;border-color:#ffd166}
+  .c.cur{outline:3px solid #58a6ff;outline-offset:2px}
+  #msg{height:24px;margin-top:12px;color:#7ee787;font-weight:600}
+  #tip{color:#8b949e;font-size:13px;margin-top:6px}
+</style></head>
+<body>
+  <div id="hud">LIT <span id="lit">0</span> &nbsp; MOVES <span id="moves">0</span></div>
+  <div id="grid"></div>
+  <div id="msg"></div>
+  <div id="tip">方向键移动光标，空格切换灯。目标：把亮着的灯全部关掉（LIT 0）。</div>
+<script>
+  const N = 5, g = document.getElementById('grid');
+  let cells = [], cur = 0, moves = 0, done = false;
+  for (let i = 0; i < N * N; i++) {
+    const d = document.createElement('div');
+    d.className = 'c'; g.appendChild(d); cells.push(d);
+  }
+  const idx = () => { const on = []; cells.forEach((c, i) => { if (c.classList.contains('on')) on.push(i); }); return on; };
+  function paint() {
+    cells.forEach((c, i) => c.classList.toggle('cur', i === cur));
+    document.getElementById('lit').textContent = idx().length;
+    document.getElementById('moves').textContent = moves;
+  }
+  function reset() {
+    cells.forEach(c => c.classList.remove('on'));
+    // 8 盏灯，避开光标位
+    const pool = [...Array(25).keys()].filter(i => i !== 0).sort(() => Math.random() - 0.5).slice(0, 8);
+    pool.forEach(i => cells[i].classList.add('on'));
+    cur = 0; moves = 0; done = false;
+    document.getElementById('msg').textContent = '';
+    paint();
+  }
+  addEventListener('keydown', (e) => {
+    if (done) return;
+    const r = Math.floor(cur / N), c = cur % N;
+    if (e.key === 'ArrowUp' && r > 0) cur -= N;
+    else if (e.key === 'ArrowDown' && r < N - 1) cur += N;
+    else if (e.key === 'ArrowLeft' && c > 0) cur -= 1;
+    else if (e.key === 'ArrowRight' && c < N - 1) cur += 1;
+    else if (e.key === ' ') { cells[cur].classList.toggle('on'); moves++; }
+    else return;
+    e.preventDefault();
+    paint();
+    if (idx().length === 0) { done = true; document.getElementById('msg').textContent = 'ALL CLEAR — 全部关灯'; }
+  });
+  reset();
+</script>
+</body></html>

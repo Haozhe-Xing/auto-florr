@@ -8,10 +8,13 @@ class Planning(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d, patch.object(q,"CACHE",Path(d)):
             planner=q.Planner(dict(id="test",name="test"),dict(id="mlx:lumine2"),"play","agent-v1.2:test")
             planner.profile={"game":"test","system":"brief"}
+            frame = q.CACHE / "frame"
+            frame.write_bytes(b"fixture")
+            if planner.stages: planner.stages.bind(planner, {})
             answer=dict(task="goal",mission="mission",assessment="observed",evidence="visible")
             with patch.object(q,"ask",return_value=answer) as ask:
                 for count in [1,3,3]:
-                    planner._refresh("frame",json.dumps(dict(inventory=[["thing",count]])))
+                    planner._refresh(frame,json.dumps(dict(inventory=[["thing",count]])))
                 self.assertEqual(planner.version,1)
                 self.assertEqual(planner.baseline,[["thing",3]])
                 self.assertIn("无变化",ask.call_args.args[0])

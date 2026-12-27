@@ -1,5 +1,7 @@
 # dsh-nuro-control
 
+AutoPlay 的[服务器源码和实验复现说明](team-game-lab/repro/README.md)包含跨游戏训练、空闲调度、配置模板和版本核对步骤。训练数据、权重和密钥需在本机另行准备。
+
 dsh（DeepSeek Harness）的「nuro-sama 式电脑自主控制」能力。**本仓库是完整、可重建的部署存档**——当本机 dsh 崩溃或换机时，可凭此从 0 恢复。
 
 对标 Neuro-sama 的桌面操控范式：感知屏幕 → 本地 LLM 推理 → 执行动作 → 校验，形成全自主闭环。

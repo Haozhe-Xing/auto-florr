@@ -120,7 +120,31 @@ export async function perform(page, request) {
         }
       }
     }
-    return {hud, points, targets, origin:location.origin, viewport:[innerWidth,innerHeight],
+    // Only visible, unobscured CSS grid cells. Never read game variables or data attributes.
+    const grids=[];
+    for(const g of [...document.querySelectorAll('main,section,div')].slice(0,240)){
+      if(!['grid','inline-grid'].includes(getComputedStyle(g).display) ||
+         g.children.length<4 || g.children.length>100)continue;
+      const cells=[],colors=[];
+      for(const c of g.children){
+        const b=c.getBoundingClientRect(), x=b.x+b.width/2,y=b.y+b.height/2;
+        if(b.width<8 || b.height<8 || !c.contains(document.elementFromPoint(x,y)) ||
+           !c.checkVisibility({opacityProperty:true,visibilityProperty:true}))continue;
+        const style=getComputedStyle(c);
+        const color=[style.backgroundColor,style.outlineColor,style.outlineWidth,style.borderTopColor].join('/');
+        if(!colors.includes(color))colors.push(color);
+        const text=c.innerText.trim().slice(0,6);
+        cells.push([Math.round(x*1000/innerWidth),Math.round(y*1000/innerHeight),colors.indexOf(color),text]);
+      }
+      if(cells.length!==g.children.length)continue;
+      const xs=[...new Set(cells.map(c=>c[0]))].sort((a,b)=>a-b);
+      const ys=[...new Set(cells.map(c=>c[1]))].sort((a,b)=>a-b);
+      if(xs.length<2||ys.length<2||xs.length*ys.length!==cells.length)continue;
+      const rows=ys.map(y=>xs.map(x=>cells.find(c=>c[0]===x&&c[1]===y)).map(c=>c?(c[3]||String.fromCharCode(65+c[2])):'?'));
+      grids.push({xs,ys,rows});
+      break;
+    }
+    return {hud, points, targets, grids, origin:location.origin, viewport:[innerWidth,innerHeight],
       blocked:!!document.querySelector('input[type=password]')};
   });
   if (state.origin !== request.origin || state.blocked) throw Error('页面发生跳转或要求登录');

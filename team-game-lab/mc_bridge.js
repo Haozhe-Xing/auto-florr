@@ -73,6 +73,7 @@ let shuttingDown = false;
 function markBotDead(tag, e) {
   if (botDead) return;
   botDead = true;
+  try {releaseAll();} catch(e) {warn('release',e);}
   warn(tag, e);
   send({ type: 'error', message: 'Mineflayer bot 已断开' + (e ? '：' + errText(e) : '') });
 }
@@ -92,6 +93,7 @@ function markReady() {
   send({ type: 'ready' });
 }
 // Wait for spawn so pose and inventory are available.
+bot.on('death',()=>releaseAll());
 bot.once('spawn', () => {
   markReady();
 
@@ -171,20 +173,48 @@ async function renderHeadless(outPath) {
 const mapping = {w:'forward',s:'back',a:'left',d:'right',space:'jump',
   shift:'sneak',lshift:'sneak',rshift:'sneak',ctrl:'sprint',lctrl:'sprint',rctrl:'sprint'};
 const delay = ms => new Promise(resolve=>setTimeout(resolve,ms));
+// Sample-and-hold only on the continuous protocol. Never re-issue an edge.
+let left=false, right=false, digging=false, held=[], watchdog=null, expired=[], generation=0;
+function releaseLeft(){
+  if(digging && bot.targetDigBlock) bot.stopDigging();
+  digging=false;
+}
+function releaseAll(){
+  generation++;
+  if(watchdog) clearTimeout(watchdog);
+  watchdog=null;
+  bot.clearControlStates();
+  releaseLeft();
+  if(right) bot.deactivateItem();
+  left=right=false;
+  held=[];
+}
 async function execute(a) {
+  const before=held.slice(), timedOut=expired;
+  expired=[];
+  if(watchdog) clearTimeout(watchdog);
+  watchdog=null;
+  const epoch=generation;
+  const valid=()=>{ if(epoch!==generation) throw Error("input cancelled"); };
+  if(a.continuous===true) watchdog=setTimeout(()=>{
+    expired=held.slice();
+    releaseAll();
+  },8000);
+  let done=false;
+
   const mouse=a.mouse||{}, dx=Number(mouse.dx)||0, dy=Number(mouse.dy)||0;
   const applied=[], ignored=new Set();
   const slices=Array.isArray(a.keys_33ms)?a.keys_33ms.slice(0,6):[];
-  let left=false,right=false,digging=false;
-  function releaseLeft(){
-    if(digging && bot.targetDigBlock) bot.stopDigging();
-    digging=false;
-  }
   try {
+    // Drop omitted buttons before applying a camera delta.
+    const first=new Set([].concat(slices[0]||[]).map(k=>String(k).toLowerCase()));
+    if(left && !first.has('lb')) {releaseLeft();left=false;}
+    if(right && !first.has('rb')) {bot.deactivateItem();right=false;}
     if(dx||dy) {
       await bot.look(bot.entity.yaw-dx*Math.PI/1200,clampPitch(bot.entity.pitch-dy*Math.PI/1200),true);
       applied.push({look:[dx,dy]});
     }
+    valid();
     if(mouse.wheel) {
       bot.setQuickBarSlot(((bot.quickBarSlot-Math.trunc(mouse.wheel))%9+9)%9);
       applied.push({wheel:mouse.wheel});
@@ -216,18 +246,22 @@ async function execute(a) {
         const b=bot.blockAtCursor(4.5);
         if(b) await bot.activateBlock(b);
         else bot.activateItem();
+        valid();
         applied.push({i,rb:b?.name||'use'});
       }
       if(right&&!keys.has('rb')) bot.deactivateItem();
       left=keys.has('lb'); right=keys.has('rb');
+      held=[...keys].filter(k=>Object.hasOwn(mapping,k)||k==='lb'||k==='rb');
       await delay(33);
+      valid();
     }
+    done=true;
   } finally {
-    bot.clearControlStates();
-    releaseLeft();
-    if(right) bot.deactivateItem();
+    if(!done || a.continuous!==true || slices.length!==6 || !held.length) releaseAll();
   }
-  return {applied,ignored:[...ignored],idle:!applied.length};
+  const released=before.filter(k=>!held.includes(k));
+  return {applied,ignored:[...ignored],held:held.slice(),released,timedOut,
+          idle:!applied.length && !released.length && !held.length};
 }
 function worldState() {
 
@@ -256,11 +290,12 @@ function worldState() {
   }
   return {
     pos: { x: p.x, y: p.y, z: p.z },
+    gameVersion: bot.version || null, worldName: bot.game?.worldName || null,
     health: bot.health === undefined ? 0 : bot.health,
     food: bot.food === undefined ? 0 : bot.food,
     yaw: bot.entity ? bot.entity.yaw : 0,
     pitch: bot.entity ? bot.entity.pitch : 0,
-    blocks, entities,
+    blocks, entities, held:held.slice(), timedOut:expired.slice(),
     inventory: bot.inventory.items().map(i=>[i.name,i.count]),
     selected: bot.heldItem?.name || null,
     cursor: bot.blockAtCursor(4.5)?.name || null,
@@ -310,6 +345,7 @@ async function handle(msg) {
 function shutdown() {
   if (shuttingDown) return;
   shuttingDown = true;
+  try {releaseAll();} catch(e) {warn("release",e);}
   try {
     if (bot.viewer && typeof bot.viewer.close === 'function') bot.viewer.close();
     bot.end();

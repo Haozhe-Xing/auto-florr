@@ -16,13 +16,16 @@ class FeedbackTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td, patch.object(q,"CACHE",Path(td)):
             planner=q.Planner({"id":"g","name":"G"},{"id":"mlx:lumine2"},"play","agent-v1")
             planner.profile={"game":"G","system":"rules"}
+            frame = q.CACHE / "frame"
+            frame.write_bytes(b"fixture")
+            if planner.stages: planner.stages.bind(planner, {})
             planner.task="original"
             planner.version=7
             with patch.object(q,"ask",return_value={"task":"original"}):
-                planner._refresh("frame","{}")
+                planner._refresh(frame,"{}")
             self.assertEqual(planner.version,7)
             with patch.object(q,"ask",side_effect=[{"task":"original"},{"task":"new"}]):
-                planner._refresh("frame",'{"recent":[{"idle":true},{"idle":true}]}')
+                planner._refresh(frame,'{"recent":[{"idle":true},{"idle":true}]}')
             self.assertEqual((planner.version,planner.task),(8,"new"))
 
     def test_bad_key_retry(self):

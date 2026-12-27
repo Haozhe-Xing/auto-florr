@@ -86,7 +86,8 @@ def play(game, url, steps, goal, space, env, folder):
         result = models.decide(model, decision.frames, decision.instruction, decision.history,
                                mode="Instant", temperature=0.3)
         action = result.get("action") or {}
-        print("[执行器] Lumine2",flush=True)
+        action = {k:action[k] for k in ("mouse","keys_33ms") if k in action}
+        print("[执行器] Lumine2", flush=True)
         next_frame = folder / f"{i+1}.png"
         after = browser_step(space, dict(origin=origin, frame=str(next_frame),
             cursor=state["cursor"], action=action), env)
@@ -95,6 +96,8 @@ def play(game, url, steps, goal, space, env, folder):
                    commands=[{"applied":sent}] if sent else [], ignored=after["ignored"],
                    native=native, control=control, parseOk=bool(action), raw=result.get("raw"))
         rows.append(row)
+        with (folder/"native.jsonl").open("a") as trace:
+            trace.write(json.dumps(row,ensure_ascii=False)+"\n")
         frame, state = next_frame, after
         print(f"[自主] {i+1}/{steps} · v{decision.version} · 输入 {sent} · {' '.join(state['hud'].split())[:58]}",flush=True)
         match = END.search(state["hud"])

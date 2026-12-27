@@ -1,0 +1,348 @@
+'use strict';
+/*
+ * Mineflayer bridge：stdin JSON 行命令 → bot API；stdout 只输出 JSON 行。
+ *
+ * 视觉输入：prismarine-viewer 在 localhost 起一个无界面渲染服务，
+ * 再用本机 Chrome 的 --headless=new 离屏截图 bot 第一人称视角到 PNG。
+ * 不打开可见浏览器窗口、不启动 Minecraft 客户端、不占用用户键鼠/桌面。
+ * 渲染不可用时返回 ok:false，由 Python 侧用结构化世界状态合成示意图。
+ */
+const mineflayer = require('mineflayer');
+const { spawn } = require('child_process');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+
+function arg(name, def) {
+  const i = process.argv.indexOf('--' + name);
+  return i >= 0 && process.argv[i + 1] ? process.argv[i + 1] : def;
+}
+const host = arg('host', '127.0.0.1');
+const port = parseInt(arg('port', '25565'), 10);
+const username = arg('username', 'AutoPlayBot');
+const CHROME = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
+
+function send(obj) {
+  process.stdout.write(JSON.stringify(obj) + '\n');
+}
+function fail(id, reason) {
+  send({ type: id === undefined ? 'error' : 'renderResult', id, ok: false,
+         reason: String(reason && reason.message ? reason.message : reason).slice(0, 300) });
+}
+function errText(e) { return String(e && e.message ? e.message : e).split('\n')[0].slice(0, 300); }
+// 统一错误出口：只写 stderr，绝不污染 stdout 的 JSON 行协议
+function warn(tag, e) {
+  console.error('[bridge] ' + tag + ': ' + errText(e));
+}
+// 需要让 Python 侧知晓的失败才用它发 error JSON 行
+function warnSend(tag, e) {
+  warn(tag, e);
+  send({ type: 'error', where: tag, message: errText(e) });
+}
+
+let viewerFactory = null;
+const voxelPath = path.resolve('voxel/voxel.js');
+const useVoxel = fs.existsSync(voxelPath) && fs.existsSync(path.join(os.homedir(),'.minecraft/versions/26.1/26.1.jar'));
+if (!useVoxel) try { viewerFactory = require('prismarine-viewer').mineflayer; }
+catch (e) { viewerFactory = null; warn('viewer-require', e); }
+
+const bot = mineflayer.createBot({ host, port, username });
+
+let chunksReady = false;
+async function ensureChunks() {
+  if (chunksReady) return true;
+  try {
+    if (typeof bot.waitForChunksToLoad === 'function') {
+      await Promise.race([
+        bot.waitForChunksToLoad(),
+        new Promise((resolve) => setTimeout(resolve, 8000)),
+      ]);
+    }
+    chunksReady = true;
+  } catch (e) { warn('waitForChunksToLoad', e); }
+  return chunksReady;
+}
+
+
+let readySent = false;
+let viewerPort = 38000 + (process.pid % 5000);
+let viewerStarted = false;
+let botDead = false;   // bot 断开后 fail-fast：后续命令一律立即返回 error，不再等超时
+let shuttingDown = false;
+
+function markBotDead(tag, e) {
+  if (botDead) return;
+  botDead = true;
+  warn(tag, e);
+  send({ type: 'error', message: 'Mineflayer bot 已断开' + (e ? '：' + errText(e) : '') });
+}
+
+function markReady() {
+  if (readySent) return;
+  readySent = true;
+  if (viewerFactory) {
+    try {
+      viewerFactory(bot, { port: viewerPort, firstPerson: true, viewDistance: 2 });
+      viewerStarted = true;
+    } catch (e) {
+      warn('viewer-start', e);
+      send({ type: 'warn', message: 'viewer 启动失败: ' + errText(e) });
+    }
+  }
+  send({ type: 'ready' });
+}
+// Wait for spawn so pose and inventory are available.
+bot.once('spawn', () => {
+  markReady();
+
+  ensureChunks().catch(e=>warn("chunks",e));
+});
+bot.on('end', () => { if (!shuttingDown) markBotDead('bot-end', '连接已结束'); });
+bot.on('error', (e) => markBotDead('bot-error', e));
+
+function httpAlive(url) {
+  return new Promise((resolve) => {
+    try {
+      const http = require('http');
+      const req = http.get(url, (res) => { res.resume(); resolve(res.statusCode === 200); });
+      req.setTimeout(1500, () => { req.destroy(); resolve(false); });
+      req.on('error', (e) => { warn('httpAlive.request', e); resolve(false); });
+    } catch (e) { warn('httpAlive', e); resolve(false); }
+  });
+}
+
+let renderDisabled = null;   // 环境性失败：永久缓存原因，避免每步重复等待 Chrome 超时
+let renderFailures = 0;      // 暂时性失败：允许重试，累计到阈值才永久禁用
+const RENDER_MAX_FAILURES = 3;
+// 环境性：本机缺少依赖/组件，重试无意义；暂时性：服务抖动/截图超时/内容为空，可恢复。
+const RENDER_ENV_MARKERS = ['Chrome', 'canvas', 'prismarine-viewer', '未找到'];
+const RENDER_TRANSIENT_MARKERS = ['服务未就绪', '超时', '内容为空'];
+
+function isEnvRenderFailure(reason) {
+  const s = String(reason || '');
+  return RENDER_ENV_MARKERS.some((k) => s.includes(k));
+}
+
+function noteRenderFailure(reason) {
+  if (isEnvRenderFailure(reason)) {
+    renderDisabled = reason;
+    return;
+  }
+  // 暂时性（含未列出的未知原因）先重试，不立即永久禁用。
+  renderFailures += 1;
+  if (renderFailures >= RENDER_MAX_FAILURES) renderDisabled = reason;
+}
+
+async function renderHeadless(outPath) {
+  if (useVoxel) {
+    await ensureChunks();
+    require(voxelPath)(bot,outPath);
+    return;
+  }
+  if (renderDisabled) throw new Error(renderDisabled);
+  if (!viewerFactory || !viewerStarted) throw new Error('prismarine-viewer 不可用');
+  if (!fs.existsSync(CHROME)) throw new Error('未找到 Chrome headless');
+  const url = `http://127.0.0.1:${viewerPort}/`;
+  if (!await httpAlive(url)) throw new Error('离屏渲染服务未就绪');
+  const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'mcview-'));
+  const args = [
+    '--headless=new', '--no-first-run', '--no-default-browser-check',
+    '--disable-extensions', '--mute-audio', '--hide-scrollbars',
+    '--enable-unsafe-swiftshader', '--use-gl=angle', '--use-angle=swiftshader',
+    `--user-data-dir=${profile}`, '--window-size=1280,720',
+    '--virtual-time-budget=1800', `--screenshot=${outPath}`, url,
+  ];
+  try {
+    await new Promise((resolve, reject) => {
+      const child = spawn(CHROME, args, { stdio: 'ignore' });
+      const timer = setTimeout(() => { child.kill('SIGKILL'); reject(new Error('headless 截图超时')); }, 12000);
+      child.on('error', (e) => { clearTimeout(timer); reject(e); });
+      child.on('exit', () => { clearTimeout(timer); resolve(); });
+    });
+    const st = fs.statSync(outPath);
+    if (st.size < 2048) throw new Error('离屏截图内容为空');
+  } finally {
+    try { fs.rmSync(profile, { recursive: true, force: true }); }
+    catch (e) { warn('render-cleanup-profile', e); }
+  }
+}
+
+// The only source of input is the current model packet.
+const controls='forward back left right jump sneak sprint'.split(' ')
+let bag=false,x=320,y=180,prev=new Set(),expiry
+function ui(){
+ const win=bot.currentWindow||bot.inventory
+ const open=bag||!!bot.currentWindow
+ const slots=win.slots.map((it,i)=>{
+   let n=i-win.inventoryStart, col=n%9,row=Math.floor(n/9)
+   if(n<0){col=i%9;row=Math.floor(i/9)-3}
+   return {i,x:50+col*60,y:148+row*43,t:it?it.name+' '+it.count:''}
+ })
+ return {open,x,y,type:win.type,slots:open?slots:slots.slice(win.hotbarStart,win.hotbarStart+9),selected:bot.quickBarSlot,held:win.selectedItem?.name}
+}
+function release(){
+ if(bot.targetDigBlock)bot.stopDigging()
+ if(prev.has('secondary'))bot.deactivateItem()
+ prev.clear()
+}
+async function execute(a,map){
+ const applied=[],ignored=new Set(),m=a.mouse||{},dx=Number(m.dx)||0,dy=Number(m.dy)||0
+ clearTimeout(expiry)
+ try{
+ if(dx||dy){
+   if(ui().open){x=Math.max(0,Math.min(639,x+dx));y=Math.max(0,Math.min(359,y+dy));applied.push({pointer:[x,y]})}
+   else{await bot.look(bot.entity.yaw-dx*Math.PI/1200,clampPitch(bot.entity.pitch-dy*Math.PI/1200),true);applied.push({look:[dx,dy]})}
+ }
+ if(m.wheel&&!ui().open){bot.setQuickBarSlot(((bot.quickBarSlot-Math.trunc(m.wheel))%9+9)%9);applied.push({wheel:m.wheel})}
+ const slices=(a.keys_33ms||[]).slice(0,6)
+ if(!slices.length)release()
+ for(const [i,slice] of slices.entries()){
+  const held=new Set()
+  for(const k of [slice].flat()){
+    const key=String(k).toLowerCase()
+    if(Object.hasOwn(map,key))held.add(map[key]);else ignored.add(key)
+  }
+  const press=k=>held.has(k)&&!prev.has(k)
+  if(!held.has('primary')&&bot.targetDigBlock)bot.stopDigging()
+  if(!held.has('secondary')&&prev.has('secondary'))bot.deactivateItem()
+  if(press('inventory')||press('close')&&ui().open){
+    if(bot.currentWindow){bot.closeWindow(bot.currentWindow);bag=false}
+    else {if(bag)bot.closeWindow(bot.inventory);bag=!bag}
+    applied.push({i,open:ui().open})
+  }
+  const screen=ui()
+  for(const k of controls)bot.setControlState(k,!screen.open&&held.has(k))
+  if(screen.open){
+    if(press('primary')||press('secondary')){
+      const s=screen.slots.find(s=>x>=s.x&&x<s.x+59&&y>=s.y&&y<s.y+42)
+      if(s){const button=+press('secondary');await bot.clickWindow(s.i,button,0);applied.push({i,slot:s.i,button})}
+      else ignored.add('outside')
+    }
+  }else{
+    for(const k of held)if(/^slot[1-9]$/.test(k)&&press(k)){bot.setQuickBarSlot(+k[4]-1);applied.push({i,k})}
+    const move=controls.filter(k=>held.has(k))
+    if(move.length)applied.push({i,move})
+    if(press('primary')){
+      const e=bot.entityAtCursor(3),b=bot.blockAtCursor(4.5)
+      if(e)bot.attack(e)
+      else if(b&&bot.canDigBlock(b))bot.dig(b,'ignore').catch(err=>warn('dig',err))
+      else bot.swingArm()
+      applied.push({i,primary:e?'attack':b?.name||'swing'})
+    }
+    if(press('secondary')){
+      const b=bot.blockAtCursor(4.5)
+      if(b&&b.intersect){
+        const p=b.intersect.minus(b.position)
+        bot._client.write('block_place',{location:b.position,direction:b.face,hand:0,cursorX:p.x,cursorY:p.y,cursorZ:p.z,insideBlock:false,sequence:bot._nextSequence(),worldBorderHit:false})
+      }else bot.activateItem()
+      applied.push({i,secondary:b?.name||'use'})
+    }
+    if(held.has('primary')&&bot.targetDigBlock)applied.push({i,held:'primary'})
+  }
+  prev=held
+  await new Promise(r=>setTimeout(r,33))
+ }
+ if(slices.length<6)release()
+ }finally{bot.clearControlStates();expiry=setTimeout(release,8000)}
+ return {applied,ignored:[...ignored],idle:!applied.length}
+}
+function worldState() {
+
+  const p = bot.entity ? bot.entity.position : { x: 0, y: 0, z: 0 };
+  const base = Math.floor(p.y);
+  const Vec3 = bot.vec3 ? bot.vec3 : require('vec3');
+  const blocks = [];
+  for (let dz = -4; dz <= 4; dz++) {
+    for (let dx = -4; dx <= 4; dx++) {
+      // y=+1 是齐头障碍（一格高的墙/树干），必须采样，否则示意图看起来像可通行空气。
+      for (const dy of [-1, 0, 1]) {
+        try {
+          const b = bot.blockAt(new Vec3(Math.floor(p.x) + dx, base + dy, Math.floor(p.z) + dz));
+          if (b && b.name) blocks.push({ x: dx, y: dy, z: dz, name: b.name });
+        } catch (e) { warn('worldState.blockAt', e); }
+      }
+    }
+  }
+  const entities = [];
+  for (const e of Object.values(bot.entities || {})) {
+    if (!e.position || (e === bot.entity)) continue;
+    const dx = e.position.x - p.x, dz = e.position.z - p.z;
+    if (Math.abs(dx) > 10 || Math.abs(dz) > 10) continue;
+    entities.push({ name: e.name || e.displayName || e.type || 'entity',
+                    x: Math.round(dx), y: Math.round(e.position.y - base), z: Math.round(dz) });
+  }
+  return {
+    pos: { x: p.x, y: p.y, z: p.z },
+    health: bot.health === undefined ? 0 : bot.health,
+    food: bot.food === undefined ? 0 : bot.food,
+    yaw: bot.entity ? bot.entity.yaw : 0,
+    pitch: bot.entity ? bot.entity.pitch : 0,
+    blocks, entities, ui:ui(),
+    inventory: bot.inventory.items().map(i=>[i.name,i.count]),
+    selected: bot.heldItem?.name || null,
+    cursor: bot.blockAtCursor(4.5)?.name || null,
+  };
+}
+
+function clampPitch(v) { return Math.max(-1.55, Math.min(1.55, v)); }
+
+async function handle(msg) {
+  const id = msg.id;
+  // bot 已断开：control/look/jump/chat/state/render 立即回 error，不再空等到超时。
+  // stop 仍允许，保证退出时能正常回收进程。
+  if (botDead && msg.type !== 'stop') {
+    send({ type: 'error', id, message: 'Mineflayer bot 已断开，无法执行命令' });
+    return;
+  }
+  switch (msg.type) {
+    case 'input': {
+      const result=await execute(msg.action||{},msg.map||{});
+      send({type:'inputResult',id,...result});
+      break;
+    }
+    case 'render': {
+      try {
+        await renderHeadless(String(msg.path));
+        renderFailures = 0;        // 成功一次即清零，暂时性失败确实可恢复
+        send({ type: 'renderResult', id, ok: true, path: String(msg.path) });
+      } catch (e) {
+        const reason = errText(e);
+        warn('render', e);
+        noteRenderFailure(reason); // 环境性永久禁用；暂时性最多重试 3 次
+        fail(id, reason);
+      }
+      break;
+    }
+    case 'state':
+      send({ type: 'stateResult', id, ok: true, data: worldState() });
+      break;
+    case 'stop':
+      shutdown();
+      break;
+    default:
+      break;
+  }
+}
+
+function shutdown() {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  try {
+    if (bot.viewer && typeof bot.viewer.close === 'function') bot.viewer.close();
+    bot.end();
+  } catch (e) { warn('shutdown', e); }
+  setTimeout(() => process.exit(0), 300);
+}
+
+const readline = require('readline');
+const rl = readline.createInterface({ input: process.stdin });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  let msg;
+  try { msg = JSON.parse(line); }
+  catch (e) { warnSend('bad-json', e); return; }   // warnSend 已发一条 error，不再重复
+  Promise.resolve(handle(msg)).catch((e) => warnSend('handle', e));
+});
+rl.on('close', shutdown);
+process.on('SIGTERM', shutdown);
+process.on('SIGINT', shutdown);

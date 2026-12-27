@@ -32,7 +32,7 @@ SRC = Path(__file__).resolve().parent
 ROOT = Path.home() / ".dsh" / "team-game"
 sys.path.insert(0, str(SRC))
 
-from adaptive_loop import AdaptiveLoop
+from adaptive_loop import AdaptiveLoop, InventoryGoal
 import localgames  # noqa: E402
 import models  # noqa: E402
 import mc_controller  # noqa: E402
@@ -519,17 +519,44 @@ def run_mineflayer(game, model, a, out, log, instruction, run_id):
         print("[warn] 当前视觉：状态示意图（不是真实画面）", flush=True)
 
     bridge = None
-    loop = AdaptiveLoop(game,model,instruction,"minecraft","agent-v1.2:"+str(a.mc_host)+":"+str(a.mc_port))
+    goal = InventoryGoal.parse(re.sub(r"^\[(?:save|resume)=[\w.-]{1,48}\]\s*", "", instruction))
+    identity = f"agent-v1.2:{a.mc_host}:{a.mc_port}:{a.mc_username}"
+    if a.mc_host in ("localhost","127.0.0.1","::1"):
+        import mc_server
+        if a.mc_port == mc_server.DEFAULT_PORT:
+            world=mc_server.SERVER_DIR/"world"
+            try:
+                stat=world.stat()
+                identity+=f":{stat.st_dev}:{stat.st_ino}"
+            except OSError:pass
+    if goal:
+        identity += f":{goal.item}:{goal.target}"
+    loop = AdaptiveLoop(game,model,instruction,"minecraft",identity)
+    progress = None
+
+    def checkpoint(state, step):
+        value = goal.measure(state)
+        loop.planner._save(out / "progress.json", dict(run=run_id, game=game["id"],
+            server=identity, goal=instruction, step=step, time=time.time(), **value))
+        if value != progress:
+            print(f"[验收] {goal.item} {value['observed']}/{goal.target} 剩余 {value['remaining']}", flush=True)
+        return value
     rows = []
     commands_sent = 0
     try:
         bridge = mc_controller.start(a.mc_host, a.mc_port, a.mc_username)
+        bridge.continuous = model.get("id") == "mlx:lumine2"
         print(f"[自主] {game['name']} · {model['name']} · {a.steps} 步 · 仅执行模型输入",flush=True)
         for i in range(a.steps):
             view = bridge.render_view(out / f"frame-{i:02d}.png")
             state = view.get("state") or {}
-            observation = {k:state[k] for k in ("health","food","pos","cursor","selected","inventory","travel") if k in state}
+            observation = {k:state[k] for k in ("health","food","pos","cursor","selected","inventory","travel","held","timedOut","gameVersion","worldName") if k in state}
             observation["view"] = "第一人称区块渲染" if view["mode"] == "offscreen" else "俯视状态示意图"
+            if goal:
+                progress = checkpoint(state, i)
+                if progress["complete"]:
+                    break
+                observation["acceptance"] = progress
             observation["orientation"] = [state.get("yaw"),state.get("pitch")]
             decision = loop.observe(view["path"], observation, rows)
             if loop.planner.enabled and not decision.version:
@@ -538,22 +565,37 @@ def run_mineflayer(game, model, a, out, log, instruction, run_id):
                 continue
             frames, history = decision.frames, decision.history
             version, plan = decision.version, decision.instruction
+            if bridge.continuous:
+                plan = decision.control_prompt()
             r = decide_with_retry(model,frames,plan,history,max_tokens=96,instant=True)
             action=r.get("action")
             row=_base_row(i,view["path"],r,action)
             row.update(**decision.metadata(), controller="mineflayer", windowId=None,
                        viewMode=view["mode"], viewReason=view.get("reason"),
                        modelKeys=row.get("modelKeys",[]),keys_33ms=(action or {}).get("keys_33ms",[]))
+            bridge.continuous = bool(bridge.continuous and i+1 < a.steps)
             commands=bridge.apply(action or {"keys_33ms":[]})
+            receipt=getattr(bridge,"last_input",{})
+            row["controlPrompt"]=plan
+            row["inputState"]={k:receipt.get(k,[]) for k in ("held","released","timedOut")}
+            if goal:
+                result = bridge._request({"type":"state"}, timeout=10)
+                progress = checkpoint(result.get("data") or {}, i+1)
+                row["acceptanceAfter"] = progress
             row["commands"]=commands
             row["ignored"]=getattr(bridge,"last_input",{}).get("ignored",[])
             row["executor"]=model["id"] if commands else "idle"
             commands_sent+=len(commands)
-            print(f"[动作] step={i} v{version} {row['executor']} keys={row['modelKeys']} mouse={row.get('mouse')} ignored={row['ignored']}",flush=True)
+            print(f"[动作] step={i} v{version} {row['executor']} keys={row['modelKeys']} mouse={row.get('mouse')} ignored={row['ignored']} state={row['inputState']}",flush=True)
             rows.append(row)
             _log_row(log,row)
+            if progress and progress["complete"]:
+                break
 
         summary = _base_summary(run_id, game, model, a, rows)
+        if goal:
+            summary["acceptance"] = progress
+            summary["goalStatus"] = "complete" if progress and progress["complete"] else "paused"
         summary["dryRun"] = False
         summary["control"] = False       # 没有系统级键鼠接管
         summary["controller"] = "mineflayer"

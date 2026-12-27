@@ -66,12 +66,15 @@ class Live:
             try:
                 for line in reversed(path.read_text().splitlines()):
                     row=json.loads(line)
-                    if time.time()-row['time']>120:break
+                    if time.time()-row['time']>1800:break
                     if row.get('game')!='florr':continue
+                    for k,point in row.get('pointers',{}).items():
+                        if k in self.roster:
+                            self.pointers.setdefault(k,point)
                     for k,v in row.get('inputs',{}).items():
                         if k in self.roster and isinstance(v,dict) and 'cursor' in v:
                             self.pointers.setdefault(k,v['cursor'])
-                    if row.get('plans')==1:break
+                    if len(self.pointers)==len(self.roster):break
             except (OSError,ValueError,TypeError,KeyError):
                 pass
         self.plans = 0

@@ -2,7 +2,7 @@
 import argparse
 from contextlib import ExitStack
 import json
-import os
+import math
 from pathlib import Path
 import signal
 import tempfile
@@ -13,12 +13,79 @@ import qwen_planner as qwen
 import team_runtime
 import team_vision
 
+def passages(state):
+    """Report observed foot/head clearance along the four camera-relative axes."""
+    blocks = {(b['x'], b['y'], b['z']): b['name'] for b in state.get('blocks', [])}
+    yaw = state.get('yaw') or 0
+    air = {'air', 'cave_air', 'void_air'}
+    result = {}
+    for i, direction in enumerate(('前','右','后','左')):
+        angle = yaw - i * math.pi/2
+        line = []
+        for distance in (1,2,3):
+            x,z = round(-distance*math.sin(angle)),round(-distance*math.cos(angle))
+            floor,foot,head = (blocks.get((x,y,z)) for y in (-1,0,1))
+            if None in (floor,foot,head):
+                line.append('未知')
+            elif head not in air:
+                line.append('头部受阻')
+            elif foot not in air:
+                line.append('台阶或障碍')
+            elif floor in air or floor in ('lava','water'):
+                line.append('无安全地面')
+            else:
+                line.append('净空')
+        result[direction] = line
+    return result
+
+
+def destinations(state, last=None):
+    options = {}
+    for direction, line in passages(state).items():
+        length = next((i for i,cell in enumerate(line) if cell!='净空'), len(line))
+        if length:
+            options[f'{direction}方连续{length}格空地'] = length
+    # Keep an escape route at dead ends, but don't propose immediate reversals
+    # if the actor has another clear corridor.
+    opposite = {'前':'后','后':'前','左':'右','右':'左'}.get(last)
+    onward = {name:n for name,n in options.items() if name[0] != opposite}
+    routes = onward or options
+    minimum = min(2, max(routes.values(),default=0))
+    return [name for name,n in routes.items() if n >= minimum]
+
+
+def displacement(start, end):
+    if not start or not end:
+        return None
+    return round(math.hypot(end['x']-start['x'], end['z']-start['z']), 3)
+
+
+def last_direction(previous, slot):
+    for step in reversed(previous):
+        role = (step.get('roles') or {}).get(slot)
+        if not isinstance(role,dict) or role.get('task')!='play':
+            continue
+        if 'start' in step:
+            moved = displacement(step['start'].get(slot),step['end'].get(slot))
+            if not moved or moved < .02:
+                continue
+        return role.get('text','')[:1]
+    return None
+
+
 def plan(views,previous=None):
     facts={k:{name:(view.get('state') or {}).get(name) for name in
              ('pos','health','food','yaw','pitch','travel')} for k,view in views.items()}
+    for k, view in views.items():
+        facts[k]['近到远三格'] = passages(view.get('state') or {})
+    previous = game_context.previous('minecraft') if previous is None else previous
+    choices = {k:destinations(view.get('state') or {},last_direction(previous,k)) for k,view in views.items()}
+    for k in choices:
+        facts[k]['可选目的地'] = choices[k]
     return team_vision.assignments('minecraft',{k:v['path'] for k,v in views.items()},facts,
-            game_context.previous('minecraft') if previous is None else previous,
-            '团队安全探索。根据当前地形给本人一个可到达的目的地或观测目标。控制器仅支持移动和观察，不破坏方块。无法执行则等待。')
+            [{key:row[key] for key in ('start','end','inputs','score') if key in row}
+             for row in previous],
+            '安全探索，只移动观察，不破坏方块。角色需两格净空，一格洞不可穿行。结合近到远三格与实际位置，选可达开阔处，优先离开狭窄死角。无输入或位置未变时重新选路线，禁止重复原目标。text从可选目的地中原样选一项，优先持续探索，避免折返。危险或无安全路线则等待。', destinations=choices)
 
 
 def run(count,steps,port):
@@ -40,7 +107,11 @@ def run(count,steps,port):
         def act(k):
             if roles[k]['task']!='play':
                 return 0
-            prediction=team_vision.predict(k,views[k]['path'],roles[k])
+            goal = team_vision.objective(roles[k])
+            key = {'前':'W', '后':'S', '左':'A', '右':'D'}[goal[0]]
+            prompt = f'现在按住 {key} 键不放，连续六个时间片保持移动。'
+            prediction = team_runtime.infer(k, views[k]['path'], prompt)
+            prediction['actor_prompt'] = prompt
             action=prediction.get('action') or {}
             first=Path(folder)/(k+'-before.png')
             first.write_bytes(Path(views[k]['path']).read_bytes())
@@ -58,20 +129,28 @@ def run(count,steps,port):
             except Exception as exc:
                 return type(exc).__name__
         views=team_runtime.parallel(slots,capture)
+        origin = {k:(views[k].get('state') or {}).get('pos') for k in slots}
         for _ in range(steps):
             candidates={}
             roles=plan(views,previous)
             receipts=team_runtime.parallel(slots,safe_act)
-            previous=[dict(roles=roles,inputs=receipts)]
-            team_vision.log(dict(game='minecraft',roles=roles,inputs=receipts))
+            starts = {k:views[k]['state'].get('pos') for k in slots}
             views=team_runtime.parallel(slots,capture)
+            ends = {k:views[k]['state'].get('pos') for k in slots}
+            event = dict(roles=roles,inputs=receipts,start=starts,end=ends)
+            previous = (previous + [event])[-3:]
+            team_vision.log(dict(game='minecraft',**event,
+                terrain={k:passages(views[k]['state']) for k in slots},
+                packets={k:team_vision.packet(r.get('action')) for k,(r,_) in candidates.items()}))
             for k,(r,first) in candidates.items():
                 if receipts[k]==0:
                     team_vision.review_sample('minecraft',k,roles[k],r,first,views[k]['path'],False)
         final = views
         travel=[round((final[k].get('state') or {}).get('travel',0),1) for k in slots]
+        net = {k:displacement(origin[k], ends[k]) for k in slots}
+        score = ' / '.join('未知' if net[k] is None else str(net[k]) for k in slots)
         return dict(game='minecraft',precision='4bit' if compact else 'default',workers=workers,roles=roles,inputs=sum(inputs.values()),
-                    perRole=inputs,scoreLabel='移动距离',score=' / '.join(map(str,travel)))
+                    perRole=inputs,scoreLabel='净位移',score=score,travel=dict(zip(slots,travel)),net=net)
 
 
 if __name__=='__main__':

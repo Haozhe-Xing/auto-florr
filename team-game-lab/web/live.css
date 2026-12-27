@@ -1,0 +1,16 @@
+.survival{padding:16px 18px;font-size:13px;line-height:1.55;overflow-wrap:anywhere}
+.survival header,.survival .svbar{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.survival strong{font-size:16px}
+.survival small,.survival footer,.survival details{font-size:12px;color:var(--text-2)}
+.survival #age{margin-left:auto}
+.survival #phase{font-size:12px;color:#ffca83;background:#392d21;padding:3px 9px;border-radius:10px}
+.survival[data-ok=true] #phase{background:#20392f;color:var(--green)}
+.svgrid{display:grid;grid-template-columns:46% 1fr;gap:18px;align-items:center;margin:14px 0}
+.svgrid img{display:block;width:100%;aspect-ratio:16/9;background:#101619;border-radius:10px}
+.survival h3{font-size:16px;margin:3px 0 10px}
+.survival p{margin:4px 0;color:var(--text-2)}
+.survival #mission,.survival .svbar{color:var(--accent)}
+.survival .svbar{border-top:1px solid var(--border);padding:10px 0 6px;font-variant-numeric:tabular-nums}
+.survival summary{cursor:pointer}
+.survival footer{margin-top:10px;padding:9px 12px;background:#101619;border-radius:8px}
+@media(max-width:780px){.svgrid{grid-template-columns:1fr}}

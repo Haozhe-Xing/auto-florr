@@ -243,7 +243,8 @@
     }
     strategy.hidden = !web;
     goal.hidden = web && !adaptiveWeb(d);
-    $('#planning').hidden = fps || (!web && mine);
+    $('#planning').hidden = fps;
+    goal.placeholder = !web && mine ? '可选目标，末尾可加 [inventory:item_id=数量]' : '可选目标，例如收集三颗星';
     strategy.disabled = goal.disabled = !!(d.running || d.autoLoop || S.busy);
     if (web) {
       const selected = d.webGames.find(g => g.id === d.selectedWeb);

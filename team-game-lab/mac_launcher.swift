@@ -12,6 +12,11 @@ class NativeBridge: NSObject, WKScriptMessageHandler {
         guard let body = message.body as? [String: Any],
               let action = body["action"] as? String else { return }
         switch action {
+        case "titleBounds":
+            guard message.frameInfo.isMainFrame,
+                  let width = body["width"] as? CGFloat,
+                  let height = body["height"] as? CGFloat else { return }
+            owner?.setTitleBounds(width, height)
         case "floatOpen":  owner?.openFloat()
         case "floatClose": owner?.closeFloat()
         case "focusMain":  owner?.focusMain()
@@ -51,12 +56,35 @@ class FloatBridge: NSObject, WKScriptMessageHandler {
     }
 }
 
+// WKWebView consumes mouse-down events. Start AppKit dragging before dispatch.
+final class MainWindow: NSWindow {
+    var dragArea = NSRect.zero
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .leftMouseDown, !styleMask.contains(.fullScreen),
+           let view = contentView, !event.modifierFlags.contains(.control) {
+            let p = view.convert(event.locationInWindow, from: nil)
+            let top = view.isFlipped ? p.y : view.bounds.height - p.y
+            if dragArea.contains(NSPoint(x: p.x, y: top)) {
+                if event.clickCount == 2 { performZoom(nil) }
+                else { performDrag(with: event) }
+                return
+            }
+        }
+        super.sendEvent(event)
+    }
+}
+
 class AppDelegate: NSObject, NSApplicationDelegate {
-    private var mainWindow: NSWindow!
+    private var mainWindow: MainWindow!
     private var mainWebView: WKWebView!
     private var floatWindow: NSWindow?
     private let bridge = NativeBridge()
     private let floatBridge = FloatBridge()
+
+    func setTitleBounds(_ width: CGFloat, _ height: CGFloat) {
+        mainWindow.dragArea = NSRect(x: 86, y: 3, width: max(0, width - 86),
+                                    height: max(0, min(80, height) - 3))
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         bridge.owner = self
@@ -64,11 +92,31 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         let cc = WKUserContentController()
         cc.add(bridge, name: "autoplay")
+        let titleScript = """
+        (() => {
+            const bar = document.querySelector('.topbar')
+            const controls = bar?.querySelector('.topbar-right')
+            if (!controls) return
+            bar.style.paddingLeft = '100px'
+            bar.style.webkitUserSelect = 'none'
+            const report = () => window.webkit.messageHandlers.autoplay.postMessage({
+                action: 'titleBounds', width: controls.getBoundingClientRect().left,
+                height: bar.getBoundingClientRect().bottom
+            })
+            const observer = new ResizeObserver(report)
+            observer.observe(bar)
+            observer.observe(controls)
+            window.addEventListener('resize', report)
+            report()
+        })()
+        """
+        cc.addUserScript(WKUserScript(source: titleScript, injectionTime: .atDocumentEnd,
+                                      forMainFrameOnly: true))
         let cfg = WKWebViewConfiguration()
         cfg.userContentController = cc
 
         let rect = NSRect(x: 0, y: 0, width: 1360, height: 900)
-        mainWindow = NSWindow(contentRect: rect,
+        mainWindow = MainWindow(contentRect: rect,
                               styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                               backing: .buffered, defer: false)
         mainWindow.title = "AutoPlay"

@@ -20,7 +20,7 @@ def objective(role):
     return text.strip()
 
 
-def predict(slot, frame, role, *, pointer=None, size=None, previous=None):
+def predict(slot, frame, role, *, pointer=None, size=None, previous=None, game=None):
     goal = objective(role)
     prompt = goal
     if pointer is not None:
@@ -28,7 +28,29 @@ def predict(slot, frame, role, *, pointer=None, size=None, previous=None):
     if isinstance(previous,dict):
         prompt += f"上次位移({previous.get('dx',0)},{previous.get('dy',0)})。"
     prompt += '根据画面直接执行当前一步。'
-    prediction=team_runtime.infer(slot,frame,prompt,adaptive=True)
+    ui = game=='florr' and role.get('task') in ('enter', 'ack', 'recover') and pointer is not None
+    if ui and role['task']=='enter':
+        prompt = '点击中央绿色开始按钮，进入地图。指针在目标上时立即按下鼠标左键 LB。'
+    elif ui:
+        prompt = goal + '。指针在目标上时立即按下鼠标左键 LB。'
+        if isinstance(previous, str) and '未输出' in previous:
+            prompt = goal + '。若已对准，立即按下鼠标左键 LB。否则先移动到目标。'
+    elif game=='florr' and pointer is not None and role['task']=='play':
+        prompt = goal.rstrip('。') + '。向目标快速移动鼠标，控制花朵靠近。'
+        if isinstance(previous, str) and '未输出' in previous:
+            if any(word in goal for word in ('攻击','打怪','击杀','消灭')):
+                prompt = goal.rstrip('。') + '。现在按住 Space 键不放，连续六个时间片保持攻击。'
+            else:
+                prompt = '快速移动鼠标。' + goal
+    prediction=team_runtime.infer(slot,frame,prompt,adaptive=not ui)
+    if game=='florr' and role['task']=='play' and isinstance(previous, str) and '未输出' in previous:
+        result = packet(prediction.get('action'))
+        if result and not (result['dx'] or result['dy'] or any(result['keys'])):
+            if any(word in goal for word in ('攻击','打怪','击杀','消灭')):
+                prompt = '现在按住 Space 键不放，连续六个时间片保持攻击。'
+            else:
+                prompt = '向目标快速移动鼠标。' + goal
+            prediction = team_runtime.infer(slot,frame,prompt)
     return dict(prediction,actor_prompt=prompt)
 
 
@@ -127,7 +149,9 @@ def turn(live,frames,plan,capture,move):
     results={}
     for k,role in roles.items():
         live.feedback[k]='Qwen · '+role['text'][:100]
-        if tasks[k]=='wait' or states[k]=='afk' or (tasks[k]=='play' and states[k]!='playing'):
+        if (tasks[k]=='wait' or states[k]=='afk' or (tasks[k]=='play' and states[k]!='playing')
+                or (tasks[k]=='enter' and states[k]!='lobby')
+                or (tasks[k]=='ack' and states[k] not in ('offline','lost'))):
             results[k]='等待 · '+states[k]
             continue
         h,w=cv2.imread(str(frames[k])).shape[:2]
@@ -135,6 +159,7 @@ def turn(live,frames,plan,capture,move):
         live.pointers.setdefault(k,[w//2,h//2])
 
     observed={}
+    scopes={}
     def decide(k):
         live.stats[k]['calls']+=1
         try:
@@ -148,21 +173,31 @@ def turn(live,frames,plan,capture,move):
                 cv2.line(image,(x,y),(x+13,y+6),color,width)
                 cv2.line(image,(x+4,y+4),(x+15,y+15),color,width)
             # Qwen selects a field of view around the current cursor.
-            # Keep original pixels: mouse deltas need no remapping.
+            # Map model deltas back to CSS pixels when downsampling the map.
             width,height=sizes[k]
             scope=roles[k].get('focus','wide')
+            if tasks[k] in ('enter','ack') and abs(x-width/2)<width/9 and abs(y-height/2)<height/9:
+                scope='close'
+            scopes[k]=scope
             div={'wide':1,'panel':2,'close':3}.get(scope,1)
             w,h=width//div,height//div
             left=max(0,min(width-w,x-w//2))
             top=max(0,min(height-h,y-h//2))
             image=image[top:top+h,left:left+w]
+            scale = min(1,640/w) if tasks[k]=='play' else 1
+            if scale < 1:
+                image=cv2.resize(image,(round(w*scale),round(h*scale)),interpolation=cv2.INTER_AREA)
             view=path.with_suffix('.pointer.png')
             if not cv2.imwrite(str(view),image):
                 raise OSError('cursor view')
-            response=predict(k,str(view),roles[k],pointer=[x-left,y-top],size=[w,h],
-                             previous=live.receipts.get(k))
+            response=predict(k,str(view),roles[k],pointer=[round((x-left)*scale),round((y-top)*scale)],size=[round(w*scale),round(h*scale)],
+                             previous=live.receipts.get(k), game='florr')
             observed[k]=(response,view)
-            return packet(response.get('action'))
+            parsed = packet(response.get('action'))
+            if parsed and scale < 1:
+                for axis in ('dx','dy'):
+                    parsed[axis]=round(parsed[axis]/scale)
+            return parsed
         except Exception as exc:
             results[k]='推理异常 '+type(exc).__name__
             return None
@@ -205,12 +240,12 @@ def turn(live,frames,plan,capture,move):
         live.feedback[k]+=' · '+str(r)[:110]
     report=dict(game='florr',strategy=plan['strategy'],roles=tasks,reason=plan['brief'][:48],
                 inputs=results,score={k:live.stats[k].get('xp') for k in tasks})
-    log(dict(report,focus={k:r.get('focus') for k,r in roles.items()},plans=live.plans,states=states,objectives={k:r['text'] for k,r in roles.items()},packets=packets))
+    log(dict(report,focus=scopes,plans=live.plans,pointers=live.pointers,states=states,objectives={k:r['text'] for k,r in roles.items()},packets=packets))
     report['reason']+=' 观察范围 '+str({k:r.get('focus') for k,r in roles.items()})
     return report
 
 
-def assignments(game, frames, observations, history, purpose):
+def assignments(game, frames, observations, history, purpose, *, destinations=None):
     """Generate current objectives for independent agents, never input commands."""
     import os
     import base64
@@ -220,7 +255,14 @@ def assignments(game, frames, observations, history, purpose):
     role=dict(type='object',additionalProperties=False,required=['task','text'],
               properties=dict(task=dict(type='string',enum=['play','recover','wait']),
                               text=dict(type='string')))
-    schema=dict(type='object',properties=dict.fromkeys(frames,role),
+    properties = dict.fromkeys(frames, role)
+    if destinations is not None:
+        properties = {
+            k: dict(role, properties=dict(role['properties'], text=dict(
+                type='string', enum=[*destinations[k], '等待观察'])))
+            for k in frames
+        }
+    schema=dict(type='object',properties=properties,
                 required=list(frames),additionalProperties=False)
     content=[dict(type='text',text=json.dumps(dict(game=game,history=history),ensure_ascii=False))]
     for k,f in frames.items():
@@ -232,7 +274,12 @@ def assignments(game, frames, observations, history, purpose):
         response_format=dict(type='json_schema',json_schema=dict(name='roles',strict=True,schema=schema)),
         messages=[dict(role='system',content=POLICY+' 正常可玩用 play。'+purpose),
                   dict(role='user',content=content)]))
-    return validate_roles(frames,result,{'play','recover','wait'})
+    roles = validate_roles(frames,result,{'play','recover','wait'})
+    if destinations is not None:
+        for k, role in roles.items():
+            if role['text'] not in destinations[k] or role['task'] != 'play':
+                roles[k] = dict(task='wait', text='等待观察')
+    return roles
 
 
 def validate_roles(frames, result, allowed):

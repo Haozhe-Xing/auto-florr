@@ -397,6 +397,7 @@ class Controller:
 
     def apply(self, action):
         reply = self._request({"type":"input","action":{
+            **({"continuous":True} if getattr(self,"continuous",False) is True else {}),
             "keys_33ms":action.get("keys_33ms") or [],
             "mouse":action.get("mouse") or {}}},timeout=12)
         if reply.get("type") != "inputResult":

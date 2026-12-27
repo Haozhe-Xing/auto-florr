@@ -1,14 +1,60 @@
 {
-  "generatedAt": "2026-12-24 22:03:20",
+  "generatedAt": "2026-12-26 15:29:19",
   "rules": [
+    {
+      "name": "escapeRepath",
+      "config": {
+        "trueStop": true,
+        "reuseGoal": true,
+        "clearControls": true,
+        "searchLayers": [
+          0,
+          1,
+          2,
+          3,
+          -1,
+          -2
+        ],
+        "preferHigherY": true
+      },
+      "why": "目标被实心方块包围时向上搜索多层可呼吸落脚点，A* 配合 canDig/垫塔爬出深坑。"
+    },
+    {
+      "name": "movements",
+      "config": {
+        "canDig": true,
+        "digCost": 4,
+        "placeCost": 12,
+        "allow1by1towers": true,
+        "dontMineUnderFallingBlock": true,
+        "thinkTimeout": 8000,
+        "tickTimeout": 40,
+        "searchRadius": 192,
+        "liquidCost": 4,
+        "allowWater": false,
+        "priority": "dry_landing",
+        "allowParkour": false,
+        "maxDropDown": 3
+      },
+      "why": "按实战配置补齐挖/垫代价与 1×1 垫塔、thinkTimeout=8000，让 A* 能处理台阶与口袋地形。"
+    },
+    {
+      "name": "navigator",
+      "config": {
+        "engine": "mineflayer-pathfinder",
+        "goal": "GoalNear"
+      },
+      "why": "用 A* 寻路器替代手写按键试错，goal 用 GoalNear 避免目标被实心方块包围而不可达。"
+    },
     {
       "name": "progressAnchor",
       "config": {
         "eps": 0.35,
-        "threshold": 5,
+        "threshold": 7,
+        "anchorEps": 2.0,
         "basis": "net_progress"
       },
-      "why": "判卡看『相对锚点净进展』而非帧间位移之和，避免来回抖动被误算为探索。"
+      "why": "判卡看『相对锚点净进展』而非帧间位移之和，锚点 2 格/7 步避免正常绕障被误判卡住。"
     },
     {
       "name": "escapeLadder",
@@ -20,18 +66,23 @@
           "backoff"
         ]
       },
-      "why": "脱困阶梯第一步先重规划路径，而不是立刻跳跃。"
+      "why": "脱困最后一级后退并转向，重新选择方向。"
     },
     {
-      "name": "escapeLadder",
+      "name": "pathfinderPatch",
       "config": {
-        "order": [
-          "repath",
-          "jump",
-          "backoff"
-        ]
+        "diagonalJumpReturn": true,
+        "upstreamPR": 393
       },
-      "why": "脱困最后一级后退并转向，重新选择方向。"
+      "why": "2.4.5 对角跳会擦到抬高方块边角反复 path_reset('stuck')；按上游 PR #393 在 getMoveDiagonal 开头 if (y === 1) return。"
+    },
+    {
+      "name": "noBlindJump",
+      "config": {
+        "enabled": true,
+        "maxJumpStreak": 1
+      },
+      "why": "禁止连续原地盲跳，跳跃只作为阶梯中的单次动作。"
     },
     {
       "name": "giveUpAfter",
@@ -40,23 +91,6 @@
         "onExhaust": "report_unreachable"
       },
       "why": "阶梯用尽后如实标记 unreachable 并换目标，不无限重试。"
-    },
-    {
-      "name": "movements",
-      "config": {
-        "liquidCost": 4,
-        "allowWater": false,
-        "priority": "dry_landing"
-      },
-      "why": "移动规则提高液体代价，优先干燥落脚点、避开水域。"
-    },
-    {
-      "name": "navigator",
-      "config": {
-        "engine": "mineflayer-pathfinder",
-        "goal": "GoalXZ"
-      },
-      "why": "用 A* 寻路器替代手写按键试错，自动绕开障碍。"
     }
   ]
 }

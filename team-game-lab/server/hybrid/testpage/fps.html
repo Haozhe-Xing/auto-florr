@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="zh"><head><meta charset="utf-8"><title>FPS Aim — 本地闭环测试</title>
+<style>
+  body{margin:0;background:#0b1220;color:#e8f1ff;font:16px/1.4 -apple-system,sans-serif;
+       display:flex;flex-direction:column;align-items:center;justify-content:center;height:100vh;overflow:hidden}
+  #hud{width:960px;display:flex;justify-content:space-between;margin-bottom:8px;font-size:20px;letter-spacing:1px}
+  canvas{display:block;width:960px;height:540px;background:#6fb3e0;cursor:none}
+  #tip{margin-top:8px;color:#9fb3c8;font-size:13px}
+</style></head><body>
+<div id="hud"><span>KILLS <b id="score">0</b></span><span>SHOTS <b id="shots">0</b></span><span>AMMO <b id="ammo">30</b></span></div>
+<canvas id="c" width="960" height="540"></canvas>
+<div id="tip">移动鼠标瞄准敌人，左键射击。本地测试页，用于验证 FPS 混合管线。</div>
+<script>
+const c=document.getElementById('c'), x=c.getContext('2d');
+let enemies=[],score=0,shots=0,ammo=30,mx=c.width/2,my=c.height/2;
+const spawn=()=>enemies.push({x:120+Math.random()*(c.width-240),y:120+Math.random()*(c.height-260),
+  vx:(Math.random()-.5)*1.4,vy:(Math.random()-.5)*.9,r:26,hp:2});
+for(let i=0;i<4;i++)spawn();
+c.addEventListener('mousemove',e=>{const r=c.getBoundingClientRect();
+  mx=(e.clientX-r.left)*c.width/r.width;my=(e.clientY-r.top)*c.height/r.height;});
+let firing=false;
+function shoot(){if(ammo<=0)return;
+  shots++;ammo--;document.getElementById('shots').textContent=shots;
+  document.getElementById('ammo').textContent=ammo;
+  for(let i=enemies.length-1;i>=0;i--){const t=enemies[i];
+    if((mx-t.x)**2+(my-t.y)**2<=t.r*t.r){t.hp--;
+      if(t.hp<=0){enemies.splice(i,1);score++;
+        document.getElementById('score').textContent=score;spawn();}
+      break;}}
+  if(ammo<=0){ammo=30;}
+}
+c.addEventListener('mousedown',e=>{if(e.button===0){firing=true;shoot();}});
+addEventListener('mouseup',()=>{firing=false;});
+setInterval(()=>{if(firing)shoot();},160);
+function egg(t){x.fillStyle='#fff4dc';x.strokeStyle='#b98b52';x.lineWidth=2;
+  x.beginPath();x.ellipse(t.x,t.y,t.r*.78,t.r,0,0,7);x.fill();x.stroke();
+  x.fillStyle='#2a2a2a';x.beginPath();x.arc(t.x-8,t.y-6,2.5,0,7);x.fill();
+  x.beginPath();x.arc(t.x+8,t.y-6,2.5,0,7);x.fill();}
+function draw(){const g=x.createLinearGradient(0,0,0,c.height);
+  g.addColorStop(0,'#79bce8');g.addColorStop(.55,'#b9dcf2');g.addColorStop(.56,'#8a7b62');g.addColorStop(1,'#4b4235');
+  x.fillStyle=g;x.fillRect(0,0,c.width,c.height);
+  x.strokeStyle='rgba(255,255,255,.18)';x.lineWidth=1;
+  for(let i=0;i<10;i++){const y=c.height*.56+Math.pow(i/9,2)*c.height*.44;
+    x.beginPath();x.moveTo(0,y);x.lineTo(c.width,y);x.stroke();}
+  for(const t of enemies){t.x+=t.vx;t.y+=t.vy;
+    if(t.x<60||t.x>c.width-60)t.vx*=-1;if(t.y<100||t.y>c.height-100)t.vy*=-1;egg(t);}
+  x.strokeStyle='#fff';x.lineWidth=2;
+  x.beginPath();x.arc(mx,my,12,0,7);x.stroke();
+  x.beginPath();x.moveTo(mx-20,my);x.lineTo(mx-5,my);x.moveTo(mx+5,my);x.lineTo(mx+20,my);
+  x.moveTo(mx,my-20);x.lineTo(mx,my-5);x.moveTo(mx,my+5);x.lineTo(mx,my+20);x.stroke();
+}
+(function loop(){draw();requestAnimationFrame(loop);})();
+</script></body></html>

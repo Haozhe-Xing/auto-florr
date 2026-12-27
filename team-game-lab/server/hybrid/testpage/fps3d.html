@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="zh"><head><meta charset="utf-8"><title>Shell Arena — 本地可控 FPS</title>
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#0b1220}
+  canvas{display:block;width:100vw;height:100vh;cursor:none}
+</style></head><body>
+<canvas id="c"></canvas>
+<script>
+const c=document.getElementById('c'), x=c.getContext('2d');
+// 可选固定种子（?seed=N）：让 detect / model 对照跑在完全相同的初始布局上。
+const _seed = Number(new URLSearchParams(location.search).get('seed'));
+if (Number.isFinite(_seed) && _seed > 0) {
+  let s = _seed >>> 0;
+  Math.random = function(){ s = (s * 1664525 + 1013904223) >>> 0; return s / 4294967296; };
+}
+let W=0,H=0, mx=0,my=0, firing=false;
+let score=0,shots=0,hits=0,hp=100,ammo=30;
+let enemies=[];
+function resize(){W=c.width=innerWidth;H=c.height=innerHeight;
+  if(!mx){mx=W/2;my=H/2;}}
+addEventListener('resize',resize); resize();
+
+function spawn(){
+  const depth=.18+Math.random()*.7;            // 0远 1近
+  enemies.push({x:W*(.12+Math.random()*.76), depth,
+    vx:(Math.random()-.5)*(.0016+.001*depth), phase:Math.random()*6.28,
+    hat:Math.random()<.35, color:Math.random()<.5?'#f6e6c8':'#e8c9a0'});
+}
+for(let i=0;i<6;i++)spawn();
+
+addEventListener('mousemove',e=>{mx=e.clientX;my=e.clientY;});
+addEventListener('mousedown',e=>{if(e.button===0){firing=true;shoot();}});
+addEventListener('mouseup',()=>firing=false);
+setInterval(()=>{if(firing)shoot();},150);
+
+function proj(e){const horizon=H*.42;
+  const y=horizon+Math.pow(e.depth,2)*(H-horizon)*.92;
+  const r=14+e.depth*e.depth*70;
+  return {x:e.x,y,r};}
+
+function shoot(){if(ammo<=0){ammo=30;return;}
+  shots++;ammo--;
+  let best=null,bd=1e9;
+  for(const e of enemies){const p=proj(e);const d=Math.hypot(mx-p.x,my-p.y);
+    if(d<p.r*1.05&&d<bd){bd=d;best=e;}}
+  if(best){best.depth-=.22; if(best.depth<.12){hits++;score++;
+    const i=enemies.indexOf(best);enemies.splice(i,1);spawn();}}
+  // 打空也扣一点血（模拟交火），保证状态一直变
+  hp=Math.max(0,hp-(best?0:1));
+}
+
+function sky(){const g=x.createLinearGradient(0,0,0,H*.45);
+  g.addColorStop(0,'#4fa8e0');g.addColorStop(1,'#cfeafb');
+  x.fillStyle=g;x.fillRect(0,0,W,H*.45);}
+function ground(){const horizon=H*.42;
+  const g=x.createLinearGradient(0,horizon,0,H);
+  g.addColorStop(0,'#a89a7c');g.addColorStop(1,'#5c5340');
+  x.fillStyle=g;x.fillRect(0,horizon,W,H-horizon);
+  // 透视网格
+  x.strokeStyle='rgba(255,255,255,.16)';x.lineWidth=1;
+  const vp=W/2;
+  for(let i=-14;i<=14;i++){x.beginPath();x.moveTo(vp+i*18,horizon);
+    x.lineTo(vp+i*W*.16,H);x.stroke();}
+  for(let k=1;k<=12;k++){const t=Math.pow(k/12,2.1);
+    const y=horizon+t*(H-horizon);x.beginPath();x.moveTo(0,y);x.lineTo(W,y);x.stroke();}}
+function egg(p,e){
+  // 阴影
+  x.save();x.globalAlpha=.28;x.fillStyle='#000';
+  x.beginPath();x.ellipse(p.x,p.y+p.r*.9,p.r*.85,p.r*.28,0,0,7);x.fill();x.restore();
+  // 身体：径向渐变模拟 3D
+  const g=x.createRadialGradient(p.x-p.r*.35,p.y-p.r*.45,p.r*.1,p.x,p.y,p.r*1.2);
+  g.addColorStop(0,'#fffdf7');g.addColorStop(.55,e.color);g.addColorStop(1,'#8f7a5c');
+  x.fillStyle=g;x.strokeStyle='#6f5b42';x.lineWidth=Math.max(1,p.r*.05);
+  x.beginPath();x.ellipse(p.x,p.y,p.r*.72,p.r,0,0,7);x.fill();x.stroke();
+  // 眼睛
+  const er=Math.max(1.4,p.r*.11);x.fillStyle='#222';
+  x.beginPath();x.arc(p.x-p.r*.28,p.y-p.r*.18,er,0,7);x.fill();
+  x.beginPath();x.arc(p.x+p.r*.28,p.y-p.r*.18,er,0,7);x.fill();
+  // 帽子
+  if(e.hat){x.fillStyle='#7a5c3a';x.fillRect(p.x-p.r*.85,p.y-p.r*1.15,p.r*1.7,p.r*.16);
+    x.fillRect(p.x-p.r*.5,p.y-p.r*1.55,p.r,p.r*.42);}
+}
+function weapon(){const bx=W*.72,by=H*.98;
+  x.fillStyle='#2b2f36';x.strokeStyle='#111';x.lineWidth=3;
+  x.beginPath();x.moveTo(bx-140,by);x.lineTo(bx-70,by-160);
+  x.lineTo(bx+30,by-160);x.lineTo(bx+70,by);x.closePath();x.fill();x.stroke();
+  x.fillStyle='#4a4f57';x.fillRect(bx-48,by-178,96,26);
+  if(firing){x.fillStyle='rgba(255,210,90,.85)';x.beginPath();
+    x.arc(bx,by-186,16+Math.random()*12,0,7);x.fill();}}
+function hud(){
+  x.font='bold 26px sans-serif';x.fillStyle='#fff';
+  x.shadowColor='#000';x.shadowBlur=6;
+  x.fillText('KILLS  '+score,28,44);
+  x.textAlign='right';x.fillText('AMMO  '+ammo+'   HP  '+hp,W-28,44);
+  x.textAlign='center';x.fillText('SHELL ARENA',W/2,44);x.shadowBlur=0;
+  // 敌人计数条
+  x.font='16px sans-serif';x.textAlign='left';
+  x.fillStyle='rgba(255,255,255,.85)';
+  x.fillText('TARGETS '+enemies.length+'   SHOTS '+shots,28,72);
+}
+function crosshair(){x.strokeStyle='#fff';x.lineWidth=2;x.shadowColor='#000';x.shadowBlur=3;
+  x.beginPath();x.arc(mx,my,14,0,7);x.stroke();
+  x.beginPath();x.moveTo(mx-26,my);x.lineTo(mx-8,my);
+  x.moveTo(mx+8,my);x.lineTo(mx+26,my);
+  x.moveTo(mx,my-26);x.lineTo(mx,my-8);
+  x.moveTo(mx,my+8);x.lineTo(mx,my+26);x.stroke();x.shadowBlur=0;}
+function draw(){sky();ground();
+  // depth sort：远的先画
+  enemies.sort((a,b)=>a.depth-b.depth);
+  for(const e of enemies){e.x+=e.vx*W;e.vx*=-1;
+    const p=proj(e);egg(p,e);}
+  weapon();hud();crosshair();
+}
+(function loop(){draw();requestAnimationFrame(loop);})();
+</script></body></html>

@@ -1,0 +1,64 @@
+{
+  "seed": 1,
+  "cfg": {
+    "epochs": 3,
+    "kl": 0.1,
+    "lr": 3e-05,
+    "priority": [
+      "coord",
+      "mine"
+    ],
+    "rank": 8
+  },
+  "env": {
+    "python": "3.14.6 (main, Jun 10 2026, 10:03:53) [Clang 21.0.0 (clang-2100.0.123.102)]",
+    "platform": "macOS-26.7.3-arm64-arm-64bit-Mach-O",
+    "packages": {
+      "mlx": "0.32.0",
+      "mlx-vlm": "0.6.13",
+      "pillow": "12.3.0",
+      "transformers": "5.15.0"
+    },
+    "seeds": [
+      47,
+      2026
+    ],
+    "temperature": 0,
+    "maxTokens": 48
+  },
+  "hashes": {
+    "app/ego/adaptive.mjs": "d54cfdb816d5b65046e562d749ea476da20a220db532bdbc4ea9122a3c990147",
+    "app/ego/games-local/coord.html": "f9a0ca9dda72a4c6075ffa51b4e98307d81645bca40b39839a3b56d94d625ce9",
+    "app/ego/games-local/dock.html": "aa4eaadc102a383771c923d4ec9fe0cce6b7489e5852f703c451c84820833e99",
+    "app/ego/games-local/lights.html": "72b150e18427f891af6ea302b53afdf00afbd97c945d4f4426a0af2ddb25e326",
+    "app/ego/games-local/mine.html": "38af7b3185b08d236c48ef19da6213930bab101e144519235e3ccabfe1f9b781",
+    "app/ego/games-local/runner.html": "5674d49f59d788a4991f269cab9212a789ce520dc1db2827eb6560d1bde53777",
+    "app/ego/games-local/target.html": "9233910031252128d4926103d711dc15a74debf3111a7d3d8ed33407b1e6cc6c",
+    "app/ego/geometry.mjs": "5c1499b457fc141ec851514fc8a9062e922f6a8a934c41ec80edf4e74cdcd055",
+    "app/ego_driver.py": "73603afec854d5e4455ce4cc11fb2879a9e0a692c59f3e73e0e366dc547baf45",
+    "app/qwen_planner.py": "222d7ae197c7e8fc1a5ae1b50b159ea6bc19786570fe0f6ea89cd435e259abf5",
+    "app/web_agent.py": "ebc9aa09f5f1dca989f07f7cf32426e3771c754dab05b4af50965b102aaeacf9",
+    "lumine2/config.json": "da9de13c95ae0801622c5770360de5f1bd2c0f8f2bc26520b387929383b67297",
+    "lumine2/drive.json": "8667b4695eed08e5ee5142d541d9efed92ab5ad36d6bd3d26640378a3d2dbfd2",
+    "lumine2/mini_demo.py": "6987aae269702bc8c9bc59cd7e45918f2b81c8eb446ab8971a3dab5acaa3076b",
+    "lumine2/model-00001-of-00004.safetensors": "b31664ea80b74bef833009a542d0a29508d7126d60023ed552eb2edb4c568432",
+    "lumine2/model-00002-of-00004.safetensors": "4ee9f9620faca49f55dca2c1d8ddba381564a1551e3cecebfa9136aa1777f7f9",
+    "lumine2/model-00003-of-00004.safetensors": "f4d09e8feb6b9f48ea31aeb772d75243fba04efea0806b6e2b3b42b676ee2a84",
+    "lumine2/model-00004-of-00004.safetensors": "96aade7bae4b664e662381a864336acf11cac2d7af452966e51ffdde3ff4c328",
+    "lumine2/model.safetensors.index.json": "d5c7fee99574e9a05f901282aee04fc4fc3dccf094a659df48c6b8e9f39109c3",
+    "lumine2/preprocessor_config.json": "27225450ac9c6529872ee1924fcb0962ff5634834f817040f444118116f4e516",
+    "lumine2/processor_config.json": "d89ef49ce9cd37fbf510158e13c1ef063d9286411c1ec9049932dbe0487143b1",
+    "lumine2/src/Lumine2-main/server/sash/assets/default_prompt.txt": "425173c772be6ed30029d26f799cc82d24d99275d87b8e4bbd696c6de7652b9b",
+    "lumine2/tokenizer.json": "bd6aa6dce11e0844755bdf84cc448b2e8eeb54c605e6b22eaceb565aacf96524",
+    "lumine2/tokenizer_config.json": "df0d1e26054a02449c6d340836f1893e9f4a06ae192d9afc722ec67e8fc77876",
+    "lumine2/tools.json": "bff737773214ae3e6689a2c31672f184841eec021cfe518721393a49ba49994f",
+    "training/autoresearch/ongoing/advise.py": "6dd0221a21834a5fe15ec22e1b3f6dd167b8668de49755408a884d4eb9d1807c",
+    "training/autoresearch/ongoing/collect.py": "b387a470f64a9bbecf3551667cc34fe91e91580b0bfc09edefddd93e1d617c83",
+    "training/autoresearch/ongoing/harvest.py": "b387a470f64a9bbecf3551667cc34fe91e91580b0bfc09edefddd93e1d617c83",
+    "training/autoresearch/ongoing/main.py": "2af380256053328e23c58a80b6d1848707ec4e3d3029afec2cd62c4f15a13c79",
+    "training/autoresearch/ongoing/play.py": "4876be81fff5d4090ff2342840e2a016f75191a1731cbd2692d2853c5d1604ce",
+    "training/autoresearch/ongoing/start.sh": "ad32b8ecaf29be4fe9b6d922dbc069941ad47502bef2fa44425dd6a2fd245bd5",
+    "training/autoresearch/ongoing/train.py": "e2f3bb77aea40836cc7433b3ab557343c0e0f3306e0be0b82e445f390d93f755",
+    "training/lora1/engine.py": "af201da465abfae3b3ee4a1bb3586b27ea6f72b6ee2e05fb40c1499af75f55db"
+  }
+}

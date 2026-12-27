@@ -652,6 +652,8 @@ class Backend:
                     self.allow_control = False
                 cmd = core.build_local_cmd(core.PY, core.DESKTOP_PLAY, local_it["id"], steps, self.model["id"],
                                            controller="mineflayer", host=mc_host, port=mc_port)
+                if goal:
+                    cmd.append("--instruction=" + goal)
                 self.log("[安全] 免占用模式：不截屏、不动键鼠、不启动客户端、不占桌面", "warn")
                 self.set_run("正在连接 MC 服…", "warn")
             else:
@@ -1002,6 +1004,16 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         u = urlparse(self.path)
         path = u.path
+        if path == "/api/training" or path.startswith("/api/training/"):
+            import training_view
+            try:
+                if path == "/api/training":
+                    return self._send(200,training_view.snapshot())
+                data=training_view.frame(path)
+                if data:return self._send(200,data,"image/png")
+                return self._send(404,{"ok":False})
+            except (ValueError,OSError,KeyError,TypeError):
+                return self._send(503,{"ok":False})
         if path == "/api/mc/stats":
             limit = parse_int_strict(parse_qs(u.query).get("limit", ["20"])[0])
             return self._send(200, BACKEND.mc_stats_report(limit or 20))

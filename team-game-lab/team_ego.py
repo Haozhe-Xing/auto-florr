@@ -113,7 +113,7 @@ await Promise.allSettled(pages.map(async ([k,page])=>{
     } else if(down) await page.keyboard.down(key); else await page.keyboard.up(key);
   }
   try {
-    if(cmd.dx || cmd.dy) await page.mouse.move(x,y,{label:'Lumine2 '+k});
+    if(cmd.dx || cmd.dy || cmd.keys.some(slice=>slice.includes("LB"))) await page.mouse.move(x,y,{label:'Lumine2 '+k});
     for(const slice of cmd.keys){
       for(const key of held) if(!slice.includes(key)){await change(key,false); held.delete(key);}
       for(const key of slice) if(!held.has(key)){await change(key,true);held.add(key);}
