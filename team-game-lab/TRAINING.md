@@ -21,3 +21,23 @@ PY="$HOME/modelscope-env/bin/python"
 `train.jsonl` 和 `valid.jsonl` 含 messages、images、game、episode、step。图片路径相对于数据根目录。系统提示采用上游 Instant 模板。训练时保留原有视觉模板与动作特殊词元，仅计算 assistant 动作的损失。按所选训练器适配图片字段，避免重复加入视觉占位符。
 
 这是策略生成的单帧模仿数据。浏览器操作按意图转换为 6 段动作标签，未按 33 毫秒采样真人输入。点击统一标在最后一段，拖拽以飞船中心为光标起点，按住左键移动到港口，释放由执行端完成。方向键为一次短按。位移以原始视口的 CSS 像素计，缩放坐标时须保持执行端一致。验证集用于检查相同小游戏上的表现。它无法代表 Florr 重进、三维导航或长程协作能力。
+
+## 离线量化与小样本 LoRA 对照
+
+在服务器上新建实验目录，使用独立进程串行运行。脚本读取既有 batch01，模型只在内存中量化，保留视觉与嵌入层精度，语言模型块中的适配线性层用 4、6 或 8 位，输出头用 8 位。各模型使用同一输入分辨率上限 768×448，单张预热图不计时。它们是从本地 BF16 转换的混合精度配置。第三方量化权重需要另行评测。
+
+```sh
+APP="$HOME/.dsh/team-game/app"
+PY="$HOME/modelscope-env/bin/python"
+mkdir -p "$HOME/.dsh/team-game/training"
+cd "$(mktemp -d "$HOME/.dsh/team-game/training/compare.XXXXXX")" || exit
+for variant in 4-base 6-base 8-base 4-adapter 4-conservative 6-guided 4-pilot
+do
+    "$PY" "$APP/bench_lumine.py" "${variant%-*}" "${variant#*-}" || break
+done
+"$PY" "$APP/score_lumine.py"
+```
+
+adapter 和 conservative 使用已有的 training/lora1 权重，缺失时可跳过。pilot 使用固定种子从训练集抽取 40 帧，对冻结模型的输出头训练秩 8、缩放系数 1 的残差矩阵，6 轮后保存。该实验权重格式是 A、B 两个矩阵，推理计算为 head(x) + (x @ A) @ B。不能直接替换原模型。实验目录有 STOP 文件时，在下一次资源检查时中止。脚本的内存压力与交换空间阈值针对当前 Mac 设置，换机器需重新评估。
+
+metrics.csv 的 match 指键盘按键集合匹配，或左键动作终点与示范相差不超过 20 像素，拖拽额外要求六段持续按住。exact 指完整动作匹配。direction 只统计方向偏差不超过 45 度的鼠标位移。keyboard.jsonl 单独评估已知必须按键的画面，比较合法按键的候选分数，不能拿来估计自由操作成功率。所有指标都是离线比较，示范之外的其他可行解可能被计为不匹配。
