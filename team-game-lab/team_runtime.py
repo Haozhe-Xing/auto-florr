@@ -20,7 +20,7 @@ def parallel(slots, fn):
         return {k: job.result() for k, job in jobs.items()}
 
 
-def infer(slot, frame, prompt, *, adaptive=False, cursor=None):
+def infer(slot, frame, prompt, *, adaptive=False, cursor=None, sampling=None):
     workers = _active.get()
     if workers is None:
         port = BASE + 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'.index(slot)
@@ -35,6 +35,9 @@ def infer(slot, frame, prompt, *, adaptive=False, cursor=None):
         return models.decide_mlx([str(Path(frame).resolve())],
             json.dumps(dict(goal=prompt,cursor=cursor)),endpoint=url,
             mode='VisualMemory',timeout=60)
+    if sampling is not None:
+        return models.decide_mlx([str(Path(frame).resolve())],prompt,endpoint=url,
+                                 mode='Instant',timeout=35,temperature=sampling,max_tokens=48)
     return models.decide_mlx([str(Path(frame).resolve())], prompt, endpoint=url,
                              mode='Adaptive Thinking' if adaptive else 'Instant',
                              timeout=90 if adaptive else 35, temperature=.3 if adaptive else 0,

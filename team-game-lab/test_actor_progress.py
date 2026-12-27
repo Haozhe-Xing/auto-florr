@@ -210,3 +210,41 @@ class SharedActorTests(unittest.TestCase):
         self.assertFalse(mc.blocked_directions(history,'A',dict(state,yaw=1)))
         self.assertFalse(mc.blocked_directions(history,'A',dict(state,pos=dict(pos,x=3))))
         self.assertFalse(mc.blocked_directions([entry],'A',state))
+
+
+class ExplorationMemoryTests(unittest.TestCase):
+    def test_short_unvisited_turn_beats_repeated_corridor(self):
+        state = dict(corridor(),pos=dict(x=5.2,y=64,z=4.5))
+        for y in (-1,0,1):
+            state['blocks'].append(dict(x=1,y=y,z=0,name='stone' if y==-1 else 'air'))
+        trail = [dict(A=dict(x=5,z=z)) for z in (3,4,5)]
+        options = mc.explore_routes(state,'A',trail,[],mc.routes_for(state))
+        self.assertEqual(list(options),['右方连续1格空地'])
+        for slot, blocked in [('B',[]),('A',['右'])]:
+            normal = mc.routes_for(state)
+            self.assertEqual(mc.explore_routes(state,slot,trail,blocked,normal),normal)
+
+    def test_desktop_only_publishes_enabled_first_person_view(self):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as folder, patch('team_mc.Path.home',return_value=Path(folder)):
+            root=Path(folder)/'.dsh/team-game/mc-view'
+            src=Path(folder)/'image'
+            src.write_bytes(b'frame')
+            view=dict(mode='offscreen',path=str(src),state=dict(pos=dict(x=1,y=2,z=3)))
+            mc.publish_view('A',view)
+            self.assertFalse(root.exists())
+            root.mkdir(parents=True)
+            mc.publish_view('A',dict(view,mode='schematic'))
+            self.assertFalse((root/'A.png').exists())
+            mc.publish_view('A',view)
+            self.assertEqual((root/'A.png').read_bytes(),b'frame')
+            self.assertIn('Y 2.0',(root/'A.txt').read_text())
+
+    @patch('team_runtime.infer')
+    def test_play_forbidden_key_stays_blocked(self,infer):
+        infer.return_value=dict(action=dict(keys_33ms=[['F11']]))
+        r=florr_actor.predict('A','frame',dict(task='play',text='攻击'),idle=True)
+        self.assertIsNone(vision.packet(r['action']))
+        infer.assert_called_once()
+        self.assertEqual(infer.call_args.kwargs['sampling'],.65)

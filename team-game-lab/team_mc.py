@@ -3,9 +3,11 @@ import argparse
 from contextlib import ExitStack
 import json
 import math
+import os
+import time
+import tempfile
 from pathlib import Path
 import signal
-import tempfile
 
 import game_context
 import mc_controller
@@ -132,7 +134,66 @@ def continue_walk(role, receipt, start, state):
     return passages(state).get(route.get('direction'),[])[:2] == ['净空','净空']
 
 
-def plan(views,previous=None):
+def publish_view(slot, view):
+    root = Path.home()/'.dsh/team-game/mc-view'
+    if not root.is_dir() or view.get('mode')!='offscreen':
+        return
+    try:
+        pos = view['state'].get('pos') or {}
+        label = '  '.join(f'{a.upper()} {pos[a]:.1f}' for a in 'xyz' if a in pos)
+        for ext, data in [('txt',label.encode()),('png',Path(view['path']).read_bytes())]:
+            with tempfile.NamedTemporaryFile(dir=root,delete=False) as out:
+                out.write(data)
+            os.replace(out.name,root/f'{slot}.{ext}')
+    except OSError:
+        pass
+
+
+def visited(scope):
+    path = Path.home()/'.dsh/team-game/logs/actor-turns.jsonl'
+    try:
+        lines = path.read_text().splitlines()[-200:]
+    except OSError:
+        return []
+    recent = []
+    for line in lines:
+        try:
+            row = json.loads(line)
+            if row.get('scope')==scope and row['time']>time.time()-1200:
+                recent.append(row['end'])
+        except (ValueError,KeyError):
+            continue
+    return recent[-80:]
+
+
+def explore_routes(state,slot,trail,blocked,normal):
+    """Prefer a safe unvisited neighbor over walking the same corridor again."""
+    pos=state.get('pos')
+    if not pos or not trail:
+        return normal
+    seen={(math.floor(p[slot]['x']), math.floor(p[slot]['z']))
+          for p in trail if p.get(slot)}
+    x,z=math.floor(pos['x']),math.floor(pos['z'])
+    if (x,z) not in seen:
+        return normal
+    options={}
+    for i,(direction,line) in enumerate(passages(state).items()):
+        angle=(state.get('yaw') or 0)-i*math.pi/2
+        neighbor=(x-round(math.sin(angle)),z-round(math.cos(angle)))
+        if direction in blocked or neighbor in seen:
+            continue
+        if line[0]=='净空':
+            length=next((j for j,cell in enumerate(line) if cell!='净空'),len(line))
+            label=f'{direction}方连续{length}格空地'
+        elif line[0] in ('可登台阶','可下台阶'):
+            label=direction+'方'+('高' if line[0]=='可登台阶' else '低')+'一格平台'
+        else:
+            continue
+        options[label]=dict(direction=direction,climb=line[0]=='可登台阶')
+    return options or normal
+
+
+def plan(views,previous=None,trail=()):
     facts={k:{name:(view.get('state') or {}).get(name) for name in
              ('pos','health','food','yaw','pitch','travel')} for k,view in views.items()}
     for k, view in views.items():
@@ -144,6 +205,7 @@ def plan(views,previous=None):
         blocked = blocked_directions(previous,k,state)
         facts[k]['无进展方向'] = sorted(blocked)
         routes[k] = routes_for(state,last_direction(previous,k),blocked)
+        routes[k] = explore_routes(state,k,trail,blocked,routes[k])
     choices = {k:list(options) for k,options in routes.items()}
     for k in choices:
         facts[k]['可选目的地'] = choices[k]
@@ -170,7 +232,9 @@ def run(count,steps,port):
             bots[k]=bot
         inputs = dict.fromkeys(slots,0)
         def capture(k):
-            return bots[k].render_view(Path(folder)/(k+'.png'))
+            view=bots[k].render_view(Path(folder)/(k+'.png'))
+            publish_view(k,view)
+            return view
         previous=game_context.previous("minecraft")
 
         def act(k):
@@ -196,11 +260,13 @@ def run(count,steps,port):
                 return type(exc).__name__
         views=team_runtime.parallel(slots,capture)
         origin = {k:(views[k].get('state') or {}).get('pos') for k in slots}
+        scope=f'{os.getppid()}/{port}'
+        trail=visited(scope)
         reuse = False
         for step in range(steps):
             candidates={}
             if not reuse or step % 3 == 0:
-                roles=plan(views,previous)
+                roles=plan(views,previous,trail)
             receipts=team_runtime.parallel(slots,safe_act)
             starts = {k:views[k]['state'].get('pos') for k in slots}
             headings = {k:views[k]['state'].get('yaw') for k in slots}
@@ -210,9 +276,10 @@ def run(count,steps,port):
             # Every slice still comes from fresh Lumine2 inference on a new capture.
             reuse = all(continue_walk(roles[k],receipts[k],starts[k],views[k]['state'])
                         for k in slots)
+            trail=(trail+[ends])[-80:]
             event = dict(roles=roles,inputs=receipts,start=starts,end=ends,heading=headings)
             previous = (previous + [event])[-3:]
-            team_vision.log(dict(game='minecraft',**event,
+            team_vision.log(dict(game='minecraft',scope=scope,**event,
                 terrain={k:passages(views[k]['state']) for k in slots},
                 packets={k:team_vision.packet(r.get('action')) for k,(r,_) in candidates.items()}))
             for k,(r,first) in candidates.items():

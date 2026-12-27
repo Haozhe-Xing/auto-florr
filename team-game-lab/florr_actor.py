@@ -25,7 +25,12 @@ def predict(slot, frame, role, *, idle=False):
         prompt = goal + '。向目标快速移动鼠标，控制花朵靠近。'
         if idle:
             retry = '向目标快速移动鼠标。' + goal
-    return infer_step(slot, frame, prompt, adaptive=True, retry_prompt=retry)
+    response = team_runtime.infer(slot, frame, prompt, sampling=.65)
+    action = packet(response.get('action'))
+    if retry and action and not (action['dx'] or action['dy'] or any(action['keys'])):
+        prompt = retry
+        response = team_runtime.infer(slot, frame, prompt, sampling=.65)
+    return dict(response, actor_prompt=prompt)
 
 
 def visible_button(image, task, state, text):
@@ -60,12 +65,14 @@ def aim_prompt(button, pointer):
         return f'点击中央{color}{target}。指针在目标上时立即按下鼠标左键 LB。', True
     horizontal='左' if px>=x+w-3 else '右' if px<x+3 else ''
     vertical='上' if py>=y+h-3 else '下' if py<y+3 else ''
-    return f'向{horizontal}{vertical}方快速移动鼠标，点击{label}。', False
+    return f'向{horizontal}{vertical}方移动鼠标到{label}按钮上，仅输出鼠标位移。', False
 
 
 def button_prediction(slot, view, aim):
     prompt, aligned = aim
-    retry = '现在按住鼠标左键，持续200毫秒。' if aligned else None
+    if not aligned:
+        return dict(team_runtime.infer(slot,view,prompt,sampling=.65),actor_prompt=prompt)
+    retry = '现在按住鼠标左键，持续200毫秒。'
     return infer_step(slot, view, prompt, retry_prompt=retry)
 
 
@@ -200,13 +207,18 @@ def turn(live,frames,plan,capture,move):
         elif isinstance(results[k],dict) and response.get('raw') and any('LB' in part for part in actions[k]['keys']):
             live.pending[k]=(roles[k],response,results[k])
     for k in roles:
-        live.stats[k]['idle'] = k in packets and k not in actions and bool(
-            packets[k] and not (packets[k]['dx'] or packets[k]['dy'] or any(packets[k]['keys'])))
+        # A rejected key also left the previous objective unexecuted.
+        # Re-plan on a fresh frame. Never forward or repair a blocked key.
+        live.stats[k]['idle'] = (tasks[k]=='play' and k in observed and
+                                  results.get(k) in ('模型未输出输入','格式或输入未获允许'))
     live.receipts=results
     for k,r in results.items():
         live.feedback[k]+=' · '+str(r)[:110]
     report=dict(game='florr',strategy=plan['strategy'],roles=tasks,reason=plan['brief'][:48],
                 inputs=results,score={k:live.stats[k].get('xp') for k in tasks})
-    log(dict(report,reposition=[k for k,r in roles.items() if r.get("reposition")],focus=scopes,plans=live.plans,pointers=live.pointers,states=states,objectives={k:r['text'] for k,r in roles.items()},packets=packets))
+    decoding = {k:dict(seconds=r.get('inferSec'), parsed=isinstance(r.get('action'),dict),
+                       complete='<|action_end|>' in (r.get('raw') or ''))
+                for k,(r,_) in observed.items()}
+    log(dict(report,decoding=decoding,reposition=[k for k,r in roles.items() if r.get("reposition")],focus=scopes,plans=live.plans,pointers=live.pointers,states=states,objectives={k:r['text'] for k,r in roles.items()},packets=packets))
     report['reason']+=' 观察范围 '+str({k:r.get('focus') for k,r in roles.items()})
     return report
