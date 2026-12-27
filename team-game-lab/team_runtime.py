@@ -47,7 +47,7 @@ def listener(port):
 
 
 @contextmanager
-def session(slots):
+def session(slots, *, compact=False):
     slots = tuple(slots)
     if not slots or len(set(slots)) != len(slots):
         raise ValueError('角色标识必须唯一')
@@ -67,9 +67,14 @@ def session(slots):
                     continue
                 stack.enter_context(lock)
                 pid = listener(port)
+                if compact and pid is not None:
+                    # An existing worker may be full precision or belong to another task.
+                    lock.close()
+                    continue
                 if pid is None:
+                    script = Path(__file__).resolve().with_name('compact_act_server.py') if compact else root/'act_server.py'
                     log = stack.enter_context((locks/f'{port}.log').open('ab'))
-                    proc = subprocess.Popen([home/'modelscope-env/bin/python', root/'act_server.py',
+                    proc = subprocess.Popen([home/'modelscope-env/bin/python', script,
                                              '--port',str(port),'--preload'], cwd=root,
                                             stdout=log, stderr=subprocess.STDOUT)
                     stack.callback(proc.wait)
