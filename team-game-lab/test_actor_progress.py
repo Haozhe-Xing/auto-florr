@@ -127,3 +127,17 @@ class ProgressFeedbackTests(unittest.TestCase):
         self.assertFalse(vision.same_button(before,('继续',643,493,138,35)))
         self.assertFalse(vision.same_button(before,('开始',623,493,138,35)))
         self.assertFalse(vision.same_button(before,None))
+
+    @patch('team_runtime.infer')
+    def test_retry_only_after_idle_on_target(self,infer):
+        infer.return_value=dict(action=dict(keys_33ms=[[]]*6))
+        button=('继续',620,490,140,40)
+        vision.button_prediction('A','a.png',vision.aim_prompt(button,[840,670]))
+        self.assertEqual(infer.call_count,1)
+        aligned=vision.aim_prompt(button,[700,510])
+        reply=vision.button_prediction('B','b.png',aligned)
+        self.assertEqual(infer.call_count,3)
+        self.assertFalse(any(reply['action']['keys_33ms']))
+        infer.return_value=dict(action=dict(keys_33ms=[['LB']]))
+        vision.button_prediction('A','a.png',aligned)
+        self.assertEqual(infer.call_count,4)

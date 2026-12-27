@@ -183,6 +183,17 @@ def aim_prompt(button, pointer):
     return f'向{horizontal}{vertical}方快速移动鼠标，点击{label}。'
 
 
+def button_prediction(slot, view, prompt):
+    response = team_runtime.infer(slot,str(view),prompt)
+    action = packet(response.get('action'))
+    # Only a verified on-target prompt contains LB. Retry an idle prediction
+    # once, never synthesize a press or repeat an action already sent.
+    if ' LB' in prompt and action and not (action['dx'] or action['dy'] or any(action['keys'])):
+        prompt = '现在按住鼠标左键，持续200毫秒。'
+        response = team_runtime.infer(slot,str(view),prompt)
+    return dict(response,actor_prompt=prompt)
+
+
 def turn(live,frames,plan,capture,move):
     import cv2
     for k in list(live.pending):
@@ -256,7 +267,7 @@ def turn(live,frames,plan,capture,move):
                 raise OSError('cursor view')
             if button:
                 prompt = aim_prompt(button,(x,y))
-                response = dict(team_runtime.infer(k,str(view),prompt),actor_prompt=prompt)
+                response = button_prediction(k,view,prompt)
             else:
                 response=predict(k,str(view),roles[k],pointer=[round((x-left)*scale),round((y-top)*scale)],size=[round(w*scale),round(h*scale)],
                              previous=live.receipts.get(k), game='florr')
