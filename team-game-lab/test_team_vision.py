@@ -18,7 +18,7 @@ class VisionTests(unittest.TestCase):
     def test_only_assigned_actor_can_enter(self,propose,button):
         frames = dict(A='arena',B='lobby')
         plan = dict(strategy='hold',brief='等待 B 进场',roles=dict(
-            A=dict(task='play',text='在场'),B=dict(task='enter',text='开始')))
+            A=dict(task='play',text='在场'),B=dict(task='enter',text='开始',focus='wide')))
         live = Mock(feedback={},stats={k:dict(calls=0,moves=0) for k in frames})
         click,move = Mock(),Mock()
         box = (200,180,80,24)
@@ -26,7 +26,7 @@ class VisionTests(unittest.TestCase):
             propose.return_value = point
             button.side_effect = [box,now]
             vision.turn(live,frames,plan,lambda:frames,click,move)
-            propose.assert_called_with('B','lobby','enter',box)
+            propose.assert_called_with('B','lobby','enter',box,'wide')
         click.assert_called_once_with(dict(B=(200,180)))
         move.assert_not_called()
         self.assertEqual(live.stats['A']['calls'],0)

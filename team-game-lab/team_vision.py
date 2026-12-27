@@ -25,7 +25,7 @@ def button(path, task):
     return candidates[0] if len(candidates)==1 else None
 
 
-def click_point(action, box):
+def click_point(action, box, scale=2):
     if not isinstance(action,dict):
         return None
     slices = action.get('keys_33ms') or []
@@ -37,8 +37,10 @@ def click_point(action, box):
         return None
     dx,dy = mouse.get('dx',0),mouse.get('dy',0)
     x,y,w,h = box
-    if type(dx)==type(dy)==int and abs(dx)<w-6 and abs(dy)<h-6:
-        return (x+round(dx/2),y+round(dy/2))
+    if type(dx)==type(dy)==int:
+        point = (x+round(dx/scale),y+round(dy/scale))
+        if still_inside(point,box):
+            return point
 
 
 def still_inside(point, box):
@@ -48,16 +50,17 @@ def still_inside(point, box):
     return abs(point[0]-x)<w/2-2 and abs(point[1]-y)<h/2-2
 
 
-def propose(k, path, task, box):
+def propose(k, path, task, box, scope):
     import cv2
     x,y,_,_ = box
-    image = cv2.imread(str(path))[y-130:y+130,x-225:x+225]
+    w,h,scale = {'panel':(225,130,2),'close':(160,90,3),'wide':(450,265,1)}[scope]
+    image = cv2.imread(str(path))[y-h:y+h,x-w:x+w]
     focus = Path(path).with_suffix('.focus.png')
-    if not cv2.imwrite(str(focus),cv2.resize(image,(900,520))):
+    if not cv2.imwrite(str(focus),cv2.resize(image,(2*w*scale,2*h*scale))):
         raise OSError('无法保存按钮视图')
     goal = '关闭断线提示，点击确定' if task=='ack' else '进入游客训练场，点击开始'
     result = team_runtime.infer(k,focus,goal+'。光标在视图中心的目标按钮上。现在请按下鼠标左键 LB。',adaptive=True)
-    return click_point(result.get('action'),box)
+    return click_point(result.get('action'),box,scale)
 
 
 def turn(live, frames, plan, capture, click, move):
@@ -76,12 +79,13 @@ def turn(live, frames, plan, capture, click, move):
         candidates = [k for k,b in boxes.items() if b]
         if candidates:
             live.phase = 'Lumine2 · '+','.join(candidates)+' 处理提示'
-            points = team_runtime.parallel(candidates,lambda k:propose(k,frames[k],tasks[k],boxes[k]))
+            points = team_runtime.parallel(candidates,lambda k:propose(
+                k,frames[k],tasks[k],boxes[k],roles[k].get('focus','panel')))
             fresh = capture()
             valid = {}
             for k,point in points.items():
                 live.stats[k]['calls'] += 1
-                results[k] = '未输出有效点击' if not point else '画面变化，未操作'
+                results[k] = ('未输出有效点击' if not point else '画面变化，未操作') + ' '+roles[k].get('focus','panel')
                 if point and still_inside(point,button(fresh[k],tasks[k])) and (
                         tasks[k]!='ack' or florr_status.panel_bytes(fresh[k])==florr_status.panel_bytes(frames[k])):
                     valid[k] = point
