@@ -14,6 +14,7 @@ import game_context
 import team_hunt
 import team_plan
 import team_runtime
+import team_vision
 
 
 def picture(img, fmt):
@@ -59,6 +60,7 @@ class Live:
         self.plans = 0
         self.guide = {}
         self.guide_sent = False
+        self.choice = 0
         self.strategy = None
         self.started = None
 
@@ -75,9 +77,10 @@ class Live:
             states = dict(self.camera.states)
             players = {k:dict(self.stats[k], **telemetry(paths[k], states[k])) for k in self.roster}
             for k,player in players.items():
+                self.stats[k]['xp'] = player.get('xp')
                 if k in self.feedback:
                     player['dialog'] = self.feedback[k]
-                if 'xp' in player:
+                if player.get('xp') is not None:
                     player['delta'] = player['xp']-self.baseline.setdefault(k,player['xp'])
                 else:
                     self.baseline.pop(k,None)
@@ -86,7 +89,7 @@ class Live:
         return dict(roles=len(self.roster),states=states,updated=int(time.time()),players=players,distance=distance,
                     hunting=self.running(),phase=self.phase,workers=self.workers,plans=self.plans,
                     strategy=self.strategy,started=self.started,
-                    guide=self.guide.get('source') if self.guide_sent else None)
+                    choice=self.choice,guide=self.guide.get('source') if self.guide_sent else None)
 
     def begin(self):
         if self.running():
@@ -105,22 +108,22 @@ class Live:
             self.guard()
             with tempfile.TemporaryDirectory() as folder, team_runtime.session(self.roster) as workers:
                 self.workers = workers
-                def capture():
+                def capture(prefix="check"):
                     with self.io:
                         self.guard()
                         frames = self.camera.read()
                         # Keep inference files immutable while the UI takes newer pictures.
                         copies = {}
                         for k,path in frames.items():
-                            dest = Path(folder)/(k+'.png')
+                            dest = Path(folder)/(prefix+k+'.png')
                             dest.write_bytes(Path(path).read_bytes())
                             copies[k] = str(dest)
                         return copies
 
-                def start(slots, reconnect=False):
+                def click(points):
                     with self.io:
                         self.guard()
-                        self.start(slots, reconnect=reconnect)
+                        self.start(points)
 
                 def move(actions,sizes):
                     with self.io:
@@ -130,16 +133,17 @@ class Live:
                             self.stats[k]['attacks'] += 1
                             self.stats[k]['moves'] += int(cmd!='wait')
 
-                monitor = florr_status.Monitor(capture,start)
-                self.feedback = monitor.feedback
                 while not self.cancel.is_set():
-                    monitor.deadline = None
-                    self.phase = '核对双方状态'
-                    report = team_hunt.trial(monitor.check,move,120,monitor=monitor,live=self)
-                    self.context.remember(dict(report,game='florr'))
+                    self.phase = 'Qwen 读取各角色画面与提示'
+                    frames = capture('plan')
+                    plan = team_plan.live_decision(frames,self.guide,self.context.payload())
                     self.guard()
-                    self.phase = report.get('reason','Qwen 等待下一轮')
-                    self.cancel.wait(10 if report['strategy']=='hold' else 1)
+                    self.plans += 1
+                    self.guide_sent = bool(self.guide)
+                    self.choice = plan['guide']
+                    report = team_vision.turn(self,frames,plan,capture,click,move)
+                    self.context.remember(report)
+                    self.cancel.wait(.5)
         except Cancelled:
             pass
         except florr_status.Stopped as exc:

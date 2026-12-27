@@ -60,12 +60,12 @@ def match(frames):
     return matches[0] if len(matches) == 1 else None
 
 
-def group_goals(frames):
+def group_goals(frames, *, cooperate=True):
     """Each visible pair can cooperate while distant members use their own targets."""
     from itertools import combinations
     candidates = {k:motion.locate(p,candidates=True) or [] for k,p in frames.items()}
     links = {}
-    for a,b in combinations(frames,2):
+    for a,b in combinations(frames if cooperate else (),2):
         pairs = [(x,y) for x in candidates[a] for y in candidates[b]
                  if motion.paired(dict(A=x,B=y))]
         if len(pairs)==1:

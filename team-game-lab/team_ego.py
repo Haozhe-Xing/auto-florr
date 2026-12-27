@@ -187,7 +187,19 @@ console.log('PAIR_OK');
         monitor = florr_status.Monitor(capture, start if hunt_seconds else None)
         try:
             if observe:
-                return observe(monitor, move, start, roster)
+                def click(points):
+                    request(OPEN + """
+for (const [k,page] of pages) {
+  if (!data.points[k]) continue;
+  const [x,y] = data.points[k];
+  const [w,h] = await page.evaluate(()=>[innerWidth,innerHeight]);
+  if(w!==1384 || h!==853) throw Error('viewport changed');
+  await page.mouse.click(x,y,{label:'Lumine2 '+k});
+  await page.mouse.move(Math.round(w/2),Math.round(h/2),{label:'Center pointer'});
+}
+console.log('PAIR_OK');
+""", dict(ids=ids,points=points))
+                return observe(monitor, move, click, roster)
             if hunt_seconds:
                 import team_hunt
                 result = team_hunt.trial(monitor.check, move, hunt_seconds, monitor=monitor)

@@ -107,7 +107,7 @@ window.backgroundPanel = function(root) {
       '按人数准备 Florr A 至 F 独立配置和 Duo A 至 F 页面。挂机时自动监控。';
     const kids=[make('small',about)];
     if(active) kids.push(make('small','共享 Qwen · 已规划 '+f.plans+' 次 · 停挂保留监控'));
-    if(active && f.strategy) kids.push(make('small',f.guide ? '已发送攻略 · '+f.guide : '未取得攻略 · 按画面规划'));
+    if(active && f.strategy) kids.push(make('small',f.guide ? '已发送攻略 · '+f.guide+(f.choice?' · 选用第 '+f.choice+' 条':' · 按画面判断') : '未取得攻略 · 按画面规划'));
     const cards=make('div','','bg-players');
     for(const [k,p] of Object.entries(f.players||{})){
       const card=make('div');
