@@ -12,7 +12,7 @@ window.backgroundPanel = function(root) {
     b.dataset.action = action;
     return b;
   };
-  const states = {running:'运行', waiting:'等待', paused:'暂停', pausing:'将暂停',
+  const states = {resource:'等待资源',running:'运行', waiting:'等待', paused:'暂停', pausing:'将暂停',
     stopping:'停止中', stopped:'已停', failed:'异常',starting:'连接中',live:'监控',
     stale:'超时',error:'异常',off:'待机'};
   const statusNames = {afk:'AFK Check',offline:'断线',lost:'连接丢失',lobby:'大厅',playing:'游戏中',unknown:'待确认'};
@@ -108,7 +108,8 @@ window.backgroundPanel = function(root) {
     row.badge.textContent=mode==='live' && afk.length ? 'AFK '+afk.join(',') :
       mode==='live' && offline.length ? '断线 '+offline.join(',') : idle.length ? '无输入 '+idle.join(',') : mode==='live' && active ? '挂机中' : states[mode];
     row.el.dataset.state=mode==='live' && (afk.length||offline.length||idle.length) ? 'error' : mode;
-    row.alert.textContent=mode==='error'?f.message:'';
+    row.alert.textContent=mode==='error'?f.message:(f.resourceWait||'');
+    if(f.resourceWait) row.badge.textContent='等待资源';
     const blocked=['starting','stopping'].includes(mode);
     controls(row,active ? [['停挂','pauseFlorr',blocked],['停止','unwatchFlorr',blocked]] :
       [['挂机','huntFlorr',blocked],watching?['停止','unwatchFlorr',blocked]:['监控','watchFlorr']]);
@@ -119,6 +120,7 @@ window.backgroundPanel = function(root) {
     const kids=[make('small',about)];
     if(active) kids.push(make('small','共享 Qwen · 已规划 '+f.plans+' 次 · 停挂保留监控'));
     if(active && f.strategy) kids.push(make('small',f.guide ? '已发送攻略 · '+f.guide+(f.choice?' · 选用第 '+f.choice+' 条':' · 按画面判断') : '未取得攻略 · 按画面规划'));
+    if(active && f.basis) kids.push(make('small',(f.deep?'深入评估':'判断依据')+' · '+f.basis));
     const cards=make('div','','bg-players');
     for(const [k,p] of Object.entries(f.players||{})){
       const card=make('div');

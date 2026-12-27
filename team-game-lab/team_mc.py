@@ -359,6 +359,7 @@ def run(count,steps,port):
         trail=visited(scope)
         reuse = False
         for step in range(steps):
+            team_runtime.check_memory()
             candidates={}
             results={}
             if not reuse or step % 2 == 0:

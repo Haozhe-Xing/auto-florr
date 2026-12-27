@@ -322,6 +322,25 @@ class Feedback:
             self.failed.add(raw.strip())
 
 
+def steering_paths(request):
+    # Coordinates are candidate offsets in the actor image. The model selects
+    # the native trajectory and duration of the requested interaction.
+    moves=request['moves']
+    if not isinstance(moves,list) or not 1<=len(moves)<=32:
+        raise ValueError('invalid movement candidates')
+    paths=[]
+    for dx,dy in moves:
+        if any(type(n)!=int or abs(n)>1024 for n in (dx,dy)):
+            raise ValueError('invalid offset')
+        key=request.get('held')
+        if key not in (None,'Space'):
+            raise ValueError('invalid held key')
+        for duration in ([6,3] if key else [0]):
+            keys=[key]*duration+['']*(6-duration)
+            paths.append('<|action_start|>'+SEP.join([f'{dx} {dy} 0',*keys])+'<|action_end|>')
+    return paths
+
+
 def install(server, root):
     from PIL import Image
     from mlx_vlm import generate
@@ -329,29 +348,36 @@ def install(server, root):
     from compact_act_server import check_memory
 
     base = server.infer
-    bank = Memory(root)
+    bank = Memory(root) if root else None
     feedback = Feedback()
 
     def infer(frames, instruction, history, max_tokens, mode, temperature):
-        if mode != "VisualMemory":
+        steering=mode=="Steering"
+        if not steering and (mode != "VisualMemory" or not bank):
             feedback.last = None
             return base(frames, instruction, history, max_tokens, mode, temperature)
         check_memory()
         req = json.loads(instruction)
         frame = cv2.imread(frames[-1])
-        cursor = req["cursor"]
-        retry = feedback.prepare(frame, cursor)
-        match = {}
-        candidates = [
-            raw
-            for raw in bank.retrieve(frame, cursor, retry=retry, diagnostics=match)
-            if raw not in feedback.failed
-        ]
-        strength = min(12.0, max(0.0, req.get("strength", 12.0)))
-        if retry and strength:
-            # A strongly disfavored key can trail idle by over 24 logits.
-            # Only extend the retry margin for unambiguous local matches.
-            strength += 16.0 if match and len(candidates) == 1 else 4.0
+        if steering:
+            retry=bool(req.get('retry'))
+            candidates=steering_paths(req)
+            match={}
+            strength=22.0 if retry else 15.0
+        else:
+            cursor = req["cursor"]
+            retry = feedback.prepare(frame, cursor)
+            match = {}
+            candidates = [
+                raw
+                for raw in bank.retrieve(frame, cursor, retry=retry, diagnostics=match)
+                if raw not in feedback.failed
+            ]
+            strength = min(12.0, max(0.0, req.get("strength", 12.0)))
+            if retry and strength:
+                # A strongly disfavored key can trail idle by over 24 logits.
+                # Only extend the retry margin for unambiguous local matches.
+                strength += 16.0 if match and len(candidates) == 1 else 4.0
         prompt = server.default_prompt(req["goal"], "Instant")
         text = (
             "<|im_start|>system\n" + prompt + "<|im_end|>\n<|im_start|>user\n"
@@ -378,12 +404,14 @@ def install(server, root):
             action = server.parse_action(out.text)
         except ValueError:
             action = None
-        feedback.observe(action, out.text)
+        if not steering:
+            feedback.observe(action, out.text)
         return dict(
             action=action,
             raw=out.text,
             parseError=None if action else "invalid",
             diagnostics=dict(
+                selected=out.text in candidates,
                 localized=bool(match),
                 count=len(candidates),
                 retry=retry,

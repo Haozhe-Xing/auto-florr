@@ -94,12 +94,15 @@ def live_guide():
     def collect(label, text):
         for line in text.splitlines():
             low=line.lower().strip()
-            if len(low)<35 or '<|' in low or any(x in low for x in ('download','sign in','http://','javascript:')):
+            if not 35<=len(low)<=650 or any(x in low for x in ('<|','download','sign in','http://','javascript:','...')):
                 continue
-            if sum(x in low for x in ('petal','damage','attack','movement','mob','health','xp','defense',
-                                      '花瓣','经验','攻击','防御'))>=2:
-                sources.setdefault(label,[]).append(line.strip()[:230])
-                if len(sources[label])>=2:
+            mechanic=any(x in low for x in ('petal','damage','attack','movement','mob','health','xp','cursor',
+                                           '花瓣','经验','攻击','防御'))
+            advice=any(x in low for x in ('hold ','keep ','move ','avoid ','dodge ','stay ','kite ','retract ',
+                                         '按住','移动','躲避','保持'))
+            if mechanic and advice:
+                sources.setdefault(label,[]).append(line.strip()[:280])
+                if len(sources[label])>=4:
                     break
     for url,page in zip(urls,pages):
         if 'florr' in page.result().lower():
@@ -109,7 +112,7 @@ def live_guide():
             collect('搜索摘要',hit)
             if sources.get('搜索摘要'):
                 break
-    notes=list(dict.fromkeys(line for group in sources.values() for line in group))
+    notes=list(dict.fromkeys(f'[{label}] {line}' for label,group in sources.items() for line in group))
     return dict(source=', '.join(sources),notes=notes[:6],queries=queries) if notes else {}
 
 
@@ -202,6 +205,10 @@ def stalled_roles(frames, recent):
             continue
         bars=[(r.get('score') or {}).get(k) for r in samples]
         receipts=[(r.get('inputs') or {}).get(k) for r in samples]
+        changes=[(r.get('terrainChange') or {}).get(k) for r in samples]
+        if all(isinstance(v,(int,float)) and v<.055 for v in changes):
+            stuck.append(k)
+            continue
         if (None not in bars and len(set(bars))==1 and
                 not any(isinstance(a,dict) and (a.get('dx') or a.get('dy')) for a in receipts)):
             stuck.append(k)
@@ -235,11 +242,12 @@ def live_decision(frames, guide, history):
     notes = guide.get('notes', [])
     tasks = ['ack','enter','recover','play','wait']
     strategies = ['hold','solo','hunt']
-    role = obj(dict(task=dict(type='string',enum=tasks),text=dict(type='string'),
+    role = obj(dict(task=dict(type='string',enum=tasks),
+                    intent=dict(type='string',enum=['travel','fight','escape','other']),text=dict(type='string'),
                     focus=dict(type='string',enum=['close','panel','wide'])))
-    schema = obj(dict(roles=obj(dict.fromkeys(frames,role)),
+    schema = obj(dict(guide=dict(type='integer',enum=list(range(1,len(notes)+1))+[0]),
+                      basis=dict(type='string'),roles=obj(dict.fromkeys(frames,role)),
                       strategy=dict(type='string',enum=strategies),
-                      guide=dict(type='integer',enum=list(range(len(notes)+1))),
                       brief=dict(type='string')))
     recent=history.get('recent',[])
     summaries=[]
@@ -248,7 +256,7 @@ def live_decision(frames, guide, history):
         for k,r in (row.get('inputs') or {}).items():
             inputs[k]=dict(dx=r.get('dx'),dy=r.get('dy'),
                            keys=sorted({key for part in r.get('keys',[]) for key in part})) if isinstance(r,dict) else r
-        summaries.append(dict(roles=row.get('roles'),score=row.get('score'),inputs=inputs))
+        summaries.append(dict(roles=row.get('roles'),score=row.get('score'),inputs=inputs,地形变化率=row.get('terrainChange'),上次判断=row.get('reason')))
     context = dict(攻略=dict(enumerate(notes,1)),近期反馈=summaries)
     content = [dict(type='text',text=json.dumps(context,ensure_ascii=False,separators=(',',':')))]
     for k,path in frames.items():
@@ -256,18 +264,31 @@ def live_decision(frames, guide, history):
                         image_url=dict(url=planner_image(path)))])
     stalled=stalled_roles(frames,recent)
     if stalled:
-        content.append(dict(type='text',text='以下角色连续三轮经验条不变且没有移动指令：'+
+        content.append(dict(type='text',text='以下角色持续无实测进展：'+
             ','.join(stalled)+'。重新确认是否仍在场内。若仍可玩，优先离开墙角、水岸或障碍，'
-            '找通往地图内侧的新路线。不要重复原地攻击。text只写可见的开阔区域和相对方位，例如右上方草地。'
+            '找通往地图内侧的新路线。不要重复原地攻击。text只写可见的开阔区域和相对方位，先核对各侧是否真的有路，不照搬历史方位。'
             '不同地图位置的角色不能假定在一起，先确认彼此可见再会合。'))
-    result = qwen.send_plan(dict(model=qwen.MODEL,temperature=.1,stream=False,max_tokens=620,
-        enable_thinking=False,response_format=dict(type='json_schema',
+    deep=not notes or bool(stalled) or bool(recent and recent[-1].get('guideChoice')==0)
+    instruction=('intent 按角色选择：探索或接近 travel，攻击 fight，受阻改道 escape，菜单与其他交互 other。'
+        '先判断攻略是否适用，选出实际使用的一条编号，basis 用一句话说明该条如何改变目标。'
+        '无适用攻略时选0，独立比较两种方案，basis 简述选择依据及下一帧可验收变化。'
+        '地形变化率很低说明画面近似静止，指针变化不能证明角色移动。按当前角色周围实际通路选择目标。')
+    body=dict(model=qwen.MODEL,temperature=.2,stream=False,max_tokens=1600 if deep else 620,
+        enable_thinking=deep,response_format=dict(type='json_schema',
         json_schema=dict(name='florr_live',strict=True,schema=schema)),
-        messages=[dict(role='system',content=LIVE_PROMPT+'\n'+team_vision.POLICY),dict(role='user',content=content)]))
+        messages=[dict(role='system',content=LIVE_PROMPT+'\n'+team_vision.POLICY+instruction),dict(role='user',content=content)])
+    try:
+        result=qwen.send_plan(body)
+    except (ValueError,KeyError):
+        if not deep: raise
+        result=qwen.send_plan(dict(body,enable_thinking=False,max_tokens=620))
+        deep=False
+    result['deep']=deep
     result['roles']=team_vision.validate_roles(frames,result.get('roles'),set(tasks))
     for k in stalled:
         if result['roles'][k]['task']=='play':
             result['roles'][k]['reposition']=True
+            result['roles'][k]['intent']='escape'
     if (result['strategy'] not in strategies or type(result['guide'])!=int
             or not 0<=result['guide']<=len(notes) or not isinstance(result['brief'],str)):
         raise ValueError('Qwen 团队计划无效')

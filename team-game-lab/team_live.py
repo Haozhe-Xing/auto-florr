@@ -97,6 +97,9 @@ class Live:
                 pass
         self.plans = 0
         self.guide = {}
+        self.resource_wait = ''
+        self.basis = ''
+        self.deep = False
         self.guide_sent = False
         self.choice = 0
         self.strategy = None
@@ -113,7 +116,7 @@ class Live:
         with self.io:
             paths = self.camera.read()
             states = dict(self.camera.states)
-            players = {k:dict(self.stats[k], **telemetry(paths[k], states[k])) for k in self.roster}
+            players = {k:dict({key:val for key,val in self.stats[k].items() if not key.startswith("_")}, **telemetry(paths[k], states[k])) for k in self.roster}
             for k,player in players.items():
                 self.stats[k]['xp'] = player.get('xp')
                 if k in self.feedback:
@@ -127,6 +130,7 @@ class Live:
         return dict(roles=len(self.roster),states=states,updated=int(time.time()),players=players,distance=distance,
                     hunting=self.running(),phase=self.phase,workers=self.workers,plans=self.plans,
                     strategy=self.strategy,started=self.started,
+                    resourceWait=self.resource_wait,basis=self.basis,deep=self.deep,
                     choice=self.choice,guide=self.guide.get('source') if self.guide_sent else None)
 
     def begin(self):
@@ -140,11 +144,29 @@ class Live:
         self.thread.start()
 
     def play(self):
+        while not self.cancel.is_set():
+            try:
+                team_runtime.check_memory()
+                self.resource_wait=''
+                self._play_session()
+                return
+            except team_runtime.ResourceBusy as exc:
+                self.resource_wait=str(exc)
+                self.phase=str(exc)+' · 10 秒后复查'
+                self.pending.clear()
+                self.receipts.clear()
+                for stats in self.stats.values():
+                    stats.pop('_scene',None)
+                self.cancel.wait(10)
+        self.resource_wait=''
+        self.phase='挂机已停止，继续监控'
+
+    def _play_session(self):
         try:
             self.phase = '读取 Florr 训练场攻略'
             reader = team_plan.qwen.BackgroundGuide(team_plan.live_guide)
             self.guard()
-            with tempfile.TemporaryDirectory() as folder, team_runtime.session(self.roster) as workers:
+            with tempfile.TemporaryDirectory() as folder, team_runtime.session(self.roster,compact=True) as workers:
                 self.workers = workers
                 def capture(prefix="check"):
                     with self.io:
@@ -165,6 +187,7 @@ class Live:
 
                 plan = None
                 while not self.cancel.is_set():
+                    team_runtime.check_memory()
                     self.phase = 'Qwen 读取各角色画面与提示'
                     latest = reader.read('florr',ttl=180 if self.guide else 45)
                     if latest and latest!=self.guide:
@@ -196,15 +219,24 @@ class Live:
                     self.guard()
                     self.plans += 1
                     team_vision.log(dict(game='florr',plannerSeconds=round(time.monotonic()-started,2),
-                                         guideChoice=plan['guide'],brief=plan['brief'][:120]))
+                                         guideChoice=plan['guide'],basis=plan.get('basis'),deep=plan.get('deep'),brief=plan['brief'][:120]))
                     self.guide_sent = bool(self.guide)
                     self.choice = plan['guide']
+                    self.deep = plan.get('deep',False)
+                    self.basis = str(plan.get('basis',''))[:140]
+                    if self.choice:
+                        note=self.guide['notes'][self.choice-1]
+                        for role in plan['roles'].values():
+                            if role['task']=='play':
+                                role['guideNote']=note
                     if any(r['task'] not in ('play','wait') for r in plan['roles'].values()):
                         # Revalidate a menu action before starting another decision.
                         report = florr_actor.turn(self,capture('actor'),plan,capture,move)
                         self.context.remember(report)
                         plan = None
                     self.cancel.wait(.05)
+        except team_runtime.ResourceBusy:
+            raise
         except Cancelled:
             pass
         except florr_status.Stopped as exc:

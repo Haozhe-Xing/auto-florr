@@ -9,6 +9,8 @@ import subprocess
 import time
 
 import models
+import os
+from compact_act_server import check_memory, ResourceBusy
 
 BASE = 8909
 _active = ContextVar('team_workers', default=None)
@@ -20,7 +22,7 @@ def parallel(slots, fn):
         return {k: job.result() for k, job in jobs.items()}
 
 
-def infer(slot, frame, prompt, *, adaptive=False, cursor=None, sampling=None):
+def infer(slot, frame, prompt, *, adaptive=False, cursor=None, sampling=None, steering=None):
     workers = _active.get()
     if workers is None:
         port = BASE + 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'.index(slot)
@@ -29,6 +31,10 @@ def infer(slot, frame, prompt, *, adaptive=False, cursor=None, sampling=None):
         if listener(port) != workers[slot]['pid']:
             raise RuntimeError(f'{slot} 的 Lumine2 进程已变化')
     url = f'http://127.0.0.1:{port}/act'
+    if steering and workers and workers[slot].get('steering'):
+        return models.decide_mlx([str(Path(frame).resolve())],
+            json.dumps(dict(goal=prompt,**steering),ensure_ascii=False),endpoint=url,
+            mode='Steering',timeout=45,max_tokens=48)
     if cursor is not None:
         if not workers or not workers[slot].get('visual_memory'):
             raise RuntimeError('Visual memory requires an owned worker')
@@ -84,10 +90,13 @@ def session(slots, *, compact=False, memory=None):
                     lock.close()
                     continue
                 if pid is None:
+                    check_memory()
                     script = Path(__file__).resolve().with_name('compact_act_server.py') if compact else root/'act_server.py'
                     log = stack.enter_context((locks/f'{port}.log').open('ab'))
+                    offset = log.tell()
                     proc = subprocess.Popen([home/'modelscope-env/bin/python', script,
                                              '--port',str(port),'--preload',
+                                             *(['--owner',str(os.getpid())] if compact else []),
                                              *(['--memory',str(memory)] if memory else [])], cwd=root,
                                             stdout=log, stderr=subprocess.STDOUT)
                     stack.callback(proc.wait)
@@ -98,6 +107,11 @@ def session(slots, *, compact=False, memory=None):
                             break
                         time.sleep(.5)
                     else:
+                        with open(log.name,'rb') as errors:
+                            errors.seek(offset)
+                            detail=errors.read()[-2048:].decode(errors='replace')
+                        if '资源等待 · ' in detail:
+                            raise ResourceBusy('资源等待 · '+detail.rsplit('资源等待 · ',1)[1].splitlines()[0][:85])
                         raise RuntimeError(f'Lumine2 启动失败，见 {log.name}')
                     pid = proc.pid
                 health = models.http_json(f'http://127.0.0.1:{port}/', timeout=4)
@@ -105,6 +119,8 @@ def session(slots, *, compact=False, memory=None):
                         w['pid'] == pid for w in workers.values()):
                     raise RuntimeError('需要独立的 Lumine2 进程')
                 workers[slot] = dict(port=port,pid=pid)
+                if compact:
+                    workers[slot]['steering']=True
                 if memory:
                     workers[slot]['visual_memory'] = True
                 break

@@ -11,6 +11,7 @@ from pathlib import Path
 import ego_driver
 import florr_status
 import game_context
+from compact_act_server import resource_issue
 from webgames import BUILTIN
 
 GAMES = {g["id"]: g for g in BUILTIN if g["id"] in ego_driver.LOCAL}
@@ -218,6 +219,10 @@ class BackgroundGames:
             except ProcessLookupError:
                 pass
 
+    def _resource_wait(self,j,reason):
+        j.update(state='paused' if j['_pause'] else 'resource',error=reason+' · 10 秒后复查')
+        self.lock.wait_for(lambda: j['_pause'] or j['state']=='stopping',10)
+
     def _loop(self, j):
         cmd = self.command + [j["game"], "--steps", str(j["steps"])]
         if j['game']=='minecraft':
@@ -228,10 +233,15 @@ class BackgroundGames:
                    '--roles', str(j['roles']), '--steps', str(j['steps'])]
         try:
             while True:
+                reason=resource_issue()
                 with self.lock:
                     self.lock.wait_for(lambda: not j["_pause"] or j["state"] == "stopping")
                     if j["state"] == "stopping":
                         break
+                    if reason:
+                        self._resource_wait(j,reason)
+                        continue
+                    j['error']=''
                     proc = subprocess.Popen(cmd, cwd=self.cwd, env=j["_context"].environment(self.env),
                         start_new_session=True, stdout=subprocess.PIPE,
                         stderr=subprocess.STDOUT, text=True)
@@ -244,6 +254,10 @@ class BackgroundGames:
                     result = next((line[len(ego_driver.PREFIX):] for line in output.splitlines()
                                    if line.startswith(ego_driver.PREFIX)), "")
                     if proc.returncode or not result:
+                        blocked=next((s for s in output.splitlines() if s.startswith('[error] 资源等待 · ')),None)
+                        if blocked:
+                            self._resource_wait(j,blocked[8:][:120])
+                            continue
                         j["error"] = next((s[:140] for s in output.splitlines()
                                            if s.startswith("[error]")), "未收到本局结果")
                         break

@@ -49,6 +49,9 @@
     if (mode==='live') el('summary').textContent = d.background.florr.hunting ? (d.background.florr.roles+' 人挂机中') : '监控中';
     if (mode==='stale') el('summary').textContent = '监控超时';
     if (mode==='live' && afk.length) el('summary').textContent = 'AFK Check · '+afk.map(([k])=>k).join('/');
+    const waiting=jobs.filter(j=>j.state==='resource').map(j=>j.name);
+    if(d.background.florr?.resourceWait) waiting.push('Florr');
+    if(waiting.length) el('summary').textContent=waiting.join('、')+' 等待资源';
     el('indicator').dataset.tone = total || mode==='live' ? 'active' : '';
     const local = d.mode === 'local';
     const game = (local ? d.localGames : d.webGames).find(g => g.id === (local ? d.selectedLocal : d.selectedWeb));

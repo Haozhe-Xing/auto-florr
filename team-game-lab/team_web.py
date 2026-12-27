@@ -107,6 +107,7 @@ def run(game, count, steps):
             stalled = dict.fromkeys(slots,0)
             previous=game_context.previous(game)
             for _ in range(steps):
+                team_runtime.check_memory()
                 roles=plan(game,frames,state,previous)
                 active=[k for k in slots if roles[k]['task']!='wait' and
                         (not state[k]['done'] or roles[k]['task']=='recover')]

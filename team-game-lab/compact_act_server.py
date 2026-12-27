@@ -8,12 +8,43 @@ import sys
 import time
 
 
+class ResourceBusy(RuntimeError):
+    pass
+
+
+def resource_issue():
+    """Sample the filesystem used by the model, independent of launch cwd."""
+    if sys.platform != 'darwin':
+        return ''
+    try:
+        def read(*cmd):
+            return subprocess.check_output(cmd,text=True,timeout=3)
+        pressure=int(read('sysctl','-n','kern.memorystatus_vm_pressure_level'))
+        available=int(re.search(r'(\d+)%',read('memory_pressure','-Q'))[1])
+        usage=re.search(r'used\s*=\s*([\d.]+)([KMG])',read('sysctl','vm.swapusage'))
+        swap=float(usage[1])*{'K':1/1024,'M':1,'G':1024}[usage[2]]
+        disk=shutil.disk_usage(Path.home()).free/2**30
+    except (OSError,ValueError,TypeError,subprocess.SubprocessError):
+        return '无法读取资源状态'
+    problems=[]
+    if pressure!=1: problems.append(f'内存压力 {pressure}')
+    if available<13: problems.append(f'可用内存 {available}%')
+    if swap>18360: problems.append(f'交换空间已用 {swap/1024:.1f} GiB')
+    if disk<45: problems.append(f'磁盘剩余 {disk:.1f} GiB')
+    return ' · '.join(problems)
+
+
 def check_memory():
-    pressure = int(subprocess.check_output(['sysctl','-n','kern.memorystatus_vm_pressure_level']))
-    avail = int(re.search(r'(\d+)%',subprocess.check_output(['memory_pressure','-Q'],text=True))[1])
-    swap = float(re.search(r'used = ([\d.]+)M',subprocess.check_output(['sysctl','vm.swapusage'],text=True))[1])
-    if pressure!=1 or avail<13 or swap>18360 or shutil.disk_usage('.').free<45*2**30:
-        raise RuntimeError(f'MC 资源保护 pressure={pressure} free={avail}% swap={swap}MiB')
+    reason=resource_issue()
+    if reason:
+        raise ResourceBusy('资源等待 · '+reason)
+
+
+def watch_parent(parent):
+    import os
+    while os.getppid()==parent and parent!=1:
+        time.sleep(2)
+    os._exit(0)
 
 
 def main():
@@ -21,7 +52,11 @@ def main():
     cli.add_argument('--port',required=True,type=int)
     cli.add_argument('--preload',action='store_true')
     cli.add_argument('--memory',type=Path)
+    cli.add_argument('--owner',type=int)
     args = cli.parse_args()
+    if args.owner:
+        import threading
+        threading.Thread(target=watch_parent,args=(args.owner,),daemon=True).start()
     sys.path.insert(0,str(Path.home()/'.dsh/team-game/lumine2'))
     import act_server as server
     import mlx.core as mx
@@ -59,10 +94,13 @@ def main():
         check_memory()
         print('MC 4bit ready',round(mx.get_peak_memory()/2**30,2),'GiB',flush=True)
 
-    server.worker.submit(prepare).result()
-    if args.memory:
-        import action_memory
-        server.worker.submit(action_memory.install,server,args.memory).result()
+    # Serialize the peak allocation during conversion across game processes.
+    import fcntl
+    with (Path.home()/'.dsh/team-game/worker-locks/compact-load').open('a') as gate:
+        fcntl.flock(gate,fcntl.LOCK_EX)
+        server.worker.submit(prepare).result()
+    import action_memory
+    server.worker.submit(action_memory.install,server,args.memory).result()
     server.ThreadingHTTPServer(('127.0.0.1',args.port),server.Handler).serve_forever()
 
 
