@@ -236,6 +236,13 @@ def main():
         return play_v2(game, steps, a.mode)
 
     if a.action == "play":
+        # BackgroundGames supplies an isolated context even for a solo job.
+        import game_context
+        if (game_context.ENV in os.environ and a.game_id in ego_driver.LOCAL
+                and not a.adaptive and not a.url):
+            driver = Path(__file__).with_name('team_web.py')
+            os.execv(sys.executable,[sys.executable,str(driver),a.game_id,
+                                     '--roles','1','--steps',str(a.steps or 5)])
         game = next((g for g in GAMES if g["id"] == a.game_id), None)
         if not game and a.url:
             game = {"id": "custom", "name": "自定义网页", "icon": "🌐", "engine": "v2",

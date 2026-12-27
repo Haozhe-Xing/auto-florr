@@ -82,19 +82,11 @@ def play(game, url, steps, goal, space, env, folder):
         if control == "done":
             stopped = "规划器判断已结束"
             break
-        # Give the planner a chance to recover before cutting off a repeated no-op.
-        if (control != "native" and len(rows) >= 2 and
-                all(r["frameId"] == decision.frame_id and r["control"] == control for r in rows[-2:])):
-            stopped = "重复操作后画面未变"
-            break
-        action = grounded_action(control)
-        native = action is None
-        result = {}
-        if native:
-            result = models.decide(model, decision.frames, decision.instruction, decision.history,
-                                   mode="Instant", temperature=0.3)
-            action = result.get("action") or {}
-        print("[执行器] " + ("Lumine2" if native else "Qwen · " + control), flush=True)
+        native = True
+        result = models.decide(model, decision.frames, decision.instruction, decision.history,
+                               mode="Instant", temperature=0.3)
+        action = result.get("action") or {}
+        print("[执行器] Lumine2",flush=True)
         next_frame = folder / f"{i+1}.png"
         after = browser_step(space, dict(origin=origin, frame=str(next_frame),
             cursor=state["cursor"], action=action), env)

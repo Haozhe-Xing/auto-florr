@@ -57,6 +57,23 @@ class Live:
         self.context = game_context.GameContext('florr')
         self.baseline = {}
         self.feedback = {}
+        self.receipts = {}
+        self.pending = {}
+        self.pointers = getattr(self,'pointers',{})
+        # Retain the last acknowledged cursor on a short watcher reload.
+        if not self.pointers:
+            path=Path.home()/'.dsh/team-game/logs/actor-turns.jsonl'
+            try:
+                for line in reversed(path.read_text().splitlines()):
+                    row=json.loads(line)
+                    if time.time()-row['time']>120:break
+                    if row.get('game')!='florr':continue
+                    for k,v in row.get('inputs',{}).items():
+                        if k in self.roster and isinstance(v,dict) and 'cursor' in v:
+                            self.pointers.setdefault(k,v['cursor'])
+                    if row.get('plans')==1:break
+            except (OSError,ValueError,TypeError,KeyError):
+                pass
         self.plans = 0
         self.guide = {}
         self.guide_sent = False
@@ -120,28 +137,26 @@ class Live:
                             copies[k] = str(dest)
                         return copies
 
-                def click(points):
-                    with self.io:
-                        self.guard()
-                        self.start(points)
-
                 def move(actions,sizes):
                     with self.io:
                         self.guard()
-                        self.move(actions,sizes)
-                        for k,cmd in actions.items():
-                            self.stats[k]['attacks'] += 1
-                            self.stats[k]['moves'] += int(cmd!='wait')
+                        return self.move(actions,sizes)
 
                 while not self.cancel.is_set():
                     self.phase = 'Qwen 读取各角色画面与提示'
                     frames = capture('plan')
-                    plan = team_plan.live_decision(frames,self.guide,self.context.payload())
+                    try:
+                        plan = team_plan.live_decision(frames,self.guide,self.context.payload())
+                    except (ValueError,KeyError,TypeError,OSError) as exc:
+                        self.phase='规划未完成，等待新画面 · '+type(exc).__name__
+                        team_vision.log(dict(game='florr',error=self.phase))
+                        self.cancel.wait(4)
+                        continue
                     self.guard()
                     self.plans += 1
                     self.guide_sent = bool(self.guide)
                     self.choice = plan['guide']
-                    report = team_vision.turn(self,frames,plan,capture,click,move)
+                    report = team_vision.turn(self,frames,plan,capture,move)
                     self.context.remember(report)
                     self.cancel.wait(.5)
         except Cancelled:

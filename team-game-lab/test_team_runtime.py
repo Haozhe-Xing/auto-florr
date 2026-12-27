@@ -36,17 +36,17 @@ class RuntimeTests(unittest.TestCase):
                 with rt.session('AB'):
                     self.fail('duplicate worker')
 
-    @patch('team_web.qwen.send_plan',return_value=dict(A='play',B='hold',C='play'))
+    @patch('team_web.qwen.send_plan',return_value={k:dict(task='wait' if k=='B' else 'play',text=k) for k in 'ABC'})
     def test_all_views_one_request(self, request):
         with tempfile.TemporaryDirectory() as d:
             frames = {k:Path(d)/k for k in 'ABC'}
             for k,p in frames.items():
                 p.write_bytes(k.encode())
-            self.assertEqual(team_web.plan('lights',frames)['B'],'hold')
+            self.assertEqual(team_web.plan('lights',frames)['B']['task'],'wait')
             request.assert_called_once()
             content = request.call_args.args[0]['messages'][1]['content']
             self.assertEqual(sum(c['type']=='image_url' for c in content),3)
 
     def test_unrelated_keys_rejected(self):
         self.assertIsNone(team_web.command('lights',dict(action=dict(keys_33ms=[['Tab']]))))
-        self.assertEqual(team_web.command('lights',dict(action=dict(mouse=dict(dx=50,dy=5)))),dict(key='ArrowRight'))
+        self.assertEqual(team_web.command('lights',dict(action=dict(mouse=dict(dx=50,dy=5)))),dict(dx=50,dy=5,keys=[]))

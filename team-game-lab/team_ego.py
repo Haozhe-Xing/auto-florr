@@ -97,6 +97,36 @@ for (const [k,page] of pages) {
 console.log('PAIR_OK');
 """
 
+NATIVE = """
+const received={};
+await Promise.allSettled(pages.map(async ([k,page])=>{
+  const cmd=data.actions[k];
+  if(!cmd) return;
+  const [w,h]=await page.evaluate(()=>[innerWidth,innerHeight]);
+  if(w!==data.sizes[k][0] || h!==data.sizes[k][1]) return;
+  const x=Math.max(0,Math.min(w-1,cmd.cursor[0]+cmd.dx));
+  const y=Math.max(0,Math.min(h-1,cmd.cursor[1]+cmd.dy));
+  const held=new Set();
+  async function change(key,down){
+    if(key==='LB') {
+      if(down) await page.mouse.down(); else await page.mouse.up();
+    } else if(down) await page.keyboard.down(key); else await page.keyboard.up(key);
+  }
+  try {
+    if(cmd.dx || cmd.dy) await page.mouse.move(x,y,{label:'Lumine2 '+k});
+    for(const slice of cmd.keys){
+      for(const key of held) if(!slice.includes(key)){await change(key,false); held.delete(key);}
+      for(const key of slice) if(!held.has(key)){await change(key,true);held.add(key);}
+      if(held.size) await page.evaluate(()=>new Promise(resolve=>setTimeout(()=>resolve(true),33)));
+    }
+    received[k]={sent:true,cursor:[x,y]};
+  } finally {
+    for(const key of held) await change(key,false);
+  }
+}));
+console.log('PAIR_OK '+JSON.stringify(received));
+"""
+
 MOVE = """
 const targets = await Promise.all(pages.map(async ([k,page])=>{
   const [w,h] = await page.evaluate(()=>[innerWidth,innerHeight]);
@@ -179,6 +209,8 @@ console.log('PAIR_OK');
             return paths
 
         def move(actions, sizes):
+            if observe:
+                return request(OPEN + NATIVE,dict(ids=ids,actions=actions,sizes=sizes))
             request(OPEN + MOVE, dict(ids=ids, actions=actions, sizes=sizes, attack=bool(hunt_seconds or observe)))
 
         def start(slots, reconnect=False):
@@ -187,19 +219,7 @@ console.log('PAIR_OK');
         monitor = florr_status.Monitor(capture, start if hunt_seconds else None)
         try:
             if observe:
-                def click(points):
-                    request(OPEN + """
-for (const [k,page] of pages) {
-  if (!data.points[k]) continue;
-  const [x,y] = data.points[k];
-  const [w,h] = await page.evaluate(()=>[innerWidth,innerHeight]);
-  if(w!==1384 || h!==853) throw Error('viewport changed');
-  await page.mouse.click(x,y,{label:'Lumine2 '+k});
-  await page.mouse.move(Math.round(w/2),Math.round(h/2),{label:'Center pointer'});
-}
-console.log('PAIR_OK');
-""", dict(ids=ids,points=points))
-                return observe(monitor, move, click, roster)
+                return observe(monitor, move, None, roster)
             if hunt_seconds:
                 import team_hunt
                 result = team_hunt.trial(monitor.check, move, hunt_seconds, monitor=monitor)

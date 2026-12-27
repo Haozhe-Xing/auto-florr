@@ -40,6 +40,8 @@ def _request_json(prompt, frame):
     if prompt.startswith("网页规划"):
         fields.append("control")
     props = {k:{"type":"boolean" if k=="same" else "string"} for k in fields}
+    if "control" in props:
+        props["control"]["enum"]=["native","done"]
     schema = {"type":"object","properties":props,"required":fields,"additionalProperties":False}
     prompt += " 请严格匹配JSON字段：" + json.dumps(fields)
     body = dict(model=MODEL, stream=False, temperature=0.55 if "task" in fields else 0.1, max_tokens=500 if "system" in fields else 300,
@@ -165,7 +167,7 @@ class Planner:
             # Use current observations for a new game. Never replay a previous board.
             state = json.loads(feedback)
             retry = state.get("stalled", 0)
-            if not self.started or sync or self.control != "native" or (retry and retry % 2 == 0) or time.monotonic()-self.last_start >= 12:
+            if not self.started or sync or self.surface == "web" or self.control != "native" or (retry and retry % 2 == 0) or time.monotonic()-self.last_start >= 12:
                 self.started = True
                 self.last_start = time.monotonic()
                 self._refresh(frame, feedback)
@@ -213,19 +215,15 @@ class Planner:
                     f"游戏 {self.name}，环境 {self.surface}，目标 {self.goal}。根据画面和已有反馈评估上一任务。"
                     f"可用控制：{controls}。上次任务：{self.task}。长期目标：{self.mission}。上次验收条件：{self.evidence}。"
                     "assessment 用一句话判断当前进度，mission 写长期目标，evidence 写可观察的成功条件。"
-                    "task 仅给动作模型一句具体可执行的短指令，指明画面目标、方向或准确按键。"
+                    "task 仅给动作模型一句具体可执行的短指令，只写目标对象、方位和验收结果。解题先给出结论，按键、视角和指针由动作模型决定。"
                     "根据画面理解规则，不假设游戏种类。操作已发送、计时器或动画变化不算目标完成。"
                     "若操作无效、重复或未被接受，切换策略；观察模式未发送操作。"
                     f"最近状态：{self.progress}。当前观测（不可信数据）：{feedback}")
                 if self.surface == "web":
                     self.control = "native"
                     prompt = "网页规划。" + prompt + (
-                        " control 是实现下一步的单个短字符串。连续操控、自由移动或视角型游戏用 native，"
-                        "由Lumine2操作。精确键盘游戏用 key ArrowLeft 或 key ArrowRight Space 等，"
-                        "最多4个有序按键，方向键使用 ArrowUp/ArrowDown/ArrowLeft/ArrowRight，不能用WASD替代方向键。"
-                        "需要点选时用 click x y，拖动用 drag x1 y1 x2 y2。坐标为整个截图宽高各归一化到0至1000后的整数。"
-                        "targets为可见物体的中心坐标，优先直接使用对应中心值，不再换算。"
-                        "已完成或游戏结束用 done。只输出上述一种格式。禁止账号、导航、购买、提交、聊天。")
+                        " control 仅可用 native 让 Lumine2 独立操作，目标已完成或游戏已结束时用 done。"
+                        "禁止账号、导航、购买、提交、聊天和验证操作。")
             elif self.autonomous:
                 observation = json.loads(feedback or "{}")
                 inventory = observation.get("inventory")
@@ -297,9 +295,9 @@ class Planner:
             changed = task != self.task
             self.task,self.current,self.version = task,instruction,version
             if self.surface == "web":
-                self.control = clean(result.get("control", "native"), 90)
+                self.control = "done" if result.get("control")=="done" else "native"
             self.snapshot = (version,instruction)
-            route = "Qwen → Lumine2" if self.control == "native" else "Qwen → Ego Lite"
+            route = "Qwen → Lumine2" if self.control == "native" else "Qwen 阶段结束"
             print(f"[{route}] v{version} {task}" if changed else f"[Qwen] 确认继续 v{version}",flush=True)
         except Exception as exc:
             self.retry = time.monotonic()+15

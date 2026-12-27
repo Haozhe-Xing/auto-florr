@@ -10,7 +10,7 @@ from web_agent import grounded_action, play
 
 GAME = {"name": "陌生游戏", "id": "custom"}
 MODEL = {"id": "mlx:lumine2"}
-PLAN = dict(task="选中圆形", system="观察屏幕图案", evidence="分数增加", control="click 200 450")
+PLAN = dict(task="选中圆形", system="观察屏幕图案", evidence="分数增加", control="native")
 
 
 @patch.dict(os.environ, AUTOPLAY_QWEN="1")
@@ -65,18 +65,21 @@ class AdaptiveTests(unittest.TestCase):
             Path(request["frame"]).write_bytes(b"same frame")
             return dict(cursor=[20,20], applied=["LB"], hud="POINTS 1", ignored=[])
         step.side_effect = observe
-        with self.assertRaises(RuntimeError):
-            play(GAME, "https://example.org", 3, "", "test", {}, self.folder)
+        with patch('models.decide',return_value=dict(action=dict(keys_33ms=[['LB']]))) as actor:
+            with self.assertRaises(RuntimeError):
+                play(GAME, "https://example.org", 3, "", "test", {}, self.folder)
+        actor.assert_called_once()
         self.assertEqual(step.call_count, 2)
-        self.assertEqual(step.call_args.args[1]["action"]["point"], [200,450])
+        self.assertEqual(step.call_args.args[1]["action"]["keys_33ms"], [['LB']])
 
-    @patch("qwen_planner.ask", return_value=PLAN)
+    @patch("qwen_planner.ask", return_value=dict(PLAN,control="click 200 450"))
     @patch("web_agent.browser_step")
-    def test_unchanged_board_stops_repeated_clicks(self, step, ask):
+    def test_planner_cannot_inject_click(self, step, ask):
         def observe(space, request, env):
             Path(request["frame"]).write_bytes(b"unchanged")
-            return dict(cursor=[20,20], applied=["LB"], hud="POINTS 1", ignored=[])
+            return dict(cursor=[20,20], applied=[], hud="POINTS 1", ignored=[])
         step.side_effect = observe
-        result = play(GAME, "https://example.org", 5, "", "test", {}, self.folder)
-        self.assertEqual(result["steps"], 2)
-        self.assertEqual(result["stopped"], "重复操作后画面未变")
+        with patch("models.decide",return_value=dict(action={})) as actor:
+            play(GAME, "https://example.org", 1, "", "test", {}, self.folder)
+        actor.assert_called_once()
+        self.assertEqual(step.call_args.args[1]["action"],{})

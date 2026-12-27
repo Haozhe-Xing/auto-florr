@@ -1,40 +1,70 @@
 import unittest
-from unittest.mock import Mock, patch
-import team_vision as vision
-
+from unittest.mock import patch, Mock, MagicMock
+import sys
+import team_vision as v
 
 class VisionTests(unittest.TestCase):
-    def test_click_requires_actor_and_stays_in_button(self):
-        box = (200,180,80,24)
-        self.assertIsNone(vision.click_point({},box))
-        self.assertIsNone(vision.click_point(dict(keys_33ms=[['RB']]),box))
-        action = dict(keys_33ms=[['LB']],mouse=dict(dx=12,dy=2))
-        self.assertEqual(vision.click_point(action,box),(206,181))
-        action['mouse']['dy'] = 70
-        self.assertIsNone(vision.click_point(action,box))
+    def test_actions_are_not_invented(self):
+        self.assertIsNone(v.packet(dict(keys_33ms=[['Tab']])))
+        self.assertEqual(v.packet(dict(mouse=dict(dx=22,dy=-71))),dict(dx=22,dy=-71,keys=[]))
+        self.assertEqual(v.packet(dict(keys_33ms=[['LB'],[]]))['keys'],[['LB'],[]])
 
-    @patch('team_vision.button')
-    @patch('team_vision.propose')
-    def test_only_assigned_actor_can_enter(self,propose,button):
-        frames = dict(A='arena',B='lobby')
-        plan = dict(strategy='hold',brief='等待 B 进场',roles=dict(
-            A=dict(task='play',text='在场'),B=dict(task='enter',text='开始',focus='wide')))
-        live = Mock(feedback={},stats={k:dict(calls=0,moves=0) for k in frames})
-        click,move = Mock(),Mock()
-        box = (200,180,80,24)
-        for point,now in [(None,box),((200,180),None),((200,180),(201,180,81,25))]:
-            propose.return_value = point
-            button.side_effect = [box,now]
-            vision.turn(live,frames,plan,lambda:frames,click,move)
-            propose.assert_called_with('B','lobby','enter',box,'wide')
-        click.assert_called_once_with(dict(B=(200,180)))
-        move.assert_not_called()
-        self.assertEqual(live.stats['A']['calls'],0)
+    def test_malformed_role_is_isolated(self):
+        roles=v.validate_roles('AB',dict(A=dict(task='play',text='goal'),B=None),{'play'})
+        self.assertEqual(roles['A']['text'],'goal')
+        self.assertEqual(roles['B']['task'],'wait')
 
-    def test_wait_does_not_click(self):
-        live = Mock(feedback={},stats=dict(A=dict(moves=0)))
-        click,move = Mock(),Mock()
-        vision.turn(live,dict(A='unknown'),dict(strategy='hold',brief='观察',
-            roles=dict(A=dict(task='wait',text='加载中'))),Mock(),click,move)
-        click.assert_not_called()
+    @patch.dict(sys.modules,cv2=MagicMock())
+    @patch('team_vision.log')
+    @patch('team_runtime.infer')
+    @patch('florr_status.classify',side_effect=lambda f:'playing' if f=='arena' else 'unknown')
+    def test_independent_actor(self, classify, infer, log):
+        sys.modules['cv2'].imread.return_value.shape=(800,1200,3)
+        frames=dict(A='arena',B='over')
+        live=Mock(pending={},feedback={},stats={k:dict(calls=0,moves=0,attacks=0) for k in frames},
+                  pointers={},receipts={},plans=2)
+        roles=dict(A=dict(task='play',text='first'),B=dict(task='recover',text='second'))
+        def decide(k,f,prompt,**kw):
+            if k=='B':raise TimeoutError()
+            return dict(action=dict(mouse=dict(dx=10,dy=2)))
+        infer.side_effect=decide
+        move=Mock(return_value=dict(A=dict(sent=True,cursor=[610,402])))
+        plan=dict(strategy='solo',brief='act',roles=roles)
+        result=v.turn(live,frames,plan,lambda:frames,move)
+        self.assertEqual(set(move.call_args.args[0]),{'A'})
+        self.assertEqual(live.stats['A']['moves'],1)
+        self.assertIn('TimeoutError',result['inputs']['B'])
+        for c in infer.call_args_list:
+            k,f,prompt=c.args
+            self.assertEqual(f,frames[k]+'.pointer.png')
+            self.assertIn(roles[k]['text'],prompt)
+        roles['A']['task']='wait'
+        infer.side_effect=None
+        infer.return_value=dict(action=dict(keys_33ms=[['LB']]))
+        move.return_value=dict(B=dict(sent=True,cursor=[600,400]))
+        v.turn(live,frames,plan,lambda:frames,move)
+        self.assertEqual(set(move.call_args.args[0]),{'B'})
+        infer.return_value=dict(action={})
+        move.reset_mock()
+        v.turn(live,frames,plan,lambda:frames,move)
         move.assert_not_called()
+
+    def test_review_is_deduplicated_and_never_a_demo(self):
+        import tempfile,json
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as d,patch('shutil.disk_usage',return_value=Mock(free=100*2**30)):
+            root=Path(d)
+            src=root/'frame'
+            src.write_bytes(b'capture')
+            result=dict(actor_prompt='goal',raw='idle',action=dict(keys_33ms=[[]]))
+            for _ in range(2):
+                v.review_sample('puzzle','A',dict(text='goal'),result,src,src,False,root=root)
+            paths=list(root.glob('*/sample.json'))
+            self.assertEqual(len(paths),1)
+            self.assertFalse(json.loads(paths[0].read_text())['eligible_for_imitation'])
+
+    def test_resume_not_forced_by_strategy(self):
+        roles=v.validate_roles('AB',dict(A=dict(task='play',text='explore'),
+                    B=dict(task='recover',text='rejoin')),{'play','recover','wait'})
+        self.assertEqual(roles['B']['task'],'recover')
+        self.assertEqual(roles['A']['task'],'play')
