@@ -1,0 +1,56 @@
+<!doctype html><html lang="zh"><meta charset="utf-8">
+<title>AutoPlay · 指针训练场</title>
+<style>
+*{box-sizing:border-box}body{margin:0;color:#f4f6fb;background:#091522;font:18px system-ui;display:grid;place-items:center;height:100vh}
+main{width:900px}header,footer{display:flex;align-items:center;justify-content:space-between}
+h1{font-size:25px}small{color:#9cb7cb}b{color:#85e5bc}footer{padding-top:14px}#field{height:510px;position:relative;overflow:hidden;border-radius:20px;background:radial-gradient(#374c63 1px,transparent 1.3px) 0 0 / 26px 26px,#13253a}
+.orchard #field{background:repeating-linear-gradient(45deg,#14332f,#14332f 20px,#193932 20px,#193932 40px)}
+.switch #field{background:linear-gradient(120deg,#241e39,#19192b)}.harbor #field{background:radial-gradient(ellipse at center,#17566a,#0a253e)}
+.item{position:absolute;transform:translate(-50%,-50%);width:var(--s);height:var(--s);border-radius:50%;display:grid;place-items:center;user-select:none;color:#092137;background:#697e95;box-shadow:inset 0 -5px #0002;font:700 25px system-ui}
+.orchard .item:before{content:"";position:absolute;top:-8px;width:18px;height:11px;border-radius:100% 0;background:#91cb71}
+.star .item{clip-path:polygon(50% 0,64% 32%,100% 38%,74% 63%,82% 100%,50% 82%,18% 100%,26% 63%,0 38%,36% 32%)}
+.switch .item{border-radius:12px}.harbor .item{border:3px dashed #fff6}
+#goal{background:#ffcd46}.orchard #goal{background:#ff7237}.switch #goal{background:#42efd4}.harbor #goal{background:#98ee66}
+#ship{background:#fff;color:#12586a;width:40px;height:40px;z-index:2;cursor:grab}
+</style>
+<main><header><h1></h1><b id="score"></b></header><div id="field"></div><footer><span id="hint"></span><small id="stage"></small></footer></main>
+<script>
+const q=new URLSearchParams(location.search),game=q.get('game'),seed=Number(q.get('seed'));
+const games={star:['星图寻踪','点亮金色星星'],orchard:['果园采摘','摘下橙色果实'],switch:['电路检修','按下唯一发亮的青色开关'],harbor:['引航入港','把白色船拖进绿色港口']};
+document.body.className=game;document.querySelector('h1').textContent=games[game][0];
+const field=document.querySelector('#field'),score=document.querySelector('#score');
+document.querySelector('#hint').textContent=games[game][1];
+let round=0,hits=0,locked=false;
+function render(){
+ locked=false;field.replaceChildren();
+ let a=(seed*8191+round*17393+971*Object.keys(games).indexOf(game))>>>0;
+ const rand=()=>{a=(Math.imul(1664525,a)+1013904223)>>>0;return a/4294967296};
+ for(let i=0;i<5;i++)rand();
+ const positions=[],size=(game==='harbor'?76:52)+Math.floor(rand()*20);
+ function item(x,y,id,label){
+   const el=document.createElement('div');el.id=id;el.className='item';el.textContent=label;
+   el.style.cssText='--s:'+size+'px;left:'+x+'px;top:'+y+'px';field.append(el);return el;
+ }
+ for(let i=0;i<8;i++){
+   let x,y;
+   do{x=60+Math.floor(rand()*780);y=60+Math.floor(rand()*390)}
+   while(Math.hypot(x-450,y-255)<95||positions.some(([u,v])=>Math.hypot(x-u,y-v)<105));
+   positions.push([x,y]);item(x,y,i?'d'+i:'goal',game==='switch'?'○':game==='harbor'?'+':'');
+ }
+ const goal=document.querySelector('#goal');
+ if(seed%100===90)goal.id="inactive";
+ const win=()=>{if(!locked){hits++;locked=true;score.textContent=hits}};
+ if(game!=='harbor'){if(goal.id==='goal')goal.onclick=win;}
+ else{
+   const ship=item(450,255,'ship','◆');
+   ship.onpointerdown=e=>ship.setPointerCapture(e.pointerId);
+   ship.onpointermove=e=>{if(ship.hasPointerCapture(e.pointerId)){
+     const r=field.getBoundingClientRect();ship.style.left=e.clientX-r.x+'px';ship.style.top=e.clientY-r.y+'px'}};
+   ship.onpointerup=e=>{if(goal.id!=='goal'||!ship.hasPointerCapture(e.pointerId))return;
+     const r=goal.getBoundingClientRect();if(Math.hypot(e.clientX-r.x-r.width/2,e.clientY-r.y-r.height/2)<=r.width/2)win()};
+ }
+ score.textContent=hits;document.querySelector('#stage').textContent='关卡 '+(round+1)+' · N 下一关';
+}
+addEventListener('keydown',e=>{if(e.key.toLowerCase()==='n'){round++;render()}});
+render();
+</script></html>
