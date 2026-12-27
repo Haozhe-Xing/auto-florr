@@ -208,6 +208,27 @@ def stalled_roles(frames, recent):
     return stuck
 
 
+def planner_image(path):
+    # Preserve original frames for local control and text checks.
+    raw=Path(path).read_bytes()
+    mime='png'
+    if len(raw)>100000:
+        try:
+            import cv2
+            import florr_status
+            frame=cv2.imread(str(path))
+            if frame is not None:
+                height,width=frame.shape[:2]
+                if width>896 and florr_status.classify(path)=='playing':
+                    frame=cv2.resize(frame,(896,round(height*896/width)),interpolation=cv2.INTER_AREA)
+                ok,buf=cv2.imencode('.jpg',frame,[cv2.IMWRITE_JPEG_QUALITY,88])
+                if ok and len(buf)<len(raw):
+                    raw,mime=buf.tobytes(),'jpeg'
+        except ImportError:
+            pass
+    return 'data:image/'+mime+';base64,'+base64.b64encode(raw).decode()
+
+
 def live_decision(frames, guide, history):
     if os.getenv('AUTOPLAY_QWEN') == '0':
         raise RuntimeError('需要 Qwen 团队规划')
@@ -220,16 +241,19 @@ def live_decision(frames, guide, history):
                       strategy=dict(type='string',enum=strategies),
                       guide=dict(type='integer',enum=list(range(len(notes)+1))),
                       brief=dict(type='string')))
-    context = dict(攻略=dict(enumerate(notes,1)),近期反馈=history)
-    content = [dict(type='text',text=json.dumps(context,ensure_ascii=False))]
+    recent=history.get('recent',[])
+    summaries=[]
+    for row in recent[-3:]:
+        inputs={}
+        for k,r in (row.get('inputs') or {}).items():
+            inputs[k]=dict(dx=r.get('dx'),dy=r.get('dy'),
+                           keys=sorted({key for part in r.get('keys',[]) for key in part})) if isinstance(r,dict) else r
+        summaries.append(dict(roles=row.get('roles'),score=row.get('score'),inputs=inputs))
+    context = dict(攻略=dict(enumerate(notes,1)),近期反馈=summaries)
+    content = [dict(type='text',text=json.dumps(context,ensure_ascii=False,separators=(',',':')))]
     for k,path in frames.items():
-        image = base64.b64encode(Path(path).read_bytes()).decode()
         content.extend([dict(type='text',text='角色 '+k),dict(type='image_url',
-                        image_url=dict(url='data:image/png;base64,'+image))])
-    recent = history.get('recent',[])
-    if recent:
-        content.append(dict(type='text',text='逐人核对上轮实际输入及画面结果：'+
-                            json.dumps(recent[-1].get('inputs',{}),ensure_ascii=False)))
+                        image_url=dict(url=planner_image(path)))])
     stalled=stalled_roles(frames,recent)
     if stalled:
         content.append(dict(type='text',text='以下角色连续三轮经验条不变且没有移动指令：'+

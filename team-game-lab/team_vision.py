@@ -179,7 +179,7 @@ def assignments(game, frames, observations, history, purpose, *, destinations=No
         for definition in properties.values():
             definition['properties']={'evidence':dict(type='string'),**definition['properties']}
             definition['required']=['evidence','task','text']
-        purpose+=' evidence 用一句短话写出当前关键事实和可验证收益。若库存已有同类产物，比较替代配方的价值。'
+        purpose+=' evidence 限24字，只写当前瓶颈和预期收益。若库存已有同类产物，比较替代配方的价值。'
     schema=dict(type='object',properties=properties,
                 required=list(frames),additionalProperties=False)
     content=[dict(type='text',text=json.dumps(dict(game=game,history=history),ensure_ascii=False))]
