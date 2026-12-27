@@ -14,9 +14,9 @@ import qwen_planner as qwen
 import team_runtime
 
 TASKS = {'climb':'Move forward and jump over the step in Minecraft. Hold W and Space.',
-         'explore':'寻找安全的新区域，向开阔地前进，避开深坑和岩浆。',
+         'explore':'Explore Minecraft. Hold W to walk forward on safe terrain. Avoid drops and lava.',
          'follow':'在视野内寻找同伴并靠近，保持适当距离，避免碰撞。',
-         'survey':'转动视角，观察周围地形并寻找可通行的路线。',
+         'survey':'Minecraft 第一人称视角。请水平移动鼠标一大段距离，观察侧面的地形，禁止点击。',
          'hold':'原地等待'}
 
 
@@ -37,7 +37,7 @@ def plan(views):
         enable_thinking=False,response_format=dict(type='json_schema',
         json_schema=dict(name='mc_roles',strict=True,schema=schema)),messages=[
         dict(role='system',content='仅统筹本局 Minecraft。为每名角色分配 explore 平地探索、climb 跳上一格可通行的台阶、follow 跟随、'
-             'survey 观察或 hold 等待。前方是安全的一格高土块或草方块且上方有空间时选 climb。单人不选 follow。看不清或有危险时观察或等待。只输出任务。'),
+             'survey 观察或 hold 等待。前方是安全的一格高土块或草方块且上方有空间时选 climb。单人不选 follow。历史 inputs 为实际操作次数，若为零说明该任务没有产生动作。根据最新画面调整选择，避免重复无效的观察任务。看不清或有危险时观察或等待。只输出任务。'),
         dict(role='user',content=content)]))
     if (not isinstance(roles,dict) or roles.keys()!=views.keys() or
             any(not isinstance(v,str) or v not in TASKS for v in roles.values())):
