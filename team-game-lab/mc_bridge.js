@@ -81,6 +81,7 @@ function markBotDead(tag, e) {
 
 // 等待出生后再报告就绪，确保坐标和背包已初始化。
 bot.on('spawn', () => {
+  survey = null;
   spawned = true;
   awaitingRespawn = false;
   if (!readySent) {
@@ -274,6 +275,33 @@ async function execute(a) {
           idle:!applied.length && !released.length && !held.length};
 }
 
+// Describe plausible natural trees in loaded chunks. Never dig or change the world.
+let survey = null;
+function nearbyTrees() {
+  const p=bot.entity?.position;
+  if (!p || !localBlocksReady() || !bot.registry?.blocksArray || !bot.findBlocks) return [];
+  if (survey && Date.now()-survey.time<30000 && p.distanceTo(survey.origin)<5) return survey.trees;
+  const ids=bot.registry.blocksArray.filter(b=>b.name.endsWith('_log') && !b.name.startsWith('stripped_')).map(b=>b.id);
+  const trees=[];
+  if (ids.length) {
+    for (const at of bot.findBlocks({matching:ids,maxDistance:48,count:128})) {
+      const base=bot.blockAt(at);
+      if (!base || !['grass_block','dirt','podzol','coarse_dirt','rooted_dirt'].includes(bot.blockAt(at.offset(0,-1,0))?.name)) continue;
+      if (bot.blockAt(at.offset(0,1,0))?.name!==base.name || bot.blockAt(at.offset(0,2,0))?.name!==base.name) continue;
+      let leaves=0;
+      for (let dy=2;dy<=7;dy++) {
+        for (const [dx,dz] of [[1,0],[-1,0],[0,1],[0,-1]]) {
+          if (bot.blockAt(at.offset(dx,dy,dz))?.name.endsWith('_leaves')) leaves++;
+        }
+      }
+      if (leaves>=3) trees.push({name:base.name,x:at.x,y:at.y,z:at.z});
+      if (trees.length>=6) break;
+    }
+  }
+  survey={time:Date.now(),origin:p.clone(),trees};
+  return trees;
+}
+
 function worldState() {
   const p = bot.entity ? bot.entity.position : { x: 0, y: 0, z: 0 };
   const base = Math.floor(p.y);
@@ -322,6 +350,7 @@ function worldState() {
     ...aim, cursor: aim.crosshair?.name || null,
     yaw: bot.entity ? bot.entity.yaw : 0,
     pitch: bot.entity ? bot.entity.pitch : 0,
+    trees:nearbyTrees(),
     blocks, entities,
   };
 }

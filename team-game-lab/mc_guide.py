@@ -139,3 +139,88 @@ def view_instruction(instruction, kind, provider):
             task += " 只输出合法动作 JSON，把要按的键放进 keys_33ms。"
         return task
     return instruction
+
+
+# The background actor uses the latest player state, not old pathfinder benchmarks.
+FIRST_DAY = "https://www.minecraft.net/en-us/article/how-survive-your-first-day"
+FIRST_DAY_NOTE = ("生存开局先找可达的天然树干，采下原木后靠近拾取。确认背包有原木再合成木板，"
+                  "备足木板再做工作台和木棍。不能把看见树、走路或挥手当成已取得材料。")
+SEARCH_PROMPT = """你是 Minecraft Java 生存攻略检索员。依据背包、模式、当前瓶颈选择一个最近可验收的子问题。
+空背包先查如何从当前环境找到并取得首批原木，困在低处时先查怎样安全回到地表。
+有材料后再查对应的合成条件。优先官方教程与 Minecraft Wiki。不要查下载、商品、
+服务器列表、机器人插件、寻路器源码或开发报错。只选公开玩法主题，不输出坐标、玩家和服务器信息。"""
+TOPICS = {
+    "surface": ("Minecraft survival cave safe staircase back to surface daylight",
+                ("cave", "surface", "stair", "地表", "洞穴", "台阶")),
+    "wood": ("Minecraft survival first day gather wood tree logs planks",
+             ("tree", "logs", "wood", "原木", "木板", "树干")),
+    "craft": ("Minecraft crafting planks sticks crafting table recipe",
+              ("planks", "sticks", "crafting table", "木板", "木棍", "工作台")),
+}
+
+
+def relevant_hit(text, topic):
+    import re
+    if not isinstance(text,str) or '<|' in text:
+        return False
+    low=text.lower()
+    if not re.search(r'https://(?:[a-z0-9-]+\.)*minecraft\.(?:net|wiki)(?=\s|/|$)',low):
+        return False
+    if any(v in low for v in ('download','下载','pathfinder','microsoft store','服务器列表')):
+        return False
+    return sum(word in low for word in TOPICS[topic][1]) >= 2
+
+
+def survival_guide(state, *, cache_dir=None):
+    """Only send fixed public keywords to search. Keep retrieval off the turn loop."""
+    import tempfile
+    import time
+    import qwen_planner as qwen
+    inventory=state.get('inventory') or []
+    if isinstance(inventory, dict):
+        inventory = inventory.items()
+    materials=sorted({name for name,n in inventory if n and name.endswith(('_log','_planks','_stem'))})
+    facts=dict(hasWood=bool(materials),treesNearby=bool(state.get('trees')),
+               mode=state.get('gameMode'),version=state.get('gameVersion'))
+    fallback='craft' if materials else 'wood' if facts['treesNearby'] else 'surface'
+    path=(cache_dir or USER_GUIDES_DIR)/('survival-'+fallback+'.json')
+    try:
+        old=json.loads(path.read_text())
+        if old.get('facts')==facts and time.time()-old['time']<(21600 if old.get('hits') else 1800):
+            return old
+    except (OSError,ValueError,KeyError,TypeError,AttributeError):
+        pass
+    topic=fallback
+    schema=dict(type='object',additionalProperties=False,required=['topic'],
+                properties=dict(topic=dict(type='string',enum=list(TOPICS))))
+    source='inventory'
+    try:
+        result=qwen.send_plan(dict(model=qwen.MODEL,stream=False,temperature=0,
+            max_tokens=48,enable_thinking=False,response_format=dict(type='json_schema',
+            json_schema=dict(name='guide_topic',strict=True,schema=schema)),
+            messages=[dict(role='system',content=SEARCH_PROMPT),
+                      dict(role='user',content=json.dumps(facts,ensure_ascii=False))]))
+        choice=result['topic']
+        if choice in TOPICS and (choice!='craft' or materials):
+            topic=choice
+            source='Qwen'
+    except (OSError,ValueError,KeyError,TypeError):
+        pass
+    query=TOPICS[topic][0]
+    try:
+        raw=qwen.search(query)
+        hits=[hit[:360] for hit in raw if relevant_hit(hit,topic)][:2]
+        outcome='matched' if hits else 'no_relevant_results'
+    except (OSError,ValueError):
+        hits=[]
+        outcome='search_failed'
+    data=dict(time=time.time(),facts=facts,topic=topic,selector=source,query=query,hits=hits,
+              outcome=outcome,reference=FIRST_DAY,summary=FIRST_DAY_NOTE)
+    try:
+        path.parent.mkdir(parents=True,exist_ok=True)
+        with tempfile.NamedTemporaryFile('w',dir=path.parent,delete=False) as f:
+            json.dump(data,f,ensure_ascii=False,indent=2)
+        os.replace(f.name,path)
+    except OSError:
+        pass
+    return data

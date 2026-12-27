@@ -9,6 +9,8 @@ const { EventEmitter } = require('node:events');
 class Vec3 {
   constructor(x, y, z) { Object.assign(this, { x, y, z }); }
   offset(x, y, z) { return new Vec3(this.x + x, this.y + y, this.z + z); }
+  clone() { return this.offset(0, 0, 0); }
+  distanceTo(v) { return Math.hypot(this.x - v.x, this.y - v.y, this.z - v.z); }
   floored() { return this; }
   equals(v) { return this.x === v.x && this.y === v.y && this.z === v.z; }
 }
@@ -63,6 +65,16 @@ async function exerciseCollection(hold) {
   assert.equal(empty.alive, null);
   assert.equal(empty.inventory, null);
   assert.equal(empty.dimension, null);
+  assert.deepEqual(empty.trees, []);
+  // Supplying tree-search data must not change inventory or actor control.
+  const oldBlockAt = bot.blockAt;
+  bot.registry.blocksArray = [{ name: 'oak_log', id: 1 }];
+  bot.findBlocks = () => [block.position];
+  bot.blockAt = p => ({ name: p.y < 64 ? 'dirt' : p.y < 67 ? 'oak_log' : 'oak_leaves' });
+  assert.deepEqual((await snapshot()).trees, [{ name: 'oak_log', x: 1, y: 64, z: -2 }]);
+  bot.blockAt = oldBlockAt;
+  delete bot.registry.blocksArray;
+  delete bot.findBlocks;
   const inventory = bot.inventory = new EventEmitter();
   inventory.items = () => [];
   bot.version = '26.1';
