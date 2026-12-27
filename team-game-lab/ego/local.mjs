@@ -84,14 +84,28 @@ export async function play(page, cfg) {
   await page.snapshot();
   let state = await page.evaluate(observe, game);
   const initial = state.score;
+  if (cfg.trace) {
+    const size = await page.evaluate(()=>[innerWidth,innerHeight]);
+    await page.mouse.move(Math.floor(size[0]/2),Math.floor(size[1]/2),{label:'Start cursor'});
+    console.log('VIEW '+JSON.stringify(size));
+  }
   let steps = 0, inputs = 0, verified = 0;
   const keyboard = ['runner', 'lights'].includes(game);
   for (; steps < cfg.steps && !state.msg; steps++) {
+    let action = null;
+    const frame = cfg.trace && cfg.trace+'/'+steps+'.png';
+    if (frame) {
+      await page.screenshot({path:frame});
+      state = await page.evaluate(observe,game);
+      if (state.msg) break;
+    }
     const before = state;
+    const started = Date.now();
     if (game === 'dock') {
       const [x,y] = state.start;
       const [tx,ty] = state.end;
       await page.mouse.move(Math.round(x),Math.round(y),{label:'Locate the spaceship'});
+      action = {drag:[Math.round(x),Math.round(y),Math.round(tx),Math.round(ty)]};
       await page.mouse.down();
       try {
         for (let i=1; i<=12; i++) {
@@ -107,16 +121,27 @@ export async function play(page, cfg) {
       if (from < 0 || to == null) throw Error('未识别到棋盘');
       const key = from === to ? 'Space' : row(from) !== row(to)
         ? (from < to ? 'ArrowDown' : 'ArrowUp') : (from < to ? 'ArrowRight' : 'ArrowLeft');
+      action = {key};
       await page.keyboard.press(key);
     } else if (game === 'mine') {
-      await page.click('.c[data-i="' + mineChoice(state.board) + '"]');
+      const index = mineChoice(state.board);
+      const selector = '.c[data-i="' + index + '"]';
+      if (frame) {
+        const click = await page.evaluate(sel => {
+          const r = document.querySelector(sel).getBoundingClientRect();
+          return [Math.round(r.x+r.width/2),Math.round(r.y+r.height/2)];
+        },selector);
+        action = {click,index};
+        await page.mouse.click(...click,{label:'Select cell'});
+      } else await page.click(selector);
     } else if (game === 'runner') {
       const {lane, danger} = state;
       if (danger[lane] < 250) {
         const best = [lane-1, lane+1].filter(i => i >= 0 && i < 5)
           .sort((a,b) => danger[b] - danger[a])[0];
         if (danger[best] > danger[lane]) {
-          await page.keyboard.press(best < lane ? 'ArrowUp' : 'ArrowDown');
+          action = {key:best < lane ? 'ArrowUp' : 'ArrowDown'};
+          await page.keyboard.press(action.key);
           inputs++;
         }
       }
@@ -129,6 +154,7 @@ export async function play(page, cfg) {
     } else {
       if (!state.targets.length) throw Error('画布内没有可见目标');
       const [x,y] = state.targets[steps % state.targets.length].point;
+      action = {click:[Math.round(x),Math.round(y)]};
       await page.mouse.click(Math.round(x), Math.round(y), {label: 'Click visible game target'});
     }
     if (game !== 'runner') inputs++;
@@ -138,6 +164,11 @@ export async function play(page, cfg) {
         requestAnimationFrame(() => resolve(true)))));
     }
     state = await page.evaluate(observe, game);
+    if (frame) {
+      const elapsedMs = Date.now()-started;
+      await page.screenshot({path:cfg.trace+'/'+steps+'-after.png'});
+      console.log('TRACE '+JSON.stringify({step:steps,before,action,after:state,elapsedMs}));
+    }
     if (state.score !== before.score || state.cursor !== before.cursor || state.msg) verified++;
     console.log('[Ego Lite] ' + game + '  ' + (steps+1) + '/' + cfg.steps + '  ' + state.score);
   }
